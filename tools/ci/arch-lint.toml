@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Rule data for tools/ci/arch-lint.py. Every entry cites its source; change this file only
+# when contracts.md changes (owner: chief-architect; mechanics: tooling-engineer).
+
+# Layers by path prefix relative to the workspace root (contracts rev 3 §4.1, ADR-0001 rev 4 §7).
+[layers]
+core = ["core/"]
+server = ["server/"]
+client = ["client/"]
+runtime = ["runtime/"]
+tools = ["tools/"]
+tests = ["tests/"]
+abi = ["abi/"]
+
+# AL001: forbidden layer dependencies (normal and build edges, transitive through workspace
+# crates). Core is shared by server, client core, bots and the mock adapter, so it may not
+# reach up; the client never links server code.
+[[direction]]
+from = "core"
+to = ["server", "client"]
+why = "core is the shared base; it may not depend on server or client crates"
+
+[[direction]]
+from = "client"
+to = ["server"]
+why = "the client may not depend on server crates"
+
+# Roles and trust domains (contracts rev 3 §3.1). Role crates are the only crates with a domain.
+[roles]
+"vn-relay" = { role = "relay", domain = "edge" }
+"vn-gateway" = { role = "gateway", domain = "edge" }
+"vn-front" = { role = "front", domain = "edge" }
+"vn-egress" = { role = "egress", domain = "edge" }
+"vn-assets" = { role = "assets", domain = "edge" }
+"vn-voice" = { role = "voice", domain = "edge" }
+"vn-cell-worker" = { role = "cell-worker", domain = "script" }
+"vn-services" = { role = "services", domain = "script" }
+"vn-plugin-host" = { role = "plugin-host", domain = "script" }
+"vn-cell-manager" = { role = "cell-manager", domain = "core" }
+"vn-ca" = { role = "ca", domain = "core" }
+"vn-auth" = { role = "auth", domain = "core" }
+"vn-store" = { role = "store", domain = "core" }
+"vn-kv" = { role = "store", domain = "core" }
+"vn-mgmt" = { role = "mgmt", domain = "core" }
+
+# AL002: trust domains (contracts rev 3 §3.1 TD1, ADR-0001 rev 4 §4 I5). Script-domain crates
+# run resource code of any provenance; they may not link (transitively) a crate that holds
+# keys, the CA or the store. Every core-domain role holds one of them (§3.1 "Holds"); vn-ca
+# (CA key) and vn-auth (token, resume and route keys) are the secret holders named in the task.
+[trust]
+script = ["vn-cell-worker", "vn-services", "vn-plugin-host"]
+secret_holding = ["vn-ca", "vn-auth", "vn-cell-manager", "vn-store", "vn-kv", "vn-mgmt"]
+
+# AL003: contracts rev 3 §3.3 B2: "Role crates depend only on core/*, runtime/* and vn-bus;
+# only vn-server depends on all roles." Direct workspace dependencies of a role crate must be
+# under these layers, or be a crate of the same role (vn-store and vn-kv are both `store`).
+[b2]
+allowed_layers = ["core", "runtime"]
+all_roles_binary = "vn-server"
+
+# AL004: retired names (contracts rev 3 §4.4), checked against package, target and directory names.
+[retired]
+exact = [
+    "vn-zone", "vn-cellmgr", "vn-transport", "vn-master", "vn-persist", "vn-admin",
+    "vn-runtime-dotnet", "vn-runtime-lua54", "vn-client-headless",
+    "vn-svc-ledger", "vn-svc-items", "vn-svc-chat", "vn-svc-presence", "vn-svc-world",
+]
+prefixes = ["vn-script-", "vn-svc-"]
+# Name tokens (split on '-' and '_') that only retired concepts use (§4.4, D9, D11).
+tokens = ["zone", "cellmgr", "persist", "ledger", "escrow", "economy", "econ", "payouts", "cfxlua", "dotnet", "lua54", "resmon"]
+# Reserved names that must not be built (§4.1: vn-runtime-v8 "reserved, not built", D8).
+reserved_not_built = ["vn-runtime-v8"]
+
+# Canonical Cargo package names (contracts rev 3 §4.1). A workspace `vn-*` package not in this
+# list is reported as a warning (W-AL005), never an error: it may be a legitimate addition
+# that the contracts sheet has not caught up with yet.
+[canonical]
+packages = [
+    "vn-types", "vn-proto", "vn-net", "vn-repl", "vn-spatial", "vn-bus", "vn-mockworld",
+    "vn-relay", "vn-gateway", "vn-front", "vn-egress", "vn-assets", "vn-voice",
+    "vn-cell-worker", "vn-services", "vn-plugin-host",
+    "vn-cell-manager", "vn-ca", "vn-auth", "vn-store", "vn-kv", "vn-mgmt",
+    "vn-server", "vn-list",
+    "vn-runtime-core", "vn-runtime-luau", "vn-api", "vn-plugin", "vn-plugin-sdk", "vn-runtime-wasm",
+    "vn-client-core", "vn-adapter-mock", "vn-mock-client",
+    "vn-cli", "vn-idl", "vn-tsc", "vn-luau-dap", "vn-bot", "vn-capture", "vn-launcher", "vn-updater",
+]

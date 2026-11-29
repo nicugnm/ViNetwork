@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+vn-relay = { path = "../../server/vn-relay" }
+vn-cell-worker = { path = "../../server/vn-cell-worker" }
+vn-kv = { path = "../../server/vn-kv" }
+vn-auth = { path = "../../server/vn-auth" }

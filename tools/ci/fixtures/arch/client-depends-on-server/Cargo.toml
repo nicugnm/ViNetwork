@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Fixture workspace for tools/ci/arch-lint.py --self-test.
+[workspace]
+resolver = "3"
+members = [
+    "client/core/vn-client-core",
+    "server/vn-gateway",
+]

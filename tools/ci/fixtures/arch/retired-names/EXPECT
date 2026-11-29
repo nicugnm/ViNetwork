@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Expected arch-lint findings: '<code> <crate>' per line, or PASS.
+AL004 vn-persist
+AL004 vn-script-lua
+AL004 vn-runtime-v8
+AL004 vn-ledger
+AL004 vn-admin

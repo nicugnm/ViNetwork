@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Dynamic-dependency allow-list for release binaries (tools/ci/dyn-deps.py).
+# Normative source: ADR-0001 rev 4 §11 "Platform and compiler runtimes" and contracts rev 3
+# §5.16. "A release check lists every binary's dynamic dependencies (ELF DT_NEEDED, PE
+# imports) and fails on anything not on this list or the allow-list."
+#
+# [[allow]] entries are the ONLY sonames that pass. Adding one needs the licence of the
+# library, its basis (an ADR section), and review by tooling-engineer + chief-architect; an
+# LGPL library additionally needs its own ADR and the human's approval (§11).
+# Note: the glibc and GCC-runtime entries are recorded in ADR-0001 rev 4, which is still
+# Proposed; they stand "for the human's approval" (§11) until it is accepted.
+
+[[allow]]
+component = "glibc"
+licence = "LGPL-2.0-or-later"
+basis = "ADR-0001 rev 4 §11: glibc, unmodified, dynamically linked on *-linux-gnu builds; this ADR is its LGPL entry [CONFIRMED V40]"
+sonames = [
+    "libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1", "libutil.so.1",
+    "libresolv.so.2", "libanl.so.1", "libmvec.so.1",
+    "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
+]
+
+[[allow]]
+component = "GCC runtime (libgcc_s, libstdc++)"
+licence = "GPL-3.0-or-later WITH GCC-exception-3.1"
+basis = "ADR-0001 rev 4 §11: the GCC Runtime Library Exception 3.1 lets target code be conveyed under our terms [CONFIRMED V41]; counted as compiler output"
+sonames = ["libgcc_s.so.1", "libstdc++.so.6"]
+
+[[allow]]
+component = "musl"
+licence = "MIT"
+basis = "ADR-0001 rev 4 §11: static Linux builds use musl (MIT); its loader and libc names are listed for dynamically linked musl builds"
+sonames = ["libc.musl-*.so.1", "ld-musl-*.so.1"]
+
+# [[known]] entries only improve the diagnostic of a FAILING soname. They never allow
+# anything. The licence labels are [ASSUMED] from upstream project licences (not re-verified
+# for this file); a wrong label changes only the message, not the verdict.
+[[known]]
+category = "GPL"
+sonames = [
+    "libreadline.so.*", "libhistory.so.*", "libgdbm.so.*", "libgdbm_compat.so.*",
+    "libbfd*.so", "libopcodes*.so", "libmysqlclient.so.*", "libgpm.so.*", "libfftw3*.so.*",
+    "libgsl.so.*", "libcdio*.so.*",
+]
+
+[[known]]
+category = "LGPL"
+sonames = [
+    "libgnutls.so.*", "libgcrypt.so.*", "libgmp.so.*", "libmpfr.so.*", "libglib-2.0.so.*",
+    "libgobject-2.0.so.*", "libgio-2.0.so.*", "libcrypt.so.*", "libsystemd.so.*", "libudev.so.*",
+    "libquadmath.so.*",
+]
+
+[[known]]
+category = "GCC runtime library not recorded in ADR-0001 §11"
+sonames = [
+    "libatomic.so.*", "libgomp.so.*", "libitm.so.*", "libgfortran.so.*",
+    "libasan.so.*", "libubsan.so.*", "libtsan.so.*", "liblsan.so.*", "libhwasan.so.*",
+]

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# 'FAIL <crate>' per crate cargo-deny must reject, or PASS.
+FAIL fixture-gpl
+FAIL fixture-gpl-or-later
+FAIL fixture-agpl
+FAIL fixture-lgpl
+FAIL fixture-conjunctive-gpl
+FAIL fixture-cdla-not-data
+FAIL fixture-ofl-not-font
+FAIL fixture-mpl-unlisted
+FAIL fixture-sspl
+FAIL fixture-busl
+FAIL fixture-no-licence

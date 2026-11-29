@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Fixture workspace for tools/ci/deny-selftest.py.
+[workspace]
+resolver = "3"
+members = [
+    "m/fixture-dual",
+    "m/fixture-disjunctive-gpl",
+    "m/fixture-conjunctive-ok",
+    "m/fixture-llvm-exception",
+    "m/fixture-misc",
+    "m/webpki-roots",
+]

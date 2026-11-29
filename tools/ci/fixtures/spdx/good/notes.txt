@@ -1,0 +1,1 @@
+Not a checked file type; no header needed.

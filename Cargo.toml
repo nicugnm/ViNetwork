@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# ViNetwork Cargo workspace (M0 skeleton + first M1 slice).
+# Layout and names: instruction/spec/contracts.md rev 3 §4.1; ADR-0001 rev 4 §6, §7, §11.
+# Dependency direction (ADR-0001 §7, contracts §3.1 trust domains, §3.3 B2):
+#   core/*   never depends on server/*, client/* or tools/*;
+#   client/* never depends on server/*;
+#   role crates (server/vn-*) depend only on core/* (and runtime/* from M2), never on other roles;
+#   only server/vn-server depends on every role.
+
+[workspace]
+resolver = "3"
+members = [
+    # core (shared by server, client core, bots and the mock adapter)
+    "core/vn-types",
+    "core/vn-proto",
+    "core/vn-net",
+    "core/vn-repl",
+    "core/vn-spatial",
+    "core/vn-bus",
+    "core/vn-mockworld",
+    # server: edge roles
+    "server/vn-relay",
+    "server/vn-gateway",
+    # server: script roles
+    "server/vn-cell-worker",
+    "server/vn-services",
+    # server: core roles
+    "server/vn-cell-manager",
+    "server/vn-ca",
+    "server/vn-auth",
+    "server/vn-store",
+    "server/vn-mgmt",
+    # server: the single binary
+    "server/vn-server",
+    # client
+    "client/core/vn-client-core",
+    "client/host/vn-mock-client",
+    "client/adapters/vn-adapter-mock",
+    # tools
+    "tools/vn-cli",
+    "tools/vn-bot",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+# ADR-0001 rev 4 §6: rust-toolchain.toml pins 1.100.1 and MSRV = the pin.
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+authors = ["ViNetwork contributors"]
+publish = false
+
+[workspace.lints.rust]
+# ADR-0001 §6: unsafe only in allow-listed FFI and sandbox modules, each block with `// SAFETY:`.
+# "deny" (not "forbid") so such a module can opt out locally with `#[allow(unsafe_code)]`.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+dbg_macro = "warn"
+mem_forget = "warn"
+# Ingress crates add the ADR-0001 §4 I0 deny list (unwrap_used, expect_used, indexing_slicing, panic,
+# arithmetic_side_effects) at crate level with `#![cfg_attr(not(test), deny(...))]`, so tests stay readable.
+
+[workspace.lints.cargo]
+# [workspace.dependencies] is declared ahead of use so the wave-1 implementers can add `foo.workspace = true`
+# without editing this file; crates themselves keep `unused_dependencies` at its default (warn).
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+# --- internal crates ---------------------------------------------------------------------------------
+vn-types = { path = "core/vn-types" }
+vn-proto = { path = "core/vn-proto" }
+vn-net = { path = "core/vn-net" }
+vn-repl = { path = "core/vn-repl" }
+vn-spatial = { path = "core/vn-spatial" }
+vn-bus = { path = "core/vn-bus" }
+vn-mockworld = { path = "core/vn-mockworld" }
+vn-relay = { path = "server/vn-relay" }
+vn-gateway = { path = "server/vn-gateway" }
+vn-cell-worker = { path = "server/vn-cell-worker" }
+vn-services = { path = "server/vn-services" }
+vn-cell-manager = { path = "server/vn-cell-manager" }
+vn-ca = { path = "server/vn-ca" }
+vn-auth = { path = "server/vn-auth" }
+vn-store = { path = "server/vn-store" }
+vn-mgmt = { path = "server/vn-mgmt" }
+vn-client-core = { path = "client/core/vn-client-core" }
+vn-adapter-mock = { path = "client/adapters/vn-adapter-mock" }
+
+# --- external crates ---------------------------------------------------------------------------------
+# Every version and licence checked on crates.io 2026-11-29 (D10 allow-list, ADR-0001 §11). Cargo.lock pins
+# exact versions; openraft and redb are pinned exactly here because contracts §3.6 S5 / ADR-0008 §D1 demand it.
+# Crates enable extra features in their own manifest (features are additive to these).
+
+# async and plumbing
+tokio = { version = "1.54.1", default-features = false }                      # MIT
+bytes = "1.12.2"                                                                # MIT
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] } # MIT OR Apache-2.0
+thiserror = "2.0.21"                                                            # MIT OR Apache-2.0
+tracing = "0.1.44"                                                              # MIT
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "ansi", "env-filter", "smallvec", "tracing-log"] } # MIT
+
+# crypto (ring provider only: aws-lc-sys carries the OpenSSL licence, which is not on the D10 allow-list)
+rand = "0.10.4"                                                                 # MIT OR Apache-2.0
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "zeroize"] } # Apache-2.0 OR MIT; includes XChaCha20Poly1305
+sha2 = "0.11.2"                                                                 # MIT OR Apache-2.0
+blake3 = "1.8.8"                                                                # CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
+hmac = "0.13.0"                                                                 # MIT OR Apache-2.0 (T6/T7 HMAC-SHA-256)
+hkdf = "0.13.0"                                                                 # MIT OR Apache-2.0 (T7 k_gw / k_sel)
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["alloc", "fast", "zeroize", "rand_core"] } # BSD-3-Clause
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "logging"] } # Apache-2.0 OR ISC OR MIT; TLS 1.3 only by default
+rustls-pki-types = { version = "1.16.0", features = ["std"] }                   # MIT OR Apache-2.0; PEM parsing (rustls-pemfile is unmaintained, RUSTSEC-2025-0134)
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "logging"] } # MIT OR Apache-2.0
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] } # MIT OR Apache-2.0
+
+# consensus and storage
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde"] } # MIT OR Apache-2.0; S-RAFT, RES-12
+redb = "=5.0.0"                                                                 # MIT OR Apache-2.0; ADR-0008 §D1, R8-1
+
+# testing
+proptest = "1.12.0"                                                             # MIT OR Apache-2.0
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] } # Apache-2.0 OR MIT
+
+# binaries only
+clap = { version = "4.6.10", features = ["derive"] }                            # MIT OR Apache-2.0
+anyhow = "1.0.105"                                                              # MIT OR Apache-2.0
+
+[profile.dev]
+# ADR-0001 §4: servers and vn-client-core build with panic = "unwind" (catch_unwind containment units).
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+debug = "line-tables-only"
