@@ -1,0 +1,655 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Checkpoint batches and their write-time validation (contracts C1-C6; ADR-0008 §D4).
+//!
+//! One batch per Cell per C = 5 s: `{CellId, AuthSpaceId, lease_epoch, tick, entities[], offer_copies[],
+//! tombstones[]}`; an entity carries `{EntityId, authority_epoch, position, inbound link, components}` (here: the
+//! whole [`EntityRecord`] plus its [`InboundLink`]).
+//!
+//! [`validate_batch`] is the reference implementation of the C6 checks `store` runs before accepting a batch from the
+//! current lease holder (the fence-floor and `(lease_epoch, tick)` ordering are the store's own state):
+//!
+//! - every entity position lies in the writer Cell's leased bounds dilated as in A3;
+//! - an entity new to the Cell (or at a new epoch) carries its inbound link at exactly *k* + 1: the predecessor's
+//!   signed Offer at *k* naming this Cell, a cm decision id, a Resolve at that epoch, or a fresh id from a block
+//!   granted to the writer's node within its issue window;
+//! - Offer copies are signed by this Cell as source; tombstones name only entities the previous batch held (or
+//!   already tombstoned, since tombstones ride for 3C).
+
+use std::collections::{HashMap, HashSet};
+
+use vn_types::{
+    AuthSpaceId, AuthorityEpoch, BoundedVec, CellId, CheckpointStamp, Decode, DecodeError, Encode,
+    EncodeError, EntityId, LeaseEpoch, NodeId, Reader, Tick, TickSpan, Vec3, Writer,
+};
+
+use crate::authority::{DecisionId, Digest32, Resolve, Signature64, SignedOffer};
+use crate::record::EntityRecord;
+
+/// Most entity records per batch. `[INVENTED]`.
+pub const MAX_BATCH_ENTITIES: usize = 16_384;
+/// Most Offer copies per batch. `[INVENTED]`.
+pub const MAX_BATCH_OFFER_COPIES: usize = 4096;
+/// Most tombstones per batch. `[INVENTED]`.
+pub const MAX_BATCH_TOMBSTONES: usize = 16_384;
+/// Hard cap on one encoded batch (ADR-0008 §D4: ≤8 MiB).
+pub const MAX_BATCH_BYTES: usize = 8 << 20;
+/// Most hops of pair evidence carried with an entity. `[INVENTED]`: covers C + RTJ retention at ≈1 Cell per second.
+pub const MAX_LINEAGE: usize = 16;
+
+/// The signed Offers that brought an entity to its current holder, oldest first, ending with its inbound Offer
+/// (empty after a spawn, a Resolve or a decision). It is pair evidence that survives the death of every Cell it
+/// names: the sweep uses it to see that an entity passed *through* dead Cells between their checkpoints.
+pub type Lineage = BoundedVec<SignedOffer, MAX_LINEAGE>;
+
+/// Appends `offer` to `lineage`, keeping the newest [`MAX_LINEAGE`] links.
+pub fn extend_lineage(lineage: &[SignedOffer], offer: SignedOffer) -> Lineage {
+    let mut v: Vec<SignedOffer> = lineage.to_vec();
+    v.push(offer);
+    let start = v.len().saturating_sub(MAX_LINEAGE);
+    let tail: Vec<SignedOffer> = v.into_iter().skip(start).collect();
+    BoundedVec::new(tail).unwrap_or_default()
+}
+
+/// The evidence that established an entity's current epoch in its Cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InboundLink {
+    /// Spawned here from the writer node's id block (epoch 0).
+    Fresh,
+    /// Accepted from the predecessor's signed Offer at *k* (epoch *k* + 1).
+    Offer(SignedOffer),
+    /// A cm decision (Space change, teleport).
+    Decision(DecisionId),
+    /// A cm Resolve (recovery).
+    Resolve(Resolve),
+}
+
+impl Encode for InboundLink {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            InboundLink::Fresh => w.write_u8(0),
+            InboundLink::Offer(o) => {
+                w.write_u8(1)?;
+                o.encode(w)
+            }
+            InboundLink::Decision(d) => {
+                w.write_u8(2)?;
+                d.encode(w)
+            }
+            InboundLink::Resolve(r) => {
+                w.write_u8(3)?;
+                r.encode(w)
+            }
+        }
+    }
+}
+impl<'de> Decode<'de> for InboundLink {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        match r.read_u8()? {
+            0 => Ok(InboundLink::Fresh),
+            1 => Ok(InboundLink::Offer(SignedOffer::decode(r)?)),
+            2 => Ok(InboundLink::Decision(DecisionId::decode(r)?)),
+            3 => Ok(InboundLink::Resolve(Resolve::decode(r)?)),
+            _ => Err(DecodeError::InvalidValue {
+                what: "InboundLink",
+            }),
+        }
+    }
+}
+
+/// One checkpointed entity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckpointEntity {
+    /// The record (id, authority epoch, position, components, owner, …).
+    pub record: EntityRecord,
+    /// Its inbound link.
+    pub inbound: InboundLink,
+    /// Its lineage (ends with the inbound Offer, if any).
+    pub lineage: Lineage,
+}
+
+impl Encode for CheckpointEntity {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.record.encode(w)?;
+        self.inbound.encode(w)?;
+        self.lineage.encode(w)
+    }
+}
+impl<'de> Decode<'de> for CheckpointEntity {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            record: EntityRecord::decode(r)?,
+            inbound: InboundLink::decode(r)?,
+            lineage: Lineage::decode(r)?,
+        })
+    }
+}
+
+/// A retained Offer copy riding in the source's batch (contracts C3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfferCopy {
+    /// The signed Offer.
+    pub offer: SignedOffer,
+    /// The entity state at the Offer (epoch *k*).
+    pub record: EntityRecord,
+    /// The source's inbound link for epoch *k* (pair evidence for the sweep; validated like an entity's link).
+    pub inbound: InboundLink,
+    /// The source's lineage at the Offer.
+    pub lineage: Lineage,
+}
+
+impl Encode for OfferCopy {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.offer.encode(w)?;
+        self.record.encode(w)?;
+        self.inbound.encode(w)?;
+        self.lineage.encode(w)
+    }
+}
+impl<'de> Decode<'de> for OfferCopy {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            offer: SignedOffer::decode(r)?,
+            record: EntityRecord::decode(r)?,
+            inbound: InboundLink::decode(r)?,
+            lineage: Lineage::decode(r)?,
+        })
+    }
+}
+
+/// A despawn tombstone `{EntityId, authority_epoch}`, kept for 3C (contracts C3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Tombstone {
+    /// The entity.
+    pub entity: EntityId,
+    /// Its epoch at despawn.
+    pub authority_epoch: AuthorityEpoch,
+    /// The despawn tick (drives the 3C retention).
+    pub tick: Tick,
+}
+
+impl Encode for Tombstone {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.entity.encode(w)?;
+        self.authority_epoch.encode(w)?;
+        self.tick.encode(w)
+    }
+}
+impl<'de> Decode<'de> for Tombstone {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            entity: EntityId::decode(r)?,
+            authority_epoch: AuthorityEpoch::decode(r)?,
+            tick: Tick::decode(r)?,
+        })
+    }
+}
+
+/// One Cell's checkpoint batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckpointBatch {
+    /// The Cell.
+    pub cell: CellId,
+    /// Its authority space.
+    pub auth_space: AuthSpaceId,
+    /// The writer's lease epoch.
+    pub lease_epoch: LeaseEpoch,
+    /// The batch tick.
+    pub tick: Tick,
+    /// The writer node (must hold the lease).
+    pub writer: NodeId,
+    /// Entity records.
+    pub entities: BoundedVec<CheckpointEntity, MAX_BATCH_ENTITIES>,
+    /// Retained Offer copies.
+    pub offer_copies: BoundedVec<OfferCopy, MAX_BATCH_OFFER_COPIES>,
+    /// Tombstones.
+    pub tombstones: BoundedVec<Tombstone, MAX_BATCH_TOMBSTONES>,
+}
+
+impl CheckpointBatch {
+    /// `(lease_epoch, tick)`: a write applies only if it exceeds the stored stamp (ADR-0008 §D4).
+    pub fn stamp(&self) -> CheckpointStamp {
+        CheckpointStamp {
+            lease_epoch: self.lease_epoch,
+            tick: self.tick,
+        }
+    }
+    /// The record of `entity`, if present.
+    pub fn entity(&self, entity: EntityId) -> Option<&CheckpointEntity> {
+        self.entities.iter().find(|e| e.record.id == entity)
+    }
+}
+
+impl Encode for CheckpointBatch {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.cell.encode(w)?;
+        self.auth_space.encode(w)?;
+        self.lease_epoch.encode(w)?;
+        self.tick.encode(w)?;
+        self.writer.encode(w)?;
+        self.entities.encode(w)?;
+        self.offer_copies.encode(w)?;
+        self.tombstones.encode(w)
+    }
+}
+impl<'de> Decode<'de> for CheckpointBatch {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            cell: CellId::decode(r)?,
+            auth_space: AuthSpaceId::decode(r)?,
+            lease_epoch: LeaseEpoch::decode(r)?,
+            tick: Tick::decode(r)?,
+            writer: NodeId::decode(r)?,
+            entities: BoundedVec::decode(r)?,
+            offer_copies: BoundedVec::decode(r)?,
+            tombstones: BoundedVec::decode(r)?,
+        })
+    }
+}
+
+/// What the store consults to validate a batch (lease table, signed membership, cm keys, id-block grants).
+pub trait BatchContext {
+    /// The node holding `(cell, lease_epoch)` in the lease table.
+    fn lease_holder(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<NodeId>;
+    /// True if `pos` lies in `cell`'s leased bounds dilated by `margin` metres.
+    fn in_bounds(&self, cell: CellId, pos: Vec3, margin: f32) -> bool;
+    /// Verifies an Offer signature (signer held the source lease).
+    fn verify_offer(&self, offer: &SignedOffer) -> bool;
+    /// True if `decision` moved `entity` to `cell` in the cm's signed decision stream.
+    fn verify_decision(&self, decision: DecisionId, entity: EntityId, cell: CellId) -> bool;
+    /// Verifies a cell-manager signature.
+    fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool;
+    /// True if `entity` comes from a block granted to `node` that could issue it at `at`.
+    fn id_block_admits(&self, entity: EntityId, node: NodeId, at: Tick) -> bool;
+}
+
+/// Tunables of [`validate_batch`] (`[INVENTED]`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchRules {
+    /// Dilation of the leased bounds for records (m): H at the fastest class (125 m at 250 m/s).
+    pub dilation_m: f32,
+    /// Dilation for Offer copies (m): the entity has crossed past H when the Offer is made.
+    pub offer_copy_dilation_m: f32,
+    /// A fresh entity must have been spawned at most this long before the batch tick.
+    pub fresh_max_age: TickSpan,
+}
+
+impl Default for BatchRules {
+    fn default() -> Self {
+        Self {
+            dilation_m: 125.0,
+            offer_copy_dilation_m: 250.0,
+            fresh_max_age: TickSpan::from_secs(15),
+        }
+    }
+}
+
+/// Why a batch was refused (→ `repl` security event, the cell manager may fence the Cell).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BatchError {
+    /// The writer does not hold `(cell, lease_epoch)`.
+    #[error("writer does not hold the lease")]
+    NotHolder,
+    /// The batch is for another Cell than the previous one, or its stamp does not advance.
+    #[error("batch header inconsistent with the previous batch")]
+    Header,
+    /// An entity position is outside the dilated bounds.
+    #[error("entity {0} outside the writer's dilated bounds")]
+    Bounds(EntityId),
+    /// An entity new to the Cell (or at a new epoch) lacks a valid inbound link.
+    #[error("entity {0} has no valid inbound link at its epoch")]
+    Link(EntityId),
+    /// An entity appears twice.
+    #[error("entity {0} appears twice")]
+    Duplicate(EntityId),
+    /// A tombstone names an entity the previous batch did not hold.
+    #[error("tombstone for {0} not held by the previous batch")]
+    Tombstone(EntityId),
+    /// An Offer copy is not this Cell's or is inconsistent with its record.
+    #[error("invalid offer copy for {0}")]
+    OfferCopy(EntityId),
+}
+
+impl BatchError {
+    /// The `repl` event type this refusal maps to.
+    pub const fn event_kind(&self) -> crate::authority::ReplEventKind {
+        use crate::authority::ReplEventKind;
+        match self {
+            BatchError::Bounds(_) => ReplEventKind::BoundsFail,
+            BatchError::NotHolder => ReplEventKind::StaleLease,
+            _ => ReplEventKind::PairViolation,
+        }
+    }
+}
+
+/// Checks that `link` proves `record.authority_epoch` in `cell` written by `writer` at `batch_tick`.
+pub fn link_proves(
+    ctx: &impl BatchContext,
+    rules: &BatchRules,
+    cell: CellId,
+    writer: NodeId,
+    batch_tick: Tick,
+    record: &EntityRecord,
+    link: &InboundLink,
+) -> bool {
+    let epoch = record.authority_epoch;
+    match link {
+        InboundLink::Fresh => {
+            epoch == AuthorityEpoch::ZERO
+                && record.spawned_at <= batch_tick
+                && batch_tick
+                    .checked_since(record.spawned_at)
+                    .is_some_and(|age| age <= rules.fresh_max_age)
+                && ctx.id_block_admits(record.id, writer, record.spawned_at)
+        }
+        InboundLink::Offer(o) => {
+            o.header.entity == record.id
+                && o.header.target == cell
+                && epoch.is_pair_successor_of(o.header.epoch)
+                && ctx.verify_offer(o)
+        }
+        InboundLink::Decision(d) => ctx.verify_decision(*d, record.id, cell),
+        InboundLink::Resolve(r) => {
+            r.body.entity == record.id
+                && r.body.epoch == epoch
+                && r.body.winner.cell == cell
+                && ctx.verify_cm(&r.body.digest(), &r.signature)
+        }
+    }
+}
+
+/// Checks a lineage: every link verifies, links chain (each target is the next source, epochs consecutive), all
+/// name `entity`, the chain ends at `cell`, and its last link is the inbound Offer (empty unless inbound is an Offer).
+pub fn lineage_ok(
+    ctx: &impl BatchContext,
+    cell: CellId,
+    entity: EntityId,
+    inbound: &InboundLink,
+    lineage: &[SignedOffer],
+) -> bool {
+    match (inbound, lineage.last()) {
+        (InboundLink::Offer(o), Some(last)) if last == o => {}
+        (InboundLink::Offer(_), _) => return false,
+        (_, None) => return true,
+        (_, Some(_)) => return false,
+    }
+    let chained = lineage.windows(2).all(|w| match (w.first(), w.get(1)) {
+        (Some(a), Some(b)) => {
+            a.header.target == b.header.source.cell
+                && b.header.epoch.is_pair_successor_of(a.header.epoch)
+        }
+        _ => false,
+    });
+    chained
+        && lineage.last().is_some_and(|l| l.header.target == cell)
+        && lineage
+            .iter()
+            .all(|l| l.header.entity == entity && ctx.verify_offer(l))
+}
+
+/// The C6 write-time validation of `batch` given the Cell's previous committed batch.
+pub fn validate_batch(
+    batch: &CheckpointBatch,
+    previous: Option<&CheckpointBatch>,
+    ctx: &impl BatchContext,
+    rules: &BatchRules,
+) -> Result<(), BatchError> {
+    if ctx.lease_holder(batch.cell, batch.lease_epoch) != Some(batch.writer) {
+        return Err(BatchError::NotHolder);
+    }
+    if let Some(p) = previous
+        && (p.cell != batch.cell || batch.stamp() <= p.stamp())
+    {
+        return Err(BatchError::Header);
+    }
+    let prev_epochs: HashMap<EntityId, AuthorityEpoch> = previous
+        .map(|p| {
+            p.entities
+                .iter()
+                .map(|e| (e.record.id, e.record.authority_epoch))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen = HashSet::with_capacity(batch.entities.len());
+    for e in batch.entities.iter() {
+        let r = &e.record;
+        if !seen.insert(r.id) {
+            return Err(BatchError::Duplicate(r.id));
+        }
+        if !ctx.in_bounds(batch.cell, r.kin.pos, rules.dilation_m) {
+            return Err(BatchError::Bounds(r.id));
+        }
+        let carried = prev_epochs.get(&r.id) == Some(&r.authority_epoch);
+        if !carried
+            && !(link_proves(
+                ctx,
+                rules,
+                batch.cell,
+                batch.writer,
+                batch.tick,
+                r,
+                &e.inbound,
+            ) && lineage_ok(ctx, batch.cell, r.id, &e.inbound, &e.lineage))
+        {
+            return Err(BatchError::Link(r.id));
+        }
+    }
+    let prev_copies: HashMap<EntityId, AuthorityEpoch> = previous
+        .map(|p| {
+            p.offer_copies
+                .iter()
+                .map(|c| (c.record.id, c.record.authority_epoch))
+                .collect()
+        })
+        .unwrap_or_default();
+    for c in batch.offer_copies.iter() {
+        let h = &c.offer.header;
+        let id = c.record.id;
+        let k = c.record.authority_epoch;
+        let carried = prev_epochs.get(&id) == Some(&k) || prev_copies.get(&id) == Some(&k);
+        let ok = h.source.cell == batch.cell
+            && h.entity == id
+            && h.epoch == k
+            && ctx.verify_offer(&c.offer)
+            && ctx.in_bounds(batch.cell, c.record.kin.pos, rules.offer_copy_dilation_m)
+            && (carried
+                || (link_proves(
+                    ctx,
+                    rules,
+                    batch.cell,
+                    batch.writer,
+                    batch.tick,
+                    &c.record,
+                    &c.inbound,
+                ) && lineage_ok(ctx, batch.cell, id, &c.inbound, &c.lineage)));
+        if !ok {
+            return Err(BatchError::OfferCopy(id));
+        }
+    }
+    let prev_tombs: HashSet<EntityId> = previous
+        .map(|p| p.tombstones.iter().map(|t| t.entity).collect())
+        .unwrap_or_default();
+    for t in batch.tombstones.iter() {
+        if !(prev_epochs.contains_key(&t.entity) || prev_tombs.contains(&t.entity)) {
+            return Err(BatchError::Tombstone(t.entity));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::{OfferHeader, OfferSigner};
+    use crate::schema::Kinematics;
+    use vn_types::CellLeaseToken;
+    use vn_types::codec::{decode_exact, encode_to_vec};
+
+    fn ce(record: EntityRecord, inbound: InboundLink) -> CheckpointEntity {
+        let lineage = match inbound {
+            InboundLink::Offer(o) => BoundedVec::new(vec![o]).unwrap(),
+            _ => BoundedVec::empty(),
+        };
+        CheckpointEntity {
+            record,
+            inbound,
+            lineage,
+        }
+    }
+
+    struct Signer;
+    impl OfferSigner for Signer {
+        fn node(&self) -> NodeId {
+            NodeId::new(1)
+        }
+        fn sign(&self, d: &Digest32) -> Signature64 {
+            let mut s = [0u8; 64];
+            s[..32].copy_from_slice(&d.0);
+            Signature64(s)
+        }
+    }
+
+    struct Ctx;
+    impl BatchContext for Ctx {
+        fn lease_holder(&self, cell: CellId, le: LeaseEpoch) -> Option<NodeId> {
+            (le == LeaseEpoch::new(1)).then_some(NodeId::new(cell.get()))
+        }
+        fn in_bounds(&self, _c: CellId, pos: Vec3, m: f32) -> bool {
+            pos.x.abs() <= 100.0 + m
+        }
+        fn verify_offer(&self, o: &SignedOffer) -> bool {
+            o.signature.0[..32] == o.header.digest().0
+        }
+        fn verify_decision(&self, _d: DecisionId, _e: EntityId, _c: CellId) -> bool {
+            false
+        }
+        fn verify_cm(&self, _d: &Digest32, _s: &Signature64) -> bool {
+            false
+        }
+        fn id_block_admits(&self, e: EntityId, n: NodeId, _at: Tick) -> bool {
+            e.get() < 100 && n == NodeId::new(2)
+        }
+    }
+
+    fn rec(id: u64, x: f32, epoch: u32) -> EntityRecord {
+        let mut r = EntityRecord::new(
+            EntityId::new(id).unwrap(),
+            0,
+            Kinematics {
+                pos: Vec3::new(x, 0.0, 0.0),
+                ..Default::default()
+            },
+            Tick::new(100),
+        );
+        r.authority_epoch = AuthorityEpoch::new(epoch);
+        r
+    }
+
+    fn batch(tick: u64, entities: Vec<CheckpointEntity>) -> CheckpointBatch {
+        CheckpointBatch {
+            cell: CellId::new(2),
+            auth_space: AuthSpaceId::new(1),
+            lease_epoch: LeaseEpoch::new(1),
+            tick: Tick::new(tick),
+            writer: NodeId::new(2),
+            entities: BoundedVec::new(entities).unwrap(),
+            offer_copies: BoundedVec::empty(),
+            tombstones: BoundedVec::empty(),
+        }
+    }
+
+    fn offer(id: u64, k: u32, target: u32) -> SignedOffer {
+        OfferHeader {
+            entity: EntityId::new(id).unwrap(),
+            epoch: AuthorityEpoch::new(k),
+            source: CellLeaseToken {
+                cell: CellId::new(1),
+                lease_epoch: LeaseEpoch::new(1),
+            },
+            target: CellId::new(target),
+            decision: None,
+        }
+        .sign(&Signer)
+    }
+
+    #[test]
+    fn accepts_fresh_carried_and_linked() {
+        let b1 = batch(
+            200,
+            vec![
+                ce(rec(5, 0.0, 0), InboundLink::Fresh),
+                ce(rec(500, 10.0, 4), InboundLink::Offer(offer(500, 3, 2))),
+            ],
+        );
+        validate_batch(&b1, None, &Ctx, &BatchRules::default()).unwrap();
+        let mut b2 = batch(350, b1.entities.as_slice().to_vec());
+        b2.tombstones = BoundedVec::new(vec![Tombstone {
+            entity: EntityId::new(5).unwrap(),
+            authority_epoch: AuthorityEpoch::ZERO,
+            tick: Tick::new(300),
+        }])
+        .unwrap();
+        validate_batch(&b2, Some(&b1), &Ctx, &BatchRules::default()).unwrap();
+        let bytes = encode_to_vec(&b2, MAX_BATCH_BYTES).unwrap();
+        assert_eq!(decode_exact::<CheckpointBatch>(&bytes).unwrap(), b2);
+    }
+
+    #[test]
+    fn refuses_poisoned_batches() {
+        let r = BatchRules::default();
+        // Out of bounds.
+        let b = batch(200, vec![ce(rec(5, 9000.0, 0), InboundLink::Fresh)]);
+        assert_eq!(
+            validate_batch(&b, None, &Ctx, &r),
+            Err(BatchError::Bounds(EntityId::new(5).unwrap()))
+        );
+        // Foreign id claimed fresh.
+        let b = batch(200, vec![ce(rec(5000, 0.0, 0), InboundLink::Fresh)]);
+        assert!(matches!(
+            validate_batch(&b, None, &Ctx, &r),
+            Err(BatchError::Link(_))
+        ));
+        // Inflated epoch: link at k = 3 but record claims 9.
+        let b = batch(
+            200,
+            vec![ce(rec(500, 0.0, 9), InboundLink::Offer(offer(500, 3, 2)))],
+        );
+        assert!(matches!(
+            validate_batch(&b, None, &Ctx, &r),
+            Err(BatchError::Link(_))
+        ));
+        // Offer naming another target.
+        let b = batch(
+            200,
+            vec![ce(rec(500, 0.0, 4), InboundLink::Offer(offer(500, 3, 7)))],
+        );
+        assert!(matches!(
+            validate_batch(&b, None, &Ctx, &r),
+            Err(BatchError::Link(_))
+        ));
+        // Foreign tombstone.
+        let mut b = batch(200, vec![]);
+        b.tombstones = BoundedVec::new(vec![Tombstone {
+            entity: EntityId::new(77).unwrap(),
+            authority_epoch: AuthorityEpoch::ZERO,
+            tick: Tick::new(1),
+        }])
+        .unwrap();
+        assert!(matches!(
+            validate_batch(&b, None, &Ctx, &r),
+            Err(BatchError::Tombstone(_))
+        ));
+        // Wrong writer.
+        let mut b = batch(200, vec![]);
+        b.writer = NodeId::new(9);
+        assert_eq!(
+            validate_batch(&b, None, &Ctx, &r),
+            Err(BatchError::NotHolder)
+        );
+        // Stamp must advance.
+        let b1 = batch(200, vec![]);
+        assert_eq!(
+            validate_batch(&b1, Some(&b1), &Ctx, &r),
+            Err(BatchError::Header)
+        );
+    }
+}

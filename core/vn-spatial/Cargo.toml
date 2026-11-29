@@ -1,12 +1,32 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-spatial"
+description = "ViNetwork spatial model: Regions, counties, layer groups, static Cells, partition map, ghost strips and interest queries (contracts §2.1-§2.3, ADR-0003 §D1, §D4, §D6, §D9)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[features]
+default = []
+# Serde derives on the data structs so a loader (vn-mockworld, vn-cell-manager) can read `regions.toml` with any
+# serde format. Validation always runs in `WorldMap::build`, never in deserialisation.
+serde = ["dep:serde", "vn-types/serde"]
+
+[dependencies]
+vn-types = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "spatial"
+harness = false
 
 [lints]
 workspace = true

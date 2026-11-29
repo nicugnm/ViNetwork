@@ -1,12 +1,35 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-cell-worker"
+description = "ViNetwork cell-worker role: 30 Hz authority for leased Cells, owner-update validation, the A3 handoff machine, RTJ, checkpoints, ghosts and attributed quarantine (contracts §3.1, §3.4, §3.5, §5.14; ADR-0003 §D4-§D8, §D13)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[features]
+default = []
+# In-memory bus, store and cell-manager fakes plus a deterministic cluster simulator (used by this crate's tests and
+# by qa-engineer's chaos suites). Never enabled in production builds.
+testkit = []
+
+[dependencies]
+vn-types = { workspace = true }
+vn-spatial = { workspace = true }
+vn-repl = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "worker"
+harness = false
+required-features = ["testkit"]
 
 [lints]
 workspace = true
