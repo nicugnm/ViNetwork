@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use vn_repl::checkpoint::Lineage;
-use vn_repl::{Digest32, EntityRecord, InboundLink, OfferCopy, SignedOffer};
+use vn_repl::{EntityRecord, InboundLink, OfferCopy, SignedOffer};
 use vn_types::{AuthorityEpoch, CellId, EntityId, Tick, TickSpan};
 
 /// An outgoing transfer.
@@ -48,14 +48,14 @@ pub struct InEntry {
 }
 
 /// A forwarding entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Forward {
     /// The epoch at the target (*k* + 1).
     pub epoch: AuthorityEpoch,
     /// The target Cell.
     pub target: CellId,
-    /// The signed Offer's digest.
-    pub digest: Digest32,
+    /// The signed Offer (the `Moved{e, k+1, Y, sig}` evidence of the cm chain walk, ADR-0003 §D7).
+    pub offer: SignedOffer,
     /// Expiry.
     pub until: Tick,
 }
@@ -109,7 +109,7 @@ impl Rtj {
                     Forward {
                         epoch: next,
                         target: o.offer.header.target,
-                        digest: o.offer.header.digest(),
+                        offer: o.offer,
                         until: now.saturating_add(forwarding_ttl),
                     },
                 );
@@ -219,7 +219,7 @@ impl Rtj {
 mod tests {
     use super::*;
     use vn_repl::schema::Kinematics;
-    use vn_repl::{OfferHeader, OfferSigner, Signature64};
+    use vn_repl::{Digest32, OfferHeader, OfferSigner, Signature64};
     use vn_types::{CellLeaseToken, LeaseEpoch, NodeId};
 
     struct S;

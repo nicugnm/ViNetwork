@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: players, sessions and identity claims (C§5.5, C§5.20 J1-J5; ADR-0004 §d.4).
+/// Players as ids, never a world-wide player list on sim (ADR-0004 §d.1). Accounts, bans,
+/// whitelists and priority are owner policy (J5); the framework sanction is `sessions.kick`.
+package vn:players@0.1.0;
+
+/// @vn server-only
+@since(version = 0.1.0)
+interface players {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, player-id, session-id, handler, subscription};
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  is-online: func(p: player-id) -> bool;
+
+  /// The player's ped, if spawned and hosted or ghosted here.
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  ped: func(p: player-id) -> option<entity-id>;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  session: func(p: player-id) -> option<session-id>;
+
+  /// Once per session.
+  /// @vn hook=player.joined handler=fn:players-dispatch.on-joined
+  @since(version = 0.1.0)
+  on-joined: func(fn: handler) -> subscription;
+
+  /// Once per session.
+  /// @vn hook=player.left handler=fn:players-dispatch.on-left
+  @since(version = 0.1.0)
+  on-left: func(fn: handler) -> subscription;
+}
+
+/// Host -> script deliveries of player hooks.
+/// @vn server-only
+@since(version = 0.1.0)
+interface players-dispatch {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{player-id, session-id};
+
+  @since(version = 0.1.0)
+  record player-joined {
+    player: player-id,
+    session: session-id,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  enum left-reason {
+    other,
+    quit,
+    timeout,
+    kicked,
+    quarantined,
+  }
+
+  @since(version = 0.1.0)
+  record player-left {
+    player: player-id,
+    session: session-id,
+    reason: left-reason,
+  }
+
+  @since(version = 0.1.0)
+  on-joined: func(ev: player-joined);
+  @since(version = 0.1.0)
+  on-left: func(ev: player-left);
+}
+
+/// Session kicks: the only framework sanction (J5); audited.
+/// @vn capability=sessions.kick server-only
+@since(version = 0.1.0)
+interface sessions {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{player-id};
+
+  /// @vn open
+  @since(version = 0.1.0)
+  variant kick-error {
+    other,
+    not-online,
+    not-permitted,
+  }
+
+  /// Plain text <= 512 B shown to the player.
+  /// @vn mutating cost=normal
+  /// @vn param=reason max-len=512
+  @since(version = 0.1.0)
+  kick: async func(p: player-id, reason: string) -> result<_, kick-error>;
+}
+
+/// Identity claims of a player, filtered by the world-config grant (J1, J3). IP claims need the
+/// function-level `identity.ip` grant; the account id needs `identity.account`.
+/// @vn capability=identity.claims server-only
+@since(version = 0.1.0)
+interface identity {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{player-id};
+  @since(version = 0.1.0)
+  use vn:connect/identity-provider@0.1.0.{claim};
+
+  /// @vn cost=normal
+  @since(version = 0.1.0)
+  claims: async func(p: player-id) -> list<claim>;
+
+  /// The connecting address as the gateway saw it.
+  /// @vn capability=identity.ip cost=normal
+  @since(version = 0.1.0)
+  ip: async func(p: player-id) -> option<string>;
+
+  /// The opaque AccountId (J1).
+  /// @vn capability=identity.account cost=normal
+  @since(version = 0.1.0)
+  account: async func(p: player-id) -> option<string>;
+}

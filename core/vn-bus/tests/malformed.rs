@@ -33,6 +33,7 @@ fn accept() -> Accept {
     Accept {
         entity: EntityId::new(1).unwrap(),
         epoch: AuthorityEpoch::new(1),
+        to: CellId::new(9),
     }
 }
 
@@ -121,9 +122,10 @@ fn hostile_frames() -> Vec<(&'static str, Bytes)> {
         entity: EntityId::new(1).unwrap(),
         epoch: AuthorityEpoch::new(1),
         tick: Tick::new(1),
-        position: vn_types::Vec3::ZERO,
-        velocity: vn_types::Vec3::ZERO,
-        state: vn_types::BoundedBytes::empty(),
+        kin: vn_bus::msg::Kinematics::default(),
+        speed: 0.0,
+        changed: None,
+        to: CellId::new(9),
     };
     let mut nan = encode_message(
         &ghost,

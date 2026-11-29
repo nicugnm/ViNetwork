@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: network events between clients and servers (P1, P2, P6; ADR-0004 §d.1).
+/// Typed network events. Schemas are resource records tagged `@vn net-event dir=...`; client->*
+/// events carry rate, burst, size and value limits that gateways enforce before routing (C§5.13).
+package vn:net@0.1.0;
+
+/// Client side: send events to the server, receive server events. Client->server delivery is
+/// at-most-once (reliable within a session); server->client is reliable within a session (C§5.2).
+/// @vn namespace=net
+@since(version = 0.1.0)
+interface client {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{schema-id, handler, subscription};
+
+  /// Send a `client->sim` or `client->service` event; dropped locally above its `rate`/`burst`.
+  /// @vn typed=schema payload=payload
+  /// @vn param=payload max-len=16384
+  @since(version = 0.1.0)
+  emit: func(schema: schema-id, payload: list<u8>);
+
+  /// Handle a `sim->client` or `service->client` event.
+  /// @vn typed=schema handler=fn:client-dispatch.on-event
+  @since(version = 0.1.0)
+  on: func(schema: schema-id, fn: handler) -> subscription;
+}
+
+/// Host -> script delivery on clients.
+@since(version = 0.1.0)
+interface client-dispatch {
+  /// @vn payload=payload
+  @since(version = 0.1.0)
+  on-event: func(payload: list<u8>);
+}
+
+/// Server side: receive client events, send to players, areas, non-base Spaces or neighbourhoods.
+/// Never to all players (ADR-0004 §f).
+/// @vn namespace=net server-only
+@since(version = 0.1.0)
+interface server {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, player-id, schema-id, handler, subscription, tick, session-id, receipt};
+  @since(version = 0.1.0)
+  use vn:types/server@0.1.0.{space-ref, area-set};
+
+  /// What the host knows about one accepted client event.
+  @since(version = 0.1.0)
+  record event-context {
+    session: session-id,
+    /// The tick the gateway accepted the event at (V5 claim tick).
+    tick: tick,
+    /// Set for `@vn attest` events (and `client->service` events, P6): spend it on one
+    /// `receipt=` call within 30 s.
+    receipt: option<receipt>,
+  }
+
+  /// Handle a `client->sim` (on the player's authority executor) or `client->service` event.
+  /// The payload is already validated (shape, size, ranges, finiteness, `reach`); authorize here.
+  /// @vn typed=schema handler=fn:server-dispatch.on-event
+  @since(version = 0.1.0)
+  on: func(schema: schema-id, fn: handler) -> subscription;
+
+  /// @vn typed=schema payload=payload
+  /// @vn param=payload max-len=16384
+  @since(version = 0.1.0)
+  emit-to: func(player: player-id, schema: schema-id, payload: list<u8>);
+
+  /// Every player in one area of an area set inside `space` (`emit-area(space, "county", "north")`).
+  /// @vn typed=schema payload=payload spatial
+  /// @vn param=area max-len=64
+  /// @vn param=payload max-len=16384
+  @since(version = 0.1.0)
+  emit-area: func(space: space-ref, set: area-set, area: string, schema: schema-id, payload: list<u8>);
+
+  /// Every player in a non-base Space; refused on the base Space (use `emit-area`/`emit-near`).
+  /// @vn typed=schema payload=payload
+  /// @vn param=payload max-len=16384
+  @since(version = 0.1.0)
+  emit-space: func(space: space-ref, schema: schema-id, payload: list<u8>);
+
+  /// Players mutually visible with `origin` within `radius` metres (V6; never geometric fan-out).
+  /// @vn typed=schema payload=payload spatial
+  /// @vn param=radius range=0..1000
+  /// @vn param=payload max-len=16384
+  @since(version = 0.1.0)
+  emit-near: func(origin: entity-id, radius: f32, schema: schema-id, payload: list<u8>);
+}
+
+/// Host -> script delivery of client events on servers.
+/// @vn server-only
+@since(version = 0.1.0)
+interface server-dispatch {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{player-id};
+  @since(version = 0.1.0)
+  use server.{event-context};
+
+  /// @vn payload=payload
+  @since(version = 0.1.0)
+  on-event: func(player: player-id, payload: list<u8>, ctx: event-context);
+}

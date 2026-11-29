@@ -17,35 +17,37 @@
 //! the system libsodium and calling its own `netcode_write_connect_token_private` and
 //! `netcode_encrypt_connect_token_private`.
 //!
-//! The gateway-side opener lives here too ([`open_private_token`]) as the reference for `core/vn-net` (B2 forbids
-//! `vn-gateway` depending on this crate; see the crate-level NEEDS). Every decoder is total and bounded (I0).
+//! Since wave 2 the byte layouts are `vn-proto`'s ([`vn_proto::netcode`]) and the AEAD is `vn-net`'s
+//! ([`vn_net::crypto::seal_x`] / [`vn_net::crypto::open_x`] with [`vn_proto::netcode::private_token_associated_data`]),
+//! so the issuer here and the gateway's opener (`vn_net::Server`) share one implementation; this module keeps
+//! `auth`'s purpose-typed keys and its `Vec`-based token types on top. Every decoder is total and bounded (I0).
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::SocketAddr;
 
-use chacha20poly1305::XChaCha20Poly1305;
-use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use vn_proto::ProtoError;
+use vn_proto::netcode::{self as wire, AddressList};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::keys::{ConnectToken as ConnectTokenPurpose, Key};
 
 /// `"NETCODE 1.03"` with its NUL terminator.
-pub const VERSION_INFO: [u8; 13] = *b"NETCODE 1.03\0";
+pub const VERSION_INFO: [u8; 13] = vn_proto::NETCODE_VERSION_INFO;
 /// Public connect token size.
-pub const CONNECT_TOKEN_BYTES: usize = 2048;
+pub const CONNECT_TOKEN_BYTES: usize = wire::CONNECT_TOKEN_BYTES;
 /// Private connect token size (sealed, tag included).
-pub const PRIVATE_TOKEN_BYTES: usize = 1024;
+pub const PRIVATE_TOKEN_BYTES: usize = wire::CONNECT_TOKEN_PRIVATE_BYTES;
 /// AEAD tag size.
-pub const MAC_BYTES: usize = 16;
+pub const MAC_BYTES: usize = wire::MAC_BYTES;
 /// Key size.
-pub const KEY_BYTES: usize = 32;
+pub const KEY_BYTES: usize = wire::KEY_BYTES;
 /// User data size.
-pub const USER_DATA_BYTES: usize = 256;
+pub const USER_DATA_BYTES: usize = wire::USER_DATA_BYTES;
 /// Connect token nonce size (XChaCha20).
-pub const NONCE_BYTES: usize = 24;
+pub const NONCE_BYTES: usize = wire::CONNECT_TOKEN_NONCE_BYTES;
 /// Most server addresses per token.
-pub const MAX_SERVERS: usize = 32;
+pub const MAX_SERVERS: usize = wire::MAX_SERVER_ADDRESSES;
 
-const SEALED_BODY: usize = PRIVATE_TOKEN_BYTES - MAC_BYTES;
+const SEALED_BODY: usize = wire::CONNECT_TOKEN_PRIVATE_PLAINTEXT_BYTES;
 
 /// A token could not be built or read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -105,170 +107,59 @@ impl Drop for PrivateConnectToken {
     }
 }
 
-/// Bounded little-endian writer over a fixed buffer.
-struct Cursor<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-    fn put(&mut self, bytes: &[u8]) -> Result<(), TokenError> {
-        let end = self
-            .pos
-            .checked_add(bytes.len())
-            .ok_or(TokenError::Length)?;
-        let dst = self.buf.get_mut(self.pos..end).ok_or(TokenError::Length)?;
-        dst.copy_from_slice(bytes);
-        self.pos = end;
-        Ok(())
+fn map_proto(e: ProtoError) -> TokenError {
+    match e {
+        ProtoError::VersionMismatch => TokenError::Version,
+        ProtoError::Invalid("server address count") => TokenError::AddressCount,
+        ProtoError::Invalid("server address type") => TokenError::AddressType,
+        _ => TokenError::Length,
     }
 }
 
-/// Bounded little-endian reader.
-struct Input<'a> {
-    buf: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Input<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], TokenError> {
-        let end = self.pos.checked_add(n).ok_or(TokenError::Length)?;
-        let s = self.buf.get(self.pos..end).ok_or(TokenError::Length)?;
-        self.pos = end;
-        Ok(s)
-    }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], TokenError> {
-        let s = self.take(N)?;
-        <[u8; N]>::try_from(s).map_err(|_| TokenError::Length)
-    }
-    fn u8(&mut self) -> Result<u8, TokenError> {
-        Ok(u8::from_le_bytes(self.array()?))
-    }
-    fn u16(&mut self) -> Result<u16, TokenError> {
-        Ok(u16::from_le_bytes(self.array()?))
-    }
-    fn u32(&mut self) -> Result<u32, TokenError> {
-        Ok(u32::from_le_bytes(self.array()?))
-    }
-    fn u64(&mut self) -> Result<u64, TokenError> {
-        Ok(u64::from_le_bytes(self.array()?))
-    }
-}
-
-fn write_addresses(c: &mut Cursor<'_>, addrs: &[SocketAddr]) -> Result<(), TokenError> {
-    if addrs.is_empty() || addrs.len() > MAX_SERVERS {
-        return Err(TokenError::AddressCount);
-    }
-    let n = u32::try_from(addrs.len()).map_err(|_| TokenError::AddressCount)?;
-    c.put(&n.to_le_bytes())?;
-    for a in addrs {
-        match a {
-            SocketAddr::V4(v4) => {
-                c.put(&[1])?;
-                c.put(&v4.ip().octets())?;
-                c.put(&v4.port().to_le_bytes())?;
-            }
-            SocketAddr::V6(v6) => {
-                c.put(&[2])?;
-                for seg in v6.ip().segments() {
-                    c.put(&seg.to_le_bytes())?;
-                }
-                c.put(&v6.port().to_le_bytes())?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_addresses(r: &mut Input<'_>) -> Result<Vec<SocketAddr>, TokenError> {
-    let n = r.u32()?;
-    let n = usize::try_from(n).map_err(|_| TokenError::AddressCount)?;
-    if n == 0 || n > MAX_SERVERS {
-        return Err(TokenError::AddressCount);
-    }
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        match r.u8()? {
-            1 => {
-                let o: [u8; 4] = r.array()?;
-                let port = r.u16()?;
-                out.push(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(o), port)));
-            }
-            2 => {
-                let mut segs = [0u16; 8];
-                for s in &mut segs {
-                    *s = r.u16()?;
-                }
-                let port = r.u16()?;
-                out.push(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(segs),
-                    port,
-                    0,
-                    0,
-                )));
-            }
-            _ => return Err(TokenError::AddressType),
-        }
-    }
-    Ok(out)
+fn addresses(list: &[SocketAddr]) -> Result<AddressList, TokenError> {
+    AddressList::new(list.to_vec()).map_err(|_| TokenError::AddressCount)
 }
 
 impl PrivateConnectToken {
+    fn to_wire(&self) -> Result<wire::PrivateConnectToken, TokenError> {
+        Ok(wire::PrivateConnectToken {
+            client_id: self.client_id,
+            timeout_seconds: self.timeout_seconds,
+            server_addresses: addresses(&self.server_addresses)?,
+            client_to_server_key: self.client_to_server_key,
+            server_to_client_key: self.server_to_client_key,
+            user_data: self.user_data,
+        })
+    }
+
+    fn from_wire(t: &wire::PrivateConnectToken) -> Self {
+        Self {
+            client_id: t.client_id,
+            timeout_seconds: t.timeout_seconds,
+            server_addresses: t.server_addresses.as_slice().to_vec(),
+            client_to_server_key: t.client_to_server_key,
+            server_to_client_key: t.server_to_client_key,
+            user_data: t.user_data,
+        }
+    }
+
     /// Writes the plaintext layout into a zero-padded 1024-byte buffer (last 16 bytes left zero for the tag).
     pub fn write(&self) -> Result<Zeroizing<[u8; PRIVATE_TOKEN_BYTES]>, TokenError> {
-        let mut buf = Zeroizing::new([0u8; PRIVATE_TOKEN_BYTES]);
-        {
-            let body = buf.get_mut(..SEALED_BODY).ok_or(TokenError::Length)?;
-            let mut c = Cursor::new(body);
-            c.put(&self.client_id.to_le_bytes())?;
-            c.put(&self.timeout_seconds.to_le_bytes())?;
-            write_addresses(&mut c, &self.server_addresses)?;
-            c.put(&self.client_to_server_key)?;
-            c.put(&self.server_to_client_key)?;
-            c.put(&self.user_data)?;
+        let w = self.to_wire()?;
+        let mut buf = Zeroizing::new(w.encode().map_err(map_proto)?);
+        if let Some(tag) = buf.get_mut(SEALED_BODY..) {
+            tag.fill(0);
         }
         Ok(buf)
     }
 
     /// Reads a decrypted private token (the trailing tag bytes are ignored).
     pub fn read(buf: &[u8; PRIVATE_TOKEN_BYTES]) -> Result<Self, TokenError> {
-        let body = buf.get(..SEALED_BODY).ok_or(TokenError::Length)?;
-        let mut r = Input::new(body);
-        let client_id = r.u64()?;
-        let timeout_seconds = i32::from_le_bytes(r.array()?);
-        let server_addresses = read_addresses(&mut r)?;
-        let client_to_server_key = r.array()?;
-        let server_to_client_key = r.array()?;
-        let user_data = r.array()?;
-        Ok(Self {
-            client_id,
-            timeout_seconds,
-            server_addresses,
-            client_to_server_key,
-            server_to_client_key,
-            user_data,
-        })
+        let body: &[u8; SEALED_BODY] =
+            buf.first_chunk::<SEALED_BODY>().ok_or(TokenError::Length)?;
+        let t = wire::PrivateConnectToken::decode(body).map_err(map_proto)?;
+        Ok(Self::from_wire(&t))
     }
-}
-
-fn associated_data(protocol_id: u64, expire_timestamp: u64) -> [u8; 29] {
-    let mut ad = [0u8; 29];
-    let mut c = Cursor::new(&mut ad);
-    // 13 + 8 + 8 = 29 bytes exactly; the writes cannot fail.
-    let _ = c.put(&VERSION_INFO);
-    let _ = c.put(&protocol_id.to_le_bytes());
-    let _ = c.put(&expire_timestamp.to_le_bytes());
-    ad
-}
-
-fn cipher(key: &[u8; KEY_BYTES]) -> XChaCha20Poly1305 {
-    XChaCha20Poly1305::new(&(*key).into())
 }
 
 /// Seals a private token buffer in place (netcode `netcode_encrypt_connect_token_private`), with a connect-token key.
@@ -289,12 +180,11 @@ pub(crate) fn seal_raw(
     protocol_id: u64,
     expire_timestamp: u64,
 ) -> Result<(), TokenError> {
-    let ad = associated_data(protocol_id, expire_timestamp);
+    let ad = wire::private_token_associated_data(protocol_id, expire_timestamp);
+    let key = vn_net::crypto::Key::from_bytes(*key);
     let (body, tag_dst) = buf.split_at_mut(SEALED_BODY);
-    let tag = cipher(key)
-        .encrypt_inout_detached(&(*nonce).into(), &ad, body.into())
-        .map_err(|_| TokenError::Length)?;
-    tag_dst.copy_from_slice(tag.as_slice());
+    let tag = vn_net::crypto::seal_x(&key, nonce, &ad, body).map_err(|_| TokenError::Length)?;
+    tag_dst.copy_from_slice(&tag);
     Ok(())
 }
 
@@ -316,14 +206,19 @@ pub(crate) fn open_raw(
     protocol_id: u64,
     expire_timestamp: u64,
 ) -> Result<PrivateConnectToken, TokenError> {
-    let ad = associated_data(protocol_id, expire_timestamp);
-    let mut buf = Zeroizing::new(*sealed);
-    let (body, tag) = buf.split_at_mut(SEALED_BODY);
-    let tag = chacha20poly1305::Tag::try_from(&*tag).map_err(|_| TokenError::Length)?;
-    cipher(key)
-        .decrypt_inout_detached(&(*nonce).into(), &ad, body.into(), &tag)
-        .map_err(|_| TokenError::Unauthentic)?;
-    PrivateConnectToken::read(&buf)
+    let key = vn_net::crypto::Key::from_bytes(*key);
+    let (opened, _tag) = vn_net::crypto::open_private_token(
+        core::slice::from_ref(&key),
+        protocol_id,
+        expire_timestamp,
+        nonce,
+        sealed,
+    )
+    .map_err(|e| match e {
+        vn_net::crypto::TokenError::Malformed(p) => map_proto(p),
+        _ => TokenError::Unauthentic,
+    })?;
+    Ok(PrivateConnectToken::from_wire(&opened))
 }
 
 /// The public connect token handed to the client.
@@ -369,52 +264,33 @@ impl Drop for ConnectToken {
 impl ConnectToken {
     /// Writes the 2048-byte public token (netcode `netcode_write_connect_token`).
     pub fn write(&self) -> Result<Zeroizing<[u8; CONNECT_TOKEN_BYTES]>, TokenError> {
-        let mut buf = Zeroizing::new([0u8; CONNECT_TOKEN_BYTES]);
-        {
-            let mut c = Cursor::new(&mut buf[..]);
-            c.put(&VERSION_INFO)?;
-            c.put(&self.protocol_id.to_le_bytes())?;
-            c.put(&self.create_timestamp.to_le_bytes())?;
-            c.put(&self.expire_timestamp.to_le_bytes())?;
-            c.put(&self.nonce)?;
-            c.put(&self.private_data)?;
-            c.put(&self.timeout_seconds.to_le_bytes())?;
-            write_addresses(&mut c, &self.server_addresses)?;
-            c.put(&self.client_to_server_key)?;
-            c.put(&self.server_to_client_key)?;
-        }
-        Ok(buf)
+        let t = wire::ConnectToken {
+            protocol_id: self.protocol_id,
+            create_timestamp: self.create_timestamp,
+            expire_timestamp: self.expire_timestamp,
+            nonce: self.nonce,
+            encrypted_private: self.private_data,
+            timeout_seconds: self.timeout_seconds,
+            server_addresses: addresses(&self.server_addresses)?,
+            client_to_server_key: self.client_to_server_key,
+            server_to_client_key: self.server_to_client_key,
+        };
+        Ok(Zeroizing::new(t.encode().map_err(map_proto)?))
     }
 
     /// Reads a public token (client side, tests). Exactly 2048 bytes.
     pub fn read(bytes: &[u8]) -> Result<Self, TokenError> {
-        if bytes.len() != CONNECT_TOKEN_BYTES {
-            return Err(TokenError::Length);
-        }
-        let mut r = Input::new(bytes);
-        let version: [u8; 13] = r.array()?;
-        if version != VERSION_INFO {
-            return Err(TokenError::Version);
-        }
-        let protocol_id = r.u64()?;
-        let create_timestamp = r.u64()?;
-        let expire_timestamp = r.u64()?;
-        let nonce = r.array()?;
-        let private_data = r.array()?;
-        let timeout_seconds = i32::from_le_bytes(r.array()?);
-        let server_addresses = read_addresses(&mut r)?;
-        let client_to_server_key = r.array()?;
-        let server_to_client_key = r.array()?;
+        let t = wire::ConnectToken::decode(bytes).map_err(map_proto)?;
         Ok(Self {
-            protocol_id,
-            create_timestamp,
-            expire_timestamp,
-            nonce,
-            private_data,
-            timeout_seconds,
-            server_addresses,
-            client_to_server_key,
-            server_to_client_key,
+            protocol_id: t.protocol_id,
+            create_timestamp: t.create_timestamp,
+            expire_timestamp: t.expire_timestamp,
+            nonce: t.nonce,
+            private_data: t.encrypted_private,
+            timeout_seconds: t.timeout_seconds,
+            server_addresses: t.server_addresses.as_slice().to_vec(),
+            client_to_server_key: t.client_to_server_key,
+            server_to_client_key: t.server_to_client_key,
         })
     }
 
@@ -434,6 +310,7 @@ mod tests {
     use super::*;
     use crate::keys::KeyGeneration;
     use proptest::prelude::*;
+    use std::net::{Ipv4Addr, SocketAddrV4};
 
     fn sample() -> PrivateConnectToken {
         PrivateConnectToken {

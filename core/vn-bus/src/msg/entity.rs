@@ -7,19 +7,15 @@ use vn_types::{
     RoleSet, Tick, Vec3,
 };
 
-use super::authority::AuthorityChanged;
+use super::authority::{AuthorityChanged, Kinematics};
 use crate::authz::CELL_WORKER;
+
+// One definition (wave 2): the Cell stream frames are `vn-repl`'s, with decoded records (gateways feed them to
+// `vn_repl::StreamMirror` and `vn_repl::AuthorityView` directly). `Resync` is the bus name of `vn_repl::Keyframe`.
+pub use vn_repl::stream::{CellDelta, EntityUpdate, Keyframe, Keyframe as Resync, KeyframeEntry};
 
 /// Opaque per-entity state in Spawn/Ghost (`vn-repl` encodes it): ≤16 KiB `[INVENTED]`.
 pub const ENTITY_STATE_MAX: usize = 16 * 1024;
-/// Opaque delta records per `CellDelta`: ≤1 MiB `[INVENTED]` (ADR-0003 §D12 sizes the stream).
-pub const DELTA_RECORDS_MAX: usize = 1024 * 1024;
-/// Authority changes per `CellDelta`: ≤1,024 `[INVENTED]`.
-pub const DELTA_AUTHORITY_MAX: usize = 1024;
-/// Keyframe entries per RESYNC: ≤8,192 `[INVENTED]`.
-pub const RESYNC_ENTRIES_MAX: usize = 8192;
-/// Opaque keyframe records per RESYNC: ≤4 MiB `[INVENTED]`.
-pub const RESYNC_RECORDS_MAX: usize = 4 * 1024 * 1024;
 /// Cells per subscribe/unsubscribe message: ≤1,024 `[INVENTED]`.
 pub const SUBSCRIBE_CELLS_MAX: usize = 1024;
 
@@ -54,25 +50,28 @@ bus_message!(Spawn {
 });
 
 wire_struct! {
-    /// A ghost (read-only copy near a border) of an entity the sender holds (ADR-0003 §D4).
+    /// A ghost (read-only copy near a border) of an entity the sender holds (ADR-0003 §D4), with the authority
+    /// change this receiver has not been told about yet, if any (A3 third parties).
     pub struct Ghost {
         /// The entity.
         pub entity: EntityId,
-        /// Its authority epoch.
+        /// Its authority epoch at the holder.
         pub epoch: AuthorityEpoch,
-        /// Tick of the state.
+        /// The holder's tick.
         pub tick: Tick,
-        /// Position.
-        pub position: Vec3,
-        /// Server-derived velocity.
-        pub velocity: Vec3,
-        /// State (opaque).
-        pub state: BoundedBytes<ENTITY_STATE_MAX>,
+        /// Kinematic state.
+        pub kin: Kinematics,
+        /// Server-derived speed (m/s).
+        pub speed: f32,
+        /// The authority change, if the receiver has not seen it.
+        pub changed: Option<AuthorityChanged>,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
     }
 }
 bus_message!(Ghost {
     ty: 0x1102,
-    max: ENTITY_STATE_MAX + 64,
+    max: 1024,
     plane: Data,
     kind: oneway,
     from: CELL_WORKER,
@@ -82,6 +81,29 @@ bus_message!(Ghost {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "ADR-0002 §D9 rows 3, 6",
+});
+
+wire_struct! {
+    /// The entity left the receiver's ghost strip (ADR-0003 §D4).
+    pub struct GhostDrop {
+        /// The entity.
+        pub entity: EntityId,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
+    }
+}
+bus_message!(GhostDrop {
+    ty: 0x110D,
+    max: 16,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_WORKER,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 §D4 ghosts",
 });
 
 wire_enum_u8! {
@@ -121,22 +143,8 @@ bus_message!(Despawn {
     clause: "ADR-0002 §D9; C3 tombstones",
 });
 
-wire_struct! {
-    /// One message per (cell, subscriber, tick) (ADR-0002 §D9): delta records plus the tick's authority changes
-    /// (ADR-0003 §D7 "AuthorityChanged in delta(n+1)"). A subscriber more than 3 ticks behind gets a [`Resync`]
-    /// instead (the bus drops its queued deltas).
-    pub struct CellDelta {
-        /// The tick this delta describes.
-        pub tick: Tick,
-        /// Entity records (opaque, `vn-repl`).
-        pub records: BoundedBytes<DELTA_RECORDS_MAX>,
-        /// Authority changes; every `holder` MUST be the sender's leased Cell.
-        pub authority: BoundedVec<AuthorityChanged, DELTA_AUTHORITY_MAX>,
-    }
-}
-bus_message!(CellDelta {
+bus_message!(foreign CellDelta {
     ty: 0x1104,
-    max: DELTA_RECORDS_MAX + DELTA_AUTHORITY_MAX * 512 + 64,
     plane: Data,
     kind: oneway,
     from: CELL_WORKER,
@@ -145,24 +153,11 @@ bus_message!(CellDelta {
     stream: TickDelta,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0002 §D9 data plane, RESYNC; B3",
+    clause: "ADR-0002 §D9 data plane, RESYNC; B3; (cell, lease_epoch) and every authority holder = the sender's lease",
 });
 
-wire_struct! {
-    /// The RESYNC keyframe (ADR-0002 §D9): entries carry the same fields as `AuthorityChanged` (A3), plus the full
-    /// records for the Cell's entities.
-    pub struct Resync {
-        /// The tick of the keyframe.
-        pub tick: Tick,
-        /// `(entity, epoch, holder, previous, link)` for every entity the Cell holds.
-        pub entries: BoundedVec<AuthorityChanged, RESYNC_ENTRIES_MAX>,
-        /// Full records (opaque).
-        pub records: BoundedBytes<RESYNC_RECORDS_MAX>,
-    }
-}
-bus_message!(Resync {
+bus_message!(foreign Keyframe {
     ty: 0x1105,
-    max: 8 * 1024 * 1024,
     plane: Data,
     kind: oneway,
     from: CELL_WORKER,
@@ -171,7 +166,7 @@ bus_message!(Resync {
     stream: Keyframe,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0002 §D9 RESYNC; A3 keyframe entries; B3",
+    clause: "ADR-0002 §D9 RESYNC; A3 keyframe entries; B3; (cell, lease_epoch) = the sender's lease",
 });
 
 wire_struct! {

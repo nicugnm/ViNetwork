@@ -10,70 +10,21 @@
 // TODO(M2): KV requests (P9, ADR-0008 §D7) join this module when `vn-kv` lands.
 
 use vn_types::{
-    AuthSpaceId, AuthorityEpoch, BoundedBytes, BoundedString, BoundedVec, CellId, Decode,
-    DecodeError, Encode, EncodeError, EntityId, LeaseEpoch, Reader, Tick, Vec3, Writer,
+    BoundedString, CellId, CheckpointStamp, Decode, DecodeError, Encode, EncodeError, LeaseEpoch,
+    Reader, Tick, Writer,
 };
 
-use super::authority::Offer;
-use super::common::InboundLink;
-use crate::authz::{CELL_WORKER, STORE};
+use crate::authz::{CELL_MANAGER, CELL_WORKER, STORE};
 
-/// Entity records per batch: ≤65,536 `[INVENTED]`.
-pub const CHECKPOINT_MAX_ENTITIES: usize = 65_536;
-/// Offer copies per batch: ≤4,096 `[INVENTED]`.
-pub const CHECKPOINT_MAX_OFFERS: usize = 4096;
-/// Tombstones per batch: ≤65,536 `[INVENTED]`.
-pub const CHECKPOINT_MAX_TOMBSTONES: usize = 65_536;
-/// Opaque components per checkpointed entity: ≤64 KiB `[INVENTED]`.
-pub const CHECKPOINT_COMPONENTS_MAX: usize = 64 * 1024;
+// One definition (wave 2): the batch schema is `vn-repl`'s (with lineage and the writer node), validated by the
+// store with `vn_repl::validate_batch` (C6).
+pub use vn_repl::checkpoint::{
+    CheckpointBatch, CheckpointEntity, MAX_BATCH_BYTES, MAX_BATCH_ENTITIES, MAX_BATCH_OFFER_COPIES,
+    MAX_BATCH_TOMBSTONES, OfferCopy, Tombstone,
+};
+
 /// A batch is ≤8 MiB (ADR-0008 §D4 `[INVENTED]`).
-pub const CHECKPOINT_BATCH_MAX: usize = 8 * 1024 * 1024;
-
-wire_struct! {
-    /// One checkpointed entity `{EntityId, authority_epoch, position, inbound link, components}`.
-    pub struct CheckpointEntity {
-        /// The entity.
-        pub entity: EntityId,
-        /// Its authority epoch.
-        pub authority_epoch: AuthorityEpoch,
-        /// Position (C6 bounds check).
-        pub position: Vec3,
-        /// Inbound link for an entity absent from the Cell's previous batch (C6).
-        pub inbound: Option<InboundLink>,
-        /// Components (opaque).
-        pub components: BoundedBytes<CHECKPOINT_COMPONENTS_MAX>,
-    }
-}
-
-wire_struct! {
-    /// A despawn tombstone `{EntityId, authority_epoch}`, kept 3C (C3).
-    pub struct Tombstone {
-        /// The entity.
-        pub entity: EntityId,
-        /// Its epoch at despawn.
-        pub authority_epoch: AuthorityEpoch,
-    }
-}
-
-wire_struct! {
-    /// `{CellId, AuthSpaceId, lease_epoch, tick, entities[], offer_copies[], tombstones[]}` (ADR-0008 §D4).
-    pub struct CheckpointBatch {
-        /// The Cell.
-        pub cell: CellId,
-        /// Its authority space.
-        pub auth_space: AuthSpaceId,
-        /// The writer's lease epoch.
-        pub lease_epoch: LeaseEpoch,
-        /// Tick of the batch.
-        pub tick: Tick,
-        /// Entity records.
-        pub entities: BoundedVec<CheckpointEntity, CHECKPOINT_MAX_ENTITIES>,
-        /// Retained Offer copies (C3).
-        pub offer_copies: BoundedVec<Offer, CHECKPOINT_MAX_OFFERS>,
-        /// Tombstones (C3).
-        pub tombstones: BoundedVec<Tombstone, CHECKPOINT_MAX_TOMBSTONES>,
-    }
-}
+pub const CHECKPOINT_BATCH_MAX: usize = MAX_BATCH_BYTES;
 
 wire_struct! {
     /// `CheckpointWrite` (ADR-0008 §D4).
@@ -111,12 +62,24 @@ pub enum WriteOutcome {
         /// Reason.
         reason: BoundedString<256>,
     },
+    /// `(lease_epoch, tick)` does not exceed the stored batch.
+    Stale {
+        /// The stored stamp.
+        stored: CheckpointStamp,
+    },
+    /// The store could not commit now (Raft or storage failure); the writer keeps its Offer copies and retries (C3).
+    Unavailable,
 }
 
 impl Encode for WriteOutcome {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
         match self {
             WriteOutcome::Applied => w.write_u8(0),
+            WriteOutcome::Stale { stored } => {
+                w.write_u8(3)?;
+                stored.encode(w)
+            }
+            WriteOutcome::Unavailable => w.write_u8(4),
             WriteOutcome::Fenced { floor } => {
                 w.write_u8(1)?;
                 floor.encode(w)
@@ -138,6 +101,10 @@ impl<'de> Decode<'de> for WriteOutcome {
             2 => Ok(WriteOutcome::Invalid {
                 reason: BoundedString::decode(r)?,
             }),
+            3 => Ok(WriteOutcome::Stale {
+                stored: CheckpointStamp::decode(r)?,
+            }),
+            4 => Ok(WriteOutcome::Unavailable),
             _ => Err(DecodeError::InvalidValue {
                 what: "WriteOutcome",
             }),
@@ -210,6 +177,53 @@ bus_message!(CheckpointRecovered {
     kind: response,
     from: STORE,
     to: CELL_WORKER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "ADR-0008 §D4",
+});
+
+wire_struct! {
+    /// The cell manager reads a fenced Cell's last committed batch (C4 `CellFenced.named`, the A4 sweep's batch
+    /// evidence). Unlike `CheckpointRecover` it does not raise the fence floor.
+    pub struct CheckpointLatest {
+        /// The Cell.
+        pub cell: CellId,
+    }
+}
+bus_message!(CheckpointLatest {
+    ty: 0x1305,
+    max: 8,
+    plane: Control,
+    kind: request(CheckpointLatestResult),
+    from: CELL_MANAGER,
+    to: STORE,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "C4; ADR-0003 §D7 sweep over committed checkpoints; ADR-0008 §D4",
+});
+
+wire_struct! {
+    /// The Cell's last committed batch and fence floor, if any.
+    pub struct CheckpointLatestResult {
+        /// The Cell.
+        pub cell: CellId,
+        /// The fence floor.
+        pub floor: Option<LeaseEpoch>,
+        /// The batch.
+        pub batch: Option<CheckpointBatch>,
+    }
+}
+bus_message!(CheckpointLatestResult {
+    ty: 0x1306,
+    max: CHECKPOINT_BATCH_MAX + 32,
+    plane: Control,
+    kind: response,
+    from: STORE,
+    to: CELL_MANAGER,
     lease: none,
     stream: None,
     monotonic: false,

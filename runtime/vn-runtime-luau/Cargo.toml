@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-runtime-luau"
+description = "ViNetwork Luau host: sandboxed VM per (resource, executor), interrupt CPU budgets, allocator memory limits, text-only ingestion, host-call marshalling, taint-and-restart (ADR-0004 §h, contracts A6, §5.10, §5.17)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+vn-types = { workspace = true }
+vn-runtime-core = { workspace = true }
+thiserror = { workspace = true }
+# D8 / ADR-0004: Luau is the only dialect; deny.toml bans every other mlua dialect feature.
+mlua = { workspace = true }
+
+[dev-dependencies]
+vn-runtime-core = { workspace = true, features = ["fakes"] }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

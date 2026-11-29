@@ -16,7 +16,8 @@
 //! | [`movement`] | movement validation, path budget, failure ladder | ADR-0003 §D8; threat model §6 |
 //! | [`authority`] | A3 messages, Offer digests, the third-party +1/gap rule, Resolve, records | contracts A3/A4; ADR-0002 §D9 |
 //! | [`checkpoint`] | checkpoint batches and C6 write-time validation | contracts C1-C6; ADR-0008 §D4 |
-//! | [`recovery`] | reference sweep (one winner per entity from pair evidence) | contracts A4, C4-C6; ADR-0003 §D7 |
+//! | [`recovery`] | reference sweep (one winner per entity from pair evidence), sweep actions | contracts A4, C4-C6; ADR-0003 §D7 |
+//! | [`wire`] | versioned schemas (type ids) of the bodies `vn-bus` carries unchanged | contracts B1; ADR-0002 §D9 |
 //!
 //! Wire type ids for these messages belong to `vn-proto`'s registry; this crate provides the bounded bodies
 //! (`Encode`/`Decode` with validating, panic-free decoders, ADR-0001 §4 I0).
@@ -43,22 +44,23 @@ pub mod record;
 pub mod recovery;
 pub mod schema;
 pub mod stream;
+pub mod wire;
 
 pub use authority::{
     AuthorityChanged, AuthorityContext, AuthorityFetch, AuthorityLink, AuthorityRecord,
-    AuthorityRecordBody, AuthorityView, DecisionId, Digest32, FetchId, OfferHeader, OfferRefusal,
-    OfferSigner, Outcome, ReplEvent, ReplEventKind, Resolve, ResolveBody, Signature64, SignedOffer,
-    Verdict, VerifiedRecord, ViewConfig,
+    AuthorityRecordBody, AuthorityView, DecisionId, Digest32, FetchId, Offer, OfferHeader,
+    OfferRefusal, OfferSigner, Outcome, ReplEvent, ReplEventKind, Resolve, ResolveBody,
+    Signature64, SignedOffer, VSample, Verdict, VerifiedRecord, ViewConfig,
 };
 pub use checkpoint::{
-    BatchContext, BatchError, BatchRules, CheckpointBatch, CheckpointEntity, InboundLink,
+    BatchContext, BatchError, BatchRules, CheckpointBatch, CheckpointEntity, InboundLink, Lineage,
     OfferCopy, Tombstone, validate_batch,
 };
 pub use kinematics::{DerivedParams, DerivedVelocity};
 pub use movement::{FailureLadder, LadderAction, MoveRule, MovementLimits, MovementValidator};
 pub use priority::{PriorityAccumulator, PriorityFactors, tier_weight};
 pub use record::{ComponentValue, EntityRecord};
-pub use recovery::{LiveReport, LiveState, SweepDecision, Winner, sweep};
+pub use recovery::{LiveReport, LiveState, SweepAction, SweepDecision, Winner, sweep};
 pub use schema::{KinematicQuant, Kinematics, QuantKin};
 pub use stream::{
     CellDelta, EntityUpdate, Keyframe, KeyframeEntry, Outgoing, StreamMirror, StreamOutbox,

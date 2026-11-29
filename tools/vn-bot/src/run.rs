@@ -350,59 +350,59 @@ pub struct ServeReport {
     pub upstream: UpstreamTotals,
     /// Replies that could not be sent.
     pub send_errors: u64,
+    /// Datagrams the receive thread dropped because its queue was full (0 unless the server loop falls behind).
+    pub rx_queue_dropped: u64,
 }
 
-/// Runs the reference server on `socket` until `stop` is set or `duration` elapses.
+/// Runs the reference server on `socket` until `stop` is set or `duration` elapses. A dedicated thread drains the
+/// socket ([`crate::sock::RxThread`]) so the kernel receive buffer never waits for the send phase of a snapshot
+/// tick (the wave-1 2,000-bot loss).
 pub fn serve_echo(
     socket: &UdpSocket,
     cfg: RefServerConfig,
     duration: Option<Duration>,
     stop: &Arc<AtomicBool>,
 ) -> Result<ServeReport, RunError> {
-    socket.set_nonblocking(true)?;
+    let rx = crate::sock::RxThread::spawn(socket, MAX_DATAGRAM.saturating_mul(2))?;
     let mut server: RefServer<SocketAddr> = RefServer::new(cfg.clone());
     let start = Instant::now();
     let snap_period = Duration::from_micros(1_000_000 / u64::from(cfg.snapshot_hz.max(1)));
     let mut next_snap = start;
-    let mut buf = vec![0u8; MAX_DATAGRAM.saturating_mul(2)];
     let mut out = Vec::new();
     let mut send_errors = 0u64;
+    let send_all = |out: &mut Vec<(SocketAddr, Vec<u8>)>, errors: &mut u64| {
+        for (to, data) in out.drain(..) {
+            if socket.send_to(&data, to).is_err() {
+                *errors = errors.saturating_add(1);
+            }
+        }
+    };
     while !stop.load(Ordering::Relaxed) && duration.is_none_or(|d| start.elapsed() < d) {
         let mut idle = true;
-        loop {
-            match socket.recv_from(&mut buf) {
-                Ok((len, from)) => {
-                    idle = false;
-                    out.clear();
-                    server.on_datagram(
-                        us(start.elapsed()),
-                        from,
-                        buf.get(..len).unwrap_or(&[]),
-                        &mut out,
-                    );
-                    for (to, data) in out.drain(..) {
-                        if socket.send_to(&data, to).is_err() {
-                            send_errors = send_errors.saturating_add(1);
-                        }
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => break,
-            }
+        let mut pending = rx.try_recv();
+        while let Some(d) = pending {
+            idle = false;
+            out.clear();
+            server.on_datagram(us(d.at.saturating_duration_since(start)), d.from, &d.data, &mut out);
+            send_all(&mut out, &mut send_errors);
+            pending = rx.try_recv();
         }
         if Instant::now() >= next_snap {
             idle = false;
             out.clear();
             server.snapshot_tick(us(start.elapsed()), &mut out);
-            for (to, data) in out.drain(..) {
-                if socket.send_to(&data, to).is_err() {
-                    send_errors = send_errors.saturating_add(1);
-                }
-            }
+            send_all(&mut out, &mut send_errors);
             next_snap += snap_period;
         }
         if idle {
-            std::thread::sleep(Duration::from_micros(200));
+            let wait = next_snap
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(2));
+            if let Some(d) = rx.recv_timeout(wait) {
+                out.clear();
+                server.on_datagram(us(d.at.saturating_duration_since(start)), d.from, &d.data, &mut out);
+                send_all(&mut out, &mut send_errors);
+            }
         }
     }
     Ok(ServeReport {
@@ -411,5 +411,6 @@ pub fn serve_echo(
         bots: server.bots(),
         upstream: server.upstream_totals(),
         send_errors,
+        rx_queue_dropped: rx.dropped(),
     })
 }

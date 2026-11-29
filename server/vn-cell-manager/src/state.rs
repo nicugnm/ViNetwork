@@ -755,8 +755,8 @@ impl<'de> Decode<'de> for CmResponse {
     }
 }
 
-crate::serde_via_codec!(CmCommand, MAX_COMMAND_BYTES);
-crate::serde_via_codec!(CmResponse, MAX_COMMAND_BYTES);
+vn_storage::serde_via_codec!(CmCommand, MAX_COMMAND_BYTES);
+vn_storage::serde_via_codec!(CmResponse, MAX_COMMAND_BYTES);
 
 // ----------------------------------------------------------------------------------------------------------------
 // State

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: engagement links, locks and placement hints (P5; C§2.2 L0-L11; ADR-0004 §d.3).
+/// Inputs to the layer placer. Gamemodes influence placement only through these; they never choose a
+/// Space (L0, L3). Unstable until M4 (`vn-layers`, ADR-0006 §4.5).
+package vn:links@0.1.0;
+
+/// Typed links between entities (P5). Kinds are declared in data (hardness, TTL, cap, setters);
+/// `attach` and `combat` are framework-only. Acting on other players needs `links.others`.
+/// @vn capability=links.set server-only
+@unstable(feature = vn-layers)
+interface links {
+  @unstable(feature = vn-layers)
+  use vn:types/core@0.1.0.{entity-id};
+
+  /// `scene`, `party`, `interaction` or `custom:<name>`.
+  /// @vn max-len=64
+  @unstable(feature = vn-layers)
+  type link-kind = string;
+
+  /// A link id.
+  /// @vn safe-int
+  @unstable(feature = vn-layers)
+  type link-id = u64;
+
+  /// @vn options
+  @unstable(feature = vn-layers)
+  record link-opts {
+    /// @vn range=1..7200
+    ttl-s: option<u32>,
+  }
+
+  /// @vn open
+  @unstable(feature = vn-layers)
+  variant link-error {
+    other,
+    not-permitted,
+    cap-exceeded,
+    rate-limited,
+    invite-pending,
+  }
+
+  /// Link `members` (<= 64; members outside the caller's Space receive a per-use invite).
+  /// @vn mutating cost=expensive
+  /// @vn param=members max-len=64
+  @unstable(feature = vn-layers)
+  set: async func(kind: link-kind, members: list<entity-id>, opts: link-opts) -> result<link-id, link-error>;
+
+  /// @vn mutating cost=normal
+  @unstable(feature = vn-layers)
+  clear: async func(id: link-id) -> result<_, link-error>;
+}
+
+/// Gamemode locks (L11): a locked entity changes Space only as a whole-component move to a
+/// placer-chosen target, across every transition including offline and reconnect.
+/// @vn capability=locks.set server-only
+@unstable(feature = vn-layers)
+interface locks {
+  @unstable(feature = vn-layers)
+  use vn:types/core@0.1.0.{entity-id};
+
+  /// @vn max-len=64
+  @unstable(feature = vn-layers)
+  type lock-kind = string;
+
+  /// @vn options
+  @unstable(feature = vn-layers)
+  record lock-opts {
+    /// @vn range=1..86400
+    ttl-s: option<u32>,
+    pause-offline: option<bool>,
+    restore-on-reconnect: option<bool>,
+  }
+
+  /// @vn open
+  @unstable(feature = vn-layers)
+  variant lock-error {
+    other,
+    not-permitted,
+    not-found,
+  }
+
+  /// @vn mutating cost=expensive
+  @unstable(feature = vn-layers)
+  set: async func(e: entity-id, kind: lock-kind, opts: lock-opts) -> result<_, lock-error>;
+
+  /// @vn mutating cost=normal
+  @unstable(feature = vn-layers)
+  clear: async func(e: entity-id, kind: lock-kind) -> result<_, lock-error>;
+}
+
+/// Soft placement inputs in the L3 order (hard links > locks > role balance > affinity > load).
+/// @vn capability=placement.hints server-only
+@unstable(feature = vn-layers)
+interface placement {
+  @unstable(feature = vn-layers)
+  use vn:types/core@0.1.0.{player-id};
+
+  @unstable(feature = vn-layers)
+  record affinity {
+    /// A gamemode-defined tag (friends, crew, faction, language).
+    /// @vn max-len=64
+    tag: string,
+    /// @vn range=0..1 finite
+    weight: f32,
+  }
+
+  /// @vn options
+  @unstable(feature = vn-layers)
+  record placement-hint {
+    /// @vn max-len=16
+    affinity: option<list<affinity>>,
+    /// @vn max-len=64
+    role: option<string>,
+  }
+
+  /// Replace the player's hints; read by the placer at its next decision. Never chooses a Space.
+  /// @vn cost=normal
+  @unstable(feature = vn-layers)
+  hint: func(player: player-id, h: placement-hint);
+}

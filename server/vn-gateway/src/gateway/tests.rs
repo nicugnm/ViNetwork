@@ -8,10 +8,13 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::authority::tests::{World, record, signed_change, token, world};
 use crate::authority::{AuthorityLink, Ed25519Verifier};
+use crate::encode::{OwnerRecord, encode_owner_chunk, kinematics};
 use crate::events::{EventSchema, encode_event};
 use crate::mirror::{EntityFlags, SpawnIn, UpdateIn};
 use crate::partition::tests::grid;
-use vn_types::AuthorityEpoch;
+use vn_proto::control::{decode_message, open_envelope, types as ctl};
+use vn_types::codec::SchemaVersion;
+use vn_types::{AuthorityEpoch, ClientSlot};
 
 const GW: NodeId = NodeId::new(900);
 const W: WorldId = WorldId::new(42);
@@ -37,15 +40,42 @@ fn schema(
         max_bytes,
         rate: Rate::new(rate, burst),
         attest,
+        version: SchemaVersion::new(1),
     }
+}
+
+/// Script event type ids live in `0x3000..=0x6FFF` (vn-proto registry); tests name them 1, 2, 3 …
+const fn ty(i: u16) -> u16 {
+    0x3000 + i
+}
+
+/// A client event on the wire (vn-proto B1 envelope, version 1).
+fn ev(i: u16, payload: &[u8]) -> Vec<u8> {
+    encode_event(ty(i), SchemaVersion::new(1), payload)
+}
+
+/// The transport handle of test connection `i`.
+fn cid(i: u64) -> ClientId {
+    ClientId::new(u32::try_from(i).unwrap(), 0)
+}
+
+/// Token user data naming this world and `session` (T4).
+fn ud(session: u64) -> [u8; 256] {
+    VnUserData {
+        world_id: W,
+        session_id: sid(session),
+        proto_minor: 0,
+        group: 0,
+    }
+    .encode()
 }
 
 fn registry() -> EventRegistry {
     let mut r = EventRegistry::new();
-    r.register(schema(1, EventTarget::Sim, 64, 10.0, 10.0, false))
+    r.register(schema(ty(1), EventTarget::Sim, 64, 10.0, 10.0, false))
         .unwrap();
     r.register(schema(
-        2,
+        ty(2),
         EventTarget::Service {
             service: "acme/shop".into(),
         },
@@ -55,9 +85,9 @@ fn registry() -> EventRegistry {
         false,
     ))
     .unwrap();
-    r.register(schema(3, EventTarget::Sim, 16, 50.0, 50.0, true))
+    r.register(schema(ty(3), EventTarget::Sim, 16, 50.0, 50.0, true))
         .unwrap();
-    r.register(schema(4, EventTarget::Sim, 8, 1000.0, 1000.0, false))
+    r.register(schema(ty(4), EventTarget::Sim, 8, 1000.0, 1000.0, false))
         .unwrap();
     r
 }
@@ -77,7 +107,6 @@ fn harness() -> H {
         GatewayConfig::new(GW, W),
         registry(),
         Box::new(verifier(&w)),
-        Box::new(NoTickets),
         [9u8; 32],
         t0,
     );
@@ -109,11 +138,10 @@ fn hello() -> Hello {
     Hello {
         proto_minor: 0,
         features: 0,
-        build: "test".into(),
-        adapter_id: 1,
+        build: 1,
+        adapter_id: BoundedString::try_from("mock").unwrap(),
         adapter_version: 1,
         schema_hash: [0; 32],
-        reported_k: None,
     }
 }
 
@@ -123,20 +151,29 @@ impl H {
     }
 
     fn bind(&mut self, conn: u64, session: u64, now: Instant) {
+        self.gw.on_connected(
+            cid(conn),
+            sid(session),
+            addr(conn as u16),
+            &ud(session),
+            now,
+        );
+        // The Hello arrives as a CONTROL message (vn-proto envelope).
+        let hello_msg = vn_proto::control::seal_envelope(&hello()).unwrap();
         self.gw
-            .on_connected(ConnId(conn), sid(session), addr(conn as u16), now);
-        self.gw.on_hello(ConnId(conn), hello(), now);
+            .on_message(cid(conn), ChannelId::Control, &hello_msg, now);
         let fx = self.gw.drain_effects();
         assert!(
             fx.iter()
                 .any(|e| matches!(e, Effect::SessionBind { session: s, .. } if *s == sid(session)))
         );
         self.gw.on_session_bind(
-            ConnId(conn),
+            cid(conn),
             BindResult::Bound {
                 player: PlayerId::new(1000 + session).unwrap(),
                 class_k: 128,
             },
+            None,
             now,
         );
     }
@@ -223,27 +260,42 @@ fn session_lifecycle_bind_refused_invalid_timeout_duplicate() {
     h.gw.poll_frames(t + Duration::from_millis(60));
     let fx = h.gw.drain_effects();
     let welcome = fx.iter().find_map(|e| match e {
-        Effect::Send { conn, frame } if *conn == ConnId(1) => Some(frame.clone()),
+        Effect::Send { conn, frame } if *conn == cid(1) => Some(frame.clone()),
         _ => None,
     });
     let welcome = welcome.expect("frame with Welcome");
-    assert_eq!(
-        welcome.messages.first().map(|(c, m)| (*c, m[0])),
-        Some((Channel::Control, 1))
-    );
-    // Duplicate session id on another connection: refused.
-    h.gw.on_connected(ConnId(2), sid(1), addr(2), t);
+    let (ch, msg) = welcome.messages.first().unwrap();
+    assert_eq!(*ch, ChannelId::Control);
+    let w = decode_message::<Welcome>(&open_envelope(msg).unwrap()).unwrap();
+    assert_eq!(w.ticket(), None, "no REBIND configured: all-zero ticket");
+    assert_eq!(w.up_hz, 20);
+    // A token for another world (or another session) is refused at CONNECTED (T4).
+    let mut other = ud(9);
+    other[4] ^= 1;
+    h.gw.on_connected(cid(9), sid(9), addr(9), &other, t);
     assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
-        conn: ConnId(2),
+        conn: cid(9),
+        reason: CloseReason::UserData
+    }));
+    h.gw.on_connected(cid(9), sid(9), addr(9), &ud(8), t);
+    assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
+        conn: cid(9),
+        reason: CloseReason::UserData
+    }));
+    assert_eq!(h.security_types(), vec!["net.handshake_reject"]);
+    // Duplicate session id on another connection: refused.
+    h.gw.on_connected(cid(2), sid(1), addr(2), &ud(1), t);
+    assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
+        conn: cid(2),
         reason: CloseReason::Duplicate
     }));
     // T12 refusal: closed without a security event.
-    h.gw.on_connected(ConnId(3), sid(3), addr(3), t);
-    h.gw.on_hello(ConnId(3), hello(), t);
-    h.gw.on_session_bind(ConnId(3), BindResult::Refused, t);
+    h.gw.on_connected(cid(3), sid(3), addr(3), &ud(3), t);
+    h.gw.on_hello(cid(3), hello(), t);
+    h.gw.on_session_bind(cid(3), BindResult::Refused, None, t);
     let fx = h.gw.drain_effects();
     assert!(fx.contains(&Effect::Disconnect {
-        conn: ConnId(3),
+        conn: cid(3),
         reason: CloseReason::BindRefused
     }));
     assert!(
@@ -251,20 +303,20 @@ fn session_lifecycle_bind_refused_invalid_timeout_duplicate() {
         "T12 refusal raises no security event"
     );
     // T4 failure: closed with one.
-    h.gw.on_connected(ConnId(4), sid(4), addr(4), t);
-    h.gw.on_hello(ConnId(4), hello(), t);
-    h.gw.on_session_bind(ConnId(4), BindResult::Invalid, t);
+    h.gw.on_connected(cid(4), sid(4), addr(4), &ud(4), t);
+    h.gw.on_hello(cid(4), hello(), t);
+    h.gw.on_session_bind(cid(4), BindResult::Invalid, None, t);
     assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
-        conn: ConnId(4),
+        conn: cid(4),
         reason: CloseReason::BindInvalid
     }));
     assert_eq!(h.security_types(), vec!["net.handshake_reject"]);
     // No Hello within 10 s.
-    h.gw.on_connected(ConnId(5), sid(5), addr(5), t);
+    h.gw.on_connected(cid(5), sid(5), addr(5), &ud(5), t);
     h.gw.tick(t + Duration::from_secs(5));
     h.gw.tick(t + Duration::from_secs(11));
     assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
-        conn: ConnId(5),
+        conn: cid(5),
         reason: CloseReason::Timeout
     }));
     assert_eq!(h.gw.session_count(), 1);
@@ -276,7 +328,7 @@ fn client_events_route_to_the_owning_cell_with_attribution() {
     let t = h.t0;
     h.bind(1, 1, t);
     h.place(1, 100, 1, Vec3::new(250.0, 100.0, 0.0), t);
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(1, b"hello"), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"hello"), t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     let b = H::batches(&fx);
@@ -286,16 +338,16 @@ fn client_events_route_to_the_owning_cell_with_attribution() {
     assert_eq!(b[0].gateway, GW);
     let item = &b[0].items[0];
     assert_eq!(item.attribution.session, sid(1));
-    assert_eq!(item.attribution.slot, h.gw.session(ConnId(1)).unwrap().slot);
+    assert_eq!(item.attribution.slot, h.gw.session(cid(1)).unwrap().slot);
     assert_eq!(
         item.attribution.digest,
-        normalised_digest(InputKind::Event(1), b"hello")
+        normalised_digest(InputKind::Event(ty(1)), b"hello")
     );
     assert_eq!(item.player, PlayerId::new(1001).ok());
     assert_eq!(
         item.kind,
         ItemKind::Event {
-            type_id: 1,
+            type_id: ty(1),
             payload: b"hello".to_vec()
         }
     );
@@ -317,7 +369,7 @@ fn client_events_route_to_the_owning_cell_with_attribution() {
         h.gw.authority().holder(eid(100)).unwrap().holder,
         CellId::new(5)
     );
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(1, b"after"), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"after"), t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     let b = H::batches(&fx);
@@ -325,7 +377,7 @@ fn client_events_route_to_the_owning_cell_with_attribution() {
     assert_eq!(b[0].cell, CellId::new(5));
 
     // client->service events go to the service router keyed by PlayerId.
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(2, b"buy"), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(2, b"buy"), t);
     let fx = h.gw.drain_effects();
     let svc = fx
         .iter()
@@ -348,16 +400,16 @@ fn event_caps_types_sizes_rates_attest() {
     h.bind(1, 1, t);
     h.place(1, 100, 1, Vec3::new(10.0, 10.0, 0.0), t);
     // Unknown type, oversize payload, truncated envelope: rejected with val/net events.
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(77, b"x"), t);
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(1, &[0u8; 65]), t);
-    h.gw.on_message(ConnId(1), Channel::Events, &[1], t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(77, b"x"), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(1, &[0u8; 65]), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &[1], t);
     // Rate: type 1 allows a burst of 10.
     for _ in 0..12 {
-        h.gw.on_message(ConnId(1), Channel::Events, &encode_event(1, b"ok"), t);
+        h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"ok"), t);
     }
     // Attest cap: ≤2/s even though the type's own rate is 50/s.
     for _ in 0..4 {
-        h.gw.on_message(ConnId(1), Channel::Events, &encode_event(3, b"a"), t);
+        h.gw.on_message(cid(1), ChannelId::Events, &ev(3, b"a"), t);
     }
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
@@ -371,30 +423,33 @@ fn event_caps_types_sizes_rates_attest() {
     assert_eq!(h.gw.stats().inputs_rejected, 7);
     // A client sending on BULK is kicked (protocol), and a reliable message above 16 KB too.
     h.bind(2, 2, t);
-    h.gw.on_message(ConnId(2), Channel::Bulk, b"x", t);
+    h.gw.on_message(cid(2), ChannelId::Bulk, b"x", t);
     assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
-        conn: ConnId(2),
+        conn: cid(2),
         reason: CloseReason::Protocol
     }));
     h.bind(3, 3, t);
-    h.gw.on_message(ConnId(3), Channel::Events, &vec![0u8; 16 * 1024 + 1], t);
+    h.gw.on_message(cid(3), ChannelId::Events, &vec![0u8; 16 * 1024 + 1], t);
     assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
-        conn: ConnId(3),
+        conn: cid(3),
         reason: CloseReason::Protocol
     }));
 }
 
 #[test]
 fn sustained_excess_kicks_after_ten_seconds() {
+    // Packet-level caps (pps, bytes, OWNER/INPUT bytes) are vn-net's (tests in core/vn-net/tests/ratelimit.rs);
+    // the gateway's own sustained-excess rule covers per-type IDL rates and attest caps above the transport.
     let mut h = harness();
     h.bind(1, 1, h.t0);
-    // 200 datagrams per second: the first 120 pass, then drops every 5 ms; kick at 10 s of sustained excess.
+    h.place(1, 100, 1, Vec3::new(10.0, 10.0, 0.0), h.t0);
+    // Type 1 allows 10/s (burst 10); 50 events per second keep it over the rate continuously.
     let mut kicked = None;
-    for ms in (0..12_000u64).step_by(5) {
+    for ms in (0..12_000u64).step_by(20) {
         let now = h.at(ms);
-        h.gw.on_datagram(ConnId(1), 100, now);
+        h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"spam"), now);
         if h.gw.drain_effects().contains(&Effect::Disconnect {
-            conn: ConnId(1),
+            conn: cid(1),
             reason: CloseReason::CapExceeded,
         }) {
             kicked = Some(ms);
@@ -402,9 +457,9 @@ fn sustained_excess_kicks_after_ten_seconds() {
         }
     }
     let ms = kicked.expect("kicked");
-    // Drops start when the 120-datagram burst is spent at 200 pps against a 60/s refill (≈857 ms); the kick
-    // follows 10 s of uninterrupted excess.
-    assert!((10_800..=10_900).contains(&ms), "{ms}");
+    // Drops start once the burst of 10 is spent (≈250 ms at 50/s against a 10/s refill); the kick follows 10 s of
+    // uninterrupted excess.
+    assert!((10_000..=10_400).contains(&ms), "{ms}");
     assert!(h.security_types().contains(&"net.cap_exceeded"));
 }
 
@@ -429,7 +484,7 @@ fn inputs_wait_for_an_authority_gap_then_route_or_expire() {
     h.gw.on_cell_delta(&d, t);
     assert!(h.gw.authority().holder(eid(100)).is_none());
     // An event now waits.
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(1, b"wait"), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"wait"), t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     assert!(H::batches(&fx).is_empty());
@@ -465,9 +520,9 @@ fn inputs_wait_for_an_authority_gap_then_route_or_expire() {
     ));
     h.gw.on_cell_delta(&d, t + Duration::from_millis(200));
     h.gw.on_message(
-        ConnId(1),
-        Channel::Events,
-        &encode_event(1, b"late"),
+        cid(1),
+        ChannelId::Events,
+        &ev(1, b"late"),
         t + Duration::from_millis(200),
     );
     h.gw.tick(t + Duration::from_millis(2300));
@@ -488,7 +543,7 @@ fn forged_plus_one_raises_an_event_and_captures_nothing() {
     d.spawns.clear();
     d.authority.push(c);
     h.gw.on_cell_delta(&d, t);
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(1, b"x"), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"x"), t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     assert!(H::batches(&fx).is_empty(), "nothing routed to the claimant");
@@ -512,21 +567,36 @@ fn owner_updates_only_for_owned_entities_and_rate_limited() {
     let t = t + Duration::from_millis(300); // next interest selection
     h.gw.tick(t);
     let _ = h.gw.drain_effects();
-    let s = h.gw.session(ConnId(1)).unwrap();
+    let s = h.gw.session(cid(1)).unwrap();
     let own_slot = s.view.slot_of(eid(100)).expect("own entity in view");
     let other_slot = s.view.slot_of(eid(200)).expect("other entity in view");
-    let owner_msg = |slot: ClientSlot, seq: u16| {
-        let mut m = vec![0u8];
-        m.extend_from_slice(&slot.pack12().to_le_bytes());
-        m.extend_from_slice(&0u16.to_le_bytes());
-        m.extend_from_slice(&seq.to_le_bytes());
-        m.extend_from_slice(&[0xAB; 20]);
-        m
+    let q = h.gw.config().kin_quant;
+    let state = q
+        .quantize(&kinematics(
+            Vec3::new(10.5, 10.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            3,
+        ))
+        .unwrap();
+    let owner_chunk = |slot: ClientSlot, seq: u16| {
+        encode_owner_chunk(
+            &[OwnerRecord {
+                slot,
+                ownership_epoch: 0,
+                owner_seq: seq,
+                state,
+            }],
+            &q,
+            1150,
+        )
+        .unwrap()
     };
     for seq in 0..40u16 {
-        h.gw.on_message(ConnId(1), Channel::OwnerInput, &owner_msg(own_slot, seq), t);
+        h.gw.on_chunk(cid(1), chunk_type::OWNER, &owner_chunk(own_slot, seq), t);
     }
-    h.gw.on_message(ConnId(1), Channel::OwnerInput, &owner_msg(other_slot, 1), t);
+    h.gw.on_chunk(cid(1), chunk_type::OWNER, &owner_chunk(other_slot, 1), t);
+    // A malformed OWNER chunk is refused as a decode error, never routed.
+    h.gw.on_chunk(cid(1), chunk_type::OWNER, &[1, 0xFF], t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     let items: Vec<&BatchItem> = H::batches(&fx)
@@ -539,7 +609,22 @@ fn owner_updates_only_for_owned_entities_and_rate_limited() {
             .iter()
             .all(|i| matches!(&i.kind, ItemKind::Owner { entity, .. } if *entity == eid(100)))
     );
-    assert!(h.security_types().contains(&"val.ownership_revoked"));
+    // The record forwarded to the Cell is the canonical vn-repl keyframe record of the reported state.
+    let ItemKind::Owner {
+        record, owner_seq, ..
+    } = &items[0].kind
+    else {
+        unreachable!()
+    };
+    assert_eq!(*owner_seq, 0);
+    let mut r = vn_repl::bits::BitReader::new(record);
+    assert_eq!(
+        vn_repl::delta::decode_kin_delta(&mut r, &q, None).unwrap(),
+        state
+    );
+    let types = h.security_types();
+    assert!(types.contains(&"val.ownership_revoked"));
+    assert!(types.contains(&"net.decode_error"));
 }
 
 #[test]
@@ -589,17 +674,21 @@ fn interest_over_1000_candidates_fills_k_within_budget() {
         h.gw.poll_frames(now);
         for e in h.gw.drain_effects() {
             if let Effect::Send { conn, frame } = e {
-                assert_eq!(conn, ConnId(1));
+                assert_eq!(conn, cid(1));
                 max_frame = max_frame.max(frame.total());
                 spawned += frame
                     .messages
                     .iter()
-                    .filter(|(c, m)| *c == Channel::Control && m[0] == 2)
+                    .filter(|(ch, m)| {
+                        *ch == ChannelId::Control
+                            && open_envelope(m)
+                                .is_ok_and(|e| e.ty == vn_proto::replctl::types::SPAWN)
+                    })
                     .count();
             }
         }
     }
-    let s = h.gw.session(ConnId(1)).unwrap();
+    let s = h.gw.session(cid(1)).unwrap();
     assert_eq!(s.view.len(), 128, "K = 128");
     assert_eq!(spawned, 128, "every visible entity was spawned once");
     assert!(max_frame <= 1638, "frame budget: {max_frame}");
@@ -617,7 +706,7 @@ fn frames_are_20_hz_regardless_of_the_30_hz_tick() {
         h.place(c, 100 + c, 1, Vec3::new(10.0 * c as f32, 10.0, 0.0), t);
     }
     let _ = h.gw.drain_effects();
-    let mut frames = std::collections::HashMap::<ConnId, Vec<Instant>>::new();
+    let mut frames = std::collections::HashMap::<ClientId, Vec<Instant>>::new();
     // 2 s with Cell deltas at 30 Hz for the first second only, frames polled every 1 ms.
     for ms in 0..2000u64 {
         let now = h.at(ms);
@@ -669,8 +758,8 @@ fn fault_report_quarantines_attributed_sessions_and_drops_the_digest() {
     h.bind(2, 2, t);
     h.place(1, 101, 1, Vec3::new(10.0, 10.0, 0.0), t);
     h.place(2, 102, 1, Vec3::new(20.0, 10.0, 0.0), t);
-    let poison = encode_event(1, b"poison");
-    h.gw.on_message(ConnId(1), Channel::Events, &poison, t);
+    let poison = ev(1, b"poison");
+    h.gw.on_message(cid(1), ChannelId::Events, &poison, t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     let item = H::batches(&fx)[0].items[0].clone();
@@ -685,18 +774,18 @@ fn fault_report_quarantines_attributed_sessions_and_drops_the_digest() {
     );
     let fx = h.gw.drain_effects();
     assert!(fx.contains(&Effect::Disconnect {
-        conn: ConnId(1),
+        conn: cid(1),
         reason: CloseReason::Quarantine
     }));
     assert!(fx.iter().any(|e| matches!(e, Effect::SessionClosed { session, reason: CloseReason::Quarantine, .. } if *session == sid(1))));
     assert!(
-        h.gw.session(ConnId(2)).is_some(),
+        h.gw.session(cid(2)).is_some(),
         "only the attributed session"
     );
     assert!(h.security_types().contains(&"flt.quarantine"));
     // F-7: the same input from another session is dropped for 30 min; other inputs pass.
-    h.gw.on_message(ConnId(2), Channel::Events, &poison, t);
-    h.gw.on_message(ConnId(2), Channel::Events, &encode_event(1, b"fine"), t);
+    h.gw.on_message(cid(2), ChannelId::Events, &poison, t);
+    h.gw.on_message(cid(2), ChannelId::Events, &ev(1, b"fine"), t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     let items: Vec<_> = H::batches(&fx)
@@ -707,7 +796,7 @@ fn fault_report_quarantines_attributed_sessions_and_drops_the_digest() {
     assert_eq!(
         items[0].kind,
         ItemKind::Event {
-            type_id: 1,
+            type_id: ty(1),
             payload: b"fine".to_vec()
         }
     );
@@ -721,90 +810,198 @@ fn a_panic_in_one_item_drops_only_that_connection() {
     h.bind(2, 2, t);
     h.place(1, 101, 1, Vec3::new(10.0, 10.0, 0.0), t);
     h.place(2, 102, 1, Vec3::new(20.0, 10.0, 0.0), t);
-    h.gw.inject_panic_type = Some(4);
-    h.gw.on_message(ConnId(1), Channel::Events, &encode_event(4, b"boom"), t);
+    h.gw.inject_panic_type = Some(ty(4));
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(4, b"boom"), t);
     let fx = h.gw.drain_effects();
     assert!(fx.contains(&Effect::Disconnect {
-        conn: ConnId(1),
+        conn: cid(1),
         reason: CloseReason::Panic
     }));
     assert_eq!(h.gw.stats().panics, 1);
     assert!(h.security_types().contains(&"flt.quarantine"));
     // The other session keeps working.
-    h.gw.on_message(ConnId(2), Channel::Events, &encode_event(1, b"ok"), t);
+    h.gw.on_message(cid(2), ChannelId::Events, &ev(1, b"ok"), t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     assert_eq!(H::batches(&fx).len(), 1);
 }
 
 #[test]
-fn rebind_candidate_supersede_and_promotion_through_the_gateway() {
+fn promotion_sends_a_fresh_route_ticket_and_moves_the_session() {
+    // Path validation itself (candidate, supersede, 3×, promotion) is vn-net's (core/vn-net/tests/rebind.rs); the
+    // gateway follows the promotion and hands the client its next ticket on CONTROL.
     let mut h = harness();
     let t = h.t0;
     h.bind(1, 1, t);
-    let conn_tag = u64::from(h.gw.session(ConnId(1)).unwrap().slot.index);
-    // Pre-AEAD: wrong conn_tag or generation are refused with net.rebind_reject.
-    assert!(matches!(
-        h.gw.on_rebind_precheck(sid(1), conn_tag + 1, 0, 10, t),
-        RebindOutcome::Dropped(_)
-    ));
-    assert!(matches!(
-        h.gw.on_rebind_precheck(sid(1), conn_tag, 3, 10, t),
-        RebindOutcome::Dropped(_)
-    ));
-    assert_eq!(
-        h.gw.on_rebind_precheck(sid(1), conn_tag, 0, 10, t),
-        RebindOutcome::Proceed
-    );
-    let a = addr(50);
-    let b = addr(51);
-    h.gw.on_rebind_verified(sid(1), a, 7, 10, 160, t);
+    h.gw.poll_frames(t + Duration::from_millis(60));
+    let _ = h.gw.drain_effects();
+    h.gw.on_path_promoted(cid(1), addr(51), Some([0x5A; 74]));
+    assert_eq!(h.gw.session(cid(1)).unwrap().addr, addr(51));
+    h.gw.poll_frames(t + Duration::from_millis(200));
     let fx = h.gw.drain_effects();
-    let first = fx.iter().find_map(|e| match e {
-        Effect::PathChallenge { addr, value, .. } => Some((*addr, *value)),
-        _ => None,
-    });
-    let (to_a, value_a) = first.expect("challenge to the candidate");
-    assert_eq!(to_a, a);
-    // A newer REBIND from b supersedes a.
-    assert_eq!(
-        h.gw.on_rebind_precheck(sid(1), conn_tag, 0, 11, t),
-        RebindOutcome::Proceed
-    );
-    h.gw.on_rebind_verified(sid(1), b, 8, 11, 160, t);
-    let fx = h.gw.drain_effects();
-    let value_b = fx
+    let msgs: Vec<_> = fx
         .iter()
-        .find_map(|e| match e {
-            Effect::PathChallenge { addr, value, .. } if *addr == b => Some(*value),
+        .filter_map(|e| match e {
+            Effect::Send { frame, .. } => Some(frame.messages.clone()),
             _ => None,
         })
-        .expect("challenge to b");
-    // a's echo no longer promotes; b's does.
-    h.gw.on_path_response(ConnId(1), a, 7, value_a, t);
+        .flatten()
+        .collect();
+    let ticket = msgs
+        .iter()
+        .find_map(|(ch, m)| {
+            let env = open_envelope(m).ok()?;
+            (*ch == ChannelId::Control && env.ty == ctl::ROUTE_TICKET)
+                .then(|| decode_message::<RouteTicketMsg>(&env).ok())
+                .flatten()
+        })
+        .expect("RouteTicket on CONTROL");
+    assert_eq!(ticket.ticket, [0x5A; 74]);
+}
+
+#[test]
+fn control_rules_before_and_after_bind() {
+    let mut h = harness();
+    let t = h.t0;
+    // Before BOUND, events are dropped (no Hello yet), a garbage Hello is a protocol violation.
+    h.gw.on_connected(cid(1), sid(1), addr(1), &ud(1), t);
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"early"), t);
+    assert_eq!(h.gw.stats().inputs_rejected, 1);
+    h.gw.on_message(cid(1), ChannelId::Control, &[0x01, 0x00, 0x01, 0xFF], t);
+    assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
+        conn: cid(1),
+        reason: CloseReason::Protocol
+    }));
+    // After BOUND: a second Hello, or a server-only type (Spawn) from the client, is a protocol violation.
+    h.bind(2, 2, t);
+    let hello2 = vn_proto::control::seal_envelope(&hello()).unwrap();
+    h.gw.on_message(cid(2), ChannelId::Control, &hello2, t);
+    assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
+        conn: cid(2),
+        reason: CloseReason::Protocol
+    }));
+    h.bind(3, 3, t);
+    let spawn = vn_proto::control::seal_envelope(&vn_proto::replctl::Despawn {
+        slot: ClientSlot::new(1, 0).unwrap(),
+    })
+    .unwrap();
+    h.gw.on_message(cid(3), ChannelId::Control, &spawn, t);
+    assert!(h.gw.drain_effects().contains(&Effect::Disconnect {
+        conn: cid(3),
+        reason: CloseReason::Protocol
+    }));
+    // TIMESYNC: the client's clock and interpolation delay are kept and echoed at 2 Hz.
+    h.bind(4, 4, t);
+    let mut ts = Vec::new();
+    ts.extend_from_slice(&777u32.to_le_bytes());
+    ts.extend_from_slice(&5u32.to_le_bytes());
+    ts.extend_from_slice(&0u16.to_le_bytes());
+    ts.push(200); // 400 ms → clamped to 200
+    ts.extend_from_slice(&0u32.to_le_bytes());
+    h.gw.on_chunk(cid(4), chunk_type::TIMESYNC, &ts, t);
+    assert_eq!(
+        h.gw.session(cid(4)).unwrap().interp_delay(),
+        Duration::from_millis(200)
+    );
+    h.gw.tick(t);
+    let fx = h.gw.drain_effects();
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        Effect::TimeSync { conn, client_time_us: 777, .. } if *conn == cid(4)
+    )));
+    h.gw.tick(t + Duration::from_millis(100));
     assert!(
         !h.gw
             .drain_effects()
             .iter()
-            .any(|e| matches!(e, Effect::PathPromoted { .. }))
+            .any(|e| matches!(e, Effect::TimeSync { conn, .. } if *conn == cid(4))),
+        "no faster than every 500 ms"
     );
-    // Retransmitted challenges follow the 0 / 250 / 750 ms schedule.
-    h.gw.tick(t + Duration::from_millis(260));
+    // BUDGET capacity hint lowers K, never raises it above the class K.
+    h.gw.on_chunk(cid(4), chunk_type::BUDGET, &64u16.to_le_bytes(), t);
+    assert_eq!(h.gw.session(cid(4)).unwrap().k, 64);
+    h.gw.on_chunk(cid(4), chunk_type::BUDGET, &1000u16.to_le_bytes(), t);
+    assert_eq!(h.gw.session(cid(4)).unwrap().k, 128);
+}
+
+#[test]
+fn snapshots_turn_into_deltas_once_acknowledged() {
+    let mut h = harness();
+    let t = h.t0;
+    h.bind(1, 1, t);
+    h.place(1, 100, 1, Vec3::new(100.0, 100.0, 0.0), t);
+    // A second entity the client does not own, 20 m away (T0: snapshot every frame).
+    let d = h.spawn_in(1, 200, Vec3::new(120.0, 100.0, 0.0), None, 1);
+    h.gw.on_cell_delta(&d, t);
+    let mut ages = Vec::new();
+    let mut hist = std::collections::HashMap::new();
+    let mut acked = 0u64;
+    let mut next_token = 0u64;
+    for ms in (0..3000u64).step_by(5) {
+        let now = h.at(ms);
+        if ms % 33 == 0 {
+            let d = CellDeltaIn {
+                sender: token(1),
+                sender_node: NodeId::new(1),
+                tick: Tick::new(ms / 33 + 2),
+                spawns: vec![],
+                updates: [100u64, 200]
+                    .iter()
+                    .map(|&e| UpdateIn {
+                        entity: eid(e),
+                        position: Vec3::new(e as f32 + ms as f32 / 500.0, 100.0, 0.0),
+                        velocity: Vec3::new(2.0, 0.0, 0.0),
+                        heading: 0,
+                        owner: None,
+                    })
+                    .collect(),
+                despawns: vec![],
+                authority: vec![],
+            };
+            h.gw.on_cell_delta(&d, now);
+            h.gw.tick(now);
+        }
+        h.gw.poll_frames(now);
+        for e in h.gw.drain_effects() {
+            if let Effect::Send { conn, frame } = e {
+                for sc in &frame.snapshots {
+                    // Decode the chunk the way the client does (records are not self-delimiting).
+                    let q = h.gw.config().kin_quant;
+                    let mut r = vn_repl::bits::BitReader::new(&sc.records);
+                    for _ in 0..sc.count {
+                        let hdr = vn_repl::delta::RecordHeader::decode(&mut r).unwrap();
+                        let base = hist
+                            .entry(hdr.slot)
+                            .or_insert_with(vn_repl::delta::ReceivedHistory::new)
+                            .baseline(Tick::new(u64::from(sc.tick)), hdr.baseline_age)
+                            .unwrap();
+                        let st =
+                            vn_repl::delta::decode_kin_delta(&mut r, &q, base.as_ref()).unwrap();
+                        hist.get_mut(&hdr.slot)
+                            .unwrap()
+                            .insert(Tick::new(u64::from(sc.tick)), st);
+                        ages.push(hdr.baseline_age);
+                    }
+                    r.finish().unwrap();
+                    // An ideal client: every chunk is acknowledged.
+                    next_token += 1;
+                    h.gw.on_snapshot_sent(conn, sc.id, Some(SendToken(next_token)));
+                    h.gw.on_delivered(conn, SendToken(next_token));
+                    acked += 1;
+                }
+            }
+        }
+    }
+    // Two entities at their tier rates (T1/T2 for slow movers, ADR-0003 §D9) for 3 s.
+    assert!(ages.len() >= 30, "{}", ages.len());
+    assert_eq!(ages[0], 0, "first record is a keyframe");
+    let deltas = ages.iter().filter(|a| **a > 0).count();
     assert!(
-        h.gw.drain_effects()
-            .iter()
-            .any(|e| matches!(e, Effect::PathChallenge { addr, .. } if *addr == b))
+        deltas * 10 >= ages.len() * 8,
+        "≥80% deltas: {deltas}/{}",
+        ages.len()
     );
-    h.gw.on_path_response(ConnId(1), b, 8, value_b, t + Duration::from_millis(300));
-    let fx = h.gw.drain_effects();
-    assert!(fx.contains(&Effect::PathPromoted {
-        conn: ConnId(1),
-        from: addr(1),
-        to: b,
-        generation: 1
-    }));
-    let types = h.security_types();
-    assert!(types.contains(&"net.rebind_reject"));
-    assert!(types.contains(&"net.rebind_supersede"));
-    assert!(types.contains(&"net.path_promote_fail"));
+    assert!(ages.iter().all(|a| *a <= 31));
+    assert_eq!(h.gw.stats().snapshots_acked, acked);
+    assert_eq!(h.gw.session(cid(1)).unwrap().acked_snapshots(), acked);
 }

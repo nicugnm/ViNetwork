@@ -1,0 +1,157 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TP9: JS Number-to-String and ToString in concatenation, template literals, String(x), toString().
+
+--- a/dist/LuaLib.js
++++ b/dist/LuaLib.js
+@@ -171,6 +171,8 @@
+     LuaLibFeature["Unpack"] = "Unpack";
+     LuaLibFeature["Using"] = "Using";
+     LuaLibFeature["UsingAsync"] = "UsingAsync";
++    // vn-tsc TP9: JS ToString for values whose static type is not number or string.
++    LuaLibFeature["VnToString"] = "VnToString";
+ })(LuaLibFeature || (exports.LuaLibFeature = LuaLibFeature = {}));
+ function resolveLuaLibDir(luaTarget) {
+     const luaLibDir = luaTarget === CompilerOptions_1.LuaTarget.Lua50 ? "5.0" : "universal";
+--- a/dist/transformation/utils/lua-ast.js
++++ b/dist/transformation/utils/lua-ast.js
+@@ -128,7 +128,10 @@
+     const fields = expressions.map(e => lua.createTableFieldExpression(e));
+     return lua.createTableExpression(fields);
+ }
+-function wrapInToStringForConcat(expression) {
++function wrapInToStringForConcat(expression, context, type) {
++    if (context !== undefined && context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++        return vnLuauToString(context, expression, type);
++    }
+     if (lua.isStringLiteral(expression) ||
+         lua.isNumericLiteral(expression) ||
+         (lua.isBinaryExpression(expression) && expression.operator === lua.SyntaxKind.ConcatOperator)) {
+@@ -136,6 +139,39 @@
+     }
+     return lua.createCallExpression(lua.createIdentifier("tostring"), [expression]);
+ }
++// vn-tsc TP9 (ADR-0004 section b.1, X5): JS Number-to-String. Luau's tostring differs from JS for
++// NaN, +-Infinity, -0 and one-digit exponents (ADR-0004 LM11), and Lua concatenation of a number uses
++// the same printer. Numeric literals are formatted at compile time with the JS algorithm; numbers go
++// through __TS__NumberToString; values of any other static type go through __TS__VnToString, which
++// applies JS ToString at run time (nil prints "undefined", X2).
++function vnLuauToString(context, expression, type) {
++    if (lua.isStringLiteral(expression) ||
++        (lua.isBinaryExpression(expression) && expression.operator === lua.SyntaxKind.ConcatOperator)) {
++        return expression;
++    }
++    if (lua.isNumericLiteral(expression)) {
++        return vnWithPosition(lua.createStringLiteral(String(expression.value)), expression);
++    }
++    if (lua.isUnaryExpression(expression) &&
++        expression.operator === lua.SyntaxKind.NegationOperator &&
++        lua.isNumericLiteral(expression.operand)) {
++        return vnWithPosition(lua.createStringLiteral(String(-expression.operand.value)), expression);
++    }
++    if (type !== undefined) {
++        const typescript = require("./typescript");
++        if (typescript.isNumberType(context, type)) {
++            return (0, lualib_1.transformLuaLibFunction)(context, LuaLib_1.LuaLibFeature.NumberToString, undefined, expression);
++        }
++        if (typescript.isStringType(context, type)) {
++            return expression;
++        }
++    }
++    return (0, lualib_1.transformLuaLibFunction)(context, LuaLib_1.LuaLibFeature.VnToString, undefined, expression);
++}
++exports.vnLuauToString = vnLuauToString;
++function vnWithPosition(node, from) {
++    return from.line === undefined ? node : lua.setNodePosition(node, lua.getOriginalPos(from));
++}
+ function createHoistableVariableDeclarationStatement(context, identifier, initializer, tsOriginal) {
+     const declaration = lua.createVariableDeclarationStatement(identifier, initializer, tsOriginal);
+     if (identifier.symbolId !== undefined) {
+--- a/dist/transformation/visitors/binary-expression/index.js
++++ b/dist/transformation/visitors/binary-expression/index.js
+@@ -91,8 +98,8 @@
+         const isLeftString = (0, typescript_1.isStringType)(context, typeLeft);
+         const isRightString = (0, typescript_1.isStringType)(context, typeRight);
+         if (isLeftString || isRightString) {
+-            left = isLeftString ? left : (0, lua_ast_1.wrapInToStringForConcat)(left);
+-            right = isRightString ? right : (0, lua_ast_1.wrapInToStringForConcat)(right);
++            left = isLeftString ? left : (0, lua_ast_1.wrapInToStringForConcat)(left, context, typeLeft);
++            right = isRightString ? right : (0, lua_ast_1.wrapInToStringForConcat)(right, context, typeRight);
+             luaOperator = lua.SyntaxKind.ConcatOperator;
+         }
+     }
+--- a/dist/transformation/visitors/template.js
++++ b/dist/transformation/visitors/template.js
+@@ -64,7 +64,7 @@
+             parts.push(expression);
+         }
+         else {
+-            parts.push((0, lua_ast_1.wrapInToStringForConcat)(expression));
++            parts.push((0, lua_ast_1.wrapInToStringForConcat)(expression, context, spanType));
+         }
+         const text = span.literal.text;
+         if (text.length > 0) {
+--- a/dist/transformation/builtins/global.js
++++ b/dist/transformation/builtins/global.js
+@@ -5,6 +5,9 @@
+ const typescript_1 = require("../utils/typescript");
+ const call_1 = require("../visitors/call");
+ const string_1 = require("./string");
++const CompilerOptions_1 = require("../../CompilerOptions");
++const lua = require("../../LuaAST");
++const lua_ast_1 = require("../utils/lua-ast");
+ function tryTransformBuiltinGlobalCall(context, node, expressionType) {
+     function getParameters() {
+         const signature = context.checker.getResolvedSignature(node);
+@@ -17,6 +20,14 @@
+         case "NumberConstructor":
+             return (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.Number, node, ...getParameters());
+         case "StringConstructor":
++            if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++                // vn-tsc TP9: String(x) is JS ToString; String() is "".
++                const stringArguments = getParameters();
++                if (stringArguments.length === 0) {
++                    return lua.createStringLiteral("", node);
++                }
++                return (0, lua_ast_1.vnLuauToString)(context, stringArguments[0], context.checker.getTypeAtLocation(node.arguments[0]));
++            }
+             return (0, string_1.transformStringConstructorCall)(node, ...getParameters());
+         case "isNaN":
+         case "isFinite":
+--- a/dist/transformation/builtins/number.js
++++ b/dist/transformation/builtins/number.js
+@@ -49,6 +49,10 @@
+     const expressionName = calledMethod.name.text;
+     switch (expressionName) {
+         case "toString":
++            if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++                // vn-tsc TP9: JS Number.prototype.toString, also for radix 10.
++                return (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.NumberToString, node, caller, ...params);
++            }
+             return params.length === 0
+                 ? lua.createCallExpression(lua.createIdentifier("tostring"), [caller], node)
+                 : (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.NumberToString, node, caller, ...params);
+--- a/dist/transformation/builtins/object.js
++++ b/dist/transformation/builtins/object.js
+@@ -39,6 +39,7 @@
+ const diagnostics_1 = require("../utils/diagnostics");
+ const lualib_1 = require("../utils/lualib");
+ const call_1 = require("../visitors/call");
++const CompilerOptions_1 = require("../../CompilerOptions");
+ function transformObjectConstructorCall(context, node, calledMethod) {
+     const args = (0, call_1.transformArguments)(context, node.arguments);
+     const methodName = calledMethod.name.text;
+@@ -69,6 +70,10 @@
+     const name = calledMethod.name.text;
+     switch (name) {
+         case "toString":
++            if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++                // vn-tsc TP9: JS ToString instead of Lua tostring (which prints table addresses).
++                return (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.VnToString, node, context.transformExpression(calledMethod.expression));
++            }
+             const toStringIdentifier = lua.createIdentifier("tostring");
+             return lua.createCallExpression(toStringIdentifier, [context.transformExpression(calledMethod.expression)], node);
+         case "hasOwnProperty":

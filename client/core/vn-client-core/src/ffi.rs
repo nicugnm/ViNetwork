@@ -30,13 +30,14 @@ use crate::session::{ClientCore, CoreConfig, DisconnectReason, Event, PumpInput}
 /// ABI major of `vn_client_core.h`.
 pub const VN_CORE_ABI_MAJOR: u32 = 1;
 /// ABI minor of `vn_client_core.h`.
-pub const VN_CORE_ABI_MINOR: u32 = 0;
-/// `major << 16 | minor`.
+pub const VN_CORE_ABI_MINOR: u32 = 1;
+/// `major << 16 | minor`. Minor 1 (wave 2): `vn_core_connect_token`, disconnect reasons 7-9; `vn_core_connect` (the
+/// plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`.
 pub const VN_CORE_ABI_VERSION: u32 = (VN_CORE_ABI_MAJOR << 16) | VN_CORE_ABI_MINOR;
 
 /// Connection states (`vn_core_get_state`, `vn_core_pump_out.state`).
 pub const VN_CORE_STATE_DISCONNECTED: u32 = 0;
-/// Hello sent, waiting for Welcome.
+/// Handshake (netcode 1.03) or Hello in flight, waiting for Welcome.
 pub const VN_CORE_STATE_CONNECTING: u32 = 1;
 /// Session established.
 pub const VN_CORE_STATE_IN_SESSION: u32 = 2;
@@ -70,7 +71,7 @@ pub const VN_CORE_EVENT_FLAG_SNAPPED: u32 = 0x1;
 
 /// Disconnect reasons (`value` of `VN_CORE_EVENT_DISCONNECTED`).
 pub const VN_CORE_DISCONNECT_REQUESTED: i64 = 1;
-/// No datagram for 10 s.
+/// The session went silent (10 s).
 pub const VN_CORE_DISCONNECT_TIMEOUT: i64 = 2;
 /// The server kicked the client.
 pub const VN_CORE_DISCONNECT_KICKED: i64 = 3;
@@ -78,8 +79,16 @@ pub const VN_CORE_DISCONNECT_KICKED: i64 = 3;
 pub const VN_CORE_DISCONNECT_IO: i64 = 4;
 /// The core faulted.
 pub const VN_CORE_DISCONNECT_FAULTED: i64 = 5;
-/// No Welcome within 10 s.
+/// No Welcome (or no handshake progress) within 10 s.
 pub const VN_CORE_DISCONNECT_HELLO_TIMEOUT: i64 = 6;
+/// The connect token was refused: denied, invalid or expired (ABI 1.1).
+pub const VN_CORE_DISCONNECT_DENIED: i64 = 7;
+/// The server is draining; reconnect through `auth` later (ABI 1.1).
+pub const VN_CORE_DISCONNECT_DRAINED: i64 = 8;
+/// The server closed the connection (ABI 1.1).
+pub const VN_CORE_DISCONNECT_SERVER_CLOSED: i64 = 9;
+/// Length of a connect token (netcode 1.03).
+pub const VN_CORE_CONNECT_TOKEN_BYTES: usize = 2048;
 
 /// `vn_core_entity.flags`: this client simulates it.
 pub const VN_CORE_ENTITY_OWNED: u32 = 0x1;
@@ -426,7 +435,7 @@ pub unsafe extern "C" fn vn_core_create(
             }
             // SAFETY: at least the v1.0 struct is present.
             let c = unsafe { config.read() };
-            if c.client_build.len > crate::wire::MAX_BUILD_LEN {
+            if c.client_build.len > crate::session::MAX_BUILD_LEN {
                 return fail(VN_E_INVALID_ARGUMENT, "client_build longer than 64 bytes");
             }
             // SAFETY: vn_str borrowed for this call (contract); copied below.
@@ -437,6 +446,7 @@ pub unsafe extern "C" fn vn_core_create(
                 interp_delay_ms: c.interp_delay_ms.min(1000),
                 owner_send_hz: c.owner_send_hz.min(60),
                 client_build: build.to_owned(),
+                rng_seed: None,
             };
             flags = c.flags;
             log = c.log.map(|f| (f, c.log_user));
@@ -498,33 +508,63 @@ pub unsafe extern "C" fn vn_core_destroy(core: *mut vn_core) {
     });
 }
 
-/// Connect to a loopback `host:port` (dev transport until vn-net lands). The Hello goes out on the next pump.
+/// Withdrawn in ABI 1.1: the plaintext, loopback-only dev wire is gone (ADR-0002: AEAD from the first packet).
+/// Always fails: `VN_E_UNSUPPORTED` on a live core (`VN_E_FAULTED` when faulted). Use [`vn_core_connect_token`].
 ///
 /// # Safety
-/// `core` as for [`vn_core_destroy`]; `address` points to `len` readable bytes for the call.
+/// `core` as for [`vn_core_destroy`]; `address` is not read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vn_core_connect(core: *mut vn_core, address: vn_str) -> vn_status {
     // SAFETY: forwarded contract.
     let c = try_status!(unsafe { core_ref(core, false) });
+    let _ = address;
     ffi_guard(Some(c), || {
-        if address.len > 256 {
-            return fail(VN_E_INVALID_ARGUMENT, "address longer than 256 bytes");
+        fail(
+            VN_E_UNSUPPORTED,
+            "vn_core_connect (plaintext dev wire) was withdrawn in ABI 1.1: get a connect token from the \
+             server's /join and call vn_core_connect_token",
+        )
+    })
+}
+
+/// Start a session with a connect token (`VN_CORE_CONNECT_TOKEN_BYTES` bytes from `auth`'s `/join`, contracts
+/// sec. 5.7): netcode 1.03 handshake to the token's server addresses, ChaCha20-Poly1305 from the first packet
+/// (ADR-0002). `session_id` is the SessionId `/join` returned with the token (reported in
+/// `VN_CORE_EVENT_CONNECTED`; 0 if unknown). The core opens its own non-blocking UDP socket; the handshake starts on
+/// the next pump. The token is copied; the caller may wipe its buffer after the call.
+///
+/// # Safety
+/// `core` as for [`vn_core_destroy`]; `token` points to `token_len` readable bytes for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vn_core_connect_token(
+    core: *mut vn_core,
+    token: *const u8,
+    token_len: usize,
+    session_id: u64,
+) -> vn_status {
+    // SAFETY: forwarded contract.
+    let c = try_status!(unsafe { core_ref(core, false) });
+    ffi_guard(Some(c), || {
+        if token.is_null() || token_len != VN_CORE_CONNECT_TOKEN_BYTES {
+            return fail(
+                VN_E_INVALID_ARGUMENT,
+                "a connect token is exactly VN_CORE_CONNECT_TOKEN_BYTES (2048) bytes",
+            );
         }
-        // SAFETY: borrowed for the call (contract).
-        let Some(addr) = (unsafe { address.as_str() }) else {
-            return fail(VN_E_INVALID_ARGUMENT, "address is not UTF-8");
-        };
+        // SAFETY: non-null, `token_len` readable bytes borrowed for this call (contract); copied by the core.
+        let bytes = unsafe { core::slice::from_raw_parts(token, token_len) };
         let Ok(mut i) = c.inner.try_borrow_mut() else {
             return fail(VN_E_STATE, "re-entrant call");
         };
-        match i.core.connect_udp(addr) {
+        match i.core.connect_token_udp(bytes, session_id) {
             Ok(()) => VN_OK,
             Err(e) => fail(e.status(), e.to_string()),
         }
     })
 }
 
-/// End the session (best-effort Bye). Remote entities are despawned on the next pump.
+/// End the session (redundant netcode disconnect packets, best effort). Remote entities are despawned on the next
+/// pump.
 ///
 /// # Safety
 /// As for [`vn_core_destroy`].

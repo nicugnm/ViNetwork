@@ -12,36 +12,20 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use vn_types::{EntityId, PlayerId, SessionId, SpaceId, Vec3};
+use vn_types::{EntityId, PlayerId, SessionId, SpaceId, Tick, Vec3};
 
 use crate::attribution::{Attribution, InputSlot};
 use crate::batch::ItemKind;
 use crate::bucket::TokenBucket;
 use crate::caps::InboundLimiter;
+use crate::encode::SnapshotEncoder;
 use crate::events::SessionEventRates;
 use crate::frame::{DownBudget, OutQueues};
 use crate::interest::ClientView;
-use crate::paths::PathState;
-use crate::types::ConnId;
+use crate::types::ClientId;
 
-/// The client's `Hello` (decoded by `vn-proto`; fields per ADR-0002 §D3).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hello {
-    /// Protocol minor version.
-    pub proto_minor: u16,
-    /// Feature bits.
-    pub features: u64,
-    /// Signed client build id.
-    pub build: String,
-    /// Adapter id.
-    pub adapter_id: u32,
-    /// Adapter version.
-    pub adapter_version: u32,
-    /// Component schema hash.
-    pub schema_hash: [u8; 32],
-    /// The client's reported K (only clamped to its adapter class, L2).
-    pub reported_k: Option<u16>,
-}
+/// The client's `Hello` (`vn-proto` CONTROL message, ADR-0002 §D3).
+pub use vn_proto::control::Hello;
 
 /// `auth`'s answer to `SessionBind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +68,10 @@ pub enum CloseReason {
     ClientGone,
     /// The client cannot keep up with reliable traffic (queues full).
     Backlog,
+    /// The token's user data names another world or session (T4).
+    UserData,
+    /// The gateway is shutting down or draining.
+    Shutdown,
 }
 
 impl CloseReason {
@@ -101,6 +89,26 @@ impl CloseReason {
             CloseReason::Duplicate => 9,
             CloseReason::ClientGone => 10,
             CloseReason::Backlog => 11,
+            CloseReason::UserData => 12,
+            CloseReason::Shutdown => 13,
+        }
+    }
+
+    /// The `vn-proto` Kick reason the client sees.
+    pub fn kick_reason(self) -> vn_proto::control::KickReason {
+        use vn_proto::control::KickReason;
+        match self {
+            CloseReason::CapExceeded | CloseReason::Backlog => KickReason::CapExceeded,
+            CloseReason::Timeout | CloseReason::Protocol | CloseReason::UserData => {
+                KickReason::ProtocolViolation
+            }
+            CloseReason::BindRefused
+            | CloseReason::BindInvalid
+            | CloseReason::Full
+            | CloseReason::Duplicate => KickReason::SessionRefused,
+            CloseReason::Quarantine | CloseReason::Panic => KickReason::Quarantined,
+            CloseReason::ClientGone => KickReason::Kicked,
+            CloseReason::Shutdown => KickReason::Shutdown,
         }
     }
 }
@@ -139,8 +147,8 @@ pub struct PendingItem {
 /// One session.
 #[derive(Debug)]
 pub struct Session {
-    /// Connection.
-    pub conn: ConnId,
+    /// Connection (the `vn-net` client handle).
+    pub conn: ClientId,
     /// Session id (netcode client id).
     pub session: SessionId,
     /// Client address (logs only).
@@ -169,5 +177,28 @@ pub struct Session {
     pub(crate) next_interest: Instant,
     pub(crate) pending: VecDeque<PendingItem>,
     pub(crate) owner_rates: HashMap<EntityId, TokenBucket>,
-    pub(crate) paths: PathState,
+    /// Protocol minor the client's Hello named (Welcome negotiates down from it, §D8).
+    pub(crate) proto_minor: u16,
+    /// The adapter class's K from `auth` (L2); the client's BUDGET hint may only lower it.
+    pub(crate) class_k: usize,
+    /// Snapshot deltas against acked baselines.
+    pub(crate) snap: SnapshotEncoder,
+    /// Latest client TIMESYNC clock (echoed back in ours) and its interpolation delay (ms, clamped 66-200).
+    pub(crate) client_time_us: u32,
+    pub(crate) interp_delay_ms: u16,
+    pub(crate) next_timesync: Instant,
+    /// The last tick this client saw a snapshot of.
+    pub(crate) last_snapshot_tick: Option<Tick>,
+}
+
+impl Session {
+    /// Interpolation delay the client reported (ms, clamped to 66-200, V8).
+    pub fn interp_delay(&self) -> Duration {
+        Duration::from_millis(u64::from(self.interp_delay_ms))
+    }
+
+    /// Snapshot baselines acknowledged so far (diagnostics, tests).
+    pub fn acked_snapshots(&self) -> u64 {
+        self.snap.acked()
+    }
 }

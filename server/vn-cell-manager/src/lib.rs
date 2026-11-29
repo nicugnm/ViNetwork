@@ -13,7 +13,7 @@
 //! | [`resolve`] | signed `Resolve` / `AuthorityRecord`, the A3 acceptance tuple, A4 arbitration | §3.4 A3/A4 |
 //! | [`cold_start`] | cold-start recovery from the lease table and validated batches; never highest epoch | C6; ADR-0008 §D4 |
 //! | [`manager`] | the runtime: one-voter openraft group and the cell-manager API | §3.2; ADR-0003 §D3, §D13 |
-//! | [`storage`] | the shared storage layer (same source as `vn_store::storage`; future `core/vn-storage`) | ADR-0008 §D1 |
+//! | [`storage`] | re-export of `vn-storage`, the storage layer shared with `vn-store` | ADR-0008 §D1 |
 //!
 //! ## Safety rules
 //!
@@ -30,10 +30,8 @@
     )
 )]
 
-// The storage layer, compiled from `server/vn-store/src/storage/` (one implementation, no Cargo edge between the
-// two roles; contracts §3.3 B2). Deviation until `core/vn-storage` exists (ADR-0008 §D1 hand-off 1).
-#[path = "../../vn-store/src/storage/mod.rs"]
-pub mod storage;
+// The shared storage layer (ADR-0008 §D1 hand-off 1: `core/vn-storage`, no Cargo edge between the two roles, B2).
+pub use vn_storage as storage;
 
 pub mod cold_start;
 pub mod manager;

@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The cluster seam of the cell worker: its sans-IO [`Envelope`]s on the real `vn-bus` (contracts §3.3; ADR-0002
+//! §D9; ADR-0003 §D7; ADR-0008 §D4).
+//!
+//! [`WorkerBinding`] maps every worker message onto a catalogue type, sends it on the link to the node that holds
+//! the destination (the [`MapMirror`] says who holds a Cell), runs the request/response exchanges (checkpoints,
+//! heartbeats, fetches, id blocks) as tasks whose answers come back as envelopes, and turns inbound frames into
+//! envelopes for [`CellWorker::deliver`]. It also answers the cell manager's `AuthorityQuery` (the cm chain walk).
+//!
+//! | Worker message | Bus type | Peer |
+//! |---|---|---|
+//! | `Offer`, `Accept`, `Have`, `Refused`, `Query` | same names | the target/source Cell's holder |
+//! | `Forwarded`, `Ghost`, `GhostDrop`, `ArrivalCheckpointed` | `ForwardedOwner`, `Ghost`, `GhostDrop`, `ArrivalCheckpointed` | Cell holder |
+//! | `Delta`, `Keyframe` | `CellDelta`, `Resync` | subscribing gateway |
+//! | `Heartbeat` → `HeartbeatAck` | `NodeHeartbeat` → `HeartbeatAck` (request) | cell manager |
+//! | `Fetch` → `Record` | `AuthorityFetch` → `AuthorityRecord` (request) | cell manager |
+//! | `IdBlockRequest` → `IdBlock` | `EntityIdBlockRequest` → `EntityIdBlockGrant` (request); `EntityIdBlockNotice` | cell manager |
+//! | `Escalate`, `RtjReport`, `LeaseSurrender` | `AuthorityEscalate`, `RtjReturn`, `CellLeaseRelease` | cell manager |
+//! | `LeaseGrant`, `LeaseInfo`, `LeaseRevoke`, `CellFenced`, `Sweep` | `CellLeaseGrant`, `PartitionMapDelta`, `CellLeaseRevoke`, `CellFenced`, `SweepResult` | from the cell manager |
+//! | `CheckpointWrite` → `CheckpointWritten`/`Refused` | `CheckpointWrite` → `CheckpointWriteResult` (request) | store |
+//! | `CheckpointRecover` → `CheckpointRecovered` | `CheckpointRecover` → `CheckpointRecovered` (request) | store |
+//! | `Owner`, `Subscribe`, `Unsubscribe` | `ClientBatch`, `CellSubscribe`, `CellUnsubscribe` | from gateways |
+//!
+//! Messages between two Cells of this node loop back locally (no frame). Gateway-bound session messages
+//! (`Correction`, `OwnershipGrant`/`Revoke`, `Kick`) and `Quarantine` have no catalogue type yet: they are counted
+//! in [`BindingStats::unmapped`] and traced (`TODO(M1-edge)`: the edge integration owns their CONTROL encoding).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use vn_bus::msg::{
+    Accept, AnswerKind, ArrivalCheckpointed, AuthorityAnswer, AuthorityEscalate, AuthorityQuery,
+    BusErrorCode, CellFenced, CellLeaseRelease, CellLeaseRevoke, CheckpointRecover,
+    CheckpointWrite, ClientBatch, ClientItem, EntityIdBlockRequest, ForwardedOwner, GhostDrop,
+    Have, MapChange, Query, RefuseReason, Refused, ReleaseReason, SweepResult, WriteOutcome,
+};
+use vn_bus::{
+    Bus, BusMessage, Inbound, Inbox, Link, MapMirror, Message as BusMsg, PeerKeys, Request,
+    SendError, SendMeta,
+};
+use vn_repl::{Digest32, ReplEventKind, Signature64};
+use vn_spatial::CellLease;
+use vn_types::{
+    BoundedVec, CellId, CellLeaseToken, NodeId, PlayerId, Role, SessionId, Tick, UnixMillis,
+};
+
+use crate::ctx::KeyRing;
+use crate::driver::TickClock;
+use crate::msg::{Endpoint, Envelope, LeaseGrant, Message, OwnerUpdate, StoreRefusal};
+use crate::worker::CellWorker;
+
+/// Binding parameters (`[INVENTED]` defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BindingConfig {
+    /// The cell manager's node.
+    pub cell_manager: NodeId,
+    /// The store's node.
+    pub store: NodeId,
+    /// Deadline of checkpoint, fetch and id-block requests.
+    pub rpc_timeout: Duration,
+    /// Deadline of heartbeats (shorter than the 4 s self-fence).
+    pub heartbeat_timeout: Duration,
+    /// Answers of finished requests waiting for the next poll.
+    pub max_results: usize,
+    /// Inbound frames handled per poll (the rest stay in the bus inbox, which applies backpressure).
+    pub max_inbound_per_poll: usize,
+}
+
+impl BindingConfig {
+    /// Defaults for a cluster whose cell manager and store are the given nodes.
+    pub const fn new(cell_manager: NodeId, store: NodeId) -> Self {
+        Self {
+            cell_manager,
+            store,
+            rpc_timeout: Duration::from_secs(5),
+            heartbeat_timeout: Duration::from_millis(900),
+            max_results: 4096,
+            max_inbound_per_poll: 8192,
+        }
+    }
+}
+
+/// Resolves a session to its player (Q2 per-player quarantine). The edge integration feeds it from `auth`'s
+/// session records; owner updates of an unknown session are dropped (counted).
+pub trait PlayerDirectory: Send + Sync {
+    /// The session's player.
+    fn player_of(&self, session: SessionId) -> Option<PlayerId>;
+}
+
+/// Counters of the binding (for `vn admin top` and tests).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BindingStats {
+    /// Frames sent.
+    pub sent: u64,
+    /// Envelopes delivered locally (Cell to Cell on this node).
+    pub looped_back: u64,
+    /// Envelopes received and delivered to the worker.
+    pub delivered: u64,
+    /// Envelopes with no route (no lease holder, no link).
+    pub unroutable: u64,
+    /// Envelopes with no catalogue type yet.
+    pub unmapped: u64,
+    /// Sends refused locally (backpressure, closed link, encode error).
+    pub send_errors: u64,
+    /// Requests that failed (deadline, closed link, remote error).
+    pub rpc_failures: u64,
+    /// Inbound frames dropped (worker inbox full, unknown session, foreign target).
+    pub inbound_dropped: u64,
+    /// Authority queries answered.
+    pub queries_answered: u64,
+}
+
+/// The production [`KeyRing`]: node keys are the Ed25519 keys of the certificates peers authenticated with
+/// ([`PeerKeys`], filled by the bus at link setup), and the cell manager's decision key is its certificate key.
+#[derive(Debug, Clone)]
+pub struct CertKeyRing {
+    keys: PeerKeys,
+    cell_manager: NodeId,
+}
+
+impl CertKeyRing {
+    /// A key ring over the bus's peer keys; `cell_manager` signs Resolves and AuthorityRecords.
+    pub fn new(keys: PeerKeys, cell_manager: NodeId) -> Self {
+        Self { keys, cell_manager }
+    }
+}
+
+impl KeyRing for CertKeyRing {
+    fn verify_node(&self, node: NodeId, digest: &Digest32, sig: &Signature64) -> bool {
+        self.keys
+            .get(node)
+            .is_some_and(|k| vn_repl::authority::ed25519::verify(&k, digest, sig))
+    }
+    fn verify_cm(&self, digest: &Digest32, sig: &Signature64) -> bool {
+        self.keys
+            .get(self.cell_manager)
+            .is_some_and(|k| vn_repl::authority::ed25519::verify(&k, digest, sig))
+    }
+}
+
+/// The cell worker's bus endpoint.
+pub struct WorkerBinding {
+    bus: Bus,
+    inbox: Inbox,
+    mirror: Arc<MapMirror>,
+    cfg: BindingConfig,
+    node: NodeId,
+    results_tx: mpsc::Sender<Envelope>,
+    results_rx: mpsc::Receiver<Envelope>,
+    loopback: VecDeque<Envelope>,
+    heartbeat_seq: u64,
+    clock: Option<TickClock>,
+    players: Option<Arc<dyn PlayerDirectory>>,
+    stats: BindingStats,
+}
+
+impl core::fmt::Debug for WorkerBinding {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WorkerBinding")
+            .field("node", &self.node)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The bus inbox was already taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the bus inbox was already taken")]
+pub struct InboxTaken;
+
+fn cell_token(cell: CellId, lease_epoch: vn_types::LeaseEpoch) -> CellLeaseToken {
+    CellLeaseToken { cell, lease_epoch }
+}
+
+impl WorkerBinding {
+    /// Binds `bus` (whose lease view must be `mirror`) for the worker node the bus identity names.
+    pub fn new(bus: Bus, mirror: Arc<MapMirror>, cfg: BindingConfig) -> Result<Self, InboxTaken> {
+        let inbox = bus.take_inbox().ok_or(InboxTaken)?;
+        let (results_tx, results_rx) = mpsc::channel(cfg.max_results.max(1));
+        Ok(Self {
+            node: bus.local().node(),
+            bus,
+            inbox,
+            mirror,
+            cfg,
+            results_tx,
+            results_rx,
+            loopback: VecDeque::new(),
+            heartbeat_seq: 0,
+            clock: None,
+            players: None,
+            stats: BindingStats::default(),
+        })
+    }
+
+    /// Uses `clock` for the B8 sub-tick phase in heartbeats.
+    pub fn set_clock(&mut self, clock: TickClock) {
+        self.clock = Some(clock);
+    }
+
+    /// Installs the session → player directory for gateway owner updates.
+    pub fn set_players(&mut self, players: Arc<dyn PlayerDirectory>) {
+        self.players = Some(players);
+    }
+
+    /// The bus.
+    pub fn bus(&self) -> &Bus {
+        &self.bus
+    }
+    /// The partition-map mirror.
+    pub fn mirror(&self) -> &Arc<MapMirror> {
+        &self.mirror
+    }
+    /// Counters.
+    pub fn stats(&self) -> BindingStats {
+        self.stats
+    }
+
+    /// One tick: deliver inbound frames and finished requests, run the worker at `now`, send its output.
+    pub fn step(&mut self, worker: &mut CellWorker, now: Tick) {
+        self.poll(worker, now);
+        let out = worker.tick(now);
+        self.send_all(out, now);
+    }
+
+    /// Delivers everything that arrived (frames, request answers, loopback) to `worker`.
+    pub fn poll(&mut self, worker: &mut CellWorker, now: Tick) {
+        let mut ready: Vec<Envelope> = self.loopback.drain(..).collect();
+        while let Ok(env) = self.results_rx.try_recv() {
+            ready.push(env);
+        }
+        for _ in 0..self.cfg.max_inbound_per_poll {
+            let Some(inbound) = self.inbox.try_recv() else {
+                break;
+            };
+            self.on_inbound(inbound, worker, now, &mut ready);
+        }
+        for env in ready {
+            if worker.deliver(env).is_err() {
+                self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
+                tracing::warn!(node = %self.node, "cell-worker inbox full; dropping inbound envelope");
+            } else {
+                self.stats.delivered = self.stats.delivered.saturating_add(1);
+            }
+        }
+    }
+
+    /// Sends the worker's output.
+    pub fn send_all(&mut self, out: Vec<Envelope>, now: Tick) {
+        for env in out {
+            self.send(env, now);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Inbound
+    // ---------------------------------------------------------------------------------------------------------
+
+    fn on_inbound(
+        &mut self,
+        mut inbound: Inbound,
+        worker: &CellWorker,
+        now: Tick,
+        ready: &mut Vec<Envelope>,
+    ) {
+        let peer = *inbound.peer();
+        let from_cm = peer.has_role(Role::CellManager) && peer.node() == self.cfg.cell_manager;
+        let lease = inbound.header.lease;
+        let from_cell = lease.map(|t| Endpoint::Cell(t.cell));
+        let cm = |body: Message| Envelope {
+            from: Endpoint::CellManager,
+            to: Endpoint::Worker(self.node),
+            lease: None,
+            body,
+        };
+        let mut push_cell = |to: CellId, body: Message| {
+            if let Some(from) = from_cell {
+                ready.push(Envelope {
+                    from,
+                    to: Endpoint::Cell(to),
+                    lease,
+                    body,
+                });
+            }
+        };
+        match inbound.message {
+            // --- from the cell manager (the bus checked the sender's role) -------------------------------------
+            BusMessage::CellLeaseGrant(g) if from_cm => {
+                self.mirror.grant(&g);
+                self.bus.lease_view_changed();
+                ready.push(cm(Message::LeaseInfo {
+                    cell: g.cell,
+                    lease: Some(CellLease {
+                        holder: g.holder,
+                        lease_epoch: g.lease_epoch,
+                    }),
+                }));
+                ready.push(cm(Message::LeaseGrant(LeaseGrant {
+                    cell: g.cell,
+                    lease_epoch: g.lease_epoch,
+                    holder: g.holder,
+                    mode: g.mode,
+                })));
+            }
+            BusMessage::PartitionMapDelta(d) if from_cm => match self.mirror.apply(&d) {
+                Ok(changes) => {
+                    self.bus.lease_view_changed();
+                    for c in changes {
+                        match c {
+                            MapChange::CellLease {
+                                cell,
+                                holder,
+                                lease_epoch,
+                                ..
+                            } => ready.push(cm(Message::LeaseInfo {
+                                cell,
+                                lease: Some(CellLease {
+                                    holder,
+                                    lease_epoch,
+                                }),
+                            })),
+                            MapChange::CellRemoved { cell } => {
+                                ready.push(cm(Message::LeaseInfo { cell, lease: None }))
+                            }
+                            MapChange::Partition { .. } => {}
+                        }
+                    }
+                }
+                Err(gap) => {
+                    tracing::debug!(node = %self.node, %gap, "partition-map delta not applied")
+                }
+            },
+            BusMessage::CellLeaseRevoke(CellLeaseRevoke {
+                cell, lease_epoch, ..
+            }) if from_cm => ready.push(cm(Message::LeaseRevoke { cell, lease_epoch })),
+            BusMessage::CellFenced(CellFenced {
+                cell,
+                lease_epoch,
+                named,
+            }) if from_cm => {
+                self.mirror.remove(cell, lease_epoch);
+                self.bus.lease_view_changed();
+                ready.push(cm(Message::LeaseInfo { cell, lease: None }));
+                ready.push(cm(Message::CellFenced {
+                    cell,
+                    lease_epoch,
+                    named: named.into_vec(),
+                }));
+            }
+            BusMessage::EntityIdBlockNotice(n) if from_cm => {
+                ready.push(cm(Message::IdBlock(n.block)))
+            }
+            BusMessage::SweepResult(SweepResult { cell, actions }) if from_cm => {
+                if worker.cell(cell.cell).map(crate::Cell::token) == Some(cell) {
+                    ready.push(Envelope {
+                        from: Endpoint::CellManager,
+                        to: Endpoint::Cell(cell.cell),
+                        lease: None,
+                        body: Message::Sweep {
+                            cell: cell.cell,
+                            actions: actions.into_vec(),
+                        },
+                    });
+                } else {
+                    self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
+                    tracing::warn!(node = %self.node, cell = %cell.cell, "sweep result for a lease this node does not hold");
+                }
+            }
+            BusMessage::AuthorityQuery(AuthorityQuery { entity }) if from_cm => {
+                let answer = match worker.answer_query(entity) {
+                    Some((token, answer)) => inbound.respond(
+                        &AuthorityAnswer { entity, answer },
+                        SendMeta::at(now).with_lease(token),
+                    ),
+                    None => match worker.cells().next().map(crate::Cell::token) {
+                        Some(token) => inbound.respond(
+                            &AuthorityAnswer {
+                                entity,
+                                answer: AnswerKind::Unknown,
+                            },
+                            SendMeta::at(now).with_lease(token),
+                        ),
+                        None => inbound.respond_error(BusErrorCode::NoHandler, "no Cells"),
+                    },
+                };
+                if answer.is_ok() {
+                    self.stats.queries_answered = self.stats.queries_answered.saturating_add(1);
+                }
+            }
+            // --- from Cells on other workers (lease and body bindings checked by the bus) ----------------------
+            BusMessage::Offer(o) => {
+                let to = o.offer.header.target;
+                push_cell(to, Message::Offer(Box::new(o)));
+            }
+            BusMessage::Accept(Accept { entity, epoch, to }) => {
+                push_cell(to, Message::Accept { entity, epoch })
+            }
+            BusMessage::Have(Have { entity, epoch, to }) => {
+                push_cell(to, Message::Have { entity, epoch })
+            }
+            BusMessage::Refused(Refused {
+                entity, epoch, to, ..
+            }) => push_cell(to, Message::Refused { entity, epoch }),
+            BusMessage::Query(Query { entity, epoch, to }) => {
+                push_cell(to, Message::Query { entity, epoch })
+            }
+            BusMessage::ForwardedOwner(f) => push_cell(
+                f.to,
+                Message::Forwarded {
+                    update: OwnerUpdate {
+                        session: f.session,
+                        player: f.player,
+                        gateway: f.gateway,
+                        entity: f.entity,
+                        ownership_epoch: f.ownership_epoch,
+                        owner_seq: f.owner_seq,
+                        kin: f.kin,
+                    },
+                    received: f.received,
+                },
+            ),
+            BusMessage::Ghost(g) => {
+                let to = g.to;
+                push_cell(to, Message::Ghost(Box::new(g)));
+            }
+            BusMessage::GhostDrop(GhostDrop { entity, to }) => {
+                push_cell(to, Message::GhostDrop { entity })
+            }
+            BusMessage::ArrivalCheckpointed(ArrivalCheckpointed { entity, epoch, to }) => {
+                push_cell(to, Message::ArrivalCheckpointed { entity, epoch })
+            }
+            // --- from gateways (session binding checked by the bus, T12) ---------------------------------------
+            BusMessage::ClientBatch(b) if peer.has_role(Role::Gateway) => {
+                self.on_client_batch(&b, peer.node(), worker, ready);
+            }
+            BusMessage::CellSubscribe(s) if peer.has_role(Role::Gateway) => {
+                for c in s.cells.iter() {
+                    ready.push(Envelope {
+                        from: Endpoint::Gateway(peer.node()),
+                        to: Endpoint::Cell(*c),
+                        lease: None,
+                        body: Message::Subscribe,
+                    });
+                }
+            }
+            BusMessage::CellUnsubscribe(s) if peer.has_role(Role::Gateway) => {
+                for c in s.cells.iter() {
+                    ready.push(Envelope {
+                        from: Endpoint::Gateway(peer.node()),
+                        to: Endpoint::Cell(*c),
+                        lease: None,
+                        body: Message::Unsubscribe,
+                    });
+                }
+            }
+            other => {
+                self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
+                tracing::debug!(node = %self.node, ty = ?other.message_type(), "inbound message not handled by the cell worker");
+            }
+        }
+    }
+
+    fn on_client_batch(
+        &mut self,
+        b: &ClientBatch,
+        gateway: NodeId,
+        worker: &CellWorker,
+        ready: &mut Vec<Envelope>,
+    ) {
+        let player = self.players.as_ref().and_then(|p| p.player_of(b.session));
+        for item in b.items.iter() {
+            let ClientItem::OwnerUpdate {
+                entity,
+                ownership_epoch,
+                owner_seq,
+                record,
+            } = item
+            else {
+                // TODO(M2): client events, claims and input slots go to their executors.
+                continue;
+            };
+            let (Some(player), Some(cell), Ok(kin)) = (
+                player,
+                worker.cell_hosting(*entity),
+                vn_types::codec::decode_exact::<vn_repl::Kinematics>(record.as_slice()),
+            ) else {
+                self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
+                continue;
+            };
+            ready.push(Envelope {
+                from: Endpoint::Gateway(gateway),
+                to: Endpoint::Cell(cell),
+                lease: None,
+                body: Message::Owner(OwnerUpdate {
+                    session: b.session,
+                    player,
+                    gateway,
+                    entity: *entity,
+                    ownership_epoch: *ownership_epoch,
+                    owner_seq: *owner_seq,
+                    kin,
+                }),
+            });
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // Outbound
+    // ---------------------------------------------------------------------------------------------------------
+
+    fn link(&self, node: NodeId) -> Option<Link> {
+        self.bus.link_to(node)
+    }
+
+    fn holder(&self, cell: CellId) -> Option<NodeId> {
+        self.mirror.cell(cell).map(|c| c.holder)
+    }
+
+    fn oneway<M: BusMsg>(&mut self, node: Option<NodeId>, msg: &M, meta: SendMeta) -> bool {
+        let Some(link) = node.and_then(|n| self.link(n)) else {
+            self.stats.unroutable = self.stats.unroutable.saturating_add(1);
+            return false;
+        };
+        match link.try_send(msg, meta) {
+            Ok(()) => {
+                self.stats.sent = self.stats.sent.saturating_add(1);
+                true
+            }
+            Err(e) => {
+                self.stats.send_errors = self.stats.send_errors.saturating_add(1);
+                tracing::debug!(node = %self.node, error = %e, "bus send refused");
+                false
+            }
+        }
+    }
+
+    /// Runs a request on a task; `answer` maps the response (or `None` on failure) to the envelope to deliver.
+    fn request<R, F>(&mut self, node: NodeId, req: R, meta: SendMeta, timeout: Duration, answer: F)
+    where
+        R: Request,
+        F: FnOnce(Option<R::Response>) -> Option<Envelope> + Send + 'static,
+    {
+        let (Some(link), Ok(rt)) = (self.link(node), tokio::runtime::Handle::try_current()) else {
+            self.stats.unroutable = self.stats.unroutable.saturating_add(1);
+            if let Some(env) = answer(None) {
+                self.loopback.push_back(env);
+            }
+            return;
+        };
+        self.stats.sent = self.stats.sent.saturating_add(1);
+        let tx = self.results_tx.clone();
+        let me = self.node;
+        rt.spawn(async move {
+            let res = link.request(&req, meta, timeout).await;
+            if let Err(e) = &res {
+                tracing::debug!(node = %me, error = %e, "bus request failed");
+            }
+            if let Some(env) = answer(res.ok()) {
+                // A full results queue drops the answer: the worker retries (checkpoints, fetches) on its own.
+                let _ = tx.try_send(env);
+            }
+        });
+    }
+
+    fn unmapped(&mut self, what: &'static str) {
+        self.stats.unmapped = self.stats.unmapped.saturating_add(1);
+        tracing::trace!(node = %self.node, what, "worker message without a bus type yet (edge integration)");
+    }
+
+    /// Sends one envelope.
+    pub fn send(&mut self, env: Envelope, now: Tick) {
+        let meta = match env.lease {
+            Some(t) => SendMeta::at(now).with_lease(t),
+            None => SendMeta::at(now),
+        };
+        match env.to {
+            Endpoint::Cell(c) => self.send_to_cell(c, env, meta),
+            Endpoint::Gateway(g) => match env.body {
+                Message::Delta(d) => {
+                    if let Err(SendError::ResyncRequired { .. }) =
+                        self.try_send_stream(g, &*d, meta)
+                    {
+                        self.resync_request(g, d.cell);
+                    }
+                }
+                Message::Keyframe(k) => {
+                    let _ = self.try_send_stream(g, &*k, meta);
+                }
+                Message::Correction { .. } => self.unmapped("Correction"),
+                Message::OwnershipGrant { .. } => self.unmapped("OwnershipGrant"),
+                Message::OwnershipRevoke { .. } => self.unmapped("OwnershipRevoke"),
+                Message::Kick { .. } => self.unmapped("Kick"),
+                _ => self.unmapped("gateway message"),
+            },
+            Endpoint::CellManager => self.send_to_cm(env, meta),
+            Endpoint::Store => self.send_to_store(env, meta),
+            Endpoint::Worker(_) => self.unmapped("worker-to-worker"),
+        }
+    }
+
+    fn try_send_stream<M: BusMsg>(
+        &mut self,
+        gateway: NodeId,
+        msg: &M,
+        meta: SendMeta,
+    ) -> Result<(), SendError> {
+        let Some(link) = self.link(gateway) else {
+            self.stats.unroutable = self.stats.unroutable.saturating_add(1);
+            return Err(SendError::Closed);
+        };
+        let r = link.try_send(msg, meta);
+        match &r {
+            Ok(()) => self.stats.sent = self.stats.sent.saturating_add(1),
+            Err(_) => self.stats.send_errors = self.stats.send_errors.saturating_add(1),
+        }
+        r
+    }
+
+    /// The bus dropped a lagging subscriber's deltas: the Cell sends it a keyframe next (ADR-0002 §D9 RESYNC).
+    fn resync_request(&mut self, gateway: NodeId, cell: CellId) {
+        self.loopback.push_back(Envelope {
+            from: Endpoint::Gateway(gateway),
+            to: Endpoint::Cell(cell),
+            lease: None,
+            body: Message::ResyncRequest,
+        });
+    }
+
+    fn send_to_cell(&mut self, to: CellId, env: Envelope, meta: SendMeta) {
+        let holder = self.holder(to);
+        if holder == Some(self.node) {
+            self.stats.looped_back = self.stats.looped_back.saturating_add(1);
+            self.loopback.push_back(env);
+            return;
+        }
+        match env.body {
+            Message::Offer(o) => {
+                self.oneway(holder, &*o, meta);
+            }
+            Message::Accept { entity, epoch } => {
+                self.oneway(holder, &Accept { entity, epoch, to }, meta);
+            }
+            Message::Have { entity, epoch } => {
+                self.oneway(holder, &Have { entity, epoch, to }, meta);
+            }
+            Message::Refused { entity, epoch } => {
+                let m = Refused {
+                    entity,
+                    epoch,
+                    reason: RefuseReason::NotAdmissible,
+                    to,
+                };
+                self.oneway(holder, &m, meta);
+            }
+            Message::Query { entity, epoch } => {
+                self.oneway(holder, &Query { entity, epoch, to }, meta);
+            }
+            Message::Forwarded { update, received } => {
+                let m = ForwardedOwner {
+                    session: update.session,
+                    player: update.player,
+                    gateway: update.gateway,
+                    entity: update.entity,
+                    ownership_epoch: update.ownership_epoch,
+                    owner_seq: update.owner_seq,
+                    kin: update.kin,
+                    received,
+                    to,
+                };
+                self.oneway(holder, &m, meta);
+            }
+            Message::Ghost(mut g) => {
+                g.to = to;
+                self.oneway(holder, &*g, meta);
+            }
+            Message::GhostDrop { entity } => {
+                self.oneway(holder, &GhostDrop { entity, to }, meta);
+            }
+            Message::ArrivalCheckpointed { entity, epoch } => {
+                self.oneway(holder, &ArrivalCheckpointed { entity, epoch, to }, meta);
+            }
+            Message::Delta(_) | Message::Keyframe(_) => self.unmapped("cell-to-cell stream"),
+            _ => self.unmapped("cell message"),
+        }
+    }
+
+    fn send_to_cm(&mut self, env: Envelope, meta: SendMeta) {
+        let cm = self.cfg.cell_manager;
+        let me = self.node;
+        let from = env.from;
+        match env.body {
+            Message::Heartbeat { .. } => {
+                self.heartbeat_seq = self.heartbeat_seq.saturating_add(1);
+                let phase_us = self.clock.map_or(0, |c| {
+                    let now = c.now();
+                    let elapsed =
+                        std::time::Instant::now().saturating_duration_since(c.start_of(now));
+                    i32::try_from(elapsed.as_micros()).unwrap_or(i32::MAX)
+                });
+                let hb = vn_bus::msg::NodeHeartbeat {
+                    seq: self.heartbeat_seq,
+                    tick: meta.tick,
+                    wall: UnixMillis::new(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                    ),
+                    tick_offset_us: phase_us,
+                };
+                let timeout = self.cfg.heartbeat_timeout;
+                self.request(cm, hb, SendMeta::at(meta.tick), timeout, move |r| {
+                    r.map(|_| Envelope {
+                        from: Endpoint::CellManager,
+                        to: Endpoint::Worker(me),
+                        lease: None,
+                        body: Message::HeartbeatAck { node: me },
+                    })
+                });
+            }
+            Message::Fetch(f) => {
+                let timeout = self.cfg.rpc_timeout;
+                self.request(cm, f, SendMeta::at(meta.tick), timeout, move |r| {
+                    r.map(|rec| Envelope {
+                        from: Endpoint::CellManager,
+                        to: from,
+                        lease: None,
+                        body: Message::Record(rec),
+                    })
+                });
+            }
+            Message::IdBlockRequest { .. } => {
+                let timeout = self.cfg.rpc_timeout;
+                self.request(
+                    cm,
+                    EntityIdBlockRequest {},
+                    SendMeta::at(meta.tick),
+                    timeout,
+                    move |r| {
+                        r.map(|g| Envelope {
+                            from: Endpoint::CellManager,
+                            to: Endpoint::Worker(me),
+                            lease: None,
+                            body: Message::IdBlock(g.block),
+                        })
+                    },
+                );
+            }
+            Message::Escalate { offer } => {
+                self.oneway(Some(cm), &AuthorityEscalate { offer }, meta);
+            }
+            Message::RtjReport {
+                fenced,
+                lease_epoch,
+                reports,
+            } => {
+                let fenced = cell_token(fenced, lease_epoch);
+                let mut chunks = reports
+                    .chunks(vn_bus::msg::RTJ_RETURN_MAX_ENTRIES)
+                    .map(|c| c.to_vec())
+                    .collect::<Vec<_>>();
+                if chunks.is_empty() {
+                    chunks.push(Vec::new());
+                }
+                for chunk in chunks {
+                    let m = vn_bus::msg::RtjReturn {
+                        fenced,
+                        reports: BoundedVec::new(chunk).unwrap_or_default(),
+                    };
+                    self.oneway(Some(cm), &m, SendMeta::at(meta.tick));
+                }
+            }
+            Message::LeaseSurrender { cell, lease_epoch } => {
+                let m = CellLeaseRelease {
+                    cell,
+                    lease_epoch,
+                    reason: ReleaseReason::Faulted,
+                };
+                self.oneway(
+                    Some(cm),
+                    &m,
+                    SendMeta::at(meta.tick).with_lease(cell_token(cell, lease_epoch)),
+                );
+            }
+            Message::Quarantine(_) => self.unmapped("Quarantine"),
+            _ => self.unmapped("cell-manager message"),
+        }
+    }
+
+    fn send_to_store(&mut self, env: Envelope, meta: SendMeta) {
+        let store = self.cfg.store;
+        let timeout = self.cfg.rpc_timeout;
+        match env.body {
+            Message::CheckpointWrite(batch) => {
+                let cell = batch.cell;
+                let stamp = batch.stamp();
+                let token = cell_token(batch.cell, batch.lease_epoch);
+                let req = CheckpointWrite { batch: *batch };
+                self.request(
+                    store,
+                    req,
+                    SendMeta::at(meta.tick).with_lease(token),
+                    timeout,
+                    move |r| {
+                        let body = match r.map(|r| r.outcome) {
+                            Some(WriteOutcome::Applied) => {
+                                Message::CheckpointWritten { cell, stamp }
+                            }
+                            Some(WriteOutcome::Fenced { .. }) => Message::CheckpointRefused {
+                                cell,
+                                stamp,
+                                reason: StoreRefusal::Fenced,
+                            },
+                            Some(WriteOutcome::Invalid { reason }) => Message::CheckpointRefused {
+                                cell,
+                                stamp,
+                                reason: StoreRefusal::Invalid(
+                                    ReplEventKind::from_type(reason.as_str())
+                                        .unwrap_or(ReplEventKind::PairViolation),
+                                ),
+                            },
+                            // Stale, unavailable or no answer: the Cell keeps its Offer copies and retries (C3).
+                            Some(_) | None => Message::CheckpointRefused {
+                                cell,
+                                stamp,
+                                reason: StoreRefusal::Stale,
+                            },
+                        };
+                        Some(Envelope {
+                            from: Endpoint::Store,
+                            to: Endpoint::Cell(cell),
+                            lease: None,
+                            body,
+                        })
+                    },
+                );
+            }
+            Message::CheckpointRecover { cell, lease_epoch } => {
+                let req = CheckpointRecover { cell, lease_epoch };
+                self.request(
+                    store,
+                    req,
+                    SendMeta::at(meta.tick).with_lease(cell_token(cell, lease_epoch)),
+                    timeout,
+                    move |r| {
+                        // No answer: the Cell stays RECOVERING; the cell manager re-grants after the next fence.
+                        r.map(|r| Envelope {
+                            from: Endpoint::Store,
+                            to: Endpoint::Cell(cell),
+                            lease: None,
+                            body: Message::CheckpointRecovered {
+                                cell,
+                                lease_epoch,
+                                batch: r.batch.map(Box::new),
+                            },
+                        })
+                    },
+                );
+            }
+            _ => self.unmapped("store message"),
+        }
+    }
+}
+
+/// Counters of [`run`].
+pub use crate::driver::DriverStats;
+
+/// Runs `worker` on `binding` at 30 Hz (ADR-0002 §D7) until `stop` turns true; a late loop skips ticks instead of
+/// bursting. Returns the worker for inspection (tests) and the loop counters.
+pub async fn run(
+    mut worker: CellWorker,
+    mut binding: WorkerBinding,
+    clock: TickClock,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> (CellWorker, WorkerBinding, DriverStats) {
+    binding.set_clock(clock);
+    let mut stats = DriverStats::default();
+    let mut interval = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 30));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last: Option<Tick> = None;
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = stop.changed() => {}
+        }
+        if *stop.borrow() {
+            break;
+        }
+        let now = clock.now();
+        if last.is_some_and(|l| now <= l) {
+            continue;
+        }
+        if let Some(l) = last
+            && let Some(gap) = now.checked_since(l)
+        {
+            stats.skipped = stats.skipped.saturating_add(gap.get().saturating_sub(1));
+        }
+        let started = std::time::Instant::now();
+        binding.step(&mut worker, now);
+        stats.ticks = stats.ticks.saturating_add(1);
+        stats.max_tick = stats.max_tick.max(started.elapsed());
+        last = Some(now);
+    }
+    (worker, binding, stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_fit_the_self_fence() {
+        let c = BindingConfig::new(NodeId::new(1), NodeId::new(2));
+        // A heartbeat answer must arrive well inside the 4 s self-fence window (contracts §5.4).
+        assert!(c.heartbeat_timeout < Duration::from_secs(1));
+        assert!(c.max_results > 0 && c.max_inbound_per_poll > 0);
+    }
+
+    #[test]
+    fn cert_key_ring_verifies_with_certificate_keys() {
+        use vn_repl::OfferSigner;
+        let keys = PeerKeys::new();
+        let node = NodeId::new(7);
+        let signer = vn_repl::authority::ed25519::Ed25519Signer::from_secret(node, [3; 32]);
+        assert!(keys.insert(node, signer.public()));
+        let cm = vn_repl::authority::ed25519::Ed25519Signer::from_secret(NodeId::new(1), [4; 32]);
+        assert!(keys.insert(NodeId::new(1), cm.public()));
+        let ring = CertKeyRing::new(keys, NodeId::new(1));
+        let d = Digest32([9; 32]);
+        assert!(ring.verify_node(node, &d, &signer.sign(&d)));
+        assert!(!ring.verify_node(NodeId::new(8), &d, &signer.sign(&d)));
+        assert!(ring.verify_cm(&d, &cm.sign(&d)));
+        assert!(!ring.verify_cm(&d, &signer.sign(&d)));
+    }
+}

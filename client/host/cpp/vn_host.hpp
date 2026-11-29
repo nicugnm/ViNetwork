@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -46,7 +47,9 @@ class Host {
 
     // Host-driven frame (needs VN_CAP_HOST_STEP): advances the adapter, which calls back into pump().
     vn_status step(uint32_t dt_us) noexcept;
-    vn_status connect(std::string_view address) noexcept;
+    // Starts a session with a connect token from the server's /join (VN_CORE_CONNECT_TOKEN_BYTES bytes) and the
+    // SessionId returned with it (vn_core_connect_token, ABI 1.1).
+    vn_status connect_token(std::span<const uint8_t> token, uint64_t session_id) noexcept;
     vn_status inject_panic() noexcept { return vn_core_debug_inject(core_, VN_CORE_FAULT_PANIC); }
 
     [[nodiscard]] vn_status last_pump_status() const noexcept { return last_pump_; }

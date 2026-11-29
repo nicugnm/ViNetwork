@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# vn-idl: the WIT front end, language-neutral IR, lint gate, generators and versioning diff of
+# ADR-0006 rev 4.1 (contracts rev 3 §4.1 `tools/vn-idl`, §5.13). Input: sdk/api/*.wit and resource or
+# plugin schemas; output: api.json, Rust host traits and validators, .d.ts, .d.luau and Luau glue,
+# Markdown docs, api.lock.json.
+[package]
+name = "vn-idl"
+description = "ViNetwork IDL: WIT profile front end, IR, lint, code generators and API diff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vn_idl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vn-idl"
+path = "src/main.rs"
+
+[dependencies]
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (crates.io 2026-11-29; ADR-0006 W10, D10).
+wit-parser = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+semver = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+clap = { workspace = true }
+
+[lints]
+workspace = true

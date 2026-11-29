@@ -16,8 +16,8 @@
 use std::sync::Arc;
 
 use vn_repl::{
-    AuthorityChanged, AuthorityFetch, AuthorityRecord, BatchError, CellDelta, CheckpointBatch,
-    EntityRecord, Keyframe, Kinematics, LiveReport, Resolve, SignedOffer,
+    AuthorityFetch, AuthorityRecord, CellDelta, CheckpointBatch, Keyframe, Kinematics, LiveReport,
+    SignedOffer,
 };
 use vn_types::{
     AuthorityEpoch, CellId, CellLeaseToken, CheckpointStamp, EntityId, EntityIdBlock, LeaseEpoch,
@@ -74,54 +74,14 @@ pub struct OwnerUpdate {
     pub kin: Kinematics,
 }
 
-/// An Offer: the signed header plus the entity's state (ADR-0003 §D7 `Offer{e, k, unit, state@n, owner,
-/// ownership_epoch, owner_seq, components, timers, links, attach, decision_id, sig_A}`).
-///
-/// `// TODO(M2): timers and links (contracts §5.2, P5); TODO(M4): attachment vectors (V2) and the unit (attachment
-/// group) for multi-entity transfers (ADR-0003 §D6).`
-#[derive(Debug, Clone, PartialEq)]
-pub struct OfferMsg {
-    /// The signed Offer (the target's inbound link).
-    pub offer: SignedOffer,
-    /// State at the Offer (owner, ownership epoch, owner_seq and components are in the record).
-    pub record: EntityRecord,
-    /// The source's server-derived velocity, so validation continues without a cold start.
-    pub v_d: vn_types::Vec3,
-    /// The server receive tick of the source's last accepted owner update (the movement clock continues from it).
-    pub state_tick: Tick,
-    /// The source's derived-velocity sample window (≤4 points), so the target's estimate continues.
-    pub v_window: Vec<(vn_types::Vec3, Tick)>,
-    /// The source's lineage (pair evidence that travels with the entity, ≤16 signed Offers).
-    pub lineage: vn_repl::checkpoint::Lineage,
-}
+/// An Offer: the signed header plus the entity's state. One definition: [`vn_repl::Offer`] (bus type `0x1001`).
+pub type OfferMsg = vn_repl::Offer;
 
-/// A ghost of an entity for a neighbour Cell (read-only copy; ADR-0003 §D4 "cells and ghosts").
-#[derive(Debug, Clone, PartialEq)]
-pub struct GhostMsg {
-    /// The entity.
-    pub entity: EntityId,
-    /// Its authority epoch at the holder.
-    pub epoch: AuthorityEpoch,
-    /// Kinematic state.
-    pub kin: Kinematics,
-    /// Server-derived speed (m/s).
-    pub speed: f32,
-    /// The holder's tick.
-    pub tick: Tick,
-    /// The authority change this receiver has not been told about yet, if any (A3 third parties).
-    pub changed: Option<AuthorityChanged>,
-}
+/// A ghost of an entity for a neighbour Cell. One definition: [`vn_bus::msg::Ghost`] (bus type `0x1102`).
+pub type GhostMsg = vn_bus::msg::Ghost;
 
-/// How a lease is granted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GrantMode {
-    /// A new Cell with no state (first start of a static Cell).
-    Fresh,
-    /// A replacement after fencing or a cold start: `CheckpointRecover`, then wait for the sweep (RECOVERING).
-    Recover,
-    /// A re-grant to the same holder whose fenced state is intact (A4 after a cm restart): resume, no rehydration.
-    Resume,
-}
+/// How a lease is granted (one definition: `vn_bus::msg::GrantMode`).
+pub use vn_bus::msg::GrantMode;
 
 /// A lease grant from the cell manager.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,36 +96,8 @@ pub struct LeaseGrant {
     pub mode: GrantMode,
 }
 
-/// One instruction of a sweep result (A4) for one Cell.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SweepAction {
-    /// Take authority of `record` at the Resolve's epoch and announce it with the Resolve.
-    Activate {
-        /// The state to restore.
-        record: Box<EntityRecord>,
-        /// The cm-signed Resolve.
-        resolve: Resolve,
-        /// Cells whose retained Offer copy this restore used: acknowledge them after the first committed
-        /// checkpoint holding the entity (C3), so they release it then and not before.
-        ack_to: Vec<CellId>,
-    },
-    /// Drop the entity (another Cell won), if held at an epoch ≤ `upto`. The RTJ is not touched.
-    Drop {
-        /// The entity.
-        entity: EntityId,
-        /// The highest verified epoch of the sweep; newer local state is kept.
-        upto: AuthorityEpoch,
-    },
-    /// Release the retained Offer copy of the entity (its fenced target's fate is settled), if at an epoch ≤ `upto`.
-    /// Ignored while the Cell still holds the entity OFFERING, so a cell manager sends a `Drop` for the same entity
-    /// first.
-    ReleaseCopy {
-        /// The entity.
-        entity: EntityId,
-        /// The highest verified epoch of the sweep.
-        upto: AuthorityEpoch,
-    },
-}
+/// One instruction of a sweep result (A4); one definition: [`vn_repl::SweepAction`] (bus `SweepResult`).
+pub use vn_repl::SweepAction;
 
 /// Why the store refused a checkpoint write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,8 +106,8 @@ pub enum StoreRefusal {
     Fenced,
     /// `(lease_epoch, tick)` does not exceed the stored batch.
     Stale,
-    /// C6 validation failed.
-    Invalid(BatchError),
+    /// C6 validation failed; the `repl` event type the store raised.
+    Invalid(vn_repl::ReplEventKind),
 }
 
 /// Every message the worker sends or receives.
@@ -308,6 +240,8 @@ pub enum Message {
     RtjReport {
         /// The fenced Cell.
         fenced: CellId,
+        /// Its fenced lease epoch (from `CellFenced`).
+        lease_epoch: LeaseEpoch,
         /// The reports.
         reports: Vec<LiveReport>,
     },

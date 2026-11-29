@@ -1,0 +1,20 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TP7: features missing from the audited lualib are reported by vn-tsc (VNTS3001) instead of crashing the printer.
+
+--- a/dist/LuaLib.js
++++ b/dist/LuaLib.js
+@@ -245,7 +247,9 @@
+ }
+ function loadImportedLualibFeatures(features, luaTarget, emitHost) {
+     const luaLibModuleInfo = getLuaLibModulesInfo(luaTarget, emitHost);
+-    const imports = Array.from(features).flatMap(feature => luaLibModuleInfo[feature].exports);
++    // vn-tsc TP7: the audited lualib omits features on purpose; vn-tsc reports their use as an error
++    // (VNTS3001) instead of crashing here.
++    const imports = Array.from(features).flatMap(feature => { var _a, _b; return (_b = (_a = luaLibModuleInfo[feature]) === null || _a === void 0 ? void 0 : _a.exports) !== null && _b !== void 0 ? _b : []; });
+     if (imports.length === 0) {
+         return [];
+     }

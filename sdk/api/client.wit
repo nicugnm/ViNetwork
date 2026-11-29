@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: client-only facilities (ADR-0004 §h client ceiling "Always").
+/// Client-side storage. Game input, HUD and natives come from the adapter's natives package
+/// (`vn:game-<adapter>@<build>`, ADR-0006 §7, [UNKNOWN] for GTA VI, Q-005), not from here.
+package vn:client@0.1.0;
+
+/// Per-world client storage, <= 1 MB per resource on this install (ADR-0004 §h).
+@since(version = 0.1.0)
+interface storage {
+  /// @vn max-len=128
+  @since(version = 0.1.0)
+  type storage-key = string;
+
+  /// @vn open
+  @since(version = 0.1.0)
+  variant storage-error {
+    other,
+    quota,
+  }
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  get: func(key: storage-key) -> option<list<u8>>;
+
+  /// @vn cost=normal
+  /// @vn param=value max-len=65536
+  @since(version = 0.1.0)
+  set: func(key: storage-key, value: list<u8>) -> result<_, storage-error>;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  delete: func(key: storage-key) -> bool;
+}

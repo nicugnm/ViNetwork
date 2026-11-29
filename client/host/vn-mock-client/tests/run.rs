@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Runs the `vn-mock-client` binary end to end: mock adapter cdylib loaded at run time, the client core through its
-//! C ABI, a loopback session with the dev-server double, a real-time circle scenario.
+//! C ABI, a loopback vn-net session (minted token, AEAD) with the dev-server double, a real-time circle scenario.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -50,24 +50,39 @@ fn headless_session_against_the_dev_server() {
 }
 
 #[test]
-fn refuses_a_non_loopback_server() {
+fn refuses_a_malformed_token_file() {
     let Some(adapter) = mock_adapter() else {
         panic!(
             "libvn_adapter_mock not built next to vn-mock-client; run `cargo build -p vn-adapter-mock` first"
         );
     };
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("vn-mock-client-bad.token");
+    std::fs::write(&path, b"not a token").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_vn-mock-client"))
         .arg("--adapter")
         .arg(&adapter)
-        .args(["--server", "192.0.2.10:30120", "--frames", "2"])
+        .arg("--token-file")
+        .arg(&path)
+        .args(["--frames", "2"])
         .output()
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("VN_E_UNSUPPORTED") && stderr.contains("loopback"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("hex digits"), "{stderr}");
+    // Right size, wrong content: refused before any packet is sent.
+    std::fs::write(&path, [0xA5u8; 2048]).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vn-mock-client"))
+        .arg("--adapter")
+        .arg(&adapter)
+        .arg("--token-file")
+        .arg(&path)
+        .args(["--frames", "2"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not a connect token"), "{stderr}");
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

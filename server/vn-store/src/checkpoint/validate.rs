@@ -3,29 +3,28 @@
 //!
 //! Batches are writer-chosen, so the store checks every record against the cell manager's lease table as it follows
 //! it, before the batch is proposed to Raft. A failing batch is refused with a `repl` security event and captures
-//! nothing, now or at the next cold start:
+//! nothing, now or at the next cold start. Two layers, one definition each:
 //!
-//! 1. the writer is the current lease holder of the Cell at the batch's `lease_epoch`, in the right authority space;
-//! 2. the batch stamp `(lease_epoch, tick)` exceeds the Cell's stored one, and its tick is not in the future;
-//! 3. every position lies in the writer's leased bounds dilated as in A3;
-//! 4. an entity absent from the Cell's previous batch carries its inbound link at exactly *k* + 1 (signed Offer
-//!    naming this Cell, a cm decision id, or a Resolve) or is fresh from an id block granted to the writer's node
-//!    within its issue window; `Held` is accepted only for an entity the previous batch held at the same epoch;
-//! 5. an Offer copy names an Offer this Cell signed to another Cell, and either was retained from the previous
-//!    batch or carries an inbound link proving the Cell held the entity at the offered epoch (rule 4 again);
-//! 6. a tombstone names only an entity the Cell's previous batch held (record or retained tombstone) at that epoch.
+//! 1. **Store checks** (this module): the authenticated writer is the current lease holder of the Cell at the
+//!    batch's `lease_epoch`, in the right authority space; the epoch is not below the fence floor; the stamp
+//!    `(lease_epoch, tick)` exceeds the stored one; the tick is not in the future.
+//! 2. **C6 batch rules** — `vn_repl::validate_batch`, the reference implementation shared with the simulator:
+//!    positions in the dilated leased bounds; every entity new to the Cell (or at a new epoch) proves its epoch by
+//!    its inbound link (signed Offer at *k* naming this Cell, cm decision, Resolve, or a fresh id from the writer's
+//!    block) and its lineage; Offer copies are this Cell's own; tombstones name only held entities.
 //!
-//! The checks are deterministic in their inputs; signature checks are delegated to a [`LinkVerifier`] (the store
-//! child holds the signed membership with the child certificate keys; ADR-0002 §D9).
+//! Signatures are checked by a [`LinkVerifier`]: the store child holds the peers' certificate keys
+//! (`vn_bus::PeerKeys`, learned from mTLS) and the cell manager's key.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use vn_repl::checkpoint::{BatchContext, BatchError, BatchRules};
+use vn_repl::{DecisionId, Digest32, Signature64};
 use vn_types::{
-    AuthSpaceId, AuthorityEpoch, CellId, ENTITY_ID_BLOCK_ACCEPT_GRACE, EntityId, EntityIdBlock,
-    LeaseEpoch, NodeId, Tick, TickSpan,
+    AuthSpaceId, CellId, EntityId, EntityIdBlock, LeaseEpoch, NodeId, Tick, TickSpan, Vec3,
 };
 
-use super::schema::{Aabb, CHECKPOINT_INTERVAL, CheckpointBatch, InboundLink, SignedOffer};
+use super::schema::{Aabb, CheckpointBatch, SignedOffer};
 
 /// Largest forward clock skew accepted on a batch tick `[INVENTED]` (B8 drift budget, rounded up).
 pub const MAX_FUTURE_SKEW: TickSpan = TickSpan::from_secs(1);
@@ -45,7 +44,7 @@ pub struct LeaseView {
     pub dilation_m: f32,
 }
 
-/// EntityId block grants as the store follows them.
+/// EntityId block grants and lease history as the store follows them.
 pub trait IdBlocks: Send + Sync {
     /// The grant of the block containing `entity`, if known.
     fn block_for(&self, entity: EntityId) -> Option<EntityIdBlock>;
@@ -58,27 +57,21 @@ impl IdBlocks for BTreeMap<u64, EntityIdBlock> {
     }
 }
 
-/// Verifies inbound links. Implementations check signatures against the signed membership and decision ids
-/// against the cm's signed decision stream.
+/// Lease history: who held `(cell, lease_epoch)` (Offers in lineages were signed under earlier leases).
+pub trait LeaseHistory: Send + Sync {
+    /// The node that held `cell` at `lease_epoch`, if remembered.
+    fn holder_at(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<NodeId>;
+}
+
+/// Verifies signatures and decision links. Production: certificate keys of the peers (`vn_bus::PeerKeys`) and the
+/// cell manager's key; decisions from the cm's signed decision stream.
 pub trait LinkVerifier: Send + Sync {
-    /// The source's signature over the Offer digest is valid for the source Cell's holder at that lease epoch.
-    fn offer_signed(&self, offer: &SignedOffer) -> bool;
-    /// `decision_id` is a cm decision moving `entity` into `into` at `epoch`.
-    fn decision(
-        &self,
-        entity: EntityId,
-        decision_id: u64,
-        into: CellId,
-        epoch: AuthorityEpoch,
-    ) -> bool;
-    /// `decision_id` is a cm Resolve naming `winner` for `entity` at `epoch`.
-    fn resolve(
-        &self,
-        entity: EntityId,
-        decision_id: u64,
-        winner: CellId,
-        epoch: AuthorityEpoch,
-    ) -> bool;
+    /// `sig` is `node`'s signature over `digest` (its certificate key).
+    fn node_signed(&self, node: NodeId, digest: &Digest32, sig: &Signature64) -> bool;
+    /// `sig` is the cell manager's signature over `digest`.
+    fn cm_signed(&self, digest: &Digest32, sig: &Signature64) -> bool;
+    /// `decision` moved `entity` into `cell` in the cm's signed decision stream.
+    fn decision(&self, decision: DecisionId, entity: EntityId, cell: CellId) -> bool;
 }
 
 /// Why a batch was refused. Each maps to a `repl` security event (threat model §9).
@@ -90,6 +83,9 @@ pub enum Rejection {
     /// The batch names another authority space than the lease.
     #[error("authority space mismatch")]
     WrongAuthSpace,
+    /// The batch names another writer than the authenticated sender.
+    #[error("batch writer is not the sender")]
+    WrongWriter,
     /// The lease epoch is below the Cell's fence floor (`stale_lease`).
     #[error("lease epoch below the fence floor {floor:?}")]
     Fenced {
@@ -102,30 +98,9 @@ pub enum Rejection {
     /// The batch tick lies in the future.
     #[error("batch tick in the future")]
     FutureTick,
-    /// A position outside the dilated leased bounds (`bounds_fail`).
-    #[error("entity {0:?} outside the dilated leased bounds")]
-    OutOfBounds(EntityId),
-    /// The same entity appears twice (records, Offer copies or tombstones).
-    #[error("entity {0:?} appears twice")]
-    Duplicate(EntityId),
-    /// `Held` for an entity the previous batch did not hold at that epoch (`pair_violation`).
-    #[error("entity {0:?} claimed as held without being held")]
-    NotHeld(EntityId),
-    /// The record epoch is not the link's epoch (`pair_violation`).
-    #[error("entity {0:?} epoch does not follow its link")]
-    EpochMismatch(EntityId),
-    /// The inbound link does not verify (`pair_violation`).
-    #[error("entity {0:?} has an invalid inbound link")]
-    InvalidLink(EntityId),
-    /// A fresh id not from a block granted to the writer within its window (`unseen_id_reject`).
-    #[error("entity {0:?} is not a fresh id of the writer's node")]
-    ForeignId(EntityId),
-    /// An Offer copy for an Offer this Cell could not have sent (`pair_violation`).
-    #[error("entity {0:?} has a foreign Offer copy")]
-    ForeignOffer(EntityId),
-    /// A tombstone for an entity this Cell did not hold (`pair_violation`).
-    #[error("entity {0:?} has a foreign tombstone")]
-    ForeignTombstone(EntityId),
+    /// A C6 rule failed (`vn_repl::validate_batch`).
+    #[error("C6: {0}")]
+    Batch(BatchError),
 }
 
 impl Rejection {
@@ -136,15 +111,20 @@ impl Rejection {
             | Self::Fenced { .. }
             | Self::StaleStamp
             | Self::WrongAuthSpace
+            | Self::WrongWriter
             | Self::FutureTick => "stale_lease",
-            Self::OutOfBounds(_) => "bounds_fail",
-            Self::ForeignId(_) => "unseen_id_reject",
-            Self::Duplicate(_)
-            | Self::NotHeld(_)
-            | Self::EpochMismatch(_)
-            | Self::InvalidLink(_)
-            | Self::ForeignOffer(_)
-            | Self::ForeignTombstone(_) => "pair_violation",
+            Self::Batch(BatchError::Bounds(_)) => "bounds_fail",
+            Self::Batch(BatchError::NotHolder) => "stale_lease",
+            Self::Batch(BatchError::Link(_)) => "pair_violation",
+            Self::Batch(_) => "pair_violation",
+        }
+    }
+    /// The catalogue type string (`repl.<event>`), as the bus answer carries it to the writer.
+    pub fn event_type(self) -> &'static str {
+        match self.event() {
+            "bounds_fail" => "repl.bounds_fail",
+            "stale_lease" => "repl.stale_lease",
+            _ => "repl.pair_violation",
         }
     }
 }
@@ -161,93 +141,49 @@ pub struct ValidationInput<'a> {
     pub prev: Option<&'a CheckpointBatch>,
     /// Id block grants.
     pub ids: &'a dyn IdBlocks,
-    /// Link verification.
+    /// Lease history.
+    pub history: &'a dyn LeaseHistory,
+    /// Signature and decision verification.
     pub links: &'a dyn LinkVerifier,
     /// The store leader's current tick.
     pub now: Tick,
 }
 
-fn fresh_ok(
-    block: Option<EntityIdBlock>,
-    entity: EntityId,
-    writer: NodeId,
-    batch_tick: Tick,
-) -> bool {
-    match block {
-        Some(b) => {
-            // Issued within the window, checkpointed at most one interval (+ grace) after it closed.
-            let latest = b
-                .issue_deadline()
-                .saturating_add(CHECKPOINT_INTERVAL)
-                .saturating_add(ENTITY_ID_BLOCK_ACCEPT_GRACE);
-            b.node == writer
-                && b.contains(entity)
-                && batch_tick >= b.grant_tick
-                && batch_tick < latest
-        }
-        None => false,
-    }
-}
-
-struct Context<'a> {
-    batch: &'a CheckpointBatch,
+/// The [`BatchContext`] the store hands to `vn_repl::validate_batch`.
+struct StoreCtx<'a> {
     input: &'a ValidationInput<'a>,
-    prev_held: BTreeMap<EntityId, AuthorityEpoch>,
+    lease: &'a LeaseView,
+    cell: CellId,
 }
 
-impl Context<'_> {
-    /// Checks that this Cell legitimately holds `entity` at `epoch` through `link` (C6 rule 4).
-    fn check_link(
-        &self,
-        entity: EntityId,
-        epoch: AuthorityEpoch,
-        link: &InboundLink,
-    ) -> Result<(), Rejection> {
-        let cell = self.batch.cell;
-        match link {
-            InboundLink::Held => {
-                if self.prev_held.get(&entity) != Some(&epoch) {
-                    return Err(Rejection::NotHeld(entity));
-                }
-            }
-            InboundLink::Fresh => {
-                // A fresh id is new to the world: never held here before, epoch 0, from the writer's block.
-                if self.prev_held.contains_key(&entity) || epoch != AuthorityEpoch::ZERO {
-                    return Err(Rejection::EpochMismatch(entity));
-                }
-                if !fresh_ok(
-                    self.input.ids.block_for(entity),
-                    entity,
-                    self.input.writer,
-                    self.batch.tick,
-                ) {
-                    return Err(Rejection::ForeignId(entity));
-                }
-            }
-            InboundLink::Offer(offer) => {
-                let t = &offer.terms;
-                if t.entity != entity || t.target != cell || t.source.cell == cell {
-                    return Err(Rejection::InvalidLink(entity));
-                }
-                if !epoch.is_pair_successor_of(t.epoch) {
-                    return Err(Rejection::EpochMismatch(entity));
-                }
-                if !self.input.links.offer_signed(offer) {
-                    return Err(Rejection::InvalidLink(entity));
-                }
-            }
-            InboundLink::Decision { decision_id } => {
-                if !self.input.links.decision(entity, *decision_id, cell, epoch) {
-                    return Err(Rejection::InvalidLink(entity));
-                }
-            }
-            InboundLink::Resolve { decision_id } => {
-                if !self.input.links.resolve(entity, *decision_id, cell, epoch) {
-                    return Err(Rejection::InvalidLink(entity));
-                }
-            }
+impl BatchContext for StoreCtx<'_> {
+    fn lease_holder(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<NodeId> {
+        if cell == self.cell && lease_epoch == self.lease.lease_epoch {
+            return Some(self.lease.holder);
         }
-        Ok(())
+        self.input.history.holder_at(cell, lease_epoch)
+    }
+    fn in_bounds(&self, cell: CellId, pos: Vec3, margin: f32) -> bool {
+        cell == self.cell && self.lease.bounds.dilated(margin).contains(pos)
+    }
+    fn verify_offer(&self, offer: &SignedOffer) -> bool {
+        let src = offer.header.source;
+        self.lease_holder(src.cell, src.lease_epoch) == Some(offer.signer)
+            && self
+                .input
+                .links
+                .node_signed(offer.signer, &offer.header.digest(), &offer.signature)
+    }
+    fn verify_decision(&self, decision: DecisionId, entity: EntityId, cell: CellId) -> bool {
+        self.input.links.decision(decision, entity, cell)
+    }
+    fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool {
+        self.input.links.cm_signed(digest, signature)
+    }
+    fn id_block_admits(&self, entity: EntityId, node: NodeId, at: Tick) -> bool {
+        self.input.ids.block_for(entity).is_some_and(|b| {
+            b.node == node && b.contains(entity) && at >= b.grant_tick && b.may_issue_at(at)
+        })
     }
 }
 
@@ -257,6 +193,9 @@ pub fn validate_batch(
     input: &ValidationInput<'_>,
 ) -> Result<(), Rejection> {
     let lease = input.lease.ok_or(Rejection::NotHolder)?;
+    if batch.writer != input.writer {
+        return Err(Rejection::WrongWriter);
+    }
     if lease.holder != input.writer || lease.lease_epoch != batch.lease_epoch {
         return Err(Rejection::NotHolder);
     }
@@ -276,82 +215,22 @@ pub fn validate_batch(
     if batch.tick > input.now.saturating_add(MAX_FUTURE_SKEW) {
         return Err(Rejection::FutureTick);
     }
-
-    // The previous batch's holdings: records, retained tombstones and retained Offer copies.
-    let mut ctx = Context {
-        batch,
+    let ctx = StoreCtx {
         input,
-        prev_held: BTreeMap::new(),
+        lease,
+        cell: batch.cell,
     };
-    let mut prev_tombs: BTreeMap<EntityId, AuthorityEpoch> = BTreeMap::new();
-    let mut prev_offers: BTreeSet<SignedOfferKey> = BTreeSet::new();
-    if let Some(prev) = input.prev {
-        for r in &prev.entities {
-            ctx.prev_held.insert(r.entity, r.authority_epoch);
-        }
-        for t in &prev.tombstones {
-            prev_tombs.insert(t.entity, t.authority_epoch);
-        }
-        for o in &prev.offer_copies {
-            prev_offers.insert(SignedOfferKey::of(&o.offer));
-        }
-    }
-
-    let bounds = lease.bounds.dilated(lease.dilation_m);
-    let mut seen: BTreeSet<EntityId> = BTreeSet::new();
-    for r in &batch.entities {
-        if !seen.insert(r.entity) {
-            return Err(Rejection::Duplicate(r.entity));
-        }
-        if !bounds.contains(r.position) {
-            return Err(Rejection::OutOfBounds(r.entity));
-        }
-        ctx.check_link(r.entity, r.authority_epoch, &r.link)?;
-    }
-
-    let mut offered: BTreeSet<EntityId> = BTreeSet::new();
-    for o in &batch.offer_copies {
-        let t = &o.offer.terms;
-        if !offered.insert(t.entity) {
-            return Err(Rejection::Duplicate(t.entity));
-        }
-        // This Cell's own Offer, under a lease epoch it held, to another Cell, with a valid signature.
-        if t.source.cell != batch.cell
-            || t.target == batch.cell
-            || t.source.lease_epoch > batch.lease_epoch
-        {
-            return Err(Rejection::ForeignOffer(t.entity));
-        }
-        if !input.links.offer_signed(&o.offer) {
-            return Err(Rejection::ForeignOffer(t.entity));
-        }
-        // Retained from the previous batch, or proven held at k by its inbound link.
-        if !prev_offers.contains(&SignedOfferKey::of(&o.offer)) {
-            ctx.check_link(t.entity, t.epoch, &o.inbound)
-                .map_err(|_| Rejection::ForeignOffer(t.entity))?;
-        }
-    }
-
-    let mut tombed: BTreeSet<EntityId> = BTreeSet::new();
-    for t in &batch.tombstones {
-        if !tombed.insert(t.entity) || seen.contains(&t.entity) {
-            return Err(Rejection::Duplicate(t.entity));
-        }
-        let was_held = ctx.prev_held.get(&t.entity) == Some(&t.authority_epoch);
-        let retained = prev_tombs.get(&t.entity) == Some(&t.authority_epoch);
-        if !(was_held || retained) {
-            return Err(Rejection::ForeignTombstone(t.entity));
-        }
-    }
-    Ok(())
-}
-
-/// Identity of a signed Offer for set membership.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SignedOfferKey([u8; 32]);
-
-impl SignedOfferKey {
-    fn of(o: &SignedOffer) -> Self {
-        Self(o.terms.digest())
-    }
+    let dilation = if lease.dilation_m.is_finite() && lease.dilation_m > 0.0 {
+        lease.dilation_m
+    } else {
+        BatchRules::default().dilation_m
+    };
+    let rules = BatchRules {
+        dilation_m: dilation,
+        offer_copy_dilation_m: dilation * 2.0,
+        ..BatchRules::default()
+    };
+    // The previous batch only counts if it is the same Cell's (it always is: the store keys by Cell).
+    let prev = input.prev.filter(|p| p.cell == batch.cell);
+    vn_repl::checkpoint::validate_batch(batch, prev, &ctx, &rules).map_err(Rejection::Batch)
 }

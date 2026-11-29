@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: runtime basics on every side (ADR-0004 §c, §d.1; contracts §5.5, §5.6).
+/// Logging, time, call ids and durable keys, resource config and the resource lifecycle hooks.
+package vn:runtime@0.1.0;
+
+/// Logging to the node's log, tagged with resource and side. Rate-limited per resource.
+/// @vn namespace=log
+@since(version = 0.1.0)
+interface log {
+  /// Debug output; dropped unless the world's log level enables it.
+  /// @vn cost=cheap
+  /// @vn param=message max-len=4096
+  @since(version = 0.1.0)
+  debug: func(message: string);
+
+  /// @vn cost=cheap
+  /// @vn param=message max-len=4096
+  @since(version = 0.1.0)
+  info: func(message: string);
+
+  /// @vn cost=cheap
+  /// @vn param=message max-len=4096
+  @since(version = 0.1.0)
+  warn: func(message: string);
+
+  /// @vn cost=cheap
+  /// @vn param=message max-len=4096
+  @since(version = 0.1.0)
+  error: func(message: string);
+}
+
+/// Tick time and wall-clock time (SR9).
+@since(version = 0.1.0)
+interface time {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{time-ms, tick as tick-number};
+
+  /// Tick-derived time in ms; identical on every executor for one tick.
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  now: func() -> time-ms;
+
+  /// UTC wall clock in ms.
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  wall: func() -> time-ms;
+
+  /// The current simulation tick.
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  tick: func() -> tick-number;
+}
+
+/// Call ids and deterministic idempotency keys (P3). Exported at the module root (`vn.callId()`).
+/// @vn root
+@since(version = 0.1.0)
+interface ids {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{call-id as call-id-value, idem-key};
+
+  /// The CallId of the current entry (stable across retries of an at-least-once call).
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  call-id: func() -> call-id-value;
+
+  /// A deterministic key from parts, e.g. `durableKey(lease.key, lease.epoch, "share", player)`:
+  /// at-most-once per lease and slot (P3). Domain-separated by resource.
+  /// @vn cost=cheap
+  /// @vn param=parts max-len=16
+  @since(version = 0.1.0)
+  durable-key: func(parts: list<string>) -> idem-key;
+}
+
+/// The resource's `[config]` entries from `vn-resource.toml`, overridable in world config.
+@since(version = 0.1.0)
+interface config {
+  /// A config value.
+  @since(version = 0.1.0)
+  variant config-value {
+    boolean(bool),
+    number(f64),
+    text(string),
+    text-list(list<string>),
+  }
+
+  /// The value of `key`, or none if the manifest declares no such entry.
+  /// @vn cost=cheap
+  /// @vn param=key max-len=128
+  @since(version = 0.1.0)
+  get: func(key: string) -> option<config-value>;
+}
+
+/// Resource lifecycle hooks `resource.start`, `resource.stop`, `resource.beforeReload` (C§5.5,
+/// C§5.6). Scripts call `on("resource.start", fn)`.
+@since(version = 0.1.0)
+interface lifecycle {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{handler, subscription};
+
+  /// @vn hook=resource.start handler=fn:lifecycle-dispatch.on-start
+  @since(version = 0.1.0)
+  on-start: func(fn: handler) -> subscription;
+
+  /// @vn hook=resource.stop handler=fn:lifecycle-dispatch.on-stop
+  @since(version = 0.1.0)
+  on-stop: func(fn: handler) -> subscription;
+
+  /// The handler may return <= 64 KB that the next version reads with `reload-state` (dev reload,
+  /// C§5.6).
+  /// @vn hook=resource.beforeReload handler=fn:lifecycle-dispatch.on-before-reload
+  @since(version = 0.1.0)
+  on-before-reload: func(fn: handler) -> subscription;
+
+  /// What the previous version returned from `resource.beforeReload`, once, during `resource.start`.
+  @since(version = 0.1.0)
+  reload-state: func() -> option<list<u8>>;
+}
+
+/// Host -> script deliveries of `lifecycle` hooks.
+@since(version = 0.1.0)
+interface lifecycle-dispatch {
+  @since(version = 0.1.0)
+  record start-info {
+    /// True when started by a hot reload (C§5.6) or a VM restart (SR11).
+    reloaded: bool,
+  }
+
+  @since(version = 0.1.0)
+  on-start: func(info: start-info);
+
+  @since(version = 0.1.0)
+  on-stop: func();
+
+  /// <= 64 KB, else the state is dropped and the drop is logged.
+  @since(version = 0.1.0)
+  on-before-reload: func() -> option<list<u8>>;
+}

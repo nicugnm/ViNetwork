@@ -7,26 +7,21 @@
 //!     world_id u64, gateway_id u32, session_id u64, conn_tag u64, gen u16, expiry u32 }  (34 B) ‖ tag (16 B)
 //! ```
 //!
-//! Little-endian fields (ADR-0002 §D5). The associated data is `"VNRT" ‖ protocol id` `[INVENTED]` (binds the
-//! ticket to the protocol major; `spec/net.md` will carry the vectors). The route-ticket key is held by `auth`,
-//! gateways and game relays and "steers REBIND, opens no session" (ADR-0002 §D3 key table); per-relay keys are
-//! threat-model F-3 (M3).
+//! The layout is `vn_proto::vnr::RouteTicket` and the sealing is `vn_net::crypto::{seal_route_ticket,
+//! open_route_ticket}` (associated data `"VNRT" ‖ protocol id` `[INVENTED]`), so the gateway's `vn_net::Server` that
+//! issues tickets and this relay that opens them share one implementation. This module adds the relay's typed view
+//! (ids validated: a zero SessionId is refused even when authentic) and the world/expiry checks. The route-ticket
+//! key is held by `auth`, gateways and game relays and "steers REBIND, opens no session" (ADR-0002 §D3 key table);
+//! per-relay keys are threat-model F-3 (M3).
 //!
 //! `gateway_id` is the gateway's [`NodeId`] `[ASSUMED]`: both are u32 and the contracts name no separate gateway
 //! id space.
 
-use chacha20poly1305::aead::{AeadInOut, KeyInit};
-use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
-use rand::Rng;
 use thiserror::Error;
+use vn_net::crypto::{self as net_crypto, Key};
+use vn_proto::PROTOCOL_ID;
+use vn_proto::vnr::{self, ROUTE_TICKET_BYTES, ROUTE_TICKET_NONCE_BYTES};
 use vn_types::{NodeId, SessionId, WorldId};
-
-use crate::classify::{PROTOCOL_ID, ROUTE_TICKET_LEN};
-
-const NONCE_LEN: usize = 24;
-const PLAIN_LEN: usize = 34;
-const TAG_LEN: usize = 16;
-const _: () = assert!(NONCE_LEN + PLAIN_LEN + TAG_LEN == ROUTE_TICKET_LEN);
 
 /// The opened contents of a route ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -65,7 +60,7 @@ pub enum TicketError {
 /// The route-ticket key (32 B). Debug output never shows the key.
 #[derive(Clone)]
 pub struct RouteTicketKey {
-    cipher: XChaCha20Poly1305,
+    key: Key,
 }
 
 impl core::fmt::Debug for RouteTicketKey {
@@ -74,49 +69,29 @@ impl core::fmt::Debug for RouteTicketKey {
     }
 }
 
-fn associated_data() -> [u8; 12] {
-    let mut ad = [0u8; 12];
-    let (tag, proto) = ad.split_at_mut(4);
-    tag.copy_from_slice(b"VNRT");
-    proto.copy_from_slice(&PROTOCOL_ID.to_le_bytes());
-    ad
-}
-
 impl RouteTicket {
-    fn to_plain(self) -> [u8; PLAIN_LEN] {
-        let mut p = [0u8; PLAIN_LEN];
-        let parts: [&[u8]; 6] = [
-            &self.world_id.get().to_le_bytes(),
-            &self.gateway_id.get().to_le_bytes(),
-            &self.session_id.get().to_le_bytes(),
-            &self.conn_tag.to_le_bytes(),
-            &self.generation.to_le_bytes(),
-            &self.expiry_unix_s.to_le_bytes(),
-        ];
-        let mut off = 0usize;
-        for part in parts {
-            let end = off.saturating_add(part.len());
-            if let Some(dst) = p.get_mut(off..end) {
-                dst.copy_from_slice(part);
-            }
-            off = end;
+    /// The wire form (`vn-proto`).
+    pub fn to_wire(self) -> vnr::RouteTicket {
+        vnr::RouteTicket {
+            world_id: self.world_id.get(),
+            gateway_id: self.gateway_id.get(),
+            session_id: self.session_id.get(),
+            conn_tag: self.conn_tag,
+            generation: self.generation,
+            expiry: self.expiry_unix_s,
         }
-        p
     }
 
-    fn from_plain(p: &[u8; PLAIN_LEN]) -> Result<Self, TicketError> {
-        let mut r = vn_types::Reader::new(p);
-        let mut field = || -> Result<RouteTicket, vn_types::DecodeError> {
-            Ok(RouteTicket {
-                world_id: WorldId::new(r.read_u64()?),
-                gateway_id: NodeId::new(r.read_u32()?),
-                session_id: SessionId::new(r.read_u64()?)?,
-                conn_tag: r.read_u64()?,
-                generation: r.read_u16()?,
-                expiry_unix_s: r.read_u32()?,
-            })
-        };
-        field().map_err(|_| TicketError::Invalid)
+    /// The typed view of a wire ticket; refuses a zero SessionId.
+    pub fn from_wire(t: &vnr::RouteTicket) -> Result<Self, TicketError> {
+        Ok(Self {
+            world_id: WorldId::new(t.world_id),
+            gateway_id: NodeId::new(t.gateway_id),
+            session_id: SessionId::new(t.session_id).map_err(|_| TicketError::Invalid)?,
+            conn_tag: t.conn_tag,
+            generation: t.generation,
+            expiry_unix_s: t.expiry,
+        })
     }
 }
 
@@ -124,7 +99,7 @@ impl RouteTicketKey {
     /// Wraps raw key bytes (from the holder's `secrets/<child>/`).
     pub fn new(key: &[u8; 32]) -> Self {
         Self {
-            cipher: XChaCha20Poly1305::new(&(*key).into()),
+            key: Key::from_bytes(*key),
         }
     }
 
@@ -133,57 +108,30 @@ impl RouteTicketKey {
     pub fn seal_with_nonce(
         &self,
         ticket: &RouteTicket,
-        nonce: [u8; NONCE_LEN],
-    ) -> [u8; ROUTE_TICKET_LEN] {
-        let mut out = [0u8; ROUTE_TICKET_LEN];
-        let mut plain = ticket.to_plain();
-        let xnonce = XNonce::from(nonce);
-        let tag = self.cipher.encrypt_inout_detached(
-            &xnonce,
-            &associated_data(),
-            plain.as_mut_slice().into(),
-        );
-        let (n, rest) = out.split_at_mut(NONCE_LEN);
-        n.copy_from_slice(&nonce);
-        let (c, t) = rest.split_at_mut(PLAIN_LEN);
-        c.copy_from_slice(&plain);
-        match tag {
-            Ok(tag) => t.copy_from_slice(tag.as_slice()),
-            // Encryption of 34 B cannot fail (length limits are far above); a zero tag never authenticates.
-            Err(_) => t.fill(0),
-        }
-        out
+        nonce: [u8; ROUTE_TICKET_NONCE_BYTES],
+    ) -> [u8; ROUTE_TICKET_BYTES] {
+        // Sealing 34 B cannot fail (AEAD length limits are far above); a zero blob never authenticates.
+        net_crypto::seal_route_ticket_with_nonce(&self.key, PROTOCOL_ID, &ticket.to_wire(), &nonce)
+            .unwrap_or([0u8; ROUTE_TICKET_BYTES])
     }
 
     /// Seals `ticket` under a fresh random nonce.
-    pub fn seal(&self, ticket: &RouteTicket) -> [u8; ROUTE_TICKET_LEN] {
-        let mut nonce = [0u8; NONCE_LEN];
-        rand::rng().fill_bytes(&mut nonce);
-        self.seal_with_nonce(ticket, nonce)
+    pub fn seal(&self, ticket: &RouteTicket) -> [u8; ROUTE_TICKET_BYTES] {
+        net_crypto::seal_route_ticket(&self.key, PROTOCOL_ID, &ticket.to_wire(), &mut rand::rng())
+            .unwrap_or([0u8; ROUTE_TICKET_BYTES])
     }
 
     /// Opens and authenticates a ticket (no expiry or world check; see [`RouteTicketKey::open_checked`]).
-    pub fn open(&self, sealed: &[u8; ROUTE_TICKET_LEN]) -> Result<RouteTicket, TicketError> {
-        let (nonce, rest) = sealed.split_at(NONCE_LEN);
-        let (cipher, tag) = rest.split_at(PLAIN_LEN);
-        let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| TicketError::Forged)?;
-        let mut plain: [u8; PLAIN_LEN] = cipher.try_into().map_err(|_| TicketError::Forged)?;
-        let tag = Tag::try_from(tag).map_err(|_| TicketError::Forged)?;
-        self.cipher
-            .decrypt_inout_detached(
-                &XNonce::from(nonce),
-                &associated_data(),
-                plain.as_mut_slice().into(),
-                &tag,
-            )
+    pub fn open(&self, sealed: &[u8; ROUTE_TICKET_BYTES]) -> Result<RouteTicket, TicketError> {
+        let t = net_crypto::open_route_ticket(&self.key, PROTOCOL_ID, sealed)
             .map_err(|_| TicketError::Forged)?;
-        RouteTicket::from_plain(&plain)
+        RouteTicket::from_wire(&t)
     }
 
     /// Opens a ticket and checks the world and the expiry against `unix_now_s`.
     pub fn open_checked(
         &self,
-        sealed: &[u8; ROUTE_TICKET_LEN],
+        sealed: &[u8; ROUTE_TICKET_BYTES],
         world: WorldId,
         unix_now_s: u64,
     ) -> Result<RouteTicket, TicketError> {
@@ -231,7 +179,7 @@ mod tests {
         );
         let other = RouteTicketKey::new(&[8u8; 32]);
         assert_eq!(other.open(&sealed), Err(TicketError::Forged));
-        for i in 0..ROUTE_TICKET_LEN {
+        for i in 0..ROUTE_TICKET_BYTES {
             let mut bad = sealed;
             bad[i] ^= 0x80;
             assert_eq!(key.open(&bad), Err(TicketError::Forged), "byte {i}");
@@ -251,28 +199,43 @@ mod tests {
 
     #[test]
     fn zero_session_id_is_invalid_even_if_authentic() {
-        // Build a plaintext with session_id = 0 by hand and seal it.
         let key = RouteTicketKey::new(&[5u8; 32]);
-        let mut plain = ticket().to_plain();
-        plain[12..20].fill(0);
-        let mut buf = plain;
-        let nonce = XNonce::from([2u8; 24]);
-        let tag = key
-            .cipher
-            .encrypt_inout_detached(&nonce, &associated_data(), buf.as_mut_slice().into())
-            .unwrap();
-        let mut sealed = [0u8; ROUTE_TICKET_LEN];
-        sealed[..24].copy_from_slice(&[2u8; 24]);
-        sealed[24..58].copy_from_slice(&buf);
-        sealed[58..].copy_from_slice(tag.as_slice());
+        let mut wire = ticket().to_wire();
+        wire.session_id = 0;
+        let sealed = net_crypto::seal_route_ticket_with_nonce(
+            &Key::from_bytes([5u8; 32]),
+            PROTOCOL_ID,
+            &wire,
+            &[2u8; 24],
+        )
+        .unwrap();
         assert_eq!(key.open(&sealed), Err(TicketError::Invalid));
+    }
+
+    /// The gateway's `vn-net` issuer and this relay open each other's tickets (one codec, B6 NEEDS).
+    #[test]
+    fn vn_net_tickets_open_here_and_back() {
+        let raw = [0x42u8; 32];
+        let key = RouteTicketKey::new(&raw);
+        let from_net = net_crypto::seal_route_ticket(
+            &Key::from_bytes(raw),
+            PROTOCOL_ID,
+            &ticket().to_wire(),
+            &mut rand::rng(),
+        )
+        .unwrap();
+        assert_eq!(key.open(&from_net), Ok(ticket()));
+        let from_relay = key.seal(&ticket());
+        let back =
+            net_crypto::open_route_ticket(&Key::from_bytes(raw), PROTOCOL_ID, &from_relay).unwrap();
+        assert_eq!(RouteTicket::from_wire(&back), Ok(ticket()));
     }
 
     proptest! {
         #[test]
         fn random_bytes_never_open(bytes in proptest::array::uniform32(any::<u8>()), more in proptest::collection::vec(any::<u8>(), 42)) {
             let key = RouteTicketKey::new(&[1u8; 32]);
-            let mut sealed = [0u8; ROUTE_TICKET_LEN];
+            let mut sealed = [0u8; ROUTE_TICKET_BYTES];
             sealed[..32].copy_from_slice(&bytes);
             sealed[32..].copy_from_slice(&more);
             prop_assert_eq!(key.open(&sealed), Err(TicketError::Forged));

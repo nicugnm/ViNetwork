@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+//! # vn-storage
+//!
 //! Storage layer of the framework store and the ConsensusLog (ADR-0008 §D1, §D2; contracts §3.6 S2, S4, S5).
 //!
 //! | Module | What | Governing text |
@@ -14,15 +16,26 @@
 //! | [`layout`] | the data directory layout (`data/raft/`, `data/store/`) | ADR-0008 §D1 |
 //! | [`network`] | the M1 single-voter "network": every RPC is `Unreachable` | contracts §3.2 (one voter from M1) |
 //!
-//! # Location (temporary; reported as a deviation)
+//! # Location
 //!
-//! ADR-0008 §D1 puts this code in a library crate `core/vn-storage` shared by `vn-store` and `vn-cell-manager`,
-//! because contracts §3.3 B2 forbids role-to-role dependencies. That crate is not in the workspace yet (ADR-0008
-//! hand-off 1 to contracts §4.1). Until it exists this module lives in `vn-store` and `vn-cell-manager` compiles the
-//! **same files** through `#[path]`, so there is one implementation and no Cargo edge between the two roles (B2 and
-//! the AL003 lint hold). The module therefore only uses `super::` paths and external crates, never `crate::`, so it
-//! moves to `core/vn-storage` verbatim.
-//! TODO(M1): move to `core/vn-storage` when the integrator creates it (ADR-0008 §D1, hand-off 1).
+//! ADR-0008 §D1 hand-off 1: this crate is shared by `vn-store` and `vn-cell-manager` and sits in `core/` because
+//! contracts §3.3 B2 forbids role-to-role dependencies. Both roles re-export it as `storage` so their public paths
+//! (`vn_store::storage::…`, `vn_cell_manager::storage::…`) are unchanged.
+//!
+//! # Safety rules
+//!
+//! Every byte read back from disk is untrusted: decoders are bounded and never panic, records are tag-verified
+//! before decoding, and the I0 deny list applies (ADR-0001 rev 4 §4 I0).
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::arithmetic_side_effects
+    )
+)]
 
 pub mod codec;
 pub mod engine;

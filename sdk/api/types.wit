@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: shared types (ADR-0006 rev 4.1 §3a; contracts rev 3 §2.5, §5.3).
+/// Types every side shares. No money or item type exists in any vn:* package (contracts F2, D11).
+package vn:types@0.1.0;
+
+/// Ids, time, idempotency keys, leases and receipts. Client-safe: no Space, Cell or layer type (L10).
+@since(version = 0.1.0)
+interface core {
+  /// 1 <= v < 2^53. Server worlds: the EntityId; client worlds: the gateway's wire id (C§2.5).
+  /// @vn safe-int entity-id brand
+  @since(version = 0.1.0)
+  type entity-id = u64;
+
+  /// Stable per (account, world), unlinkable across worlds (C§2.5).
+  /// @vn safe-int brand
+  @since(version = 0.1.0)
+  type player-id = u64;
+
+  /// One connection session (C§2.5).
+  /// @vn safe-int brand
+  @since(version = 0.1.0)
+  type session-id = u64;
+
+  /// A fencing epoch (P4).
+  /// @vn safe-int
+  @since(version = 0.1.0)
+  type epoch = u64;
+
+  /// Milliseconds: tick-derived for `time.now`, UTC for `time.wall` (SR9).
+  /// @vn safe-int
+  @since(version = 0.1.0)
+  type time-ms = s64;
+
+  /// Simulation tick, `floor((t - t0) * 30)` (C§2.5).
+  /// @vn safe-int
+  @since(version = 0.1.0)
+  type tick = u64;
+
+  /// A CallId or a `durableKey(...)` digest (P3).
+  /// @vn max-len=64 brand
+  @since(version = 0.1.0)
+  type idem-key = string;
+
+  /// The runtime's UUIDv7 CallId, stable across retries (C§2.5).
+  /// @vn max-len=36 brand
+  @since(version = 0.1.0)
+  type call-id = string;
+
+  /// A lease key, UTF-8, under the calling resource's prefix (C§2.5).
+  /// @vn max-len=128
+  @since(version = 0.1.0)
+  type lease-key = string;
+
+  /// A resource name (`vn-resource.toml` `[resource] name`).
+  /// @vn max-len=64
+  @since(version = 0.1.0)
+  type resource-name = string;
+
+  /// A declared schema: `<package>/<interface>.<type>` of a net-event, component, state record or
+  /// local event record. Scripts pass the generated `Schema<T>` value, never the string.
+  /// @vn max-len=160
+  @since(version = 0.1.0)
+  type schema-id = string;
+
+  /// A binding-local callback token; scripts pass a function (profile `handler` tag).
+  @since(version = 0.1.0)
+  type handler = u32;
+
+  /// Fencing token (P4): only the lease authority mints one.
+  /// @vn brand
+  @since(version = 0.1.0)
+  record lease {
+    key: lease-key,
+    epoch: epoch,
+  }
+
+  /// Gateway receipt plus its attested event record (P6, C§5.3), opaque to scripts; `attest`
+  /// events are <= 768 B.
+  /// @vn max-len=1024 brand
+  @since(version = 0.1.0)
+  type receipt = list<u8>;
+
+  /// A position or direction in metres, world axes as the adapter defines them ([ASSUMED] Z up).
+  /// @vn native-type(luau=vector, ts=Vec3, rust=Vec3, c=vn_vec3, cpp=vn::Vec3)
+  @since(version = 0.1.0)
+  record vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+  }
+
+  /// A registration (event handler, hook, timer, subscription); dropping or disposing it cancels.
+  @since(version = 0.1.0)
+  resource subscription {
+    /// Cancel now; idempotent.
+    @since(version = 0.1.0)
+    cancel: func();
+  }
+}
+
+/// Server-side context types: logical Spaces and caller context (P6). Never in the client world.
+/// @vn server-only
+@since(version = 0.1.0)
+interface server {
+  @since(version = 0.1.0)
+  use core.{entity-id, player-id, session-id, idem-key, call-id, lease, receipt, resource-name};
+
+  /// A logical Space id; the base Space is 1 (C§2.5).
+  /// @vn safe-int
+  @since(version = 0.1.0)
+  type space-id = u64;
+
+  /// What a Space is (C§2.1).
+  /// @vn open
+  @since(version = 0.1.0)
+  enum space-kind {
+    other,
+    base,
+    layer,
+    interior,
+    instance,
+  }
+
+  /// The logical Space (C§2.1, C§2.5); never an AuthSpaceId, Cell or layer index (L10).
+  @since(version = 0.1.0)
+  record space-ref {
+    id: space-id,
+    kind: space-kind,
+  }
+
+  /// A Region id from map data (C§2.5); scripts use it only as an area-set key and a state scope.
+  @since(version = 0.1.0)
+  type region-id = u16;
+
+  /// A named area set (`county`, `region`, `group` or resource-defined, C§2.1).
+  /// @vn max-len=64
+  @since(version = 0.1.0)
+  type area-set = string;
+
+  /// A resource side (contracts §5.1).
+  @since(version = 0.1.0)
+  enum side {
+    client,
+    sim,
+    service,
+  }
+
+  /// Set only by the host after P6 verification; `event` is the canonical encoding of the attested
+  /// event record.
+  @since(version = 0.1.0)
+  record attested {
+    player: player-id,
+    event-type: string,
+    event: list<u8>,
+  }
+
+  /// Who is calling (P6). Asserted by the runtime and bound to assignment by receivers (TD5);
+  /// `attested` is set only by the host after receipt verification. Scripts cannot forge it.
+  @since(version = 0.1.0)
+  record caller-context {
+    %resource: resource-name,
+    side: side,
+    node: u32,
+    player: option<player-id>,
+    entity: option<entity-id>,
+    space: space-ref,
+    session: option<session-id>,
+    call-id: call-id,
+    idem: idem-key,
+    fence: option<lease>,
+    receipt: option<receipt>,
+    attested: option<attested>,
+  }
+}

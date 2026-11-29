@@ -2,97 +2,35 @@
 //! Authority transfer, recovery and the cell-manager answer path (contracts §3.4 A3/A4, §3.5 C4; ADR-0003 §D7;
 //! ADR-0002 §D9 receiver table rows 2, 4, 5, 7).
 //!
+//! **One definition (wave 2).** [`Offer`], [`AuthorityChanged`], [`Resolve`], [`AuthorityFetch`] and
+//! [`AuthorityRecord`] are `vn-repl`'s types (re-exported here); the bus declares their rules with
+//! `bus_message!(foreign …)`, so the value a receiver decodes is the value `vn_repl::AuthorityView` checks. One
+//! signing scheme: Ed25519 over the SHA-256 digests `OfferHeader::digest`, `ResolveBody::digest` and
+//! `AuthorityRecordBody::digest`.
+//!
 //! The bus checks role, domain and the sender's current lease. Pair continuity, the +1 and gap rules, signatures and
-//! "sender = current authority" are `vn-repl`'s (FZ-7); the canonical signing inputs live here.
+//! "sender = current authority" are `vn-repl`'s (FZ-7).
 
 use vn_types::{
-    AuthorityEpoch, BoundedBytes, BoundedVec, CellId, CellLeaseToken, EncodeError, EntityId,
-    LeaseEpoch, OwnershipEpoch, SessionId, Tick, Vec3,
+    AuthorityEpoch, BoundedVec, CellId, CellLeaseToken, EntityId, LeaseEpoch, NodeId,
+    OwnershipEpoch, PlayerId, SessionId, Tick,
 };
 
-use super::common::{
-    AuthorityLink, DecisionId, Digest32, OfferLink, Signature, offer_digest, signing_input,
-};
+use super::common::SignedOffer;
 use crate::authz::{CELL_MANAGER, CELL_WORKER};
 use vn_types::{Role, RoleSet};
 
-/// Opaque component state in an Offer (`vn-repl` encodes it): ≤128 KiB `[INVENTED]`.
-pub const OFFER_COMPONENTS_MAX: usize = 128 * 1024;
-/// Opaque entity timers in an Offer: ≤16 KiB `[INVENTED]`.
-pub const OFFER_TIMERS_MAX: usize = 16 * 1024;
-/// Opaque engagement links in an Offer: ≤8 KiB `[INVENTED]`.
-pub const OFFER_LINKS_MAX: usize = 8 * 1024;
-/// Opaque attachment layers in an Offer: ≤1 KiB `[INVENTED]`.
-pub const OFFER_ATTACH_MAX: usize = 1024;
-/// Entities that move with the transferred one (its attachment group): ≤64 `[INVENTED]`.
-pub const OFFER_UNIT_MAX: usize = 64;
+pub use vn_repl::authority::{
+    AuthorityChanged, AuthorityFetch, AuthorityRecord, AuthorityRecordBody, FetchId,
+    OFFER_ATTACH_MAX, OFFER_LINKS_MAX, OFFER_TIMERS_MAX, OFFER_UNIT_MAX, OFFER_V_WINDOW_MAX, Offer,
+    Resolve, ResolveBody, VSample,
+};
+pub use vn_repl::checkpoint::{Lineage, MAX_LINEAGE};
+pub use vn_repl::recovery::{LiveReport, LiveState, SWEEP_ACK_TO_MAX, SweepAction};
+pub use vn_repl::schema::Kinematics;
 
-wire_struct! {
-    /// `Offer{e, k, unit, state@n, owner, ownership_epoch, owner_seq, components, timers, links, attach, decision_id,
-    /// sig_A}` (ADR-0003 §D7). Sent by the source Cell A to the target Cell B on their ordered link.
-    pub struct Offer {
-        /// The entity.
-        pub entity: EntityId,
-        /// Its authority epoch *k* at the source.
-        pub epoch: AuthorityEpoch,
-        /// The source's fencing token; MUST equal the frame header's (checked by the bus).
-        pub source: CellLeaseToken,
-        /// The target Cell.
-        pub target: CellId,
-        /// The cell-manager decision this transfer executes (Space changes, teleports), if any.
-        pub decision: Option<DecisionId>,
-        /// Entities that move with it.
-        pub unit: BoundedVec<EntityId, OFFER_UNIT_MAX>,
-        /// Tick *n* of the state.
-        pub state_tick: Tick,
-        /// Position at *n* (target bounds and reachability checks).
-        pub position: Vec3,
-        /// Server-derived velocity (V8).
-        pub velocity: Vec3,
-        /// The owning session, if a client simulates it.
-        pub owner: Option<SessionId>,
-        /// Ownership epoch.
-        pub ownership_epoch: OwnershipEpoch,
-        /// Last applied owner sequence.
-        pub owner_seq: u16,
-        /// Components (opaque).
-        pub components: BoundedBytes<OFFER_COMPONENTS_MAX>,
-        /// Entity timers (opaque).
-        pub timers: BoundedBytes<OFFER_TIMERS_MAX>,
-        /// Engagement links (opaque).
-        pub links: BoundedBytes<OFFER_LINKS_MAX>,
-        /// Attachment layers per other group (opaque).
-        pub attach: BoundedBytes<OFFER_ATTACH_MAX>,
-        /// The source's signature (child certificate key) over [`Offer::digest`].
-        pub sig: Signature,
-    }
-}
-
-impl Offer {
-    /// The digest the source signs (A3): (entity, *k*, source cell and lease_epoch, target cell, decision id).
-    pub fn digest(&self) -> Digest32 {
-        offer_digest(
-            self.entity,
-            self.epoch,
-            self.source,
-            self.target,
-            self.decision,
-        )
-    }
-
-    /// The decision link a third party receives in the target's `AuthorityChanged`.
-    pub const fn link(&self) -> OfferLink {
-        OfferLink {
-            source_lease_epoch: self.source.lease_epoch,
-            decision: self.decision,
-            sig: self.sig,
-        }
-    }
-}
-
-bus_message!(Offer {
+bus_message!(foreign Offer {
     ty: 0x1001,
-    max: 160 * 1024,
     plane: Data,
     kind: oneway,
     from: CELL_WORKER,
@@ -111,6 +49,8 @@ wire_struct! {
         pub entity: EntityId,
         /// The issued epoch (*k* + 1).
         pub epoch: AuthorityEpoch,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
     }
 }
 bus_message!(Accept {
@@ -134,6 +74,8 @@ wire_struct! {
         pub entity: EntityId,
         /// The epoch the target holds.
         pub epoch: AuthorityEpoch,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
     }
 }
 bus_message!(Have {
@@ -171,6 +113,8 @@ wire_struct! {
         pub epoch: AuthorityEpoch,
         /// Why.
         pub reason: RefuseReason,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
     }
 }
 bus_message!(Refused {
@@ -194,6 +138,8 @@ wire_struct! {
         pub entity: EntityId,
         /// The offered epoch *k*.
         pub epoch: AuthorityEpoch,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
     }
 }
 bus_message!(Query {
@@ -219,6 +165,8 @@ wire_struct! {
         pub epoch: AuthorityEpoch,
         /// Suggested retry delay in ms.
         pub retry_after_ms: u16,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
     }
 }
 bus_message!(Defer {
@@ -235,29 +183,8 @@ bus_message!(Defer {
     clause: "ADR-0003 §D7 deferred admission",
 });
 
-wire_struct! {
-    /// `AuthorityChanged{entity, epoch, holder, previous, link}` (A3). Also the RESYNC keyframe entry and the
-    /// authority section of a `CellDelta`. `holder` MUST be the sender's leased Cell (checked by the bus).
-    pub struct AuthorityChanged {
-        /// The entity.
-        pub entity: EntityId,
-        /// The new epoch.
-        pub epoch: AuthorityEpoch,
-        /// The new holder Cell (the sender).
-        pub holder: CellId,
-        /// The previous holder Cell.
-        pub previous: CellId,
-        /// The claimed position (A3 (i) bounds and reachability).
-        pub position: Vec3,
-        /// Tick of the change.
-        pub tick: Tick,
-        /// The decision link (A3 (ii)).
-        pub link: AuthorityLink,
-    }
-}
-bus_message!(AuthorityChanged {
+bus_message!(foreign AuthorityChanged {
     ty: 0x1007,
-    max: 512,
     plane: Data,
     kind: oneway,
     from: CELL_WORKER,
@@ -266,44 +193,11 @@ bus_message!(AuthorityChanged {
     stream: None,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0002 §D9 row 4; A3 third parties",
+    clause: "ADR-0002 §D9 row 4; A3 third parties; holder = the sender's current lease (checked by the bus)",
 });
 
-wire_struct! {
-    /// The signed part of a `Resolve`.
-    pub struct ResolveBody {
-        /// The entity.
-        pub entity: EntityId,
-        /// The resolved epoch (max verified + 2, A4).
-        pub epoch: AuthorityEpoch,
-        /// The winning Cell.
-        pub winner: CellId,
-        /// The winner's lease epoch.
-        pub winner_lease_epoch: LeaseEpoch,
-        /// The decision id (unseen by any receiver before).
-        pub decision: DecisionId,
-    }
-}
-
-impl ResolveBody {
-    /// The bytes the cell manager signs.
-    pub fn signing_input(&self) -> Result<Vec<u8>, EncodeError> {
-        signing_input("resolve", self, 128)
-    }
-}
-
-wire_struct! {
-    /// `Resolve{entity, epoch, winner, winner lease_epoch, decision id}`, signed by the cell manager (A3, A4).
-    pub struct Resolve {
-        /// The signed body.
-        pub body: ResolveBody,
-        /// Cell-manager signature over [`ResolveBody::signing_input`].
-        pub sig: Signature,
-    }
-}
-bus_message!(Resolve {
+bus_message!(foreign Resolve {
     ty: 0x1008,
-    max: 256,
     plane: Control,
     kind: oneway,
     from: CELL_MANAGER,
@@ -315,28 +209,8 @@ bus_message!(Resolve {
     clause: "ADR-0002 §D9 row 7; A3 Resolve; A4; B11 Resolve only from cell-manager",
 });
 
-wire_struct! {
-    /// The receiver's last verified record, sent with a fetch.
-    pub struct FetchAnchor {
-        /// Last verified epoch.
-        pub epoch: AuthorityEpoch,
-        /// Last verified holder.
-        pub holder: CellId,
-    }
-}
-
-wire_struct! {
-    /// `AuthorityFetch{e, anchor}`: a gap (A3) asks the cell manager for the authority record.
-    pub struct AuthorityFetch {
-        /// The entity.
-        pub entity: EntityId,
-        /// The receiver's last verified record, if any.
-        pub anchor: Option<FetchAnchor>,
-    }
-}
-bus_message!(AuthorityFetch {
+bus_message!(foreign AuthorityFetch {
     ty: 0x1009,
-    max: 64,
     plane: Control,
     kind: request(AuthorityRecord),
     from: RoleSet::of(&[Role::Gateway, Role::CellWorker, Role::Store]),
@@ -348,42 +222,8 @@ bus_message!(AuthorityFetch {
     clause: "ADR-0002 §D9 gap rule; ADR-0003 §D7 cm fetch",
 });
 
-wire_struct! {
-    /// The signed part of an `AuthorityRecord`.
-    pub struct AuthorityRecordBody {
-        /// The entity.
-        pub entity: EntityId,
-        /// Its epoch.
-        pub epoch: AuthorityEpoch,
-        /// Its holder Cell.
-        pub holder: CellId,
-        /// The holder's lease epoch (must be current at the receiver).
-        pub holder_lease_epoch: LeaseEpoch,
-        /// The decision id, if the record came from one.
-        pub decision: Option<DecisionId>,
-    }
-}
-
-impl AuthorityRecordBody {
-    /// The bytes the cell manager signs.
-    pub fn signing_input(&self) -> Result<Vec<u8>, EncodeError> {
-        signing_input("authority-record", self, 128)
-    }
-}
-
-wire_struct! {
-    /// `AuthorityRecord{entity, epoch, holder, holder lease_epoch, decision id}`, signed by the cell manager; accepted
-    /// only as the answer to the receiver's own fetch (the bus enforces "response only").
-    pub struct AuthorityRecord {
-        /// The signed body.
-        pub body: AuthorityRecordBody,
-        /// Cell-manager signature.
-        pub sig: Signature,
-    }
-}
-bus_message!(AuthorityRecord {
+bus_message!(foreign AuthorityRecord {
     ty: 0x100A,
-    max: 256,
     plane: Control,
     kind: response,
     from: CELL_MANAGER,
@@ -431,15 +271,15 @@ pub enum AnswerKind {
         epoch: AuthorityEpoch,
         /// The target Cell.
         to: CellId,
-        /// The signed Offer link.
-        link: OfferLink,
+        /// The source's signed Offer naming `to` (the forwarding entry's evidence).
+        link: SignedOffer,
     },
     /// This Cell has no record.
     Unknown,
 }
 
 impl vn_types::Encode for AnswerKind {
-    fn encode(&self, w: &mut vn_types::Writer) -> Result<(), EncodeError> {
+    fn encode(&self, w: &mut vn_types::Writer) -> Result<(), vn_types::EncodeError> {
         match self {
             AnswerKind::Holder { epoch } => {
                 w.write_u8(0)?;
@@ -464,7 +304,7 @@ impl<'de> vn_types::Decode<'de> for AnswerKind {
             1 => Ok(AnswerKind::Moved {
                 epoch: AuthorityEpoch::decode(r)?,
                 to: CellId::decode(r)?,
-                link: OfferLink::decode(r)?,
+                link: SignedOffer::decode(r)?,
             }),
             2 => Ok(AnswerKind::Unknown),
             _ => Err(vn_types::DecodeError::InvalidValue { what: "AnswerKind" }),
@@ -495,19 +335,27 @@ bus_message!(AuthorityAnswer {
     clause: "ADR-0003 §D7 Holder/Moved",
 });
 
+/// Entities named in one `CellFenced` (the fenced Cell's last committed batch): ≤65,536 `[INVENTED]`.
+pub const CELL_FENCED_NAMED_MAX: usize = 65_536;
+
 wire_struct! {
-    /// `CellFenced{X, lease_epoch}`: broadcast by the cell manager; every worker returns its RTJ entries naming X
-    /// within 500 ms (C4, ADR-0003 §D7).
+    /// `CellFenced{X, lease_epoch, named}`: broadcast by the cell manager; every worker returns its RTJ entries and
+    /// live holdings naming X within 500 ms (C4, ADR-0003 §D7).
+    ///
+    /// `named` lists the entities of X's last committed batch (records, Offer copies, tombstones), so workers also
+    /// report live holdings of entities that left X through a chain the RTJ no longer shows `[INVENTED field]`.
     pub struct CellFenced {
         /// The fenced Cell.
         pub cell: CellId,
         /// Its fenced lease epoch.
         pub lease_epoch: LeaseEpoch,
+        /// Entities of its last committed batch.
+        pub named: BoundedVec<EntityId, CELL_FENCED_NAMED_MAX>,
     }
 }
 bus_message!(CellFenced {
     ty: 0x100D,
-    max: 16,
+    max: 16 + CELL_FENCED_NAMED_MAX * 8,
     plane: Control,
     kind: oneway,
     from: CELL_MANAGER,
@@ -519,42 +367,17 @@ bus_message!(CellFenced {
     clause: "C4; ADR-0003 §D7 recovery",
 });
 
-wire_enum_u8! {
-    /// Direction of an RTJ entry relative to the returning Cell.
-    pub enum RtjDirection {
-        /// The entity left the returning Cell.
-        Outgoing = 0,
-        /// The entity arrived at the returning Cell.
-        Incoming = 1,
-    }
-}
-
-wire_struct! {
-    /// One recent-transfer-journal entry naming the fenced Cell (C3, C4).
-    pub struct RtjEntry {
-        /// The entity.
-        pub entity: EntityId,
-        /// The epoch of the transfer (*k* + 1).
-        pub epoch: AuthorityEpoch,
-        /// The other Cell of the pair (the fenced one).
-        pub peer: CellId,
-        /// Direction.
-        pub direction: RtjDirection,
-        /// The retained Offer copy (outgoing entries).
-        pub offer: Option<Offer>,
-    }
-}
-
-/// RTJ entries per return message: ≤4,096 `[INVENTED]`.
+/// Live reports per RTJ return message: ≤4,096 `[INVENTED]`.
 pub const RTJ_RETURN_MAX_ENTRIES: usize = 4096;
 
 wire_struct! {
-    /// A worker's RTJ entries naming a fenced Cell, with Offer copies (C4).
+    /// A worker's RTJ entries and live holdings naming a fenced Cell, with Offer copies and lineage (C4). The
+    /// cell manager verifies every signed Offer a report carries before it counts as evidence (A4).
     pub struct RtjReturn {
         /// The fenced Cell and its lease epoch.
         pub fenced: CellLeaseToken,
-        /// The entries.
-        pub entries: BoundedVec<RtjEntry, RTJ_RETURN_MAX_ENTRIES>,
+        /// The reports.
+        pub reports: BoundedVec<LiveReport, RTJ_RETURN_MAX_ENTRIES>,
     }
 }
 bus_message!(RtjReturn {
@@ -569,4 +392,116 @@ bus_message!(RtjReturn {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "C4; ADR-0003 §D7 recovery",
+});
+
+wire_struct! {
+    /// An Offer unanswered for 1 s: the source escalates to the cell manager (A4) and stays OFFERING.
+    pub struct AuthorityEscalate {
+        /// The unanswered Offer (its source MUST be the sender's leased Cell, checked by the bus).
+        pub offer: SignedOffer,
+    }
+}
+bus_message!(AuthorityEscalate {
+    ty: 0x100F,
+    max: 160,
+    plane: Control,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_MANAGER,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 §D7 timeouts: no answer in 1 s escalates to the cell manager (A4)",
+});
+
+/// Actions per sweep result: ≤4,096 `[INVENTED]`.
+pub const SWEEP_RESULT_MAX_ACTIONS: usize = 4096;
+
+wire_struct! {
+    /// The A4 sweep's instructions for one Cell: Activate (with the cm-signed Resolve), Drop, ReleaseCopy. A
+    /// replacement keeps its entities RECOVERING until its result arrives.
+    pub struct SweepResult {
+        /// The Cell the actions are for.
+        pub cell: CellLeaseToken,
+        /// The actions.
+        pub actions: BoundedVec<SweepAction, SWEEP_RESULT_MAX_ACTIONS>,
+    }
+}
+bus_message!(SweepResult {
+    ty: 0x1010,
+    max: 8 * 1024 * 1024,
+    plane: Control,
+    kind: oneway,
+    from: CELL_MANAGER,
+    to: CELL_WORKER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "A4 sweep; ADR-0003 §D7 'the winner gets Resolve'; B11 only from cell-manager",
+});
+
+wire_struct! {
+    /// An owner update the OFFERING source forwards to the target on the same ordered link, with the tick the
+    /// source received it (validation runs on the original receive tick; ADR-0003 §D7 "later owner updates for e
+    /// on the same ordered link").
+    pub struct ForwardedOwner {
+        /// The sending session (bound to `gateway`, T12; checked by the source).
+        pub session: SessionId,
+        /// Its player.
+        pub player: PlayerId,
+        /// The gateway the session is bound to.
+        pub gateway: NodeId,
+        /// The entity.
+        pub entity: EntityId,
+        /// The ownership epoch the client holds.
+        pub ownership_epoch: OwnershipEpoch,
+        /// The client's sequence number.
+        pub owner_seq: u16,
+        /// The reported state.
+        pub kin: Kinematics,
+        /// The source's receive tick.
+        pub received: Tick,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
+    }
+}
+bus_message!(ForwardedOwner {
+    ty: 0x1011,
+    max: 128,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_WORKER,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 §D7 owner updates forwarded on the ordered link",
+});
+
+wire_struct! {
+    /// The target's committed checkpoint holds the entity: the source may release its Offer copy (C3).
+    pub struct ArrivalCheckpointed {
+        /// The entity.
+        pub entity: EntityId,
+        /// Its epoch in that checkpoint.
+        pub epoch: AuthorityEpoch,
+        /// The receiving Cell (the frame header names only the sender's Cell).
+        pub to: CellId,
+    }
+}
+bus_message!(ArrivalCheckpointed {
+    ty: 0x1012,
+    max: 16,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_WORKER,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "C3 Offer copy kept until B's checkpoint has e",
 });

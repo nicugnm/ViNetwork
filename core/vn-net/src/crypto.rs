@@ -341,6 +341,18 @@ pub fn seal_route_ticket<R: Rng + ?Sized>(
 ) -> Result<[u8; ROUTE_TICKET_BYTES], AuthError> {
     let mut nonce = [0u8; ROUTE_TICKET_NONCE_BYTES];
     rng.fill_bytes(&mut nonce);
+    seal_route_ticket_with_nonce(key, protocol_id, ticket, &nonce)
+}
+
+/// Seals a route ticket under an explicit 192-bit nonce (test vectors; production uses [`seal_route_ticket`],
+/// which draws a random nonce: a repeated nonce under one key breaks the AEAD).
+pub fn seal_route_ticket_with_nonce(
+    key: &Key,
+    protocol_id: u64,
+    ticket: &RouteTicket,
+    nonce: &[u8; ROUTE_TICKET_NONCE_BYTES],
+) -> Result<[u8; ROUTE_TICKET_BYTES], AuthError> {
+    let nonce = *nonce;
     let mut body = ticket.encode();
     let tag = seal_x(key, &nonce, &route_ticket_ad(protocol_id), &mut body)?;
     let mut out = [0u8; ROUTE_TICKET_BYTES];

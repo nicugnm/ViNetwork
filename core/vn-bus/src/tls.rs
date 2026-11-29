@@ -99,12 +99,39 @@ pub enum TlsError {
     Pem(String),
 }
 
+/// The certificate-verifier hook (B6, B11): a receiver-side check of the peer's certificate chain that runs after
+/// rustls verified the chain against the trust anchors and before the peer is admitted. `vn-ca` implements it with
+/// its issuance-profile checks (Ed25519, canonical encoding, lifetime, EKU), the trust bundle and the NodeId deny
+/// list; `vn-server` plugs it in with [`BusTls::with_peer_verifier`]. The bus cannot depend on `vn-ca` (B2), hence
+/// the trait.
+pub trait PeerCertVerifier: Send + Sync {
+    /// Checks `chain` (leaf first, DER) of a peer whose certificate identity parsed as `identity`. An error closes
+    /// the link and raises `bus.cert_invalid`.
+    fn verify_peer(
+        &self,
+        chain: &[CertificateDer<'_>],
+        identity: &PeerIdentity,
+    ) -> Result<(), PeerCertRejected>;
+}
+
+/// Why a [`PeerCertVerifier`] refused a peer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("peer certificate refused: {reason}")]
+pub struct PeerCertRejected {
+    /// Human-readable reason (no secrets).
+    pub reason: String,
+    /// True if the refusal is a revocation (deny list), reported as `bus.cert_revoked`.
+    pub revoked: bool,
+}
+
 /// Client and server TLS configurations for one node identity.
 #[derive(Clone)]
 pub struct BusTls {
     server: Arc<ServerConfig>,
     client: Arc<ClientConfig>,
     local: PeerIdentity,
+    local_key: Option<[u8; 32]>,
+    verifier: Option<Arc<dyn PeerCertVerifier>>,
 }
 
 impl core::fmt::Debug for BusTls {
@@ -123,6 +150,7 @@ impl BusTls {
     ) -> Result<Self, TlsError> {
         let leaf = creds.chain.first().ok_or(TlsError::NoCertificate)?;
         let local = PeerIdentity::from_certificate_der(leaf)?;
+        let local_key = crate::identity::extract_ed25519_public_key(leaf).ok();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
         for a in anchors {
@@ -147,7 +175,7 @@ impl BusTls {
         let mut client = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PeerCertVerifier { inner: verifier }))
+            .with_custom_certificate_verifier(Arc::new(ChainVerifier { inner: verifier }))
             .with_client_auth_cert(creds.chain, creds.key)?;
         client.alpn_protocols = vec![ALPN.to_vec()];
         client.enable_sni = false;
@@ -157,7 +185,20 @@ impl BusTls {
             server: Arc::new(server),
             client: Arc::new(client),
             local,
+            local_key,
+            verifier: None,
         })
+    }
+
+    /// Adds the receiver-side certificate hook (`vn-ca`'s verifier; B6, B11).
+    pub fn with_peer_verifier(mut self, verifier: Arc<dyn PeerCertVerifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
+    }
+
+    /// The Ed25519 public key of the local certificate, if it is Ed25519.
+    pub fn local_key(&self) -> Option<[u8; 32]> {
+        self.local_key
     }
 
     /// Builds from a [`CredentialSource`].
@@ -174,11 +215,11 @@ impl BusTls {
 
 /// Server-certificate verification for bus links: the client-auth chain check, no host-name matching.
 #[derive(Debug)]
-struct PeerCertVerifier {
+struct ChainVerifier {
     inner: Arc<dyn ClientCertVerifier>,
 }
 
-impl ServerCertVerifier for PeerCertVerifier {
+impl ServerCertVerifier for ChainVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -254,6 +295,9 @@ pub enum LinkError {
     /// The peer was refused (world, deny list, expectation).
     #[error(transparent)]
     Refused(#[from] PeerRefused),
+    /// The certificate hook refused the peer.
+    #[error(transparent)]
+    PeerCert(#[from] PeerCertRejected),
     /// I/O setup error.
     #[error("io: {0}")]
     Io(#[from] io::Error),
@@ -298,20 +342,20 @@ where
             tokio_rustls::TlsStream::Server(s)
         }
     };
-    let (alpn_ok, leaf) = {
+    let (alpn_ok, chain) = {
         let (_, conn) = stream.get_ref();
         (
             conn.alpn_protocol() == Some(ALPN),
             conn.peer_certificates()
-                .and_then(|c| c.first())
-                .map(|c| c.as_ref().to_vec()),
+                .map(|c| c.iter().map(|d| d.clone().into_owned()).collect::<Vec<_>>())
+                .unwrap_or_default(),
         )
     };
     if !alpn_ok {
         return Err(LinkError::Alpn);
     }
-    let leaf = leaf.ok_or(LinkError::NoPeerCertificate)?;
-    let peer = match PeerIdentity::from_certificate_der(&leaf) {
+    let leaf = chain.first().ok_or(LinkError::NoPeerCertificate)?;
+    let peer = match PeerIdentity::from_certificate_der(leaf) {
         Ok(p) => p,
         Err(e) => {
             bus.emit(SecurityEvent::new(
@@ -325,6 +369,24 @@ where
             return Err(e.into());
         }
     };
+    if let Some(v) = &tls.verifier
+        && let Err(e) = v.verify_peer(&chain, &peer)
+    {
+        let kind = if e.revoked {
+            SecurityEventKind::CertRevoked
+        } else {
+            SecurityEventKind::CertInvalid
+        };
+        bus.emit(SecurityEvent::new(
+            kind,
+            "B6/B11 certificate hook",
+            Some(peer.node()),
+            peer.roles(),
+            None,
+            e.reason.clone(),
+        ));
+        return Err(LinkError::PeerCert(e));
+    }
     if let Err(e) = admit_peer(bus.local(), &peer, bus.deny_list(), &expected) {
         let kind = match e {
             PeerRefused::DenyListed(_) => SecurityEventKind::CertRevoked,
@@ -339,6 +401,28 @@ where
             e.to_string(),
         ));
         return Err(e.into());
+    }
+    // The peer's Offer-signing key is the key of the certificate it authenticated with (A3, C6).
+    match crate::identity::extract_ed25519_public_key(leaf) {
+        Ok(key) => {
+            if !bus.peer_keys().insert(peer.node(), key) {
+                bus.emit(SecurityEvent::new(
+                    SecurityEventKind::CertInvalid,
+                    "B11 one key per NodeId",
+                    Some(peer.node()),
+                    peer.roles(),
+                    None,
+                    "a known NodeId presented a different key".to_owned(),
+                ));
+                return Err(LinkError::Identity(IdentityError::BadCertificate(
+                    "a known NodeId presented a different key",
+                )));
+            }
+        }
+        Err(e) => tracing::debug!(peer = %peer, error = %e, "peer certificate has no Ed25519 key"),
+    }
+    if let Some(k) = tls.local_key {
+        bus.set_local_key(k);
     }
     let max = bus.config().max_frame_len;
     let (r, w) = tokio::io::split(stream);

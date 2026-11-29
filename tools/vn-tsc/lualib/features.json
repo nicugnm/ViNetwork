@@ -1,0 +1,53 @@
+{
+    "schema": "vn-tsc/lualib-features/1",
+    "comment": "The audited ViNetwork lualib (ADR-0004 TP7). 'upstream' features are taken byte for byte from the vendored typescript-to-lua 1.37.3 tarball (dist/lualib/universal) after review; 'vn' features are this directory's Luau files; everything else is refused at compile time (VNTS3001).",
+    "upstream": [
+        "ArrayAt", "ArrayConcat", "ArrayEntries", "ArrayEvery", "ArrayFill", "ArrayFilter", "ArrayFind",
+        "ArrayFindIndex", "ArrayFlat", "ArrayFlatMap", "ArrayForEach", "ArrayFrom", "ArrayIncludes",
+        "ArrayIndexOf", "ArrayIsArray", "ArrayMap", "ArrayPush", "ArrayPushArray", "ArrayReduce",
+        "ArrayReduceRight", "ArrayReverse", "ArraySetLength", "ArraySlice", "ArraySome", "ArraySplice",
+        "ArrayToObject", "ArrayToReversed", "ArrayToSpliced", "ArrayUnshift", "ArrayWith",
+        "Class", "ClassExtends", "CloneDescriptor", "CountVarargs", "DelegatedYield", "Delete",
+        "DescriptorGet", "DescriptorSet", "FunctionBind", "Generator", "InstanceOf", "InstanceOfObject",
+        "Iterator", "Map", "MapGroupBy", "Match", "MathAtan2", "MathModf", "MathSign", "MathTrunc", "New",
+        "NumberIsFinite", "NumberIsInteger", "NumberIsNaN", "ObjectAssign", "ObjectDefineProperty",
+        "ObjectEntries", "ObjectFromEntries", "ObjectGetOwnPropertyDescriptor",
+        "ObjectGetOwnPropertyDescriptors", "ObjectGroupBy", "ObjectKeys", "ObjectRest", "ObjectValues",
+        "ParseFloat", "Set", "SetDescriptor", "SparseArrayNew", "SparseArrayPush", "SparseArraySpread",
+        "Spread", "StringAccess", "StringCharAt", "StringCharCodeAt", "StringEndsWith",
+        "StringGetSubstitution", "StringIncludes", "StringIndexOf", "StringPadEnd", "StringPadStart",
+        "StringPosition", "StringReplace", "StringReplaceAll", "StringSlice", "StringSplit",
+        "StringStartsWith", "StringSubstr", "StringSubstring", "Symbol", "SymbolRegistry", "TypeOf",
+        "Unpack", "WeakMap", "WeakSet"
+    ],
+    "dropped": {
+        "Decorate": "decorators are not part of the dialect (VNTS1013)",
+        "DecorateLegacy": "decorators are not part of the dialect (VNTS1013)",
+        "DecorateParam": "decorators are not part of the dialect (VNTS1013)",
+        "LuaIteratorSpread": "TypeScriptToLua language extensions are not part of the dialect",
+        "SourceMapTraceBack": "rewrites the global debug.traceback; source maps are applied by the host (ADR-0004 b.7)",
+        "Using": "explicit resource management is not part of the dialect yet (VNTS1014)",
+        "UsingAsync": "explicit resource management is not part of the dialect yet (VNTS1014)"
+    },
+    "vn": {
+        "ArrayJoin": { "file": "ArrayJoin.luau", "exports": ["__TS__ArrayJoin"], "dependencies": ["VnToString"] },
+        "ArraySort": { "file": "ArraySort.luau", "exports": ["__TS__ArraySort"], "dependencies": ["VnToString"] },
+        "ArrayToSorted": { "file": "ArrayToSorted.luau", "exports": ["__TS__ArrayToSorted"], "dependencies": ["ArraySort"] },
+        "Await": { "file": "Await.luau", "exports": ["__TS__AsyncAwaiter", "__TS__Await"], "dependencies": ["Promise", "Error", "New"] },
+        "Error": { "file": "Error.luau", "exports": ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "AggregateError"], "dependencies": ["VnToString", "Class", "ClassExtends", "New"] },
+        "Number": { "file": "Number.luau", "exports": ["__TS__Number"], "dependencies": ["VnWhitespace"] },
+        "NumberToFixed": { "file": "NumberToFixed.luau", "exports": ["__TS__NumberToFixed"], "dependencies": ["NumberToString"] },
+        "NumberToString": { "file": "NumberToString.luau", "exports": ["__TS__NumberToString"] },
+        "ParseInt": { "file": "ParseInt.luau", "exports": ["__TS__ParseInt"], "dependencies": ["VnWhitespace", "Number", "VnToString"] },
+        "Promise": { "file": "Promise.luau", "exports": ["__TS__Promise"], "dependencies": ["Class", "New", "Error"] },
+        "PromiseAll": { "file": "PromiseAll.luau", "exports": ["__TS__PromiseAll"], "dependencies": ["Promise", "Iterator"] },
+        "PromiseAllSettled": { "file": "PromiseAllSettled.luau", "exports": ["__TS__PromiseAllSettled"], "dependencies": ["Promise", "Iterator"] },
+        "PromiseAny": { "file": "PromiseAny.luau", "exports": ["__TS__PromiseAny"], "dependencies": ["Promise", "Iterator", "Error", "New"] },
+        "PromiseRace": { "file": "PromiseRace.luau", "exports": ["__TS__PromiseRace"], "dependencies": ["Promise", "Iterator"] },
+        "StringTrim": { "file": "StringTrim.luau", "exports": ["__TS__StringTrim"], "dependencies": ["VnWhitespace"] },
+        "StringTrimEnd": { "file": "StringTrimEnd.luau", "exports": ["__TS__StringTrimEnd"], "dependencies": ["VnWhitespace"] },
+        "StringTrimStart": { "file": "StringTrimStart.luau", "exports": ["__TS__StringTrimStart"], "dependencies": ["VnWhitespace"] },
+        "VnToString": { "file": "VnToString.luau", "exports": ["__TS__VnToString"], "dependencies": ["NumberToString"] },
+        "VnWhitespace": { "file": "VnWhitespace.luau", "exports": [], "dependencies": [] }
+    }
+}

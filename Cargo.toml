@@ -19,9 +19,12 @@ members = [
     "core/vn-spatial",
     "core/vn-bus",
     "core/vn-mockworld",
+    "core/vn-storage",
     # server: edge roles
     "server/vn-relay",
     "server/vn-gateway",
+    "server/vn-egress",
+    "server/vn-assets",
     # server: script roles
     "server/vn-cell-worker",
     "server/vn-services",
@@ -30,6 +33,7 @@ members = [
     "server/vn-ca",
     "server/vn-auth",
     "server/vn-store",
+    "server/vn-kv",
     "server/vn-mgmt",
     # server: the single binary
     "server/vn-server",
@@ -37,9 +41,13 @@ members = [
     "client/core/vn-client-core",
     "client/host/vn-mock-client",
     "client/adapters/vn-adapter-mock",
+    # runtime (M2: ADR-0004)
+    "runtime/vn-runtime-core",
+    "runtime/vn-runtime-luau",
     # tools
     "tools/vn-cli",
     "tools/vn-bot",
+    "tools/vn-idl",
 ]
 
 [workspace.package]
@@ -81,6 +89,7 @@ vn-repl = { path = "core/vn-repl" }
 vn-spatial = { path = "core/vn-spatial" }
 vn-bus = { path = "core/vn-bus" }
 vn-mockworld = { path = "core/vn-mockworld" }
+vn-storage = { path = "core/vn-storage" }
 vn-relay = { path = "server/vn-relay" }
 vn-gateway = { path = "server/vn-gateway" }
 vn-cell-worker = { path = "server/vn-cell-worker" }
@@ -89,9 +98,15 @@ vn-cell-manager = { path = "server/vn-cell-manager" }
 vn-ca = { path = "server/vn-ca" }
 vn-auth = { path = "server/vn-auth" }
 vn-store = { path = "server/vn-store" }
+vn-kv = { path = "server/vn-kv" }
+vn-egress = { path = "server/vn-egress" }
+vn-assets = { path = "server/vn-assets" }
 vn-mgmt = { path = "server/vn-mgmt" }
 vn-client-core = { path = "client/core/vn-client-core" }
 vn-adapter-mock = { path = "client/adapters/vn-adapter-mock" }
+vn-runtime-core = { path = "runtime/vn-runtime-core" }
+vn-runtime-luau = { path = "runtime/vn-runtime-luau" }
+vn-idl = { path = "tools/vn-idl" }
 
 # --- external crates ---------------------------------------------------------------------------------
 # Every version and licence checked on crates.io 2026-11-29 (D10 allow-list, ADR-0001 §11). Cargo.lock pins
@@ -130,6 +145,36 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 # binaries only
 clap = { version = "4.6.10", features = ["derive"] }                            # MIT OR Apache-2.0
 anyhow = "1.0.105"                                                              # MIT OR Apache-2.0
+
+# hoisted in wave 2 (S2 cluster seam) from the vn-store / vn-cell-manager manifests; licences checked on crates.io
+# 2026-11-29 by the wave-1 authors: postcard 1.2.0 MIT OR Apache-2.0 (pulls cobs 0.3, MIT OR Apache-2.0);
+# futures-util 0.3.34 MIT OR Apache-2.0; tempfile 3.27.0 MIT OR Apache-2.0 (dev only).
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] } # MIT OR Apache-2.0
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] } # MIT OR Apache-2.0
+tempfile = "3.27.0"                                                             # MIT OR Apache-2.0
+
+# added in wave 2 (M2d: vn-kv, vn-egress, vn-assets); licences checked on crates.io 2026-11-29. HTTP stack is hyper 1
+# (client and server conn APIs) over tokio-rustls with the ring provider; no reqwest (its rustls default is aws-lc).
+hyper = { version = "1.13.0", default-features = false }                       # MIT
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] } # MIT (TokioIo, TokioTimer)
+http = "1.5.0"                                                                  # MIT OR Apache-2.0
+http-body-util = "0.1.5"                                                        # MIT
+webpki-roots = "1.0.12"                                                         # CDLA-Permissive-2.0 (data; deny.toml exception)
+serde_json = "1.0.154"                                                          # MIT OR Apache-2.0
+zeroize = "1.9.2"                                                               # Apache-2.0 OR MIT
+
+# added in wave 2 (M2b: vn-runtime-core, vn-runtime-luau); versions and licences checked on crates.io 2026-11-29.
+# mlua builds exactly one dialect per binary (ADR-0004 F01): only `luau` here; deny.toml bans every other dialect.
+# mlua 0.12.3 MIT (MSRV 1.88; pulls mlua-sys 0.14.0 MIT, luau0-src 0.24.1+luau748 MIT). toml is hoisted from
+# vn-mockworld (same version). semver 1.0.28 MIT OR Apache-2.0 (manifest dependency ranges, ADR-0004 §g).
+mlua = { version = "0.12.3", default-features = false, features = ["luau"] }   # MIT
+toml = "1.2.3"                                                                  # MIT OR Apache-2.0
+semver = "1.0.28"                                                               # MIT OR Apache-2.0
+
+# added in wave 2 (M2a: vn-idl, ADR-0006); checked on crates.io 2026-11-29: wit-parser 0.263.0 is the latest release,
+# "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT" (W10); default features off (no wasm decoding, no serde
+# derive); it pulls wasmparser 0.263.0 (same licence), id-arena, indexmap, hashbrown, log, semver, unicode-ident.
+wit-parser = { version = "0.263.0", default-features = false, features = ["std"] }
 
 [profile.dev]
 # ADR-0001 §4: servers and vn-client-core build with panic = "unwind" (catch_unwind containment units).

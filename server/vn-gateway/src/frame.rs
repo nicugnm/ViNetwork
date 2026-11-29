@@ -18,12 +18,14 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use vn_types::{SessionId, WireTick};
+use vn_types::{SessionId, Tick, WireTick};
 
-use crate::encode::{KinRecord, MAX_SNAPSHOT_CHUNK, RecordEncoder, SnapshotChunk};
+use crate::encode::{
+    ChunkBuilder, MAX_SNAPSHOT_CHUNK, SNAPSHOT_HEADER, SnapshotEncoder, kinematics,
+};
 use crate::interest::ClientView;
 use crate::mirror::Mirror;
-use crate::types::Channel;
+use crate::types::ChannelId;
 
 /// Frame rate.
 pub const FRAME_HZ: u32 = 20;
@@ -138,7 +140,10 @@ impl OutQueues {
 
     /// Enqueues a message; false if the channel's queue is full (the caller decides: drop, or kick a client that
     /// cannot keep up).
-    pub fn push(&mut self, ch: Channel, msg: Vec<u8>) -> bool {
+    pub fn push(&mut self, ch: ChannelId, msg: Vec<u8>) -> bool {
+        if msg.is_empty() {
+            return true;
+        }
         let i = ch.index();
         let Some(b) = self.bytes.get_mut(i) else {
             return false;
@@ -154,7 +159,7 @@ impl OutQueues {
     }
 
     /// Queued bytes on `ch`.
-    pub fn queued(&self, ch: Channel) -> usize {
+    pub fn queued(&self, ch: ChannelId) -> usize {
         self.bytes.get(ch.index()).copied().unwrap_or(0)
     }
 
@@ -164,10 +169,10 @@ impl OutQueues {
     /// which a channel exceeds its share, by at most the message's excess. Returns the bytes taken.
     fn take(
         &mut self,
-        ch: Channel,
+        ch: ChannelId,
         allowance: usize,
         nominal: usize,
-        out: &mut Vec<(Channel, Vec<u8>)>,
+        out: &mut Vec<(ChannelId, Vec<u8>)>,
     ) -> usize {
         let i = ch.index();
         let (Some(q), Some(b), Some(c)) = (
@@ -203,15 +208,45 @@ impl OutQueues {
     }
 }
 
+/// One SNAPSHOT chunk of a frame (`vn_proto::vnp::SnapshotChunk` fields), with the id the host reports back with the
+/// transport's tracking token ([`crate::Gateway::on_snapshot_sent`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotOut {
+    /// Encoder-local chunk id.
+    pub id: u32,
+    /// Snapshot tick (wire form).
+    pub tick: u32,
+    /// Records in it.
+    pub count: u8,
+    /// Bit-packed records (`vn-repl` kinematic records against acked baselines).
+    pub records: Vec<u8>,
+}
+
+impl SnapshotOut {
+    /// Encoded chunk body size (`tick u32 ‖ n u8 ‖ records`).
+    pub fn body_len(&self) -> usize {
+        SNAPSHOT_HEADER.saturating_add(self.records.len())
+    }
+
+    /// The `vn-proto` chunk to hand to the transport.
+    pub fn chunk(&self) -> vn_proto::vnp::Chunk<'_> {
+        vn_proto::vnp::Chunk::Snapshot(vn_proto::vnp::SnapshotChunk {
+            tick: self.tick,
+            count: self.count,
+            records: &self.records,
+        })
+    }
+}
+
 /// One built frame for one client.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frame {
     /// Tick of the newest mirrored state in it.
     pub tick: WireTick,
     /// Reliable messages, in fill order.
-    pub messages: Vec<(Channel, Vec<u8>)>,
-    /// SNAPSHOT chunk bodies.
-    pub snapshots: Vec<Vec<u8>>,
+    pub messages: Vec<(ChannelId, Vec<u8>)>,
+    /// SNAPSHOT chunks.
+    pub snapshots: Vec<SnapshotOut>,
     /// Bytes per channel.
     pub bytes: [usize; 8],
     /// Snapshot records emitted.
@@ -227,7 +262,7 @@ impl Frame {
     }
 
     /// Bytes on one channel.
-    pub fn channel_bytes(&self, ch: Channel) -> usize {
+    pub fn channel_bytes(&self, ch: ChannelId) -> usize {
         self.bytes.get(ch.index()).copied().unwrap_or(0)
     }
 }
@@ -244,7 +279,9 @@ fn share(budget: usize, f: f32) -> usize {
     out
 }
 
-/// Builds one frame for one client within `budget` bytes.
+/// Builds one frame for one client within `budget` bytes. Snapshot records are encoded against the client's acked
+/// baselines by `snap`; with `tick = None` (no new world tick since this client's last snapshot) the frame carries
+/// reliable traffic only, so every snapshot tick names exactly one state per entity (baselines stay unambiguous).
 #[allow(clippy::too_many_arguments)]
 pub fn build_frame(
     view: &mut ClientView,
@@ -252,37 +289,42 @@ pub fn build_frame(
     queues: &mut OutQueues,
     budget: usize,
     shares: &Shares,
-    tick: WireTick,
-    enc: &dyn RecordEncoder,
+    tick: Option<Tick>,
+    snap: &mut SnapshotEncoder,
     now: Instant,
 ) -> Frame {
     let mut f = Frame {
-        tick,
+        tick: tick.map(|t| t.to_wire()).unwrap_or_default(),
         ..Frame::default()
     };
-    let set = |f: &mut Frame, ch: Channel, n: usize| {
+    let set = |f: &mut Frame, ch: ChannelId, n: usize| {
         if let Some(b) = f.bytes.get_mut(ch.index()) {
             *b = b.saturating_add(n);
         }
     };
     // CONTROL: always served (whole budget available).
-    let control = queues.take(Channel::Control, budget, budget, &mut f.messages);
-    set(&mut f, Channel::Control, control);
+    let control = queues.take(ChannelId::Control, budget, budget, &mut f.messages);
+    set(&mut f, ChannelId::Control, control);
     let mut remaining = budget.saturating_sub(control);
     let reserved = share(budget, shares.snapshot_min).min(remaining);
     // STATE ≤ 20 % of the frame, never into the snapshot reservation.
     let state_nominal = share(budget, shares.state);
     let state_allow = state_nominal.min(remaining.saturating_sub(reserved));
-    let state = queues.take(Channel::State, state_allow, state_nominal, &mut f.messages);
-    set(&mut f, Channel::State, state);
+    let state = queues.take(
+        ChannelId::State,
+        state_allow,
+        state_nominal,
+        &mut f.messages,
+    );
+    set(&mut f, ChannelId::State, state);
     remaining = remaining.saturating_sub(state);
 
     // SNAPSHOT: accrue, then emit by descending priority (starving first) within what is left after the EVENTS and
     // CHAT caps are set aside (they may only use what they actually need).
     let events_cap = share(budget, shares.events);
     let chat_cap = share(budget, shares.chat);
-    let events_need = queues.queued(Channel::Events).min(events_cap);
-    let chat_need = queues.queued(Channel::ChatUi).min(chat_cap);
+    let events_need = queues.queued(ChannelId::Events).min(events_cap);
+    let chat_need = queues.queued(ChannelId::ChatUi).min(chat_cap);
     let snap_allow = remaining
         .saturating_sub(events_need.saturating_add(chat_need))
         .max(reserved.min(remaining));
@@ -290,45 +332,58 @@ pub fn build_frame(
         Vec::with_capacity(view.len());
     for v in view.visible_mut() {
         v.acc.accrue(&v.inputs);
-        if v.acc.due(now) {
+        if tick.is_some() && v.acc.due(now) {
             let (starving, p) = v.acc.sort_key(now);
             due.push((starving, p, v.entity, v.slot));
         }
     }
     due.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
     let mut used = 0usize;
-    let mut chunk = SnapshotChunk::new(tick, MAX_SNAPSHOT_CHUNK);
+    let snap_tick = tick.unwrap_or(Tick::new(0));
+    let wire_tick = snap_tick.to_wire().get();
+    let mut chunk = ChunkBuilder::new(snap_tick, MAX_SNAPSHOT_CHUNK);
     let mut sent_entities: Vec<vn_types::EntityId> = Vec::with_capacity(due.len());
+    let flush = |chunk: ChunkBuilder, snap: &mut SnapshotEncoder, f: &mut Frame| {
+        let (count, records, entities) = chunk.finish();
+        let id = snap.chunk_built(snap_tick, entities);
+        f.snapshots.push(SnapshotOut {
+            id,
+            tick: wire_tick,
+            count,
+            records,
+        });
+    };
     for (_, _, e, slot) in &due {
         let Some(m) = mirror.get(*e) else {
             continue;
         };
-        let rec = KinRecord {
-            slot: *slot,
-            position: m.position,
-            velocity: m.velocity,
-            heading: m.heading,
+        let kin = kinematics(m.position, m.velocity, m.heading);
+        let Some(rec) = snap.encode(*e, *slot, &kin, snap_tick) else {
+            f.records_deferred = f.records_deferred.saturating_add(1);
+            continue;
         };
-        let bits = enc.record_bits(&rec);
+        let bits = rec.bits();
         // Size of everything emitted if this record joins the current chunk (or starts a new one).
-        let fits_current = chunk.byte_len_with(bits) <= MAX_SNAPSHOT_CHUNK && chunk.len() < 255;
+        let fits_current = chunk.fits(bits);
         let projected = if fits_current {
             used.saturating_add(chunk.byte_len_with(bits))
         } else {
             used.saturating_add(chunk.byte_len())
-                .saturating_add(SnapshotChunk::HEADER)
-                .saturating_add(bits.div_ceil(8))
+                .saturating_add(SNAPSHOT_HEADER)
+                .saturating_add(usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX))
         };
         if projected > snap_allow {
             f.records_deferred = f.records_deferred.saturating_add(1);
             continue;
         }
         if !fits_current {
-            let full = std::mem::replace(&mut chunk, SnapshotChunk::new(tick, MAX_SNAPSHOT_CHUNK));
+            let full =
+                std::mem::replace(&mut chunk, ChunkBuilder::new(snap_tick, MAX_SNAPSHOT_CHUNK));
             used = used.saturating_add(full.byte_len());
-            f.snapshots.push(full.finish());
+            flush(full, snap, &mut f);
         }
-        if chunk.push(enc, &rec) {
+        if chunk.push(*e, &rec) {
+            snap.commit(*e, *slot, snap_tick, &rec);
             sent_entities.push(*e);
             f.records = f.records.saturating_add(1);
         } else {
@@ -337,7 +392,7 @@ pub fn build_frame(
     }
     if !chunk.is_empty() {
         used = used.saturating_add(chunk.byte_len());
-        f.snapshots.push(chunk.finish());
+        flush(chunk, snap, &mut f);
     }
     sent_entities.sort_unstable();
     for v in view.visible_mut() {
@@ -345,29 +400,29 @@ pub fn build_frame(
             v.acc.sent(now);
         }
     }
-    set(&mut f, Channel::Snapshot, used);
+    set(&mut f, ChannelId::Snapshot, used);
     remaining = remaining.saturating_sub(used);
     // EVENTS ≤ 15 %, CHAT ≤ 5 %, BULK takes the rest.
     let events = queues.take(
-        Channel::Events,
+        ChannelId::Events,
         events_cap.min(remaining),
         events_cap,
         &mut f.messages,
     );
-    set(&mut f, Channel::Events, events);
+    set(&mut f, ChannelId::Events, events);
     remaining = remaining.saturating_sub(events);
     let chat = queues.take(
-        Channel::ChatUi,
+        ChannelId::ChatUi,
         chat_cap.min(remaining),
         chat_cap,
         &mut f.messages,
     );
-    set(&mut f, Channel::ChatUi, chat);
+    set(&mut f, ChannelId::ChatUi, chat);
     remaining = remaining.saturating_sub(chat);
     // BULK's nominal share is what the snapshot reservation leaves (45 %); `vn-net` fragments BULK anyway.
     let bulk_nominal = budget.saturating_sub(share(budget, shares.snapshot_min));
-    let bulk = queues.take(Channel::Bulk, remaining, bulk_nominal, &mut f.messages);
-    set(&mut f, Channel::Bulk, bulk);
+    let bulk = queues.take(ChannelId::Bulk, remaining, bulk_nominal, &mut f.messages);
+    set(&mut f, ChannelId::Bulk, bulk);
     f
 }
 
@@ -398,7 +453,7 @@ pub fn next_frame_after(epoch: Instant, offset: Duration, now: Instant) -> Insta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::AbsoluteEncoder;
+    use crate::encode::{DEFAULT_KEYFRAME_TICKS, SnapshotEncoder, default_quant};
     use crate::interest::{Candidate, InterestConfig, Viewer};
     use crate::mirror::{EntityFlags, SpawnIn};
     use crate::partition::tests::grid;
@@ -472,6 +527,7 @@ mod tests {
     #[test]
     fn frame_stays_within_budget_and_shares() {
         let (mirror, mut view) = setup(400);
+        let mut snap = SnapshotEncoder::new(default_quant(), DEFAULT_KEYFRAME_TICKS);
         assert_eq!(view.len(), 128);
         let budget = DownBudget::new(32.0 * 1024.0, 8.0 * 1024.0).frame_bytes();
         assert_eq!(budget, 1638);
@@ -479,11 +535,11 @@ mod tests {
         let mut q = OutQueues::new(256 * 1024);
         // Plenty of small reliable traffic on every channel.
         for i in 0..200u32 {
-            assert!(q.push(Channel::Control, vec![1; 20]));
-            assert!(q.push(Channel::State, vec![2; 40 + (i % 7) as usize]));
-            assert!(q.push(Channel::Events, vec![3; 30]));
-            assert!(q.push(Channel::ChatUi, vec![4; 25]));
-            assert!(q.push(Channel::Bulk, vec![5; 200]));
+            assert!(q.push(ChannelId::Control, vec![1; 20]));
+            assert!(q.push(ChannelId::State, vec![2; 40 + (i % 7) as usize]));
+            assert!(q.push(ChannelId::Events, vec![3; 30]));
+            assert!(q.push(ChannelId::ChatUi, vec![4; 25]));
+            assert!(q.push(ChannelId::Bulk, vec![5; 200]));
         }
         let t0 = Instant::now();
         let mut totals = [0usize; 8];
@@ -495,8 +551,8 @@ mod tests {
                 &mut q,
                 budget,
                 &shares,
-                WireTick::new(frame_no as u32),
-                &AbsoluteEncoder,
+                Some(Tick::new(frame_no + 1)),
+                &mut snap,
                 now,
             );
             assert!(
@@ -505,32 +561,33 @@ mod tests {
                 f.total()
             );
             assert!(
-                f.channel_bytes(Channel::State) <= share(budget, 0.20),
+                f.channel_bytes(ChannelId::State) <= share(budget, 0.20),
                 "state cap"
             );
             assert!(
-                f.channel_bytes(Channel::Events) <= share(budget, 0.15),
+                f.channel_bytes(ChannelId::Events) <= share(budget, 0.15),
                 "events cap"
             );
             assert!(
-                f.channel_bytes(Channel::ChatUi) <= share(budget, 0.05),
+                f.channel_bytes(ChannelId::ChatUi) <= share(budget, 0.05),
                 "chat cap"
             );
             for s in &f.snapshots {
-                assert!(s.len() <= MAX_SNAPSHOT_CHUNK);
+                assert!(s.body_len() <= MAX_SNAPSHOT_CHUNK);
             }
             for (i, b) in f.bytes.iter().enumerate() {
                 totals[i] += b;
             }
         }
         // Control traffic was served first every frame; the snapshot reservation held whenever records were due.
-        assert!(totals[Channel::Control.index()] > 0);
-        assert!(totals[Channel::Snapshot.index()] >= share(budget * 60, 0.40));
+        assert!(totals[ChannelId::Control.index()] > 0);
+        assert!(totals[ChannelId::Snapshot.index()] >= share(budget * 60, 0.40));
     }
 
     #[test]
     fn tier_rates_and_no_starvation_at_full_budget() {
         let (mirror, mut view) = setup(400);
+        let mut snap = SnapshotEncoder::new(default_quant(), DEFAULT_KEYFRAME_TICKS);
         let budget = 1638;
         let shares = Shares::default();
         let mut q = OutQueues::new(1024);
@@ -548,11 +605,17 @@ mod tests {
                 &mut q,
                 budget,
                 &shares,
-                WireTick::new(0),
-                &AbsoluteEncoder,
+                Some(Tick::new(frame_no + 1)),
+                &mut snap,
                 now,
             );
             assert!(f.total() <= budget);
+            // An ideal client acknowledges every chunk: later records are deltas.
+            for (k, c) in f.snapshots.iter().enumerate() {
+                let token = vn_net::SendToken(frame_no * 1000 + k as u64);
+                snap.on_sent(c.id, Some(token));
+                assert!(snap.on_delivered(token));
+            }
             for v in view.visible() {
                 if v.acc.last_sent() != before[&v.entity] {
                     sends.entry(v.entity).or_default().push(now);
@@ -583,6 +646,7 @@ mod tests {
     #[test]
     fn small_budget_degrades_to_fewer_records_never_queueing() {
         let (mirror, mut view) = setup(400);
+        let mut snap = SnapshotEncoder::new(default_quant(), DEFAULT_KEYFRAME_TICKS);
         let budget = 8 * 1024 / 20; // floor rate
         let shares = Shares::default();
         let mut q = OutQueues::new(1024);
@@ -596,8 +660,8 @@ mod tests {
                 &mut q,
                 budget,
                 &shares,
-                WireTick::new(0),
-                &AbsoluteEncoder,
+                Some(Tick::new(frame_no + 1)),
+                &mut snap,
                 now,
             );
             assert!(f.total() <= budget);
@@ -613,16 +677,16 @@ mod tests {
     #[test]
     fn large_reliable_message_waits_for_credit() {
         let mut q = OutQueues::new(64 * 1024);
-        assert!(q.push(Channel::Events, vec![0; 2000]));
+        assert!(q.push(ChannelId::Events, vec![0; 2000]));
         let mut out = Vec::new();
         let mut frames = 0;
-        while q.take(Channel::Events, 245, 245, &mut out) == 0 {
+        while q.take(ChannelId::Events, 245, 245, &mut out) == 0 {
             frames += 1;
             assert!(frames < 20);
         }
         assert_eq!(frames, 8); // 9 × 245 = 2205 ≥ 2000
         assert!(
-            !q.push(Channel::Events, vec![0; 64 * 1024 + 1]),
+            !q.push(ChannelId::Events, vec![0; 64 * 1024 + 1]),
             "bounded queue"
         );
     }

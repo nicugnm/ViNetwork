@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-client-core"
-description = "ViNetwork client core: net client, interpolation, reconciliation, and the vn_client_core.h C ABI driving a Game Adapter (ADR-0001 rev 4 §3, ADR-0005)"
+description = "ViNetwork client core: vn-net client, interpolation, reconciliation, and the vn_client_core.h C ABI driving a Game Adapter (ADR-0001 rev 4 §3, ADR-0002, ADR-0005)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,14 +16,19 @@ crate-type = ["staticlib", "rlib"]
 
 [features]
 default = []
-# In-crate test double of the server side of the dev wire (src/devserver.rs). Not a server crate: it exists only so
-# the client can be exercised before vn-gateway/vn-net land (wave-1 NEEDS). Never enabled in the staticlib build.
-dev-server = []
+# In-crate test double of the server side (src/devserver.rs), on the real vn-net server endpoint. Not a server crate:
+# it exists only so the client can be exercised end to end until `vn-server run` serves clients (wave-2 hand-off);
+# the vn-server integrator deletes it. Never enabled in the staticlib build.
+dev-server = ["dep:rand"]
 
 [dependencies]
 vn-types = { workspace = true }
-# TODO(M1-integration): vn-net (netcode 1.03 + VNP, ADR-0002 §D1/§D5) and vn-proto replace src/wire.rs and
-# src/transport.rs once their APIs exist (both are placeholders in wave 1).
+vn-proto = { workspace = true }
+vn-repl = { workspace = true }
+# The sans-IO core only: the client core does its own non-blocking std socket I/O inside vn_core_pump, so the
+# staticlib does not link tokio (path dependency because the workspace entry keeps vn-net's default features).
+vn-net = { path = "../../../core/vn-net", default-features = false }
+rand = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

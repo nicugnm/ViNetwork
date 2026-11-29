@@ -11,6 +11,20 @@
 //! | SNAPSHOT | `slot 9b, gen 3b, baseline_age 5b, mask 8b` (25) |
 //! | PROXY | `slot 9b, gen 3b, x 16b, y 16b, z 12b, kind 4b, heading 7b` (67, complete entry) |
 //! | OWNER | `slot 9b, gen 3b, ownership_epoch u16, owner_seq u16` (44) |
+//!
+//! # Record bodies (v1, `[INVENTED]`, to be recorded in `spec/net.md`)
+//!
+//! Both bodies are `vn-repl`'s kinematic record (`vn_repl::delta::encode_kin_delta`), least-significant bit first like
+//! these headers ([`crate::bits`]), so the 8-bit `mask` above is the first field of the body:
+//!
+//! - **SNAPSHOT** (S→C): `mask 8b` then, per set bit, either `1 ‖ small signed delta` against the baseline
+//!   `baseline_age` ticks back, or `0 ‖ full value`; with `baseline_age = 0` (no baseline) the mask is `0xFF` and
+//!   every field is full width. The sender picks the newest **acknowledged** state within 31 ticks; the receiver
+//!   MUST decode and keep every record it receives, keyed by `(slot, gen)` and tick, whether or not the slot's
+//!   `Spawn` has arrived yet (a packet ack means "the client holds this baseline"). Records are not
+//!   self-delimiting: one undecodable record ends the chunk.
+//! - **OWNER** (C→S): always a keyframe record (`mask 0xFF`, all fields full width, no baseline): the server
+//!   never acknowledges OWNER state, so there is nothing to delta against.
 
 use vn_types::ClientSlot;
 

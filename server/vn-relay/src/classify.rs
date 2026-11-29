@@ -18,34 +18,35 @@
 //! ViNetwork extension (ADR-0002 §D2.5, VN-E2): VNR control `0x0F`, sub-type `0x01` REBIND, exactly 160 B:
 //! `0x0F ‖ 0x01 ‖ route_ticket (74 B) ‖ rebind_id u64 ‖ netcode keep-alive (next seq) ‖ zero pad`.
 
+//!
+//! Since wave 2 every size, constant and parser here is `vn-proto`'s ([`vn_proto::netcode`], [`vn_proto::vnr`]):
+//! the relay, the gateway's `vn-net` server and the client agree byte for byte. This module only orders the checks
+//! cheapest first and names the drop reasons.
+
 use thiserror::Error;
+use vn_proto::ProtoError;
+use vn_proto::netcode::{self, PacketType, Receiver};
+use vn_proto::vnr;
 
 /// netcode version string, including the terminating NUL.
-pub const NETCODE_VERSION: &[u8; 13] = b"NETCODE 1.03\0";
+pub const NETCODE_VERSION: &[u8; 13] = &vn_proto::NETCODE_VERSION_INFO;
 /// ViNetwork protocol id, major 1 (ADR-0002 §D8): `0x564E4554_0001_0000` ("VNET").
-pub const PROTOCOL_ID: u64 = 0x564E_4554_0001_0000;
+pub const PROTOCOL_ID: u64 = vn_proto::PROTOCOL_ID;
 /// Exact size of a connection request.
-pub const REQUEST_LEN: usize = 1086;
+pub const REQUEST_LEN: usize = netcode::CONNECTION_REQUEST_BYTES;
 /// Exact size of a REBIND.
-pub const REBIND_LEN: usize = 160;
+pub const REBIND_LEN: usize = vnr::REBIND_BYTES;
 /// Largest datagram a client may send: prefix + 8 B sequence + 1,200 B ciphertext + 16 B tag (ADR-0002 §D5).
-pub const MAX_CLIENT_DATAGRAM: usize = 1225;
+pub const MAX_CLIENT_DATAGRAM: usize = netcode::MAX_DATAGRAM_BYTES;
 /// First byte of a VNR control datagram.
-pub const VNR_PREFIX: u8 = 0x0F;
+pub const VNR_PREFIX: u8 = vnr::VNR_PREFIX;
 /// VNR sub-type of a REBIND.
-pub const VNR_REBIND: u8 = 0x01;
+pub const VNR_REBIND: u8 = vnr::VNR_KIND_REBIND;
 /// Length of a route ticket inside a REBIND.
-pub const ROUTE_TICKET_LEN: usize = 74;
+pub const ROUTE_TICKET_LEN: usize = vnr::ROUTE_TICKET_BYTES;
 
-const TAG_LEN: usize = 16;
-const OFF_VERSION: usize = 1;
-const OFF_PROTOCOL: usize = 14;
-const OFF_EXPIRY: usize = 22;
-const OFF_NONCE: usize = 30;
-const NONCE_LEN: usize = 24;
-const OFF_TICKET: usize = 2;
-const OFF_REBIND_ID: usize = OFF_TICKET + ROUTE_TICKET_LEN; // 76
-const OFF_KEEPALIVE: usize = OFF_REBIND_ID + 8; // 84
+const TAG_LEN: usize = netcode::MAC_BYTES;
+const NONCE_LEN: usize = netcode::CONNECT_TOKEN_NONCE_BYTES;
 
 /// netcode packet types (low nibble of the prefix byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,13 +140,8 @@ pub enum ClassifyError {
     TypeSize,
 }
 
-fn u64_le(b: &[u8], off: usize) -> Option<u64> {
-    let end = off.checked_add(8)?;
-    let s: [u8; 8] = b.get(off..end)?.try_into().ok()?;
-    Some(u64::from_le_bytes(s))
-}
-
 /// Reads a netcode sequence of `n` (1..=8) little-endian bytes at `off`.
+#[cfg(test)]
 fn seq_le(b: &[u8], off: usize, n: usize) -> Option<u64> {
     let end = off.checked_add(n)?;
     let bytes = b.get(off..end)?;
@@ -176,29 +172,18 @@ pub fn classify(
 }
 
 fn classify_request(d: &[u8], now: u64, max: u64) -> Result<PacketClass<'_>, ClassifyError> {
-    if d.len() != REQUEST_LEN {
-        return Err(ClassifyError::RequestSize);
-    }
-    let version = d
-        .get(OFF_VERSION..OFF_PROTOCOL)
-        .ok_or(ClassifyError::RequestSize)?;
-    if version != NETCODE_VERSION {
-        return Err(ClassifyError::Version);
-    }
-    if u64_le(d, OFF_PROTOCOL) != Some(PROTOCOL_ID) {
-        return Err(ClassifyError::ProtocolId);
-    }
-    let expire = u64_le(d, OFF_EXPIRY).ok_or(ClassifyError::RequestSize)?;
+    let req = netcode::parse_connection_request(d, PROTOCOL_ID).map_err(|e| match e {
+        ProtoError::VersionMismatch => ClassifyError::Version,
+        ProtoError::ProtocolMismatch => ClassifyError::ProtocolId,
+        _ => ClassifyError::RequestSize,
+    })?;
+    let expire = req.expire_timestamp;
     if expire <= now || expire > now.saturating_add(max) {
         return Err(ClassifyError::Expiry);
     }
-    let nonce: &[u8; NONCE_LEN] = d
-        .get(OFF_NONCE..OFF_NONCE.saturating_add(NONCE_LEN))
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ClassifyError::RequestSize)?;
     Ok(PacketClass::Request(RequestView {
         expire_unix_s: expire,
-        nonce,
+        nonce: req.token_nonce,
     }))
 }
 
@@ -206,70 +191,45 @@ fn classify_vnr(d: &[u8]) -> Result<PacketClass<'_>, ClassifyError> {
     if d.len() != REBIND_LEN || d.get(1) != Some(&VNR_REBIND) {
         return Err(ClassifyError::Vnr);
     }
-    let ticket: &[u8; ROUTE_TICKET_LEN] = d
-        .get(OFF_TICKET..OFF_REBIND_ID)
-        .and_then(|s| s.try_into().ok())
-        .ok_or(ClassifyError::Vnr)?;
-    let rebind_id = u64_le(d, OFF_REBIND_ID).ok_or(ClassifyError::Vnr)?;
-    // Embedded netcode keep-alive: prefix (n << 4) | 4, n sequence bytes, 8 B ciphertext, 16 B tag.
-    let prefix = *d.get(OFF_KEEPALIVE).ok_or(ClassifyError::RebindKeepAlive)?;
-    if prefix & 0x0F != NetcodeType::KeepAlive as u8 {
-        return Err(ClassifyError::RebindKeepAlive);
-    }
-    let n = usize::from(prefix >> 4);
-    if !(1..=8).contains(&n) {
-        return Err(ClassifyError::RebindKeepAlive);
-    }
-    let seq =
-        seq_le(d, OFF_KEEPALIVE.saturating_add(1), n).ok_or(ClassifyError::RebindKeepAlive)?;
-    // The keep-alive must fit before the end (always true for n ≤ 8: 84 + 1 + 8 + 24 = 117 ≤ 160).
-    let ka_end = OFF_KEEPALIVE
-        .saturating_add(1)
-        .saturating_add(n)
-        .saturating_add(8)
-        .saturating_add(TAG_LEN);
-    if ka_end > d.len() || seq == u64::MAX {
-        return Err(ClassifyError::RebindKeepAlive);
-    }
+    let rb = vnr::parse_rebind(d).map_err(|e| match e {
+        ProtoError::Invalid("REBIND keep-alive") | ProtoError::BadSize { .. } => {
+            ClassifyError::RebindKeepAlive
+        }
+        _ => ClassifyError::Vnr,
+    })?;
+    // The embedded keep-alive's clear header: type, sequence length, size, and not the reserved sequence.
+    let keepalive_seq = rb
+        .keep_alive_sequence()
+        .map_err(|_| ClassifyError::RebindKeepAlive)?;
     Ok(PacketClass::Rebind(RebindView {
-        ticket,
-        rebind_id,
-        keepalive_seq: seq,
+        ticket: rb.ticket,
+        rebind_id: rb.rebind_id,
+        keepalive_seq,
     }))
 }
 
 fn classify_session(d: &[u8], prefix: u8) -> Result<PacketClass<'_>, ClassifyError> {
-    let ty = prefix & 0x0F;
-    let n = usize::from(prefix >> 4);
-    let kind = match ty {
-        1 | 2 => return Err(ClassifyError::ServerOnlyType),
-        3 => NetcodeType::Response,
-        4 => NetcodeType::KeepAlive,
-        5 => NetcodeType::Payload,
-        6 => NetcodeType::Disconnect,
+    // Type and sequence length first (one byte), then `vn-proto`'s size rules.
+    let kind = match PacketType::from_nibble(prefix & 0x0F) {
+        Err(_) => return Err(ClassifyError::InvalidType),
         // 0 with a non-zero high nibble is not a request either.
-        0 => return Err(ClassifyError::RequestSize),
-        _ => return Err(ClassifyError::InvalidType),
+        Ok(PacketType::ConnectionRequest) => return Err(ClassifyError::RequestSize),
+        Ok(PacketType::ConnectionDenied | PacketType::ConnectionChallenge) => {
+            return Err(ClassifyError::ServerOnlyType);
+        }
+        Ok(PacketType::ConnectionResponse) => NetcodeType::Response,
+        Ok(PacketType::KeepAlive) => NetcodeType::KeepAlive,
+        Ok(PacketType::Payload) => NetcodeType::Payload,
+        Ok(PacketType::Disconnect) => NetcodeType::Disconnect,
     };
-    if !(1..=8).contains(&n) {
+    if !(1..=8).contains(&(prefix >> 4)) {
         return Err(ClassifyError::SequenceBytes);
     }
-    let overhead = 1usize.saturating_add(n).saturating_add(TAG_LEN);
-    let body = d
-        .len()
-        .checked_sub(overhead)
-        .ok_or(ClassifyError::TypeSize)?;
-    let ok = match kind {
-        NetcodeType::Response => body == 8 + 300,
-        NetcodeType::KeepAlive => body == 8,
-        NetcodeType::Payload => (1..=1200).contains(&body),
-        NetcodeType::Disconnect => body == 0,
-        _ => false,
-    };
-    if ok {
-        Ok(PacketClass::Session(kind))
-    } else {
-        Err(ClassifyError::TypeSize)
+    match netcode::parse_encrypted(d, Receiver::Server) {
+        Ok(_) => Ok(PacketClass::Session(kind)),
+        Err(ProtoError::ReservedSequence) => Err(ClassifyError::SequenceBytes),
+        Err(ProtoError::WrongReceiver(_)) => Err(ClassifyError::ServerOnlyType),
+        Err(_) => Err(ClassifyError::TypeSize),
     }
 }
 

@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: entities, components and entity hooks (ADR-0004 §c, §c.3, §d.1; C§5.5).
+/// Networked entities and their declared components. Entity state lives only in components
+/// (SR2); writes need authority (SR4, `NotAuthorityError`). No gameplay types: models are opaque
+/// adapter names ([UNKNOWN] for GTA VI, Q-005).
+package vn:entities@0.1.0;
+
+/// Spawn, despawn and read or move entities on the sim side.
+/// @vn server-only
+@since(version = 0.1.0)
+interface entities {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, player-id, vec3};
+
+  /// Framework entity classes; the adapter maps them to game objects.
+  /// @vn open
+  @since(version = 0.1.0)
+  enum entity-kind {
+    other,
+    ped,
+    vehicle,
+    object,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  variant entity-error {
+    other,
+    not-found,
+    not-authority,
+    quota,
+    invalid-model,
+  }
+
+  /// Spawn options; fields are appended only as options (ADR-0006 §4.3).
+  /// @vn options
+  @since(version = 0.1.0)
+  record spawn-opts {
+    /// Opaque adapter model name.
+    /// @vn max-len=64
+    model: option<string>,
+    /// Degrees, 0..360.
+    /// @vn range=0..360 finite
+    heading: option<f32>,
+    /// Simulation owner preference (the framework still decides, C§2.1).
+    owner: option<player-id>,
+  }
+
+  /// Spawn in the caller's Space at `pos`.
+  /// @vn cost=normal
+  @since(version = 0.1.0)
+  spawn: func(kind: entity-kind, pos: vec3, opts: spawn-opts) -> result<entity-id, entity-error>;
+
+  /// @vn cost=normal
+  @since(version = 0.1.0)
+  despawn: func(e: entity-id) -> result<_, entity-error>;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  exists: func(e: entity-id) -> bool;
+
+  /// True if this executor holds authority for `e` (writes succeed).
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  is-authority: func(e: entity-id) -> bool;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  kind-of: func(e: entity-id) -> option<entity-kind>;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  position: func(e: entity-id) -> result<vec3, entity-error>;
+
+  /// Server move within the entity's Space (a teleport across Spaces is `instances.teleport`).
+  /// @vn cost=normal
+  @since(version = 0.1.0)
+  set-position: func(e: entity-id, pos: vec3) -> result<_, entity-error>;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  heading: func(e: entity-id) -> result<f32, entity-error>;
+
+  /// @vn cost=normal
+  /// @vn param=deg range=0..360 finite
+  @since(version = 0.1.0)
+  set-heading: func(e: entity-id, deg: f32) -> result<_, entity-error>;
+
+  /// The current simulation owner (a client), if any.
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  owner: func(e: entity-id) -> option<player-id>;
+}
+
+/// Declared components (records tagged `@vn component`): server-write only, replicated per their
+/// `replicate=` default, migrate with the entity, durable to the last checkpoint (C§5.2).
+/// @vn server-only
+@since(version = 0.1.0)
+interface components {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, schema-id};
+  @since(version = 0.1.0)
+  use entities.{entity-error};
+
+  /// @vn typed=schema payload=result cost=cheap
+  @since(version = 0.1.0)
+  get: func(e: entity-id, schema: schema-id) -> option<list<u8>>;
+
+  /// Needs authority; the value is validated against the schema and its `max-bytes`.
+  /// @vn typed=schema payload=payload cost=normal
+  /// @vn param=payload max-len=16384
+  @since(version = 0.1.0)
+  set: func(e: entity-id, schema: schema-id, payload: list<u8>) -> result<_, entity-error>;
+
+  /// @vn typed=schema cost=cheap
+  @since(version = 0.1.0)
+  has: func(e: entity-id, schema: schema-id) -> bool;
+
+  /// @vn typed=schema cost=normal
+  @since(version = 0.1.0)
+  remove: func(e: entity-id, schema: schema-id) -> result<bool, entity-error>;
+}
+
+/// Entity lifecycle hooks (C§5.5). Cells never surface: a Cell crash or VM restart is
+/// `entity.arrived{reason: recovered}` (SR11).
+/// @vn server-only
+@since(version = 0.1.0)
+interface entity-hooks {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{handler, subscription, schema-id};
+
+  /// Restrict a hook to entities carrying a component.
+  @since(version = 0.1.0)
+  record hook-filter {
+    component: option<schema-id>,
+  }
+
+  /// @vn hook=entity.spawned handler=fn:entity-dispatch.on-spawned
+  @since(version = 0.1.0)
+  on-spawned: func(fn: handler, filter: option<hook-filter>) -> subscription;
+
+  /// @vn hook=entity.despawned handler=fn:entity-dispatch.on-despawned
+  @since(version = 0.1.0)
+  on-despawned: func(fn: handler, filter: option<hook-filter>) -> subscription;
+
+  /// Synchronous, <= 2 ms, on the old executor.
+  /// @vn hook=entity.leaving handler=fn:entity-dispatch.on-leaving
+  @since(version = 0.1.0)
+  on-leaving: func(fn: handler, filter: option<hook-filter>) -> subscription;
+
+  /// On the new executor; re-arm local state here.
+  /// @vn hook=entity.arrived handler=fn:entity-dispatch.on-arrived
+  @since(version = 0.1.0)
+  on-arrived: func(fn: handler, filter: option<hook-filter>) -> subscription;
+
+  /// Advisory, <= 2 ms, no veto.
+  /// @vn hook=entity.spaceChanging handler=fn:entity-dispatch.on-space-changing
+  @since(version = 0.1.0)
+  on-space-changing: func(fn: handler, filter: option<hook-filter>) -> subscription;
+
+  /// Real Space changes only (never internal handoffs, G3).
+  /// @vn hook=entity.spaceChanged handler=fn:entity-dispatch.on-space-changed
+  @since(version = 0.1.0)
+  on-space-changed: func(fn: handler, filter: option<hook-filter>) -> subscription;
+}
+
+/// Host -> script deliveries of entity hooks.
+/// @vn server-only
+@since(version = 0.1.0)
+interface entity-dispatch {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id};
+  @since(version = 0.1.0)
+  use vn:types/server@0.1.0.{space-ref};
+
+  /// @vn open
+  @since(version = 0.1.0)
+  enum despawn-reason {
+    other,
+    script,
+    owner-left,
+    recovered-stale,
+    space-closed,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  enum leave-reason {
+    other,
+    handoff,
+    space,
+    unload,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  enum arrive-reason {
+    other,
+    handoff,
+    space,
+    recovered,
+    reload,
+  }
+
+  /// Why a Space changed (C§5.5).
+  /// @vn open
+  @since(version = 0.1.0)
+  enum space-change-cause {
+    other,
+    edge-cross,
+    rebalance,
+    voluntary,
+    drain,
+    overload,
+    interior-enter,
+    interior-exit,
+    instance-enter,
+    instance-exit,
+    teleport,
+  }
+
+  @since(version = 0.1.0)
+  record entity-spawned {
+    entity: entity-id,
+  }
+
+  @since(version = 0.1.0)
+  record entity-despawned {
+    entity: entity-id,
+    reason: despawn-reason,
+  }
+
+  @since(version = 0.1.0)
+  record entity-leaving {
+    entity: entity-id,
+    /// Set when the entity leaves its Space; handoffs between executors carry none.
+    to: option<space-ref>,
+    reason: leave-reason,
+  }
+
+  @since(version = 0.1.0)
+  record entity-arrived {
+    entity: entity-id,
+    %from: option<space-ref>,
+    reason: arrive-reason,
+  }
+
+  @since(version = 0.1.0)
+  record entity-space-changing {
+    entity: entity-id,
+    to: space-ref,
+    cause: space-change-cause,
+  }
+
+  @since(version = 0.1.0)
+  record entity-space-changed {
+    entity: entity-id,
+    %from: space-ref,
+    to: space-ref,
+    cause: space-change-cause,
+  }
+
+  @since(version = 0.1.0)
+  on-spawned: func(ev: entity-spawned);
+  @since(version = 0.1.0)
+  on-despawned: func(ev: entity-despawned);
+  @since(version = 0.1.0)
+  on-leaving: func(ev: entity-leaving);
+  @since(version = 0.1.0)
+  on-arrived: func(ev: entity-arrived);
+  @since(version = 0.1.0)
+  on-space-changing: func(ev: entity-space-changing);
+  @since(version = 0.1.0)
+  on-space-changed: func(ev: entity-space-changed);
+}
+
+/// Client side, read-only: the local replicated world (ADR-0004 §c). Ids are wire ids (C§2.5).
+/// @vn namespace=entities
+@since(version = 0.1.0)
+interface view {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, player-id, schema-id, vec3};
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  exists: func(e: entity-id) -> bool;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  position: func(e: entity-id) -> option<vec3>;
+
+  /// A component replicated to this client (`replicate=owner|nearby|space`).
+  /// @vn typed=schema payload=result cost=cheap
+  @since(version = 0.1.0)
+  component: func(e: entity-id, schema: schema-id) -> option<list<u8>>;
+
+  /// This client's player.
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  local-player: func() -> player-id;
+
+  /// This client's ped, once spawned.
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  local-ped: func() -> option<entity-id>;
+}

@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: timers (ADR-0004 SR7, SR10, §c.3).
+/// Executor-local timers (dropped on any move, reload or VM taint) and named entity timers that
+/// migrate with the entity and survive handoffs, Space changes, reloads and VM restarts (SR7).
+/// `vn.sleep(ms)` in the prelude is built on `after`.
+package vn:timers@0.1.0;
+
+/// Executor-local timers on every side.
+@since(version = 0.1.0)
+interface timers {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{handler, subscription};
+
+  /// Run `fn` once after `ms`.
+  /// @vn handler=fn:timers-dispatch.on-timer cost=cheap
+  /// @vn param=ms range=0..86400000
+  @since(version = 0.1.0)
+  after: func(ms: u32, fn: handler) -> subscription;
+
+  /// Run `fn` every `ms` (>= one tick on sim).
+  /// @vn handler=fn:timers-dispatch.on-timer cost=cheap
+  /// @vn param=ms range=1..86400000
+  @since(version = 0.1.0)
+  every: func(ms: u32, fn: handler) -> subscription;
+}
+
+/// Host -> script delivery of local timers.
+@since(version = 0.1.0)
+interface timers-dispatch {
+  @since(version = 0.1.0)
+  on-timer: func();
+}
+
+/// Sim-side tick callbacks and named entity timers (no per-entity tick callbacks, SR7).
+/// @vn namespace=timers server-only
+@since(version = 0.1.0)
+interface entity-timers {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, handler, subscription};
+  @since(version = 0.1.0)
+  use vn:entities/entities@0.1.0.{entity-error};
+
+  /// A timer name, unique per (entity, resource).
+  /// @vn max-len=64
+  @since(version = 0.1.0)
+  type timer-name = string;
+
+  /// Run `fn` at `hz` per second on this executor; pair it with `world.query` (SR7).
+  /// @vn handler=fn:entity-timers-dispatch.on-tick cost=normal
+  /// @vn param=hz range=1..30
+  @since(version = 0.1.0)
+  tick: func(hz: u8, fn: handler) -> subscription;
+
+  /// Arm a named entity timer; `payload` <= 256 B is delivered to `on-entity-timer` handlers.
+  /// Re-arming a name replaces it. Needs authority.
+  /// @vn cost=cheap
+  /// @vn param=ms range=1..86400000
+  /// @vn param=payload max-len=256
+  @since(version = 0.1.0)
+  arm: func(e: entity-id, name: timer-name, ms: u32, repeat: bool, payload: list<u8>) -> result<_, entity-error>;
+
+  /// @vn cost=cheap
+  @since(version = 0.1.0)
+  disarm: func(e: entity-id, name: timer-name) -> result<bool, entity-error>;
+
+  /// Handle the entity timers called `name` (registered again on `resource.start`).
+  /// @vn handler=fn:entity-timers-dispatch.on-entity-timer
+  @since(version = 0.1.0)
+  on-fired: func(name: timer-name, fn: handler) -> subscription;
+}
+
+/// Host -> script deliveries of tick callbacks and entity timers.
+/// @vn server-only
+@since(version = 0.1.0)
+interface entity-timers-dispatch {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, tick};
+
+  @since(version = 0.1.0)
+  on-tick: func(tick: tick);
+
+  @since(version = 0.1.0)
+  on-entity-timer: func(e: entity-id, payload: list<u8>);
+}

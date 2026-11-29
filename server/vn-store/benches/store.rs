@@ -5,9 +5,11 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use vn_repl::{DecisionId, Digest32, Kinematics, Signature64};
 use vn_store::checkpoint::{
-    Aabb, CheckpointBatch, CheckpointCore, EntityRecord, IdBlocks, InboundLink, LeaseView,
-    LinkVerifier, SignedOffer, StoreCommand, ValidationInput, validate_batch,
+    Aabb, CheckpointBatch, CheckpointCore, CheckpointEntity, EntityRecord, IdBlocks, InboundLink,
+    LeaseHistory, LeaseView, Lineage, LinkVerifier, StoreCommand, ValidationInput, decode_batch,
+    encode_batch, validate_batch,
 };
 use vn_store::storage::envelope::{self, RecordKind, Scope};
 use vn_store::storage::{Durability, Engine, MemEngine, Table, TagKey, WriteBatch};
@@ -18,14 +20,20 @@ use vn_types::{
 
 struct AllLinks;
 impl LinkVerifier for AllLinks {
-    fn offer_signed(&self, _: &SignedOffer) -> bool {
+    fn node_signed(&self, _: NodeId, _: &Digest32, _: &Signature64) -> bool {
         true
     }
-    fn decision(&self, _: EntityId, _: u64, _: CellId, _: AuthorityEpoch) -> bool {
+    fn cm_signed(&self, _: &Digest32, _: &Signature64) -> bool {
         true
     }
-    fn resolve(&self, _: EntityId, _: u64, _: CellId, _: AuthorityEpoch) -> bool {
+    fn decision(&self, _: DecisionId, _: EntityId, _: CellId) -> bool {
         true
+    }
+}
+struct NoHistory;
+impl LeaseHistory for NoHistory {
+    fn holder_at(&self, _: CellId, _: LeaseEpoch) -> Option<NodeId> {
+        None
     }
 }
 struct NoBlocks;
@@ -35,14 +43,34 @@ impl IdBlocks for NoBlocks {
     }
 }
 
-fn batch(n: usize, component_bytes: usize, tick: u64, link: InboundLink) -> CheckpointBatch {
+/// `n` entities with `fields` component fields each (≈5 B per field): 800 fields ≈ 4 KB per entity (C2).
+fn batch(n: usize, fields: usize, tick: u64, link: InboundLink) -> CheckpointBatch {
     let entities = (0..n)
-        .map(|i| EntityRecord {
-            entity: EntityId::new(1 + i as u64).unwrap(),
-            authority_epoch: AuthorityEpoch::new(3),
-            position: Vec3::new((i % 200) as f32, (i / 200) as f32, 1.0),
-            link,
-            components: BoundedBytes::new(vec![(i % 251) as u8; component_bytes]).unwrap(),
+        .map(|i| {
+            let mut record = EntityRecord::new(
+                EntityId::new(1 + i as u64).unwrap(),
+                1,
+                Kinematics {
+                    pos: Vec3::new((i % 200) as f32, (i / 200) as f32, 1.0),
+                    ..Default::default()
+                },
+                Tick::new(1),
+            );
+            record.authority_epoch = AuthorityEpoch::new(3);
+            let comps = (0..fields.div_ceil(64).min(64))
+                .map(|c| vn_repl::ComponentValue {
+                    id: c as u16,
+                    version: 1,
+                    values: BoundedVec::new(vec![(i % 251) as u32; 64]).unwrap(),
+                    last_writer: None,
+                })
+                .collect();
+            record.components = BoundedVec::new(comps).unwrap();
+            CheckpointEntity {
+                record,
+                inbound: link,
+                lineage: Lineage::empty(),
+            }
         })
         .collect();
     CheckpointBatch {
@@ -50,6 +78,7 @@ fn batch(n: usize, component_bytes: usize, tick: u64, link: InboundLink) -> Chec
         auth_space: AuthSpaceId::new(1),
         lease_epoch: LeaseEpoch::new(1),
         tick: Tick::new(tick),
+        writer: NodeId::new(3),
         entities: BoundedVec::new(entities).unwrap(),
         offer_copies: BoundedVec::empty(),
         tombstones: BoundedVec::empty(),
@@ -85,15 +114,15 @@ fn bench_envelope(c: &mut Criterion) {
 fn bench_checkpoint(c: &mut Criterion) {
     let mut g = c.benchmark_group("checkpoint");
     // 500 entities × 4 KB ≈ 2 MB: one busy Cell's batch (C2 planning load).
-    let prev = batch(500, 4000, 100, InboundLink::Fresh);
-    let next = batch(500, 4000, 250, InboundLink::Held);
-    let bytes = next.to_bytes().unwrap();
+    let prev = batch(500, 800, 100, InboundLink::Fresh);
+    let next = batch(500, 800, 250, InboundLink::Fresh);
+    let bytes = encode_batch(&next).unwrap();
     g.throughput(Throughput::Bytes(bytes.len() as u64));
     g.bench_function("encode_500x4KB", |b| {
-        b.iter(|| black_box(&next).to_bytes().unwrap().len())
+        b.iter(|| encode_batch(black_box(&next)).unwrap().len())
     });
     g.bench_function("decode_500x4KB", |b| {
-        b.iter(|| CheckpointBatch::from_bytes(black_box(&bytes)).unwrap())
+        b.iter(|| decode_batch(black_box(&bytes)).unwrap())
     });
     let lease = LeaseView {
         holder: NodeId::new(3),
@@ -110,6 +139,7 @@ fn bench_checkpoint(c: &mut Criterion) {
                 floor: None,
                 prev: Some(&prev),
                 ids: &NoBlocks,
+                history: &NoHistory,
                 links: &AllLinks,
                 now: Tick::new(10_000),
             };

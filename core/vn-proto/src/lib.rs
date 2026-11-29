@@ -15,7 +15,9 @@
 //! | [`fragment`] | fragmentation and bounded reassembly (§D6, §5.11) |
 //! | [`ack`] | sequence numbers, ack bitfields, fixed-capacity sequence buffers (§D5, §D7) |
 //! | [`snapshot`] | SNAPSHOT / PROXY / OWNER record envelopes for `vn-repl` (§D5) |
-//! | [`control`] | CONTROL envelope (`type u16, ver u8`, B1), type registry, Hello/Welcome/RouteTicket/Drain/Kick |
+//! | [`control`] | CONTROL envelope (`type u16, ver u8`, B1), Hello/Welcome/RouteTicket/Drain/Kick |
+//! | [`replctl`] | replication CONTROL: Spawn, Despawn, OwnershipGrant/Revoke, Correction |
+//! | [`registry`] | the message-type registry: ranges (client wire, bus, replication, persisted) and replication schemas |
 //! | [`bits`] | bounded bit packing |
 //!
 //! ## Safety rules (ADR-0001 rev 4 §4 I0)
@@ -43,6 +45,8 @@ pub mod control;
 pub mod error;
 pub mod fragment;
 pub mod netcode;
+pub mod registry;
+pub mod replctl;
 pub mod snapshot;
 pub mod version;
 pub mod vnp;

@@ -42,5 +42,6 @@ static_assert(!std::is_convertible_v<decltype(&may_throw), decltype(vn_adapter_a
 static_assert(noexcept(vn_core_abi_version()));
 static_assert(noexcept(vn_core_pump(nullptr, nullptr, nullptr)));
 static_assert(noexcept(vn_core_create(nullptr, nullptr, nullptr, nullptr)));
+static_assert(noexcept(vn_core_connect_token(nullptr, nullptr, 0, 0)));
 
 int main() { return VN_ADAPTER_ABI_MAJOR_OF(VN_ADAPTER_ABI_VERSION) == 1u ? 0 : 1; }

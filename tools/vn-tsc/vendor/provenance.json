@@ -1,0 +1,32 @@
+{
+    "schema": "vn-tsc/provenance/1",
+    "component": "typescript-to-lua",
+    "version": "1.37.3",
+    "licence": "MIT",
+    "licence_file": "vendor/typescript-to-lua.LICENSE",
+    "copyright": "Copyright (c) TypeScriptToLua Contributors",
+    "artifact": {
+        "file": "vendor/typescript-to-lua-1.37.3.tgz",
+        "kind": "npm registry tarball, byte-identical to the published package",
+        "registry_url": "https://registry.npmjs.org/typescript-to-lua/-/typescript-to-lua-1.37.3.tgz",
+        "integrity": "sha512-w0V2ysaBMfoJq1rlDwl+gv+EmSvaAZtMgSl3xb0uj63wR2m5FezNHk+wHJeL+2JuRilOJHa5GB6c+dooCKme1g==",
+        "shasum_sha1": "dd11cefcd29bce2bb8df8dec3a22be648dff3422",
+        "sha256": "fc607f4b4405f9e64aff296348499951707a0f944545efd2fd84dd62ef45d42b",
+        "bytes": 206481
+    },
+    "source": {
+        "repository": "https://github.com/TypeScriptToLua/TypeScriptToLua",
+        "tag": "v1.37.3",
+        "tag_object": "655febb93b35faf2e2bc76d204980bb6804f9c7d",
+        "commit": "5c23034fba97aba466c124a77d2576c129f2ce84",
+        "commit_date": "2026-11-24T21:51:17+01:00"
+    },
+    "peer": {
+        "typescript": "6.0.2",
+        "typescript_integrity": "sha512-bGdAIrZ0wiGDo5l8c++HWtbaNCWTS4UTv7RaTH/ThVIgjkveJt83m74bBHMJkuCbslY8ixgLBVZJIOiQlQTjfQ==",
+        "typescript_licence": "Apache-2.0"
+    },
+    "retrieved": "2026-11-29",
+    "retrieved_by": "scripting-engineer (wave 2, M2c)",
+    "modifications": "none to the tarball; the fork is this tarball plus patches/series applied by scripts/build.mjs (ADR-0004 TP1-TP10)"
+}

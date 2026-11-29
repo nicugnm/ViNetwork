@@ -174,14 +174,15 @@ fn create_validates_inputs() {
 }
 
 #[test]
-fn connects_over_loopback_udp_and_mirrors_entities() {
+fn connects_with_a_token_over_udp_and_mirrors_entities() {
     let server = UdpDevServer::spawn(DevServerConfig::default()).unwrap();
     let h = host(0, "scenario=circle;speed=3");
-    let addr = server.addr().to_string();
-    // SAFETY: live core; address borrowed for the call.
-    assert_eq!(unsafe { vn_core_connect(h.core, vn_str::of(&addr)) }, VN_OK);
+    let (token, session) = server.mint_token().unwrap();
+    // SAFETY: live core; token borrowed for the call.
+    let status = unsafe { vn_core_connect_token(h.core, token.as_ptr(), token.len(), session) };
+    assert_eq!(status, VN_OK, "{}", last_error());
     // SAFETY: live core; second connect is a state error.
-    let status = unsafe { vn_core_connect(h.core, vn_str::of(&addr)) };
+    let status = unsafe { vn_core_connect_token(h.core, token.as_ptr(), token.len(), session) };
     assert_eq!(status, VN_E_STATE);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut in_session_frames = 0;
@@ -207,6 +208,7 @@ fn connects_over_loopback_udp_and_mirrors_entities() {
     assert_eq!(status, VN_OK);
     assert!(n >= 6);
     assert_eq!(evs[0].kind, VN_CORE_EVENT_CONNECTED);
+    assert_eq!(evs[0].value, i64::try_from(session).unwrap());
 
     let mut total = 0u32;
     // SAFETY: count-only query (capacity 0, null array).
@@ -254,24 +256,34 @@ fn connects_over_loopback_udp_and_mirrors_entities() {
     assert_eq!(unsafe { vn_core_get_state(h.core, &raw mut state) }, VN_OK);
     assert_eq!(state, VN_CORE_STATE_DISCONNECTED);
     teardown(&h);
-    let ss = server.stop();
+    let (ss, net) = server.stop();
     assert_eq!(ss.sessions_opened, 1);
+    assert!(ss.owner_accepted > 20, "{ss:?}");
+    assert_eq!(net.dropped_auth, 0, "{net:?}");
 }
 
 #[test]
-fn refuses_non_loopback_and_garbage_addresses() {
+fn refuses_the_withdrawn_dev_wire_and_malformed_tokens() {
     let h = host(0, "");
-    // SAFETY: live core; borrowed address.
-    let status = unsafe { vn_core_connect(h.core, vn_str::of("203.0.113.9:4000")) };
+    // SAFETY: live core; the address is not read.
+    let status = unsafe { vn_core_connect(h.core, vn_str::of("127.0.0.1:4000")) };
     assert_eq!(status, VN_E_UNSUPPORTED);
-    assert!(last_error().contains("loopback"));
-    let bad = vn_str {
-        ptr: b"\xff\xfe".as_ptr().cast(),
-        len: 2,
-    };
-    // SAFETY: live core; 2 readable bytes (invalid UTF-8 on purpose).
-    let status = unsafe { vn_core_connect(h.core, bad) };
+    assert!(last_error().contains("vn_core_connect_token"));
+    // SAFETY: live core; null token is refused before any read.
+    let status = unsafe { vn_core_connect_token(h.core, core::ptr::null(), 2048, 0) };
     assert_eq!(status, VN_E_INVALID_ARGUMENT);
+    let short = [0u8; 100];
+    // SAFETY: live core; 100 readable bytes.
+    let status = unsafe { vn_core_connect_token(h.core, short.as_ptr(), short.len(), 0) };
+    assert_eq!(status, VN_E_INVALID_ARGUMENT);
+    let garbage = [0xA5u8; VN_CORE_CONNECT_TOKEN_BYTES];
+    // SAFETY: live core; 2048 readable bytes that are not a token.
+    let status = unsafe { vn_core_connect_token(h.core, garbage.as_ptr(), garbage.len(), 0) };
+    assert_eq!(status, VN_E_INVALID_ARGUMENT);
+    let mut state = 99;
+    // SAFETY: valid out slot.
+    assert_eq!(unsafe { vn_core_get_state(h.core, &raw mut state) }, VN_OK);
+    assert_eq!(state, VN_CORE_STATE_DISCONNECTED);
     teardown(&h);
 }
 

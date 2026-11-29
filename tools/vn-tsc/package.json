@@ -1,0 +1,29 @@
+{
+    "name": "@vinetwork/tsc",
+    "version": "0.0.0",
+    "private": true,
+    "description": "vn-tsc: TypeScript to Luau for ViNetwork (pinned TypeScriptToLua 1.37.3 fork, ADR-0004 section b, contracts 5.17)",
+    "license": "MIT OR Apache-2.0",
+    "type": "commonjs",
+    "engines": {
+        "node": ">=22.0.0"
+    },
+    "bin": {
+        "vn-tsc": "build/vn-tsc/cli.js"
+    },
+    "scripts": {
+        "build": "node scripts/build.mjs",
+        "test": "node scripts/build.mjs && node scripts/test.mjs",
+        "check-licences": "node scripts/check-licences.mjs"
+    },
+    "dependencies": {
+        "typescript": "6.0.2",
+        "typescript-to-lua": "file:vendor/typescript-to-lua-1.37.3.tgz"
+    },
+    "devDependencies": {
+        "@types/node": "22.20.7"
+    },
+    "overrides": {
+        "graceful-fs": "4.2.11"
+    }
+}

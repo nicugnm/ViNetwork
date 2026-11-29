@@ -1,0 +1,118 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TP1 + TP2: JS bitwise operators on Luau through bit32, with ToInt32/ToUint32 results and exact operand conversion.
+
+--- a/dist/transformation/visitors/binary-expression/bit.js
++++ b/dist/transformation/visitors/binary-expression/bit.js
+@@ -83,6 +83,8 @@
+             return transformBinaryBitLibOperation(node, left, right, operator, "bit");
+         case CompilerOptions_1.LuaTarget.Lua52:
+             return transformBinaryBitLibOperation(node, left, right, operator, "bit32");
++        case CompilerOptions_1.LuaTarget.Luau:
++            return vnLuauBinaryBitOperation(node, left, right, operator);
+         default:
+             // Lua 5.3+ `>>` is arithmetic (sign-extending), but TS `>>>` is logical (zero-fill).
+             // Emit `(left & 0xFFFFFFFF) >> right` to convert to unsigned 32-bit first.
+@@ -94,6 +96,90 @@
+             return lua.createBinaryExpression(left, right, luaOperator, node);
+     }
+ }
++// vn-tsc TP1 + TP2 (ADR-0004 section b.1): Luau has no bitwise operators, so every JS bitwise operator
++// becomes a bit32 call, and the result gets the JS type: ToInt32 for & | ^ ~ << >>, ToUint32 for >>>.
++// Operands: Luau's bit32 converts with a C cast (double -> int64 -> uint32, lnumutils.h
++// luai_num2unsigned), which is only defined inside the int64 range. math.fmod(x, 2^32) is exact
++// in IEEE arithmetic, keeps x mod 2^32 and lands in (-2^32, 2^32), so the cast is always defined
++// and equals JS ToUint32 (NaN and +-Infinity become NaN, which the cast maps to 0 on x86-64 and
++// AArch64 [ASSUMED: hardware conversion of NaN], matching JS). Operands that are already uint32
++// (results of other bit32 calls) and integer literals skip the conversion.
++const vnTwo32 = 4294967296;
++const vnTwo31 = 2147483648;
++// Lua nodes whose value is already a uint32 in [0, 2^32).
++const vnRawUint32 = new WeakSet();
++// Signed wrapper `bit32.bxor(r, 2^31) - 2^31` -> its raw uint32 operand r (same value mod 2^32).
++const vnSignedWrapper = new WeakMap();
++function vnToUint32Number(value) {
++    return value >>> 0;
++}
++function vnLiteralValue(expression) {
++    if (lua.isNumericLiteral(expression)) {
++        return expression.value;
++    }
++    if (lua.isUnaryExpression(expression) &&
++        expression.operator === lua.SyntaxKind.NegationOperator &&
++        lua.isNumericLiteral(expression.operand)) {
++        return -expression.operand.value;
++    }
++    return undefined;
++}
++function vnBit32Call(name, args, node) {
++    const call = lua.createCallExpression(lua.createTableIndexExpression(lua.createIdentifier("bit32"), lua.createStringLiteral(name)), args, node);
++    vnRawUint32.add(call);
++    return call;
++}
++function vnBitOperand(expression, node) {
++    const raw = vnSignedWrapper.get(expression);
++    if (raw !== undefined) {
++        return raw;
++    }
++    if (vnRawUint32.has(expression)) {
++        return expression;
++    }
++    const literal = vnLiteralValue(expression);
++    if (literal !== undefined && Number.isFinite(literal)) {
++        return lua.createNumericLiteral(vnToUint32Number(literal), node);
++    }
++    return lua.createCallExpression(lua.createTableIndexExpression(lua.createIdentifier("math"), lua.createStringLiteral("fmod")), [expression, lua.createNumericLiteral(vnTwo32, node)], node);
++}
++function vnShiftCount(expression, node) {
++    const literal = vnLiteralValue(expression);
++    if (literal !== undefined && Number.isFinite(literal)) {
++        return lua.createNumericLiteral(vnToUint32Number(literal) & 31, node);
++    }
++    return vnBit32Call("band", [vnBitOperand(expression, node), lua.createNumericLiteral(31, node)], node);
++}
++function vnToInt32(raw, node) {
++    const wrapper = lua.createBinaryExpression(vnBit32Call("bxor", [raw, lua.createNumericLiteral(vnTwo31, node)], node), lua.createNumericLiteral(vnTwo31, node), lua.SyntaxKind.SubtractionOperator, node);
++    vnSignedWrapper.set(wrapper, raw);
++    return wrapper;
++}
++function vnLuauBinaryBitOperation(node, left, right, operator) {
++    switch (operator) {
++        case ts.SyntaxKind.AmpersandToken:
++            return vnToInt32(vnBit32Call("band", [vnBitOperand(left, node), vnBitOperand(right, node)], node), node);
++        case ts.SyntaxKind.BarToken:
++            return vnToInt32(vnBit32Call("bor", [vnBitOperand(left, node), vnBitOperand(right, node)], node), node);
++        case ts.SyntaxKind.CaretToken:
++            return vnToInt32(vnBit32Call("bxor", [vnBitOperand(left, node), vnBitOperand(right, node)], node), node);
++        case ts.SyntaxKind.LessThanLessThanToken:
++            return vnToInt32(vnBit32Call("lshift", [vnBitOperand(left, node), vnShiftCount(right, node)], node), node);
++        case ts.SyntaxKind.GreaterThanGreaterThanToken:
++            return vnToInt32(vnBit32Call("arshift", [vnBitOperand(left, node), vnShiftCount(right, node)], node), node);
++        case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken:
++            return vnBit32Call("rshift", [vnBitOperand(left, node), vnShiftCount(right, node)], node);
++    }
++    (0, utils_1.assertNever)(operator);
++}
++function vnLuauUnaryBitOperation(node, expression, operator) {
++    switch (operator) {
++        case lua.SyntaxKind.BitwiseNotOperator:
++            return vnToInt32(vnBit32Call("bnot", [vnBitOperand(expression, node)], node), node);
++        default:
++            (0, utils_1.assertNever)(operator);
++    }
++}
+ function transformUnaryBitLibOperation(node, expression, operator, lib) {
+     let bitFunction;
+     switch (operator) {
+@@ -116,6 +202,8 @@
+             return transformUnaryBitLibOperation(node, expression, operator, "bit");
+         case CompilerOptions_1.LuaTarget.Lua52:
+             return transformUnaryBitLibOperation(node, expression, operator, "bit32");
++        case CompilerOptions_1.LuaTarget.Luau:
++            return vnLuauUnaryBitOperation(node, expression, operator);
+         default:
+             return lua.createUnaryExpression(expression, operator, node);
+     }

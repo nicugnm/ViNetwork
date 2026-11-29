@@ -1,75 +1,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Small shared types: connection handles, VNP channels (ADR-0002 rev 4 §D6), 2-D bounds.
+//! Small shared types: the transport handle and channels (`vn-net`/`vn-proto`, ADR-0002 rev 4 §D6), the gateway's
+//! channel policy, 2-D bounds.
 
 use vn_types::Vec3;
 
-/// A transport connection handle issued by the `vn-net` server (opaque to the gateway).
-///
-/// Local shim: `vn-net` exports no server API yet (NEEDS); the edge child maps its handle onto this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ConnId(pub u64);
+pub use vn_net::ClientId;
+pub use vn_proto::ChannelId;
 
-/// The eight VNP channels (ADR-0002 rev 4 §D6, fixed in v1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum Channel {
-    /// 0: reliable ordered, always served.
-    Control = 0,
-    /// 1: reliable unordered, per-key version (replicated state records, rich entity state); S → C.
-    State = 1,
-    /// 2: reliable ordered script net events.
-    Events = 2,
-    /// 3: unreliable snapshots and proxies; S → C only.
-    Snapshot = 3,
-    /// 4: unreliable sequenced owner updates and input; C → S.
-    OwnerInput = 4,
-    /// 5: reliable ordered, fragmented, S → C only.
-    Bulk = 5,
-    /// 6: reliable ordered chat/UI transport.
-    ChatUi = 6,
-    /// 7: reliable unordered claims; C → S.
-    Claims = 7,
+/// True if a client may send on `ch` (§D6 directions; §5.11 "no client BULK"). Stricter than the wire table: the
+/// gateway accepts no client STATE either (replicated state flows S→C only at M1).
+pub fn client_may_send(ch: ChannelId) -> bool {
+    matches!(
+        ch,
+        ChannelId::Control
+            | ChannelId::Events
+            | ChannelId::OwnerInput
+            | ChannelId::ChatUi
+            | ChannelId::Claims
+    )
 }
 
-impl Channel {
-    /// All channels in id order.
-    pub const ALL: [Channel; 8] = [
-        Channel::Control,
-        Channel::State,
-        Channel::Events,
-        Channel::Snapshot,
-        Channel::OwnerInput,
-        Channel::Bulk,
-        Channel::ChatUi,
-        Channel::Claims,
-    ];
-
-    /// The channel with id `v`.
-    pub fn from_u8(v: u8) -> Option<Self> {
-        Self::ALL.get(usize::from(v)).copied()
-    }
-
-    /// Index 0..8.
-    pub fn index(self) -> usize {
-        usize::from(self as u8)
-    }
-
-    /// True if a client may send on this channel (§D6 directions; §5.11 "no client BULK").
-    pub fn client_may_send(self) -> bool {
-        matches!(
-            self,
-            Channel::Control
-                | Channel::Events
-                | Channel::OwnerInput
-                | Channel::ChatUi
-                | Channel::Claims
-        )
-    }
-
-    /// True for reliable channels (the 16 KB per-message cap applies, §5.11).
-    pub fn reliable(self) -> bool {
-        !matches!(self, Channel::Snapshot | Channel::OwnerInput)
-    }
+/// True for reliable channels (the 16 KB per-message cap applies, §5.11).
+pub fn reliable(ch: ChannelId) -> bool {
+    ch.spec().delivery.is_reliable()
 }
 
 /// An axis-aligned rectangle in the horizontal plane (metres): Cell bounds as gateways use them for interest and
@@ -136,15 +89,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channels() {
-        for c in Channel::ALL {
-            assert_eq!(Channel::from_u8(c as u8), Some(c));
-        }
-        assert_eq!(Channel::from_u8(8), None);
-        assert!(!Channel::Bulk.client_may_send());
-        assert!(!Channel::Snapshot.client_may_send());
-        assert!(!Channel::State.client_may_send());
-        assert!(Channel::Events.client_may_send());
+    fn channel_policy() {
+        assert!(!client_may_send(ChannelId::Bulk));
+        assert!(!client_may_send(ChannelId::Snapshot));
+        assert!(!client_may_send(ChannelId::State));
+        assert!(client_may_send(ChannelId::Events));
+        assert!(reliable(ChannelId::Events) && !reliable(ChannelId::OwnerInput));
+        assert!(!reliable(ChannelId::Snapshot));
     }
 
     #[test]

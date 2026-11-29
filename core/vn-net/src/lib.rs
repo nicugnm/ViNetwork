@@ -15,6 +15,7 @@
 //! | [`path`] | gateway-side path validation (T9: candidate, 3× anti-amplification, supersede, promotion bucket, liveness) |
 //! | [`server`] / [`client`] | sans-IO endpoints |
 //! | [`sim`] | deterministic link simulator (loss, jitter, reorder, duplication) |
+//! | [`dev`] | loopback-only connect tokens for development and tests |
 //! | [`udp`] | plain tokio UDP drivers (feature `tokio`) |
 //! | [`transport`] | `trait Transport` (§D1: a §D11 challenger replaces vn-net behind it) |
 //!
@@ -25,6 +26,19 @@
 //! sockets, the simulator. `TODO(M3)` (ADR-0002 §D1): batched I/O (`vn-net::sys`, the only module that may use
 //! `unsafe`), relay links and the relay-side provisional-flow table (in `vn-relay`), attack mode, off-site and
 //! web relays, client failover across relays and `/resume`.
+//!
+//! ## The seams (wave 2)
+//!
+//! - **Gateway** (`vn_gateway::Edge`): [`Server`] behind [`Transport`]: [`ServerEvent`] (CONNECTED with the token
+//!   user data, messages, chunks, delivery reports, promotions, disconnects), [`ClientId`] handles, per-session
+//!   calls (`mark_bound`, `route_ticket`, `send_timesync`, `link_stats`) and [`RoutedTransmit`] flags for a relay in
+//!   front (`validated` / `close`, the T9 3× bound). vn-net alone validates REBIND paths (§D2.5 steps 2-5).
+//! - **Client core**: [`Client::connect_bytes`] with the 2,048-byte token, [`Client::set_route_ticket`] from
+//!   `Welcome`/`RouteTicket`, CONTROL / SNAPSHOT / OWNER via [`ClientEvent`] and `send`/`send_chunk`; TIMESYNC
+//!   echoes are automatic by default ([`ClientConfig::auto_timesync_echo`]).
+//! - **auth**: [`crypto::seal_private_token`] / [`crypto::open_private_token`] with `vn_proto::PROTOCOL_ID` and
+//!   `vn_proto::netcode::VnUserData`, byte-exact with `netcode.c` (`tests/netcode_vector.rs`); [`dev`] mints
+//!   loopback-only tokens for tests and bots.
 //!
 //! ## Safety rules (ADR-0001 rev 4 §4 I0)
 //!
@@ -47,6 +61,7 @@
 pub mod client;
 pub mod conn;
 pub mod crypto;
+pub mod dev;
 pub mod event;
 pub mod history;
 pub mod limit;
@@ -62,6 +77,10 @@ pub mod udp;
 pub use client::{Client, ClientConfig, ClientError, ClientEvent, ClientState};
 pub use conn::{ConnEvent, Connection, ConnectionConfig, SendError, SendToken};
 pub use crypto::{ConnectTokenParams, Key, generate_connect_token};
+pub use dev::{DevTokenError, DevTokenMint};
 pub use event::{DisconnectReason, SecurityEvent, SecurityKind, Transmit};
-pub use server::{ClientId, RouteConfig, Server, ServerConfig, ServerEvent, ServerStats};
+pub use server::{
+    ClientId, LinkStats, RouteConfig, RoutedTransmit, Server, ServerConfig, ServerEvent,
+    ServerStats,
+};
 pub use transport::Transport;

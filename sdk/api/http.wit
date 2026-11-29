@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: outbound HTTP (P7; contracts §5.12; ADR-0004 §h).
+/// Outbound HTTP through `egress` only (TD3): per-resource destination allow-list, HTTPS by
+/// default, private, loopback, link-local, multicast, cluster and store addresses refused
+/// (contracts §5.12). At-most-once unless `idempotent` (then retried with `Idempotency-Key`).
+package vn:http@0.1.0;
+
+/// Exclusive with `script.eval`, also across declared dependencies and callers (ADR-0004 §h).
+/// @vn capability=http exclusive-with=script.eval server-only
+@since(version = 0.1.0)
+interface http {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{idem-key, lease, receipt};
+
+  @since(version = 0.1.0)
+  enum method {
+    get,
+    head,
+    post,
+    put,
+    patch,
+    delete,
+  }
+
+  @since(version = 0.1.0)
+  record header {
+    /// @vn max-len=256
+    name: string,
+    /// @vn max-len=8192
+    value: string,
+  }
+
+  /// @vn options
+  @since(version = 0.1.0)
+  record fetch-opts {
+    method: option<method>,
+    /// @vn max-len=64
+    headers: option<list<header>>,
+    /// <= 1 MB.
+    /// @vn max-len=1048576
+    body: option<list<u8>>,
+    /// Allows retries with an `Idempotency-Key` header (C§5.2).
+    idempotent: option<bool>,
+    /// Defaults to the CallId (P3).
+    idem: option<idem-key>,
+    /// The fence is checked by `egress` and sent to the receiver, which refuses lower epochs (F6).
+    fence: option<lease>,
+    /// Forwarded for owner backends that verify receipts with the SDK verifier (P6).
+    receipt: option<receipt>,
+    /// @vn range=1..20000
+    timeout-ms: option<u32>,
+  }
+
+  @since(version = 0.1.0)
+  record response {
+    status: u16,
+    headers: list<header>,
+    /// @vn max-len=1048576
+    body: list<u8>,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  variant http-error {
+    other,
+    destination-denied,
+    timeout,
+    too-large,
+    tls,
+    connect,
+    rate-limited,
+    stale-lease,
+  }
+
+  /// @vn errors=value cost=expensive
+  /// @vn param=url max-len=2048
+  @since(version = 0.1.0)
+  fetch: async func(url: string, opts: option<fetch-opts>) -> result<response, http-error>;
+}

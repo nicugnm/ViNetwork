@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-assets"
+description = "ViNetwork content-addressed asset store and HTTPS serving for resource client files (contracts §3.1 `assets`; ADR-0002 §D9 assets): SHA-256 blobs, signed manifests, rustls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Every dependency is a [workspace.dependencies] entry (licences checked there, D10 / ADR-0001 rev 4 §11).
+[dependencies]
+vn-types = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros", "io-util", "fs"] }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "fs"] }
+
+[[bench]]
+name = "assets"
+harness = false
+
+[lints]
+workspace = true

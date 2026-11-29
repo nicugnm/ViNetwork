@@ -214,6 +214,65 @@ impl CellWorker {
             .is_some_and(|c| c.despawn(entity, now))
     }
 
+    /// The hosted ACTIVE Cell holding `entity` (ACTIVE or OFFERING), for routing owner updates from a gateway's
+    /// `ClientBatch` (which names the entity, not the Cell).
+    pub fn cell_hosting(&self, entity: EntityId) -> Option<CellId> {
+        self.cells
+            .values()
+            .find(|c| c.phase() == CellPhase::Active && c.entities().contains_key(&entity))
+            .map(Cell::id)
+    }
+
+    /// Answers the cell manager's `AuthorityQuery{e}` (ADR-0003 §D7 forwarding chain): `Holder{epoch}` from the
+    /// Cell holding it (ACTIVE, or OFFERING with no Accept yet), else `Moved{k+1, Y, sig}` from a forwarding or
+    /// accepted outgoing RTJ entry, with the answering Cell's fencing token. `None`: no Cell here knows it.
+    pub fn answer_query(
+        &self,
+        entity: EntityId,
+    ) -> Option<(CellLeaseToken, vn_bus::msg::AnswerKind)> {
+        use vn_bus::msg::AnswerKind;
+        for c in self
+            .cells
+            .values()
+            .filter(|c| c.phase() == CellPhase::Active)
+        {
+            if let Some(h) = c.entities().get(&entity) {
+                return Some((
+                    c.token(),
+                    AnswerKind::Holder {
+                        epoch: h.record.authority_epoch,
+                    },
+                ));
+            }
+        }
+        for c in self.cells.values() {
+            let rtj = c.rtj();
+            if let Some(f) = rtj.forward(entity) {
+                return Some((
+                    c.token(),
+                    AnswerKind::Moved {
+                        epoch: f.epoch,
+                        to: f.target,
+                        link: f.offer,
+                    },
+                ));
+            }
+            if let Some(o) = rtj.outgoing(entity).filter(|o| o.accepted.is_some())
+                && let Ok(next) = o.offer.header.epoch.pair_successor()
+            {
+                return Some((
+                    c.token(),
+                    AnswerKind::Moved {
+                        epoch: next,
+                        to: o.offer.header.target,
+                        link: o.offer,
+                    },
+                ));
+            }
+        }
+        None
+    }
+
     fn handle_worker_msg(
         &mut self,
         env: Envelope,
@@ -321,6 +380,7 @@ impl CellWorker {
                     lease: None,
                     body: Message::RtjReport {
                         fenced: cell,
+                        lease_epoch,
                         reports,
                     },
                 });

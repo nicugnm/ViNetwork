@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: Instances and server teleports (C§2.1, L11; ADR-0004 §d.3; ADR-0006 §3a).
+/// Script- or operator-created Spaces (missions, apartments, arenas, lobbies) and cross-Space moves.
+/// Locked entities move only as a whole component (L11). Unstable until M4 (`vn-layers`).
+package vn:instances@0.1.0;
+
+/// @vn capability=instances.create server-only namespace=instances
+@unstable(feature = vn-layers)
+interface instances {
+  @unstable(feature = vn-layers)
+  use vn:types/server@0.1.0.{space-ref};
+
+  /// @vn options
+  @unstable(feature = vn-layers)
+  record instance-opts {
+    /// A resource-defined label for logs and `vn admin top`.
+    /// @vn max-len=64
+    label: option<string>,
+    /// @vn range=1..512
+    capacity: option<u32>,
+  }
+
+  /// @vn open
+  @unstable(feature = vn-layers)
+  variant instance-error {
+    other,
+    quota,
+    not-permitted,
+  }
+
+  /// @vn mutating cost=expensive
+  @unstable(feature = vn-layers)
+  create: async func(opts: instance-opts) -> result<space-ref, instance-error>;
+
+  /// Close the Instance; occupants get `space.closing` and move at their next Space-change moment.
+  /// @vn mutating cost=expensive
+  @unstable(feature = vn-layers)
+  close: async func(space: space-ref) -> result<_, instance-error>;
+}
+
+/// Moves into and out of Instances; `.others` is needed beyond the acting player's ped and
+/// attachment group (L11).
+/// @vn capability=instances.move server-only namespace=instances
+@unstable(feature = vn-layers)
+interface move {
+  @unstable(feature = vn-layers)
+  use vn:types/core@0.1.0.{entity-id};
+  @unstable(feature = vn-layers)
+  use vn:types/server@0.1.0.{space-ref};
+
+  /// @vn open
+  @unstable(feature = vn-layers)
+  variant move-error {
+    other,
+    locked,
+    not-permitted,
+    gone,
+  }
+
+  /// Fails with `locked` for an entity in an engagement component or under a lock.
+  /// @vn mutating cost=expensive
+  @unstable(feature = vn-layers)
+  move: async func(e: entity-id, to: space-ref) -> result<_, move-error>;
+
+  /// Moves the whole engagement component of `e`, locked or not (audited).
+  /// @vn mutating cost=expensive capability=instances.move.locked
+  @unstable(feature = vn-layers)
+  move-component: async func(e: entity-id, to: space-ref) -> result<_, move-error>;
+}
+
+/// Server-API teleport, a Space-change moment (L5 c).
+/// @vn capability=world.teleport server-only namespace=world
+@unstable(feature = vn-layers)
+interface teleport {
+  @unstable(feature = vn-layers)
+  use vn:types/core@0.1.0.{entity-id, vec3};
+  @unstable(feature = vn-layers)
+  use vn:types/server@0.1.0.{space-ref};
+  @unstable(feature = vn-layers)
+  use move.{move-error};
+
+  /// @vn mutating cost=expensive
+  @unstable(feature = vn-layers)
+  teleport: async func(e: entity-id, pos: vec3, space: option<space-ref>) -> result<_, move-error>;
+}

@@ -68,6 +68,18 @@ bus_message!(HeartbeatAck {
     clause: "contracts §5.4; ADR-0002 §D9 row 8",
 });
 
+wire_enum_u8! {
+    /// How a cell lease is granted (ADR-0003 §D3, §D7, §D13).
+    pub enum GrantMode {
+        /// A new Cell with no state (first start of a static Cell).
+        Fresh = 0,
+        /// A replacement after fencing or a cold start: `CheckpointRecover`, then RECOVERING until the sweep.
+        Recover = 1,
+        /// A re-grant to the same holder whose fenced state is intact (A4 after a cm restart): resume.
+        Resume = 2,
+    }
+}
+
 wire_struct! {
     /// A cell lease `{CellId, AuthSpaceId, interior, bounds, holder NodeId, lease_epoch}` (ADR-0003 §D3). Only to
     /// `cell-worker` (B11); `holder` MUST be the receiving node (checked by the bus).
@@ -86,6 +98,8 @@ wire_struct! {
         pub lease_epoch: LeaseEpoch,
         /// Partition-map version of the grant.
         pub map_version: u64,
+        /// Grant mode.
+        pub mode: GrantMode,
     }
 }
 bus_message!(CellLeaseGrant {
@@ -561,6 +575,29 @@ bus_message!(EntityIdBlockGrant {
     monotonic: false,
     delivery: Rpc,
     clause: "§2.5; A5 only the cell manager issues id blocks",
+});
+
+wire_struct! {
+    /// Every EntityId block grant, broadcast to every cell worker, gateway and the store: receivers need other
+    /// nodes' grants for the unseen-id check (A3) and the fresh-id check (C6). Unlike [`EntityIdBlockGrant`] it is
+    /// not addressed to the block's node.
+    pub struct EntityIdBlockNotice {
+        /// The block.
+        pub block: EntityIdBlock,
+    }
+}
+bus_message!(EntityIdBlockNotice {
+    ty: 0x2010,
+    max: 32,
+    plane: Control,
+    kind: oneway,
+    from: CELL_MANAGER,
+    to: RoleSet::of(&[Role::CellWorker, Role::Gateway, Role::Store, Role::Services]),
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "§2.5; A3 unseen-id rule; C6 fresh ids",
 });
 
 /// NodeIds per deny-list delta: ≤4,096 `[INVENTED]`.

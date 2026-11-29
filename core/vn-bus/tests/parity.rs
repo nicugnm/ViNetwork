@@ -52,6 +52,7 @@ async fn scenario(mode: Mode) -> Vec<String> {
             &Accept {
                 entity: EntityId::new(i).unwrap(),
                 epoch: AuthorityEpoch::new(1),
+                to: CellId::new(9),
             },
             lease_a,
         )
@@ -115,6 +116,7 @@ async fn scenario(mode: Mode) -> Vec<String> {
     let acc = Accept {
         entity: EntityId::new(1).unwrap(),
         epoch: AuthorityEpoch::new(1),
+        to: CellId::new(9),
     };
     let stale = SendMeta::at(Tick::new(100)).with_lease(sample_token(1, 1));
     a_b.send(&acc, stale).await.unwrap();
@@ -196,6 +198,7 @@ async fn scenario(mode: Mode) -> Vec<String> {
     let fetch = AuthorityFetch {
         entity: EntityId::new(42).unwrap(),
         anchor: None,
+        request: vn_bus::msg::FetchId(1),
     };
     let (nohandler, ()) = tokio::join!(
         a_cm.request(&fetch, SendMeta::default(), Duration::from_secs(5)),
@@ -218,11 +221,11 @@ async fn scenario(mode: Mode) -> Vec<String> {
         body: AuthorityRecordBody {
             entity: EntityId::new(42).unwrap(),
             epoch: AuthorityEpoch::new(9),
-            holder: CellId::new(1),
-            holder_lease_epoch: LeaseEpoch::new(2),
-            decision: None,
+            holder: vn_bus::testing::sample_token(1, 2),
+            decision: vn_bus::msg::DecisionId::new(3),
+            request: vn_bus::msg::FetchId(1),
         },
-        sig: Signature([1; 64]),
+        signature: Signature([1; 64]),
     };
     let raw = encode_message(
         &record,

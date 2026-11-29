@@ -17,6 +17,9 @@ default = []
 # rustls (Apache-2.0 OR ISC OR MIT, ring provider only); rcgen, proptest, criterion (dev, MIT OR Apache-2.0).
 [dependencies]
 vn-types = { workspace = true }
+# The A3 authority messages, the Offer, the Cell stream frames, checkpoint batches and sweep results have one
+# definition, in vn-repl (pure logic, no I/O); the bus carries them unchanged (wave-2 reconciliation).
+vn-repl = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
@@ -28,6 +31,7 @@ tokio-rustls = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
+ed25519-dalek = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "net", "test-util"] }

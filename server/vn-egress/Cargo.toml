@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-egress"
+description = "ViNetwork outbound HTTP broker (contracts §5.3 P7, §5.12; threat model T-23, F-6): allow-lists, SSRF-safe resolution, pinned addresses, re-checked redirects, caps, per-resource credentials"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Every dependency is a [workspace.dependencies] entry (licences checked there, D10 / ADR-0001 rev 4 §11).
+# HTTP stack: hyper 1 (MIT) client conn API over tokio-rustls (ring provider); no reqwest, no aws-lc.
+[dependencies]
+vn-types = { workspace = true }
+vn-bus = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros", "io-util"] }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+rcgen = { workspace = true }
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "macros", "io-util"] }
+
+[[bench]]
+name = "egress"
+harness = false
+
+[lints]
+workspace = true

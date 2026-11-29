@@ -15,10 +15,12 @@
 //! | [`ctx`] | cluster view (map, leases, grants, keys) as the A3/C6 context | contracts A3, C6 |
 //! | [`msg`] | sans-IO envelopes and messages | ADR-0002 §D9; ADR-0003 §D7; ADR-0008 §D4 |
 //! | [`driver`] | real-time 30 Hz driver | ADR-0002 §D7 |
+//! | [`bus_binding`] | the cluster seam: envelopes on the real `vn-bus`, certificate-key ring, async 30 Hz loop | contracts §3.3; ADR-0002 §D9 |
 //! | `testkit` (feature) | in-memory bus, store and cell-manager fakes; cluster simulator | contracts C5 (chaos) |
 //!
-//! **Dependencies (B2):** only `core/*` crates. The store and the cell manager are reached through messages
-//! ([`msg::Message::CheckpointWrite`], …), never by linking their role crates.
+//! **Dependencies (B2):** only `core/*` crates and `vn-bus`. The store and the cell manager are reached through
+//! messages ([`msg::Message::CheckpointWrite`], …) that [`bus_binding`] carries on the real bus, never by linking
+//! their role crates.
 //!
 //! M1 scope: static Cells, base Space only, no scripts. Later work is marked `TODO(M2)` / `TODO(M3)` / `TODO(M4)`.
 //!
@@ -48,6 +50,7 @@
 )]
 #![warn(missing_docs)]
 
+pub mod bus_binding;
 pub mod cell;
 pub mod config;
 pub mod ctx;
@@ -63,6 +66,7 @@ pub mod worker;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
+pub use bus_binding::{BindingConfig, BindingStats, CertKeyRing, PlayerDirectory, WorkerBinding};
 pub use cell::{Cell, CellPhase, EntityState, Ghost, Hosted};
 pub use config::WorkerConfig;
 pub use ctx::{ClusterView, KeyRing};

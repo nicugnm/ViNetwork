@@ -25,13 +25,29 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use sha2::{Digest, Sha256};
 use vn_types::{
-    AuthorityEpoch, CellId, CellLeaseToken, Decode, DecodeError, Encode, EncodeError, EntityId,
-    EpochRelation, LeaseEpoch, NodeId, Reader, TICK_HZ, Tick, TickSpan, Vec3, Writer,
+    AuthorityEpoch, BoundedBytes, BoundedVec, CellId, CellLeaseToken, Decode, DecodeError, Encode,
+    EncodeError, EntityId, EpochRelation, LeaseEpoch, NodeId, Reader, TICK_HZ, Tick, TickSpan,
+    Vec3, Writer,
 };
 
+use crate::record::EntityRecord;
+
 /// A decision id from the cell manager's signed decision stream (PlaceDecision ids, teleport epochs, Resolves).
+///
+/// The one definition used by `vn-bus`, the cell manager and every receiver (wave-2 reconciliation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DecisionId(pub u64);
+
+impl DecisionId {
+    /// Wraps a raw id.
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+    /// The raw id.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 /// A receiver-chosen fetch request id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,9 +57,20 @@ pub struct FetchId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest32(pub [u8; 32]);
 
-/// A 64-byte signature (Ed25519 in production).
+impl Digest32 {
+    /// All zero (a placeholder; never a valid digest of anything).
+    pub const ZERO: Digest32 = Digest32([0; 32]);
+}
+
+/// A 64-byte signature (Ed25519 in production): Offer signatures by the source's child-certificate key (A3),
+/// cell-manager signatures on Resolve, AuthorityRecord and the decision stream, gateway receipt signatures (P6).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Signature64(pub [u8; 64]);
+
+impl Signature64 {
+    /// All zero (a placeholder; never a valid signature).
+    pub const ZERO: Signature64 = Signature64([0; 64]);
+}
 
 impl core::fmt::Debug for Signature64 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -195,6 +222,161 @@ impl<'de> Decode<'de> for SignedOffer {
             header: OfferHeader::decode(r)?,
             signer: NodeId::decode(r)?,
             signature: Signature64::decode(r)?,
+        })
+    }
+}
+
+/// Most derived-velocity samples an Offer carries (the estimator keeps ≤4; `[INVENTED]` cap 8).
+pub const OFFER_V_WINDOW_MAX: usize = 8;
+/// Entities that move with the transferred one (its attachment group): ≤64 `[INVENTED]`.
+pub const OFFER_UNIT_MAX: usize = 64;
+/// Opaque entity timers in an Offer: ≤16 KiB `[INVENTED]` (`TODO(M2)`: P5 timers).
+pub const OFFER_TIMERS_MAX: usize = 16 * 1024;
+/// Opaque engagement links in an Offer: ≤8 KiB `[INVENTED]` (`TODO(M2)`: L11 links).
+pub const OFFER_LINKS_MAX: usize = 8 * 1024;
+/// Opaque attachment layers in an Offer: ≤1 KiB `[INVENTED]` (`TODO(M4)`: V2 attachment vectors).
+pub const OFFER_ATTACH_MAX: usize = 1024;
+
+/// One derived-velocity sample `(position, server receive tick)` carried in an Offer (V8 estimator continuity).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VSample {
+    /// The accepted position.
+    pub pos: Vec3,
+    /// The server receive tick of that update.
+    pub tick: Tick,
+}
+
+impl Encode for VSample {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.pos.encode(w)?;
+        self.tick.encode(w)
+    }
+}
+impl<'de> Decode<'de> for VSample {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        let pos = Vec3::decode(r)?;
+        if !pos.is_finite() {
+            return Err(DecodeError::InvalidValue {
+                what: "VSample.pos",
+            });
+        }
+        Ok(Self {
+            pos,
+            tick: Tick::decode(r)?,
+        })
+    }
+}
+
+/// `Offer{e, k, unit, state@n, owner, ownership_epoch, owner_seq, components, timers, links, attach, decision_id,
+/// sig_A}` (ADR-0003 §D7): the signed header plus the entity's state, sent by the source Cell to the target on their
+/// ordered link. This is the **one** Offer definition: `vn-bus` carries it as catalogue type `0x1001`, the cell
+/// worker builds and consumes it, checkpoints keep its [`SignedOffer`] as the inbound link.
+///
+/// Owner, ownership epoch, owner_seq and components are in [`Offer::record`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Offer {
+    /// The signed Offer (the target's inbound link; its digest is the A3 pair-continuity evidence).
+    pub offer: SignedOffer,
+    /// The entity state at the Offer (`state@n`).
+    pub record: EntityRecord,
+    /// The source's server-derived velocity (V8), so validation continues without a cold start.
+    pub v_d: Vec3,
+    /// The server receive tick of the source's last accepted owner update (the movement clock continues from it).
+    pub state_tick: Tick,
+    /// The source's derived-velocity sample window, oldest first.
+    pub v_window: BoundedVec<VSample, OFFER_V_WINDOW_MAX>,
+    /// The source's lineage (≤16 signed Offers of pair evidence that travel with the entity).
+    pub lineage: crate::checkpoint::Lineage,
+    /// Entities that move with it (`TODO(M4)`: attachment groups; empty in M1).
+    pub unit: BoundedVec<EntityId, OFFER_UNIT_MAX>,
+    /// Entity timers (opaque, `TODO(M2)`; empty in M1).
+    pub timers: BoundedBytes<OFFER_TIMERS_MAX>,
+    /// Engagement links (opaque, `TODO(M2)`; empty in M1).
+    pub links: BoundedBytes<OFFER_LINKS_MAX>,
+    /// Attachment layers per other group (opaque, `TODO(M4)`; empty in M1).
+    pub attach: BoundedBytes<OFFER_ATTACH_MAX>,
+}
+
+impl Offer {
+    /// An Offer with empty M2/M4 sections; `window` keeps its newest [`OFFER_V_WINDOW_MAX`] samples.
+    pub fn new(
+        offer: SignedOffer,
+        record: EntityRecord,
+        v_d: Vec3,
+        state_tick: Tick,
+        window: &[(Vec3, Tick)],
+        lineage: crate::checkpoint::Lineage,
+    ) -> Self {
+        let skip = window.len().saturating_sub(OFFER_V_WINDOW_MAX);
+        let samples: Vec<VSample> = window
+            .iter()
+            .skip(skip)
+            .map(|(pos, tick)| VSample {
+                pos: *pos,
+                tick: *tick,
+            })
+            .collect();
+        Self {
+            offer,
+            record,
+            v_d,
+            state_tick,
+            v_window: BoundedVec::new(samples).unwrap_or_default(),
+            lineage,
+            unit: BoundedVec::empty(),
+            timers: BoundedBytes::empty(),
+            links: BoundedBytes::empty(),
+            attach: BoundedBytes::empty(),
+        }
+    }
+    /// The derived-velocity window as `(position, tick)` points.
+    pub fn window_points(&self) -> Vec<(Vec3, Tick)> {
+        self.v_window.iter().map(|s| (s.pos, s.tick)).collect()
+    }
+    /// The digest the source signed (A3).
+    pub fn digest(&self) -> Digest32 {
+        self.offer.header.digest()
+    }
+}
+
+impl Encode for Offer {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.offer.encode(w)?;
+        self.record.encode(w)?;
+        self.v_d.encode(w)?;
+        self.state_tick.encode(w)?;
+        self.v_window.encode(w)?;
+        self.lineage.encode(w)?;
+        self.unit.encode(w)?;
+        self.timers.encode(w)?;
+        self.links.encode(w)?;
+        self.attach.encode(w)
+    }
+}
+impl<'de> Decode<'de> for Offer {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        let offer = SignedOffer::decode(r)?;
+        let record = EntityRecord::decode(r)?;
+        if record.id != offer.header.entity || record.authority_epoch != offer.header.epoch {
+            return Err(DecodeError::InvalidValue {
+                what: "Offer.record",
+            });
+        }
+        let v_d = Vec3::decode(r)?;
+        if !v_d.is_finite() {
+            return Err(DecodeError::InvalidValue { what: "Offer.v_d" });
+        }
+        Ok(Self {
+            offer,
+            record,
+            v_d,
+            state_tick: Tick::decode(r)?,
+            v_window: BoundedVec::decode(r)?,
+            lineage: crate::checkpoint::Lineage::decode(r)?,
+            unit: BoundedVec::decode(r)?,
+            timers: BoundedBytes::decode(r)?,
+            links: BoundedBytes::decode(r)?,
+            attach: BoundedBytes::decode(r)?,
         })
     }
 }
@@ -487,6 +669,18 @@ impl ReplEventKind {
             ReplEventKind::UnseenIdReject => "repl.unseen_id_reject",
             ReplEventKind::StaleLease => "repl.stale_lease",
         }
+    }
+    /// The kind with catalogue type string `ty`, if any.
+    pub fn from_type(ty: &str) -> Option<Self> {
+        [
+            ReplEventKind::PairViolation,
+            ReplEventKind::BoundsFail,
+            ReplEventKind::ResolveFail,
+            ReplEventKind::UnseenIdReject,
+            ReplEventKind::StaleLease,
+        ]
+        .into_iter()
+        .find(|k| k.as_type() == ty)
     }
 }
 

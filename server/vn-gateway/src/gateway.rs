@@ -2,18 +2,23 @@
 //! The gateway role (contracts rev 3 §3.1 `gateway`: netcode sessions, channels, interest, encoding, wire ids, IDL
 //! validation, receipts, routing; holds sessions and mirrors, **no authority**, A2).
 //!
-//! A sans-I/O state machine: the edge child feeds it transport events (from `vn-net`), Cell streams and
-//! control-plane messages (from `vn-bus`) and the clock, and executes the [`Effect`]s it queues. Two clocks drive
-//! it independently: [`Gateway::tick`] at the 30 Hz world tick (batches, fetches, sweeps, 4 Hz interest, 2 Hz
-//! subscriptions) and [`Gateway::poll_frames`] at the 20 Hz per-client frame grid.
+//! A sans-I/O state machine: the edge child feeds it transport events (from `vn-net`, usually through
+//! [`crate::edge::Edge`]), Cell streams and control-plane messages (from `vn-bus`) and the clock, and executes the
+//! [`Effect`]s it queues. Two clocks drive it independently: [`Gateway::tick`] at the 30 Hz world tick (batches,
+//! fetches, sweeps, 4 Hz interest, 2 Hz subscriptions, TIMESYNC) and [`Gateway::poll_frames`] at the 20 Hz
+//! per-client frame grid.
+//!
+//! Transport division of labour (wave 2): `vn-net` owns the handshake, AEAD, packet-level caps, reassembly and the
+//! whole REBIND path validation (§D2.5 steps 2-5, `vn_net::path`); the gateway sees CONNECTED, messages, chunks,
+//! delivery reports, promotions and disconnects, and answers with frames, route tickets in CONTROL and kicks.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use vn_types::{
-    CellId, CellLeaseToken, ClientSlot, EntityId, LeaseEpoch, NodeId, OwnershipEpoch, PlayerId,
-    SessionId, SpaceId, Tick, Vec3, WorldId,
+    CellId, CellLeaseToken, EntityId, LeaseEpoch, NodeId, OwnershipEpoch, PlayerId, SessionId,
+    SpaceId, Tick, Vec3, WorldId,
 };
 
 use crate::attribution::{
@@ -24,10 +29,22 @@ use crate::authority::{
     AuthorityConfig, AuthorityRecord, AuthorityVerifier, AuthorityView, ChangeOutcome,
     FetchRequest, RecordOutcome,
 };
+use vn_net::SendToken;
+use vn_proto::control::{Kick, Profile, RouteTicketMsg, Welcome};
+use vn_proto::netcode::{USER_DATA_BYTES, VnUserData};
+use vn_proto::replctl::{Despawn, SPAWN_FLAG_OWNED, SPAWN_FLAG_PROXY, SPAWN_FLAG_SELF, Spawn};
+use vn_proto::vnp::chunk_type;
+use vn_proto::vnr::ROUTE_TICKET_BYTES;
+use vn_repl::schema::KinematicQuant;
+use vn_types::BoundedString;
+
 use crate::batch::{BatchBuilder, BatchItem, ClientBatch, ItemKind, ServiceEvent};
 use crate::bucket::{Rate, TokenBucket};
-use crate::caps::{CapConfig, CapKind, CapVerdict, InboundLimiter, ReassemblyBudget};
-use crate::encode::{AbsoluteEncoder, ControlOut, RecordEncoder};
+use crate::caps::{CapConfig, CapKind, CapVerdict, InboundLimiter};
+use crate::encode::{
+    DEFAULT_KEYFRAME_TICKS, SnapshotEncoder, canonical_record, control, decode_owner_chunk,
+    default_quant,
+};
 use crate::events::{EventRegistry, EventReject, EventTarget, SessionEventRates, decode_event};
 use crate::frame::{
     DownBudget, Frame, OutQueues, Shares, build_frame, next_frame_after, pacing_offset,
@@ -35,28 +52,10 @@ use crate::frame::{
 use crate::interest::{Candidate, ClientView, InterestConfig, Viewer};
 use crate::mirror::{CellDeltaIn, Mirror};
 use crate::partition::{PartitionUpdate, PartitionView};
-use crate::paths::{PathConfig, PathState, Promotion, RebindOutcome};
 use crate::security::{AggregatedEvent, SecurityAction, SecurityEvent, SecurityLog, Severity};
 use crate::session::{BindResult, CloseReason, Hello, PendingItem, Session, SessionState};
-use crate::types::{Channel, ConnId, speed};
+use crate::types::{ChannelId, ClientId, speed};
 use crate::wireid::WireIdPermutation;
-
-/// Issues route tickets (the route-ticket codec lives with `vn-net`/`vn-relay`; contracts B2 keeps it out of this
-/// crate, so the edge child injects it).
-pub trait RouteTicketIssuer {
-    /// A sealed ticket for `(session, conn_tag, generation)`.
-    fn issue(&self, session: SessionId, conn_tag: u64, generation: u16) -> Vec<u8>;
-}
-
-/// An issuer that issues nothing (tests, or a deployment without REBIND).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoTickets;
-
-impl RouteTicketIssuer for NoTickets {
-    fn issue(&self, _: SessionId, _: u64, _: u16) -> Vec<u8> {
-        Vec::new()
-    }
-}
 
 /// Gateway configuration (`[INVENTED]` defaults from the cited clauses).
 #[derive(Debug, Clone)]
@@ -97,8 +96,16 @@ pub struct GatewayConfig {
     pub pending_ttl: Duration,
     /// Owner updates per entity (`up_hz × 1.1` = 33/s at 30 Hz).
     pub owner_rate: Rate,
-    /// Largest owner record.
-    pub max_owner_record: usize,
+    /// Owner update rate announced in `Welcome` (20 or 30 Hz, ADR-0002 §D7).
+    pub up_hz: u8,
+    /// The world's kinematic quantization (snapshot and owner records, ADR-0003 §D12).
+    pub kin_quant: KinematicQuant,
+    /// Keyframe safety interval per entity, in ticks (encode.rs).
+    pub keyframe_ticks: u64,
+    /// TIMESYNC interval per bound client (path liveness needs an echo within 2 s, §D2.5 step 5) `[INVENTED]`.
+    pub timesync_interval: Duration,
+    /// Deployment profile announced in `Welcome`.
+    pub profile: Profile,
     /// Largest INPUT body.
     pub max_input: usize,
     /// Mirror capacity.
@@ -135,7 +142,11 @@ impl GatewayConfig {
             pending_max: 64,
             pending_ttl: Duration::from_secs(2),
             owner_rate: Rate::new(33.0, 33.0),
-            max_owner_record: 256,
+            up_hz: 20,
+            kin_quant: default_quant(),
+            keyframe_ticks: DEFAULT_KEYFRAME_TICKS,
+            timesync_interval: Duration::from_millis(500),
+            profile: Profile::Release,
             max_input: 64,
             mirror_max: 200_000,
             mirror_stale: Duration::from_secs(5),
@@ -149,24 +160,36 @@ impl GatewayConfig {
 /// What the gateway asks its host to do.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    /// Send a frame to a client (`vn-net` packs it into datagrams).
+    /// Send a frame to a client (`vn-net` packs it into datagrams; report each SNAPSHOT chunk's tracking token with
+    /// [`Gateway::on_snapshot_sent`]).
     Send {
         /// Connection.
-        conn: ConnId,
+        conn: ClientId,
         /// Frame.
         frame: Frame,
     },
     /// Close a connection (a `Kick` was queued on CONTROL first where the session was bound).
     Disconnect {
         /// Connection.
-        conn: ConnId,
+        conn: ClientId,
         /// Why.
         reason: CloseReason,
+    },
+    /// Send a TIMESYNC (`vn_net::Transport::send_timesync`; it carries the path-liveness token, §D2.5 step 5).
+    TimeSync {
+        /// Connection.
+        conn: ClientId,
+        /// Echo of the client's latest TIMESYNC clock (µs).
+        client_time_us: u32,
+        /// Current tick (wire form).
+        server_tick: u32,
+        /// Phase within the tick (1/65536 of a tick).
+        tick_phase: u16,
     },
     /// `SessionBind` to `auth`.
     SessionBind {
         /// Connection.
-        conn: ConnId,
+        conn: ClientId,
         /// Session.
         session: SessionId,
         /// The Hello to check against the `/join` record.
@@ -193,28 +216,6 @@ pub enum Effect {
     AuthorityFetch(FetchRequest),
     /// A security event window.
     Security(AggregatedEvent),
-    /// Send a PATH challenge (`kind 0, rebind_id, value`) to a REBIND candidate address only (T9).
-    PathChallenge {
-        /// Connection.
-        conn: ConnId,
-        /// Candidate address.
-        addr: SocketAddr,
-        /// Rebind id.
-        rebind_id: u64,
-        /// Challenge value.
-        value: u64,
-    },
-    /// A candidate path was promoted: move downstream to `to` (and tell the relay with the `validated` flag).
-    PathPromoted {
-        /// Connection.
-        conn: ConnId,
-        /// Previous address.
-        from: SocketAddr,
-        /// New address.
-        to: SocketAddr,
-        /// New path generation (a fresh route ticket follows on CONTROL).
-        generation: u16,
-    },
 }
 
 /// Counters.
@@ -236,6 +237,10 @@ pub struct GatewayStats {
     pub frames: u64,
     /// Panics contained.
     pub panics: u64,
+    /// Snapshot chunks the client acknowledged (baselines).
+    pub snapshots_acked: u64,
+    /// Snapshot chunks reported lost.
+    pub snapshots_lost: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -247,16 +252,14 @@ struct SubState {
 pub struct Gateway {
     cfg: GatewayConfig,
     epoch: Instant,
-    sessions: HashMap<ConnId, Session>,
-    by_session: HashMap<SessionId, ConnId>,
-    by_entity: HashMap<EntityId, ConnId>,
+    sessions: HashMap<ClientId, Session>,
+    by_session: HashMap<SessionId, ClientId>,
+    by_entity: HashMap<EntityId, ClientId>,
     slots: InputSlots,
     partition: PartitionView,
     authority: AuthorityView,
     mirror: Mirror,
     verifier: Box<dyn AuthorityVerifier + Send>,
-    tickets: Box<dyn RouteTicketIssuer + Send>,
-    encoder: Box<dyn RecordEncoder + Send>,
     registry: EventRegistry,
     wire: WireIdPermutation,
     subs: HashMap<CellId, SubState>,
@@ -265,7 +268,6 @@ pub struct Gateway {
     batches: BatchBuilder,
     drop_list: DigestDropList,
     security: SecurityLog,
-    reassembly: ReassemblyBudget,
     effects: Vec<Effect>,
     latest_tick: Tick,
     stats: GatewayStats,
@@ -286,19 +288,19 @@ impl core::fmt::Debug for Gateway {
 }
 
 fn kick_bytes(reason: CloseReason) -> Vec<u8> {
-    ControlOut::Kick {
-        reason: reason.code(),
-    }
-    .encode()
+    control(&Kick {
+        reason: reason.kick_reason(),
+        message: BoundedString::default(),
+    })
 }
 
 impl Gateway {
-    /// A gateway with an event registry (from the IDL), an A3 verifier, a route-ticket issuer and the wire-id key.
+    /// A gateway with an event registry (from the IDL), an A3 verifier and the wire-id key. Route tickets come from
+    /// the transport (`vn_net::Server::route_ticket`) with the bind result and each promotion.
     pub fn new(
         cfg: GatewayConfig,
         registry: EventRegistry,
         verifier: Box<dyn AuthorityVerifier + Send>,
-        tickets: Box<dyn RouteTicketIssuer + Send>,
         wire_key: [u8; 32],
         now: Instant,
     ) -> Self {
@@ -307,15 +309,12 @@ impl Gateway {
             authority: AuthorityView::new(cfg.authority),
             mirror: Mirror::new(cfg.mirror_max),
             drop_list: DigestDropList::new(cfg.digest_drop_ttl, cfg.digest_drop_capacity),
-            reassembly: ReassemblyBudget::new(cfg.caps),
             epoch: now,
             sessions: HashMap::new(),
             by_session: HashMap::new(),
             by_entity: HashMap::new(),
             partition: PartitionView::new(),
             verifier,
-            tickets,
-            encoder: Box::new(AbsoluteEncoder),
             registry,
             wire: WireIdPermutation::new(wire_key),
             subs: HashMap::new(),
@@ -330,11 +329,6 @@ impl Gateway {
             inject_panic_type: None,
             cfg,
         }
-    }
-
-    /// Replaces the snapshot record encoder (e.g. `vn-repl`'s delta encoder once exported).
-    pub fn set_encoder(&mut self, enc: Box<dyn RecordEncoder + Send>) {
-        self.encoder = enc;
     }
 
     /// Configuration.
@@ -367,14 +361,24 @@ impl Gateway {
         self.verifier.as_mut()
     }
 
-    /// Reassembly accounting for `vn-net` (§5.11 gateway-wide cap).
-    pub fn reassembly_mut(&mut self) -> &mut ReassemblyBudget {
-        &mut self.reassembly
+    /// A session by connection.
+    pub fn session(&self, conn: ClientId) -> Option<&Session> {
+        self.sessions.get(&conn)
     }
 
-    /// A session by connection.
-    pub fn session(&self, conn: ConnId) -> Option<&Session> {
-        self.sessions.get(&conn)
+    /// Every connection with a session here.
+    pub fn connections(&self) -> impl Iterator<Item = ClientId> + '_ {
+        self.sessions.keys().copied()
+    }
+
+    /// The connection of a session hosted here.
+    pub fn conn_of(&self, session: SessionId) -> Option<ClientId> {
+        self.by_session.get(&session).copied()
+    }
+
+    /// The newest world tick seen on any Cell stream.
+    pub fn latest_tick(&self) -> Tick {
+        self.latest_tick
     }
 
     /// Number of sessions.
@@ -398,7 +402,7 @@ impl Gateway {
         self.security.emit(ev, now);
     }
 
-    fn close(&mut self, conn: ConnId, reason: CloseReason, now: Instant) {
+    fn close(&mut self, conn: ClientId, reason: CloseReason, now: Instant) {
         let Some(s) = self.sessions.remove(&conn) else {
             return;
         };
@@ -408,11 +412,10 @@ impl Gateway {
             self.authority.set_interested(e, false, now);
         }
         self.slots.free(s.slot);
-        self.reassembly.close(conn);
         if matches!(s.state, SessionState::Bound) && reason != CloseReason::ClientGone {
             // Best effort: a Kick on CONTROL ahead of the disconnect.
             let mut f = Frame::default();
-            f.messages.push((Channel::Control, kick_bytes(reason)));
+            f.messages.push((ChannelId::Control, kick_bytes(reason)));
             self.effects.push(Effect::Send { conn, frame: f });
         }
         if reason != CloseReason::ClientGone {
@@ -430,14 +433,35 @@ impl Gateway {
     // Transport events (vn-net)
     // ------------------------------------------------------------------------------------------------------------
 
-    /// netcode CONNECTED for `session` from `addr`.
+    /// netcode CONNECTED for `session` from `addr`, with the token's user data (T4: it carries no privileges; the
+    /// gateway only checks that it names this world and this session).
     pub fn on_connected(
         &mut self,
-        conn: ConnId,
+        conn: ClientId,
         session: SessionId,
         addr: SocketAddr,
+        user_data: &[u8; USER_DATA_BYTES],
         now: Instant,
     ) {
+        let ud_ok = VnUserData::decode(user_data)
+            .is_ok_and(|u| u.world_id == self.cfg.world && u.session_id == session);
+        if !ud_ok {
+            self.security(
+                SecurityEvent::new(
+                    "net.handshake_reject",
+                    Severity::Medium,
+                    SecurityAction::Reject,
+                    "T4.user_data",
+                )
+                .session(session),
+                now,
+            );
+            self.effects.push(Effect::Disconnect {
+                conn,
+                reason: CloseReason::UserData,
+            });
+            return;
+        }
         if self.by_session.contains_key(&session) || self.sessions.contains_key(&conn) {
             self.effects.push(Effect::Disconnect {
                 conn,
@@ -483,20 +507,27 @@ impl Gateway {
                 next_interest: now,
                 pending: VecDeque::new(),
                 owner_rates: HashMap::new(),
-                paths: PathState::new(PathConfig::default(), addr, u64::from(slot.index)),
+                proto_minor: 0,
+                class_k: self.cfg.default_class_k,
+                snap: SnapshotEncoder::new(self.cfg.kin_quant, self.cfg.keyframe_ticks),
+                client_time_us: 0,
+                interp_delay_ms: 100,
+                next_timesync: now,
+                last_snapshot_tick: None,
             },
         );
         self.by_session.insert(session, conn);
     }
 
-    /// The client's `Hello`.
-    pub fn on_hello(&mut self, conn: ConnId, hello: Hello, now: Instant) {
+    /// The client's `Hello` (also reached through [`Gateway::on_message`] on CONTROL).
+    pub fn on_hello(&mut self, conn: ClientId, hello: Hello, now: Instant) {
         let Some(s) = self.sessions.get_mut(&conn) else {
             return;
         };
         match s.state {
             SessionState::Connected { .. } => {
                 s.state = SessionState::Binding { since: now };
+                s.proto_minor = hello.proto_minor;
                 let session = s.session;
                 self.effects.push(Effect::SessionBind {
                     conn,
@@ -521,8 +552,23 @@ impl Gateway {
         }
     }
 
-    /// `auth`'s answer to `SessionBind`.
-    pub fn on_session_bind(&mut self, conn: ConnId, result: BindResult, now: Instant) {
+    /// True if `conn` is waiting for `auth`'s SessionBind answer (the host then marks the transport session BOUND
+    /// and fetches the generation-0 route ticket before calling [`Gateway::on_session_bind`]).
+    pub fn is_binding(&self, conn: ClientId) -> bool {
+        self.sessions
+            .get(&conn)
+            .is_some_and(|s| matches!(s.state, SessionState::Binding { .. }))
+    }
+
+    /// `auth`'s answer to `SessionBind`. `route_ticket` is the transport's generation-0 ticket for `Welcome`
+    /// (`None` without REBIND: an all-zero ticket, `vn_proto::control::Welcome::ticket`).
+    pub fn on_session_bind(
+        &mut self,
+        conn: ClientId,
+        result: BindResult,
+        route_ticket: Option<[u8; ROUTE_TICKET_BYTES]>,
+        now: Instant,
+    ) {
         let Some(s) = self.sessions.get_mut(&conn) else {
             return;
         };
@@ -533,18 +579,23 @@ impl Gateway {
             BindResult::Bound { player, class_k } => {
                 s.state = SessionState::Bound;
                 s.player = Some(player);
-                s.k = usize::from(class_k).clamp(1, self.cfg.interest.k_max);
-                let ticket = self.tickets.issue(s.session, u64::from(s.slot.index), 0);
-                let welcome = ControlOut::Welcome {
+                s.class_k = usize::from(class_k).clamp(1, self.cfg.interest.k_max);
+                s.k = s.class_k;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let down = (self.cfg.down_cap / 16.0).clamp(0.0, f64::from(u16::MAX)) as u16;
+                let welcome = Welcome {
+                    proto_minor: vn_proto::version::negotiate_minor(
+                        s.proto_minor,
+                        vn_proto::PROTOCOL_MINOR,
+                    ),
                     features: 0,
-                    tick: self.latest_tick.to_wire(),
-                    down_bps_16: u16::try_from((self.cfg.down_cap / 16.0) as u64)
-                        .unwrap_or(u16::MAX),
-                    up_hz: 20,
-                    profile: 0,
-                    route_ticket: ticket,
+                    tick: self.latest_tick.to_wire().get(),
+                    down_bps_div16: down,
+                    up_hz: self.cfg.up_hz,
+                    route_ticket: route_ticket.unwrap_or([0; ROUTE_TICKET_BYTES]),
+                    profile: self.cfg.profile,
                 };
-                let _ = s.queues.push(Channel::Control, welcome.encode());
+                let _ = s.queues.push(ChannelId::Control, control(&welcome));
             }
             BindResult::Refused => self.close(conn, CloseReason::BindRefused, now),
             BindResult::Invalid => {
@@ -584,10 +635,11 @@ impl Gateway {
         }
         if s.space != space {
             // L10: a Space change is a despawn/spawn set on the client.
-            for (_, slot) in s.view.clear() {
+            for (e, slot) in s.view.clear() {
+                s.snap.forget(e);
                 let _ = s
                     .queues
-                    .push(Channel::Control, ControlOut::Despawn { slot }.encode());
+                    .push(ChannelId::Control, control(&Despawn { slot }));
             }
             s.space = space;
         }
@@ -597,16 +649,7 @@ impl Gateway {
         self.next_subs = now;
     }
 
-    /// One datagram of `len` bytes received for `conn` (packet-level caps).
-    pub fn on_datagram(&mut self, conn: ConnId, len: usize, now: Instant) -> bool {
-        let Some(s) = self.sessions.get_mut(&conn) else {
-            return false;
-        };
-        let v = s.limiter.on_datagram(len, now);
-        self.cap_verdict(conn, v, now)
-    }
-
-    fn cap_verdict(&mut self, conn: ConnId, v: CapVerdict, now: Instant) -> bool {
+    fn cap_verdict(&mut self, conn: ClientId, v: CapVerdict, now: Instant) -> bool {
         let Some(s) = self.sessions.get(&conn) else {
             return false;
         };
@@ -646,13 +689,23 @@ impl Gateway {
         }
     }
 
-    /// One complete message from the client on `channel`. Each message is one containment unit (I1).
-    pub fn on_message(&mut self, conn: ConnId, channel: Channel, msg: &[u8], now: Instant) {
+    /// One complete message from the client on `channel` (`vn_net::ServerEvent::Message`). Each message is one
+    /// containment unit (I1). Before BOUND only the CONTROL `Hello` is meaningful.
+    pub fn on_message(&mut self, conn: ClientId, channel: ChannelId, msg: &[u8], now: Instant) {
         let Some(s) = self.sessions.get_mut(&conn) else {
             return;
         };
         if !matches!(s.state, SessionState::Bound) {
-            // Before BOUND only Hello (CONTROL) is meaningful; it arrives through `on_hello`.
+            if channel == ChannelId::Control
+                && let Ok(env) = vn_proto::control::open_envelope(msg)
+                && env.ty == vn_proto::control::types::HELLO
+            {
+                match vn_proto::control::decode_message::<Hello>(&env) {
+                    Ok(h) => self.on_hello(conn, h, now),
+                    Err(_) => self.protocol_violation(conn, "ADR-0002.D3.hello_decode", now),
+                }
+                return;
+            }
             self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
             return;
         }
@@ -662,32 +715,139 @@ impl Gateway {
         }
         let r = contain(|| self.dispatch(conn, channel, msg, now));
         if let Err(p) = r {
-            self.stats.panics = self.stats.panics.saturating_add(1);
-            let session = self.sessions.get(&conn).map(|s| s.session);
-            let mut ev = SecurityEvent::new(
-                "flt.quarantine",
-                Severity::High,
-                SecurityAction::Kick,
-                "I1.gateway_item",
-            )
-            .detail(&p.message);
-            if let Some(s) = session {
-                ev = ev.session(s);
+            self.contained_panic(conn, &p.message, now);
+        }
+    }
+
+    fn protocol_violation(&mut self, conn: ClientId, rule: &'static str, now: Instant) {
+        let session = self.sessions.get(&conn).map(|s| s.session);
+        let mut ev = SecurityEvent::new(
+            "net.decode_error",
+            Severity::Low,
+            SecurityAction::Kick,
+            rule,
+        );
+        if let Some(s) = session {
+            ev = ev.session(s);
+        }
+        self.security(ev, now);
+        self.close(conn, CloseReason::Protocol, now);
+    }
+
+    /// A structured chunk from the client (`vn_net::ServerEvent::Chunk`: OWNER, INPUT, TIMESYNC, BUDGET; bodies
+    /// already size-checked by `vn-proto` and charged against the §5.11 caps by `vn-net`).
+    pub fn on_chunk(&mut self, conn: ClientId, ty: u8, body: &[u8], now: Instant) {
+        let Some(s) = self.sessions.get_mut(&conn) else {
+            return;
+        };
+        if ty == chunk_type::TIMESYNC {
+            // C→S: client_time u32, server_tick u32, tick_phase u16, interp_delay u8 (2 ms), echo u32.
+            if let Some(t) = body.get(0..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) {
+                s.client_time_us = u32::from_le_bytes(t);
             }
-            self.security(ev, now);
-            self.close(conn, CloseReason::Panic, now);
+            if let Some(&d) = body.get(10) {
+                s.interp_delay_ms = u16::from(d).saturating_mul(2).clamp(66, 200);
+            }
+            return;
+        }
+        if !matches!(s.state, SessionState::Bound) {
+            self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
+            return;
+        }
+        match ty {
+            chunk_type::BUDGET => {
+                // C→S capacity hint K (L2: only ever lowers the adapter class's K).
+                if let Some(k) = body.get(0..2).and_then(|b| <[u8; 2]>::try_from(b).ok()) {
+                    let k = usize::from(u16::from_le_bytes(k));
+                    s.k = k.clamp(1, s.class_k);
+                }
+            }
+            chunk_type::OWNER | chunk_type::INPUT => {
+                let r = contain(|| {
+                    if ty == chunk_type::OWNER {
+                        self.on_owner_chunk(conn, body, now);
+                    } else {
+                        self.on_input(conn, body, now);
+                    }
+                });
+                if let Err(p) = r {
+                    self.contained_panic(conn, &p.message, now);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A tracked SNAPSHOT chunk was acknowledged (`vn_net::ServerEvent::Delivered`): its states become baselines.
+    pub fn on_delivered(&mut self, conn: ClientId, token: SendToken) {
+        if let Some(s) = self.sessions.get_mut(&conn)
+            && s.snap.on_delivered(token)
+        {
+            self.stats.snapshots_acked = self.stats.snapshots_acked.saturating_add(1);
+        }
+    }
+
+    /// A tracked SNAPSHOT chunk was lost (`vn_net::ServerEvent::Lost`).
+    pub fn on_lost(&mut self, conn: ClientId, token: SendToken) {
+        if let Some(s) = self.sessions.get_mut(&conn)
+            && s.snap.on_lost(token)
+        {
+            self.stats.snapshots_lost = self.stats.snapshots_lost.saturating_add(1);
+        }
+    }
+
+    /// The transport's tracking token for SNAPSHOT chunk `id` of a sent frame (`None`: it was not queued).
+    pub fn on_snapshot_sent(&mut self, conn: ClientId, id: u32, token: Option<SendToken>) {
+        if let Some(s) = self.sessions.get_mut(&conn) {
+            s.snap.on_sent(id, token);
+        }
+    }
+
+    /// `vn-net` promoted a validated new path (§D2.5 step 4): move the session and send the fresh route ticket on
+    /// CONTROL (`RouteTicket`).
+    pub fn on_path_promoted(
+        &mut self,
+        conn: ClientId,
+        to: SocketAddr,
+        route_ticket: Option<[u8; ROUTE_TICKET_BYTES]>,
+    ) {
+        let Some(s) = self.sessions.get_mut(&conn) else {
+            return;
+        };
+        s.addr = to;
+        if let Some(ticket) = route_ticket {
+            let _ = s
+                .queues
+                .push(ChannelId::Control, control(&RouteTicketMsg { ticket }));
         }
     }
 
     /// `vn-net` lost the connection.
-    pub fn on_disconnected(&mut self, conn: ConnId, now: Instant) {
+    pub fn on_disconnected(&mut self, conn: ClientId, now: Instant) {
         self.close(conn, CloseReason::ClientGone, now);
+    }
+
+    fn contained_panic(&mut self, conn: ClientId, message: &str, now: Instant) {
+        self.stats.panics = self.stats.panics.saturating_add(1);
+        let session = self.sessions.get(&conn).map(|s| s.session);
+        let mut ev = SecurityEvent::new(
+            "flt.quarantine",
+            Severity::High,
+            SecurityAction::Kick,
+            "I1.gateway_item",
+        )
+        .detail(message);
+        if let Some(s) = session {
+            ev = ev.session(s);
+        }
+        self.security(ev, now);
+        self.close(conn, CloseReason::Panic, now);
     }
 
     /// Transport statistics for the downstream budget (§D7).
     pub fn on_transport_stats(
         &mut self,
-        conn: ConnId,
+        conn: ClientId,
         loss: f64,
         srtt: Duration,
         min_rtt: Duration,
@@ -699,170 +859,10 @@ impl Gateway {
     }
 
     // ------------------------------------------------------------------------------------------------------------
-    // REBIND path validation (T9; ADR-0002 §D2.5 steps 2-4)
-    // ------------------------------------------------------------------------------------------------------------
-
-    /// Step 2, before any AEAD work: the relay's authenticated rebind frame names `session` with the ticket's
-    /// `conn_tag` and `generation` and the keep-alive's clear `seq`. Returns whether `vn-net` should now verify the
-    /// ticket and keep-alive with the session keys.
-    pub fn on_rebind_precheck(
-        &mut self,
-        session: SessionId,
-        conn_tag: u64,
-        generation: u16,
-        seq: u64,
-        now: Instant,
-    ) -> RebindOutcome {
-        let Some(conn) = self.by_session.get(&session).copied() else {
-            return RebindOutcome::Dropped(crate::paths::RebindDrop::ConnTag);
-        };
-        let Some(s) = self.sessions.get_mut(&conn) else {
-            return RebindOutcome::Dropped(crate::paths::RebindDrop::ConnTag);
-        };
-        if !matches!(s.state, SessionState::Bound) {
-            return RebindOutcome::Dropped(crate::paths::RebindDrop::ConnTag);
-        }
-        let out = s.paths.precheck(conn_tag, generation, seq, now);
-        if let RebindOutcome::Dropped(d) = out {
-            let session = s.session;
-            let rule = match d {
-                crate::paths::RebindDrop::ConnTag => "T9.conn_tag",
-                crate::paths::RebindDrop::Generation => "T9.gen",
-                crate::paths::RebindDrop::OldSequence => "T9.sequence",
-                crate::paths::RebindDrop::Rate => "T9.rate",
-            };
-            self.security(
-                SecurityEvent::new(
-                    "net.rebind_reject",
-                    Severity::Low,
-                    SecurityAction::Reject,
-                    rule,
-                )
-                .session(session),
-                now,
-            );
-        }
-        out
-    }
-
-    /// Step 3, after `vn-net` verified ticket and keep-alive: open (or supersede) the candidate at `addr`.
-    pub fn on_rebind_verified(
-        &mut self,
-        session: SessionId,
-        addr: SocketAddr,
-        rebind_id: u64,
-        seq: u64,
-        bytes_in: u64,
-        now: Instant,
-    ) {
-        let Some(conn) = self.by_session.get(&session).copied() else {
-            return;
-        };
-        let Some(s) = self.sessions.get_mut(&conn) else {
-            return;
-        };
-        let before = s.paths.supersedes();
-        let value = rand::random::<u64>();
-        let ch = s
-            .paths
-            .open_candidate(addr, rebind_id, seq, value, bytes_in, now);
-        if s.paths.supersedes() > before {
-            let session = s.session;
-            self.security(
-                SecurityEvent::new(
-                    "net.rebind_supersede",
-                    Severity::Info,
-                    SecurityAction::None,
-                    "T9.supersede",
-                )
-                .session(session),
-                now,
-            );
-        }
-        if let Some(c) = ch {
-            self.effects.push(Effect::PathChallenge {
-                conn,
-                addr: c.addr,
-                rebind_id: c.rebind_id,
-                value: c.value,
-            });
-        }
-    }
-
-    /// Bytes received from a candidate address (raises its 3× budget).
-    pub fn on_candidate_bytes(&mut self, conn: ConnId, addr: SocketAddr, n: u64) {
-        if let Some(s) = self.sessions.get_mut(&conn) {
-            s.paths.on_candidate_bytes(addr, n);
-        }
-    }
-
-    /// Step 4: an AEAD-valid PATH response from `addr`.
-    pub fn on_path_response(
-        &mut self,
-        conn: ConnId,
-        addr: SocketAddr,
-        rebind_id: u64,
-        value: u64,
-        now: Instant,
-    ) {
-        let Some(s) = self.sessions.get_mut(&conn) else {
-            return;
-        };
-        match s.paths.on_response(addr, rebind_id, value, now) {
-            Promotion::Promoted {
-                from,
-                to,
-                generation,
-            } => {
-                s.addr = to;
-                let ticket = self
-                    .tickets
-                    .issue(s.session, u64::from(s.slot.index), generation);
-                if !ticket.is_empty() {
-                    // TODO(M3): a dedicated RouteTicket CONTROL message once `vn-proto` defines it (ADR-0002 §D5).
-                    let _ = s.queues.push(Channel::Control, ticket);
-                }
-                self.effects.push(Effect::PathPromoted {
-                    conn,
-                    from,
-                    to,
-                    generation,
-                });
-            }
-            Promotion::Refused => {
-                let session = s.session;
-                self.security(
-                    SecurityEvent::new(
-                        "net.path_promote_fail",
-                        Severity::Low,
-                        SecurityAction::Reject,
-                        "T9.echo",
-                    )
-                    .session(session),
-                    now,
-                );
-            }
-        }
-    }
-
-    fn poll_paths(&mut self, now: Instant) {
-        for s in self.sessions.values_mut() {
-            if let Some(c) = s.paths.poll(now) {
-                self.effects.push(Effect::PathChallenge {
-                    conn: s.conn,
-                    addr: c.addr,
-                    rebind_id: c.rebind_id,
-                    value: c.value,
-                });
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------------------------------------------------
     // Inbound dispatch
     // ------------------------------------------------------------------------------------------------------------
 
-    fn reject(&mut self, conn: ConnId, r: EventReject, now: Instant) {
+    fn reject(&mut self, conn: ClientId, r: EventReject, now: Instant) {
         self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
         let Some(s) = self.sessions.get_mut(&conn) else {
             return;
@@ -895,11 +895,12 @@ impl Gateway {
         }
     }
 
-    fn dispatch(&mut self, conn: ConnId, channel: Channel, msg: &[u8], now: Instant) {
+    fn dispatch(&mut self, conn: ClientId, channel: ChannelId, msg: &[u8], now: Instant) {
         match channel {
-            Channel::Events | Channel::ChatUi => self.on_event(conn, msg, now),
-            Channel::OwnerInput => self.on_owner_input(conn, msg, now),
-            Channel::Claims => {
+            ChannelId::Events | ChannelId::ChatUi => self.on_event(conn, msg, now),
+            // OWNER and INPUT arrive as chunks (`on_chunk`); an UNREL_SEQ message here has no meaning.
+            ChannelId::OwnerInput => self.reject(conn, EventReject::Truncated, now),
+            ChannelId::Claims => {
                 let digest = normalised_digest(InputKind::Claim, msg);
                 self.route_to_player_cell(
                     conn,
@@ -908,15 +909,25 @@ impl Gateway {
                     now,
                 );
             }
-            // CONTROL after Hello carries nothing at M1 (TODO(M2): resource-switch acks, §5.6).
-            Channel::Control => {}
+            ChannelId::Control => match vn_proto::control::open_envelope(msg) {
+                // A second Hello is a protocol violation; server-only or bus types from a client are too.
+                Ok(env) if env.ty == vn_proto::control::types::HELLO => {
+                    self.protocol_violation(conn, "ADR-0002.D4.hello_twice", now);
+                }
+                Ok(env) if !vn_proto::registry::client_may_send(env.ty.get()) => {
+                    self.protocol_violation(conn, "registry.client_type", now);
+                }
+                // CONTROL after Hello carries nothing else at M1 (TODO(M2): resource-switch acks, §5.6).
+                Ok(_) => {}
+                Err(_) => self.reject(conn, EventReject::Truncated, now),
+            },
             // Excluded by the limiter (direction check); unreachable for well-behaved callers.
-            Channel::State | Channel::Snapshot | Channel::Bulk => {}
+            ChannelId::State | ChannelId::Snapshot | ChannelId::Bulk => {}
         }
     }
 
-    fn on_event(&mut self, conn: ConnId, msg: &[u8], now: Instant) {
-        let (type_id, payload) = match decode_event(msg) {
+    fn on_event(&mut self, conn: ClientId, msg: &[u8], now: Instant) {
+        let (type_id, version, payload) = match decode_event(msg) {
             Ok(x) => x,
             Err(r) => return self.reject(conn, r, now),
         };
@@ -927,6 +938,9 @@ impl Gateway {
         let Some(schema) = self.registry.get(type_id).cloned() else {
             return self.reject(conn, EventReject::UnknownType, now);
         };
+        if !schema.version.accepts(version) {
+            return self.reject(conn, EventReject::Version, now);
+        }
         if payload.len() > schema.max_bytes {
             return self.reject(conn, EventReject::TooLarge, now);
         }
@@ -981,104 +995,95 @@ impl Gateway {
         }
     }
 
-    /// OWNER/INPUT envelope (local `[INVENTED]` until `vn-proto`): `kind u8` (0 = OWNER, 1 = INPUT) then
-    /// OWNER `slot_gen u16 ‖ ownership_epoch u16 ‖ owner_seq u16 ‖ record`, INPUT `body`.
-    fn on_owner_input(&mut self, conn: ConnId, msg: &[u8], now: Instant) {
-        let Some((&kind, rest)) = msg.split_first() else {
-            return self.reject(conn, EventReject::Truncated, now);
+    /// An OWNER chunk: `n` records, each the `vn-proto` OWNER header and a `vn-repl` kinematic keyframe record
+    /// (encode.rs). Every record is checked on its own: stale slots are dropped silently (late datagrams), records for
+    /// entities the session does not own raise `val.ownership_revoked`, rates are per entity (`up_hz × 1.1`).
+    fn on_owner_chunk(&mut self, conn: ClientId, body: &[u8], now: Instant) {
+        let records = match decode_owner_chunk(body, &self.cfg.kin_quant) {
+            Ok(r) => r,
+            Err(_) => return self.reject(conn, EventReject::Truncated, now),
         };
-        match kind {
-            0 => {
-                let mut r = vn_types::Reader::new(rest);
-                let (Ok(slot_gen), Ok(epoch), Ok(seq)) = (r.read_u16(), r.read_u16(), r.read_u16())
-                else {
-                    return self.reject(conn, EventReject::Truncated, now);
-                };
-                let record = rest.get(6..).unwrap_or(&[]);
-                if record.len() > self.cfg.max_owner_record {
-                    return self.reject(conn, EventReject::TooLarge, now);
-                }
-                let Ok(slot) = ClientSlot::from_pack12(slot_gen) else {
-                    return self.reject(conn, EventReject::Truncated, now);
-                };
-                let Some(s) = self.sessions.get(&conn) else {
-                    return;
-                };
-                let session = s.session;
-                let Some(entity) = s.view.entity_at(slot) else {
-                    // Stale slot (entity left the view): dropped silently, as a late datagram.
-                    return;
-                };
-                let owns = self
-                    .mirror
-                    .get(entity)
-                    .is_some_and(|m| m.owner == Some(session) || m.controller == Some(session));
-                if !owns {
-                    self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
-                    self.security(
-                        SecurityEvent::new(
-                            "val.ownership_revoked",
-                            Severity::Low,
-                            SecurityAction::Reject,
-                            "D9.owner_only",
-                        )
-                        .session(session)
-                        .entity(entity),
-                        now,
-                    );
-                    return;
-                }
-                let rate = self.cfg.owner_rate;
-                let Some(s) = self.sessions.get_mut(&conn) else {
-                    return;
-                };
-                let bucket = s
-                    .owner_rates
-                    .entry(entity)
-                    .or_insert_with(|| TokenBucket::full(rate));
-                if !bucket.try_take(rate, 1.0, now) {
-                    self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
-                    return; // above up_hz × 1.1: dropped (ADR-0002 §D7), not a security event per packet
-                }
-                let digest = normalised_digest(InputKind::Owner, record);
-                if self.drop_list.blocks(&digest, now) {
-                    return self.reject(conn, EventReject::Poisoned, now);
-                }
-                self.stats.owner_updates = self.stats.owner_updates.saturating_add(1);
-                self.route_to_entity_cell(
-                    conn,
+        for rec in records {
+            let Some(s) = self.sessions.get(&conn) else {
+                return;
+            };
+            let session = s.session;
+            let Some(entity) = s.view.entity_at(rec.slot) else {
+                // Stale slot (entity left the view): dropped silently, as a late datagram.
+                continue;
+            };
+            let owns = self
+                .mirror
+                .get(entity)
+                .is_some_and(|m| m.owner == Some(session) || m.controller == Some(session));
+            if !owns {
+                self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
+                self.security(
+                    SecurityEvent::new(
+                        "val.ownership_revoked",
+                        Severity::Low,
+                        SecurityAction::Reject,
+                        "D9.owner_only",
+                    )
+                    .session(session)
+                    .entity(entity),
+                    now,
+                );
+                continue;
+            }
+            let rate = self.cfg.owner_rate;
+            let Some(s) = self.sessions.get_mut(&conn) else {
+                return;
+            };
+            let bucket = s
+                .owner_rates
+                .entry(entity)
+                .or_insert_with(|| TokenBucket::full(rate));
+            if !bucket.try_take(rate, 1.0, now) {
+                self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
+                continue; // above up_hz × 1.1: dropped (ADR-0002 §D7), not a security event per packet
+            }
+            let record = canonical_record(&self.cfg.kin_quant, &rec.state);
+            let digest = normalised_digest(InputKind::Owner, &record);
+            if self.drop_list.blocks(&digest, now) {
+                self.reject(conn, EventReject::Poisoned, now);
+                continue;
+            }
+            self.stats.owner_updates = self.stats.owner_updates.saturating_add(1);
+            self.route_to_entity_cell(
+                conn,
+                entity,
+                digest,
+                ItemKind::Owner {
                     entity,
-                    digest,
-                    ItemKind::Owner {
-                        entity,
-                        ownership_epoch: OwnershipEpoch::new(epoch),
-                        owner_seq: seq,
-                        record: record.to_vec(),
-                    },
-                    now,
-                );
-            }
-            1 => {
-                if rest.len() > self.cfg.max_input {
-                    return self.reject(conn, EventReject::TooLarge, now);
-                }
-                let digest = normalised_digest(InputKind::Input, rest);
-                self.route_to_player_cell(
-                    conn,
-                    digest,
-                    ItemKind::Input {
-                        body: rest.to_vec(),
-                    },
-                    now,
-                );
-            }
-            _ => self.reject(conn, EventReject::Truncated, now),
+                    ownership_epoch: OwnershipEpoch::new(rec.ownership_epoch),
+                    owner_seq: rec.owner_seq,
+                    record,
+                },
+                now,
+            );
         }
+    }
+
+    /// An INPUT chunk (`vn-proto` `InputChunk`, 8 B), routed to the player's authority Cell.
+    fn on_input(&mut self, conn: ClientId, body: &[u8], now: Instant) {
+        if body.len() > self.cfg.max_input {
+            return self.reject(conn, EventReject::TooLarge, now);
+        }
+        let digest = normalised_digest(InputKind::Input, body);
+        self.route_to_player_cell(
+            conn,
+            digest,
+            ItemKind::Input {
+                body: body.to_vec(),
+            },
+            now,
+        );
     }
 
     fn route_to_player_cell(
         &mut self,
-        conn: ConnId,
+        conn: ClientId,
         digest: InputDigest,
         kind: ItemKind,
         now: Instant,
@@ -1099,7 +1104,7 @@ impl Gateway {
 
     fn route_to_entity_cell(
         &mut self,
-        conn: ConnId,
+        conn: ClientId,
         entity: EntityId,
         digest: InputDigest,
         kind: ItemKind,
@@ -1318,7 +1323,7 @@ impl Gateway {
 
     fn flush_pending(&mut self, now: Instant) {
         let ttl = self.cfg.pending_ttl;
-        let conns: Vec<ConnId> = self
+        let conns: Vec<ClientId> = self
             .sessions
             .iter()
             .filter(|(_, s)| !s.pending.is_empty())
@@ -1375,7 +1380,7 @@ impl Gateway {
             self.effects.push(Effect::ToCell(b));
         }
         self.update_interest(now);
-        self.poll_paths(now);
+        self.poll_timesync(now);
         if now >= self.next_subs {
             self.update_subscriptions(now);
             self.next_subs = now
@@ -1392,9 +1397,28 @@ impl Gateway {
         }
     }
 
+    /// TIMESYNC to every bound client every `timesync_interval` (it carries the path-liveness token; the client
+    /// echoes it, §D2.5 step 5).
+    fn poll_timesync(&mut self, now: Instant) {
+        let tick = self.latest_tick.to_wire().get();
+        let interval = self.cfg.timesync_interval;
+        for s in self.sessions.values_mut() {
+            if !matches!(s.state, SessionState::Bound) || now < s.next_timesync {
+                continue;
+            }
+            s.next_timesync = now.checked_add(interval).unwrap_or(now);
+            self.effects.push(Effect::TimeSync {
+                conn: s.conn,
+                client_time_us: s.client_time_us,
+                server_tick: tick,
+                tick_phase: 0,
+            });
+        }
+    }
+
     fn slow_housekeeping(&mut self, now: Instant) {
         let timeout = self.cfg.bind_timeout;
-        let stale: Vec<ConnId> = self
+        let stale: Vec<ClientId> = self
             .sessions
             .iter()
             .filter(|(_, s)| match s.state {
@@ -1413,13 +1437,12 @@ impl Gateway {
             let _ = self.mirror.prune(cutoff);
         }
         self.drop_list.sweep(now);
-        let _ = self.reassembly.sweep(now);
     }
 
     fn update_interest(&mut self, now: Instant) {
         let cfg = self.cfg.interest;
         let interval = self.cfg.interest_interval;
-        let conns: Vec<ConnId> = self
+        let conns: Vec<ClientId> = self
             .sessions
             .iter()
             .filter(|(_, s)| {
@@ -1468,10 +1491,10 @@ impl Gateway {
             s.next_interest = now.checked_add(interval).unwrap_or(now);
             let mut backlog = false;
             for (e, slot) in diff.despawns {
-                let _ = e;
+                s.snap.forget(e);
                 backlog |= !s
                     .queues
-                    .push(Channel::Control, ControlOut::Despawn { slot }.encode());
+                    .push(ChannelId::Control, control(&Despawn { slot }));
             }
             for (e, slot) in diff.spawns {
                 let Some(m) = self.mirror.get(e) else {
@@ -1482,23 +1505,23 @@ impl Gateway {
                 };
                 let mut flags = 0u8;
                 if Some(e) == s.entity {
-                    flags |= 1;
+                    flags |= SPAWN_FLAG_SELF;
                 }
                 if m.owner == Some(session) {
-                    flags |= 2;
+                    flags |= SPAWN_FLAG_OWNED;
                 }
                 if m.flags.proxy {
-                    flags |= 4;
+                    flags |= SPAWN_FLAG_PROXY;
                 }
+                s.snap.forget(e);
                 backlog |= !s.queues.push(
-                    Channel::Control,
-                    ControlOut::Spawn {
+                    ChannelId::Control,
+                    control(&Spawn {
                         slot,
                         wire_id: wire.get(),
                         archetype: m.archetype,
                         flags,
-                    }
-                    .encode(),
+                    }),
                 );
             }
             if backlog {
@@ -1557,7 +1580,7 @@ impl Gateway {
 
     /// Builds the frames that are due (call at ≥20 Hz; each client is served on its own 50 ms grid).
     pub fn poll_frames(&mut self, now: Instant) {
-        let tick = self.latest_tick.to_wire();
+        let latest = self.latest_tick;
         let epoch = self.epoch;
         let shares = self.cfg.shares;
         for s in self.sessions.values_mut() {
@@ -1565,6 +1588,11 @@ impl Gateway {
                 continue;
             }
             let budget = s.down.frame_bytes();
+            // One snapshot per world tick per client: a frame with no newer tick carries reliable traffic only.
+            let tick = s
+                .last_snapshot_tick
+                .is_none_or(|t| latest > t)
+                .then_some(latest);
             let frame = build_frame(
                 &mut s.view,
                 &self.mirror,
@@ -1572,9 +1600,12 @@ impl Gateway {
                 budget,
                 &shares,
                 tick,
-                self.encoder.as_ref(),
+                &mut s.snap,
                 now,
             );
+            if !frame.snapshots.is_empty() {
+                s.last_snapshot_tick = tick;
+            }
             s.next_frame = next_frame_after(epoch, s.pacing, now);
             self.stats.frames = self.stats.frames.saturating_add(1);
             if frame.total() > 0 {
@@ -1595,17 +1626,21 @@ impl Gateway {
         let Some(s) = self.sessions.get_mut(&conn) else {
             return false;
         };
+        let version = self
+            .registry
+            .get(type_id)
+            .map_or(vn_types::codec::SchemaVersion::new(1), |sc| sc.version);
         s.queues.push(
-            Channel::Events,
-            crate::events::encode_event(type_id, payload),
+            ChannelId::Events,
+            crate::events::encode_event(type_id, version, payload),
         )
     }
 
     /// Closes everything (shutdown, drain).
     pub fn shutdown(&mut self, now: Instant) {
-        let conns: Vec<ConnId> = self.sessions.keys().copied().collect();
+        let conns: Vec<ClientId> = self.sessions.keys().copied().collect();
         for c in conns {
-            self.close(c, CloseReason::Timeout, now);
+            self.close(c, CloseReason::Shutdown, now);
         }
         self.security.flush_all();
         for e in self.security.drain() {
@@ -1622,7 +1657,7 @@ impl Gateway {
     }
 
     /// Records the client's camera forward (from INPUT, ≤5 Hz) for frustum priority.
-    pub fn set_forward(&mut self, conn: ConnId, forward: Vec3) {
+    pub fn set_forward(&mut self, conn: ClientId, forward: Vec3) {
         if let Some(s) = self.sessions.get_mut(&conn)
             && forward.is_finite()
         {

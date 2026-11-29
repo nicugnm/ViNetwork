@@ -22,8 +22,15 @@ thiserror = { workspace = true }
 # serde_json 1.0.154, MIT OR Apache-2.0 (crates.io, checked 2026-11-29; deps itoa, serde_core: MIT OR Apache-2.0;
 # memchr: Unlicense OR MIT; zmij: MIT). Not yet in [workspace.dependencies]: integrator hoists it.
 serde_json = "1.0.154"
-# TODO(M1): add `vn-client-core` (or `vn-net`) once it exposes a client API and implement `--transport vn-net`
-# (contracts §4.1, ADR-0003 rev 4 §D15). Neither crate has a public API in wave 1.
+# `--transport vn-net`: the real client core (rlib) with the dev-server double as the in-process / `serve-dev` target.
+vn-client-core = { workspace = true, features = ["dev-server"] }
+# Loopback dev token mint (vn_net::DevTokenMint) and keys; the sans-IO core only (no tokio).
+vn-net = { path = "../../core/vn-net", default-features = false }
+vn-proto = { workspace = true }
+rand = { workspace = true }
+# socket2 0.6.5, MIT OR Apache-2.0 (crates.io, checked 2026-11-29; already in Cargo.lock through tokio): sizes the
+# UDP receive buffer of the serve-echo / serve-dev servers (SO_RCVBUF), the wave-1 2,000-bot drop fix.
+socket2 = "0.6.5"
 
 [dev-dependencies]
 proptest = { workspace = true }

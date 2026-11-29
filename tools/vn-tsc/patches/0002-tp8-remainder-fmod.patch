@@ -1,0 +1,23 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TP8: `%` is the JS truncating remainder (math.fmod), not Luau's floored modulo.
+
+--- a/dist/transformation/visitors/binary-expression/index.js
++++ b/dist/transformation/visitors/binary-expression/index.js
+@@ -83,6 +83,13 @@
+         const mathMod = lua.createTableIndexExpression(lua.createIdentifier("math"), lua.createStringLiteral("mod"));
+         return lua.createCallExpression(mathMod, [left, right], node);
+     }
++    if (operator === ts.SyntaxKind.PercentToken && context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++        // vn-tsc TP8 (ADR-0004 section b.1, X4): JS `%` is the truncating remainder (sign of the
++        // dividend, x % 0 and Infinity % y are NaN, -0 kept); Luau's `%` is floored. C fmod is the JS
++        // remainder exactly (ADR-0004 LM10-11).
++        const mathFmod = lua.createTableIndexExpression(lua.createIdentifier("math"), lua.createStringLiteral("fmod"));
++        return lua.createCallExpression(mathFmod, [left, right], node);
++    }
+     let luaOperator = simpleOperatorsToLua[operator];
+     // Check if we need to use string concat operator
+     if (operator === ts.SyntaxKind.PlusToken && ts.isBinaryExpression(node)) {

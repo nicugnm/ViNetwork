@@ -2,23 +2,29 @@
 //
 // vn_host_smoke: C++ host + vn-client-core staticlib + an adapter loaded at run time (ADR-0001 rev 4 follow-up 4).
 //
-//   vn_host_smoke <adapter library> [--frames N] [--realtime] [--connect host:port] [--inject-panic]
+//   vn_host_smoke <adapter library> [--frames N] [--realtime] [--token-file F [--session N]] [--inject-panic]
 //
-// Pumps N host-driven frames at 60 Hz (sleeping between frames with --realtime). With --inject-panic it injects a
+// Checks vn_core_connect_token first (a token of the wrong size fails with VN_E_INVALID_ARGUMENT), optionally
+// connects with a raw 2,048-byte token file, then
+// pumps N host-driven frames at 60 Hz (sleeping between frames with --realtime). With --inject-panic it injects a
 // Rust panic half-way: the call must return VN_E_PANIC, the core must report FAULTED, and the host must keep
 // stepping the adapter (pump then returns VN_E_FAULTED). Exit 0 when every expectation held.
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "vn_host.hpp"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <adapter> [--frames N] [--realtime] [--connect addr] [--inject-panic]\n",
+        std::fprintf(stderr,
+                     "usage: %s <adapter> [--frames N] [--realtime] [--token-file F [--session N]] [--inject-panic]\n",
                      argv[0]);
         return 2;
     }
@@ -27,7 +33,8 @@ int main(int argc, char** argv) {
     long frames = 600;
     bool realtime = false;
     bool inject = false;
-    std::string connect;
+    std::string token_file;
+    uint64_t session = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--frames" && i + 1 < argc) {
@@ -36,8 +43,10 @@ int main(int argc, char** argv) {
             realtime = true;
         } else if (a == "--inject-panic") {
             inject = true;
-        } else if (a == "--connect" && i + 1 < argc) {
-            connect = argv[++i];
+        } else if (a == "--token-file" && i + 1 < argc) {
+            token_file = argv[++i];
+        } else if (a == "--session" && i + 1 < argc) {
+            session = std::strtoull(argv[++i], nullptr, 10);
         } else {
             std::fprintf(stderr, "unknown argument %s\n", argv[i]);
             return 2;
@@ -52,11 +61,27 @@ int main(int argc, char** argv) {
         return 2;
     }
     auto& h = **host;
-    if (!connect.empty() && h.connect(connect) != VN_OK) {
-        std::fprintf(stderr, "connect: %s\n", vn::host::Host::last_error().c_str());
-        return 1;
-    }
     int failures = 0;
+    {
+        const std::array<uint8_t, 16> short_token{};
+        if (const vn_status s = h.connect_token(short_token, 0); s != VN_E_INVALID_ARGUMENT) {
+            std::fprintf(stderr, "a 16-byte token returned %d, want VN_E_INVALID_ARGUMENT\n", s);
+            ++failures;
+        }
+    }
+    if (!token_file.empty()) {
+        std::vector<uint8_t> token(VN_CORE_CONNECT_TOKEN_BYTES + 1);
+        std::FILE* f = std::fopen(token_file.c_str(), "rb");
+        const size_t n = f != nullptr ? std::fread(token.data(), 1, token.size(), f) : 0;
+        if (f != nullptr) {
+            std::fclose(f);
+        }
+        token.resize(n);
+        if (h.connect_token(token, session) != VN_OK) {
+            std::fprintf(stderr, "connect: %s\n", vn::host::Host::last_error().c_str());
+            return 1;
+        }
+    }
     const auto start = std::chrono::steady_clock::now();
     for (long f = 0; f < frames; ++f) {
         if (vn_status s = h.step(16667); s != VN_OK) {

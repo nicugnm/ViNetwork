@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: replicated state records (ADR-0004 §c.2; contracts §2.4, §5.2).
+/// Replicated key/value state on a Space, Region or the world, typed by records tagged
+/// `@vn state scope=... max-bytes=...`. Last committed value wins; a crash may lose <= C = 5 s
+/// (C§5.2). Not a ledger (contracts F6). Entity-scoped state is components (`vn:entities`).
+package vn:state@0.1.0;
+
+/// Server side: versioned reads and writes, views and change subscriptions.
+/// @vn server-only
+@since(version = 0.1.0)
+interface state {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{schema-id, handler, subscription};
+  @since(version = 0.1.0)
+  use vn:types/server@0.1.0.{space-ref, region-id};
+
+  /// Where a record lives. Base-Space writes are <= 1/s per resource and replicate only to
+  /// subscribers (C§2.4).
+  @since(version = 0.1.0)
+  variant scope {
+    space(space-ref),
+    region(region-id),
+    %world,
+  }
+
+  /// A record version for compare-and-set.
+  /// @vn safe-int
+  @since(version = 0.1.0)
+  type state-version = u64;
+
+  /// A record key inside one (scope, schema); empty for singletons.
+  /// @vn max-len=128
+  @since(version = 0.1.0)
+  type state-key = string;
+
+  /// @vn open
+  @since(version = 0.1.0)
+  variant state-error {
+    other,
+    conflict(state-version),
+    too-large,
+    rate-limited,
+    not-hosted,
+  }
+
+  /// The executor-local view (<= 250 ms stale [INVENTED]); none if nothing is replicated here.
+  /// @vn typed=schema payload=result cost=cheap
+  @since(version = 0.1.0)
+  view: func(scope: scope, schema: schema-id, key: state-key) -> option<list<u8>>;
+
+  /// The record authority's committed value and version.
+  /// @vn typed=schema cost=normal
+  @since(version = 0.1.0)
+  version: async func(scope: scope, schema: schema-id, key: state-key) -> result<option<state-version>, state-error>;
+
+  /// Authoritative read.
+  /// @vn typed=schema payload=result cost=normal
+  @since(version = 0.1.0)
+  fetch: async func(scope: scope, schema: schema-id, key: state-key) -> result<option<list<u8>>, state-error>;
+
+  /// Write; with `if-version` only if the record is still at that version.
+  /// @vn typed=schema payload=payload mutating cost=normal
+  /// @vn param=payload max-len=65536
+  @since(version = 0.1.0)
+  write: async func(scope: scope, schema: schema-id, key: state-key, payload: list<u8>, if-version: option<state-version>) -> result<state-version, state-error>;
+
+  /// @vn typed=schema mutating cost=normal
+  @since(version = 0.1.0)
+  delete: async func(scope: scope, schema: schema-id, key: state-key) -> result<_, state-error>;
+
+  /// Changes of one record on this executor's view (also opts in to base-Space replication).
+  /// @vn typed=schema handler=fn:state-dispatch.on-change
+  @since(version = 0.1.0)
+  subscribe: func(scope: scope, schema: schema-id, key: state-key, fn: handler) -> subscription;
+}
+
+/// Host -> script delivery of state changes.
+/// @vn server-only
+@since(version = 0.1.0)
+interface state-dispatch {
+  /// `payload` is none when the record was deleted.
+  /// @vn payload=payload
+  @since(version = 0.1.0)
+  on-change: func(payload: option<list<u8>>);
+}
+
+/// Client side: records with `view=true` replicated to this client's current Space or the world.
+/// @vn namespace=state
+@since(version = 0.1.0)
+interface client-view {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{schema-id, handler, subscription};
+
+  /// @vn typed=schema payload=result cost=cheap
+  /// @vn param=key max-len=128
+  @since(version = 0.1.0)
+  get: func(schema: schema-id, key: string) -> option<list<u8>>;
+
+  /// @vn typed=schema handler=fn:client-view-dispatch.on-change
+  /// @vn param=key max-len=128
+  @since(version = 0.1.0)
+  subscribe: func(schema: schema-id, key: string, fn: handler) -> subscription;
+}
+
+/// Host -> script delivery of state changes on clients.
+@since(version = 0.1.0)
+interface client-view-dispatch {
+  /// @vn payload=payload
+  @since(version = 0.1.0)
+  on-change: func(payload: option<list<u8>>);
+}

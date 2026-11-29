@@ -18,7 +18,11 @@ testkit = []
 [dependencies]
 vn-types = { workspace = true }
 vn-spatial = { workspace = true }
-vn-repl = { workspace = true }
+# `ed25519`: Offers are signed and verified with certificate keys (contracts A3; the bus binding).
+vn-repl = { workspace = true, features = ["ed25519"] }
+# The cluster seam (wave 2): the worker speaks vn-bus messages through `bus_binding` (B2: core crates and vn-bus).
+vn-bus = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

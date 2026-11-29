@@ -11,6 +11,9 @@ publish.workspace = true
 
 [dependencies]
 vn-types = { workspace = true }
+# wire layouts (netcode 1.03, VNR, route-ticket plaintext) and the route-ticket AEAD (wave-2 network seam)
+vn-proto = { workspace = true }
+vn-net = { workspace = true, default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # route tickets (XChaCha20-Poly1305) and link-frame tags (ChaCha20-Poly1305, authenticate-only)

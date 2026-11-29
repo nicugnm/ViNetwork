@@ -183,6 +183,12 @@ pub struct ClientId {
 }
 
 impl ClientId {
+    /// A handle from its parts. Hosts that wrap a [`Server`] (and tests of code driven by one) use this to name
+    /// clients; the server checks the generation, so a fabricated or stale handle never reaches another client.
+    pub const fn new(slot: u32, generation: u32) -> Self {
+        Self { slot, generation }
+    }
+
     /// Slot index (the netcode client index).
     pub const fn slot(self) -> u32 {
         self.slot
@@ -321,6 +327,44 @@ pub struct ServerStats {
     pub transmits_dropped: u64,
 }
 
+/// A datagram to send plus what the server knows about its destination, for a relay in front of it (ADR-0002
+/// §D2.5: a relay sends an unvalidated address at most 3× what it received, until the gateway vouches for it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedTransmit {
+    /// The datagram.
+    pub transmit: Transmit,
+    /// The destination is the active (validated) path of a connected session: handshake completed there, or the
+    /// path was promoted after a PATH round trip. False for challenges, denials and PATH challenges to candidates.
+    pub validated: bool,
+    /// The session on this path closed with this datagram (the last redundant disconnect packet).
+    pub close: bool,
+}
+
+/// Link statistics of one connection, for the gateway's downstream budget (ADR-0002 §D7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinkStats {
+    /// Smoothed round-trip time, once measured.
+    pub srtt: Option<Duration>,
+    /// Minimum round-trip time, once measured.
+    pub min_rtt: Option<Duration>,
+    /// Payload packets sent.
+    pub packets_sent: u64,
+    /// Sent packets declared lost.
+    pub packets_lost: u64,
+}
+
+impl LinkStats {
+    /// Lost ÷ sent since the connection started (0 before anything was sent).
+    pub fn loss_ratio(&self) -> f64 {
+        if self.packets_sent == 0 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let r = self.packets_lost as f64 / self.packets_sent as f64;
+        r.clamp(0.0, 1.0)
+    }
+}
+
 struct Mapping {
     tag: TokenTag,
     client_id: u64,
@@ -377,7 +421,7 @@ pub struct Server {
     shed_seen: u64,
     shedding_since: Option<Instant>,
     events: VecDeque<ServerEvent>,
-    transmits: VecDeque<Transmit>,
+    transmits: VecDeque<RoutedTransmit>,
     stats: ServerStats,
 }
 
@@ -485,17 +529,31 @@ impl Server {
 
     /// Takes the next datagram to send.
     pub fn poll_transmit(&mut self) -> Option<Transmit> {
+        self.transmits.pop_front().map(|r| r.transmit)
+    }
+
+    /// Takes the next datagram to send with its routing flags (relay-fronted gateways forward these).
+    pub fn poll_routed(&mut self) -> Option<RoutedTransmit> {
         self.transmits.pop_front()
     }
 
     fn transmit(&mut self, to: SocketAddr, data: Vec<u8>) {
+        self.transmit_flagged(to, data, false);
+    }
+
+    fn transmit_flagged(&mut self, to: SocketAddr, data: Vec<u8>, close: bool) {
         if self.transmits.len() >= self.cfg.max_transmits {
             self.stats.transmits_dropped = self.stats.transmits_dropped.saturating_add(1);
             return;
         }
         self.stats.datagrams_out = self.stats.datagrams_out.saturating_add(1);
         self.stats.bytes_out = self.stats.bytes_out.saturating_add(data.len() as u64);
-        self.transmits.push_back(Transmit { to, data });
+        let validated = self.by_addr.contains_key(&to);
+        self.transmits.push_back(RoutedTransmit {
+            transmit: Transmit { to, data },
+            validated,
+            close,
+        });
     }
 
     fn push_event(&mut self, e: ServerEvent) -> bool {
@@ -660,6 +718,19 @@ impl Server {
     /// The client's VNP connection (RTT, stats).
     pub fn connection(&self, client: ClientId) -> Option<&Connection> {
         self.session(client).map(|s| &s.conn)
+    }
+
+    /// Link statistics of a client (RTT and loss for the downstream budget, ADR-0002 §D7).
+    pub fn link_stats(&self, client: ClientId) -> Option<LinkStats> {
+        self.session(client).map(|s| {
+            let st = s.conn.stats();
+            LinkStats {
+                srtt: s.conn.srtt(),
+                min_rtt: s.conn.min_rtt(),
+                packets_sent: st.packets_sent,
+                packets_lost: st.packets_lost,
+            }
+        })
     }
 
     /// Bytes sent to / authenticated from the client's current candidate path.
@@ -1529,13 +1600,14 @@ impl Server {
         };
         if reason != DisconnectReason::PeerDisconnected && reason != DisconnectReason::TimedOut {
             let to = s.path.active();
-            for _ in 0..redundancy {
+            for i in 0..redundancy {
                 let seq = s.send_seq;
                 s.send_seq = s.send_seq.wrapping_add(1);
                 if let Some(pkt) =
                     seal_packet(&s.s2c, protocol_id, PacketType::Disconnect, seq, None, &[])
                 {
-                    self.transmit(to, pkt);
+                    // The last redundant copy tells a relay in front that the flow is finished.
+                    self.transmit_flagged(to, pkt, i.saturating_add(1) == redundancy);
                 }
             }
         }

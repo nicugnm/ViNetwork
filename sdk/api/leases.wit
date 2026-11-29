@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: fenced leases (P4; ADR-0006 §3a; ADR-0004 §d.2).
+/// Fenced leases. A holder is an engagement component (a scene of members present in the caller's
+/// Space, or one entity with its attachment group), never a crew. A fenced operation is admitted
+/// only if, at one linearization point in the lease authority, (key, epoch) is current, the actor
+/// is in the holder and the actor's Space is the lease's active Space (P4); the receiving host
+/// requests admission, never the caller.
+package vn:leases@0.1.0;
+
+/// @vn capability=leases server-only
+@since(version = 0.1.0)
+interface leases {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{entity-id, lease, lease-key, time-ms};
+  @since(version = 0.1.0)
+  use vn:types/server@0.1.0.{space-ref};
+
+  /// Exactly one field is set (host-checked), so TS and Luau write `{ scene = members }`.
+  @since(version = 0.1.0)
+  record holder {
+    /// <= 64 members present in the caller's Space.
+    /// @vn max-len=64
+    scene: option<list<entity-id>>,
+    entity: option<entity-id>,
+  }
+
+  /// @vn options
+  @since(version = 0.1.0)
+  record acquire-opts {
+    holder: holder,
+    /// @vn range=1..86400
+    ttl-s: u32,
+    /// World-scoped cooldown after release or expiry.
+    /// @vn range=0..604800
+    cooldown-s: option<u32>,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  variant lease-error {
+    other,
+    /// Held or cooling down until this UTC time.
+    denied(time-ms),
+    stale-lease,
+    quota,
+  }
+
+  /// The current grant of a key, if any.
+  @since(version = 0.1.0)
+  record lease-view {
+    lease: lease,
+    active-space: space-ref,
+    expires: time-ms,
+  }
+
+  /// Acquire `key` (<= 128 B, under this resource's prefix) for `opts.holder`.
+  /// @vn mutating errors=value cost=expensive
+  @since(version = 0.1.0)
+  acquire: async func(key: lease-key, opts: acquire-opts) -> result<lease, lease-error>;
+
+  /// Renew within `ttl-s`; refused with `stale-lease` if the epoch moved on.
+  /// @vn mutating fenced cost=expensive
+  @since(version = 0.1.0)
+  renew: async func(l: lease) -> result<_, lease-error>;
+
+  /// Release now; starts the optional cooldown. Idempotent.
+  /// @vn mutating fenced cost=expensive
+  @since(version = 0.1.0)
+  release: async func(l: lease) -> result<_, lease-error>;
+
+  /// The current grant (a linearizable read).
+  /// @vn cost=normal
+  @since(version = 0.1.0)
+  view: async func(key: lease-key) -> option<lease-view>;
+}

@@ -2,23 +2,30 @@
 //! Gateway hot paths (ADR-0003 rev 4 §D12: ≈400 µs CPU per client-second at 5,000 clients per 16 cores).
 //!
 //! - `interest/select_1000`: one 4 Hz selection for one client over 1,000 candidates (K = 128);
-//! - `frame/build_128`: one 20 Hz frame for one client with 128 visible entities at the 32 KB/s budget.
+//! - `frame/build_128`: one 20 Hz frame for one client with 128 visible entities at the 32 KB/s budget, steady
+//!   state (every chunk acknowledged, so records are deltas against acked baselines);
+//! - `frame/build_128_keyframes`: the same with nothing acknowledged (every record a keyframe);
+//! - `owner/decode_8`: one OWNER chunk with 8 records.
 
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use vn_gateway::encode::AbsoluteEncoder;
+use vn_gateway::encode::{
+    DEFAULT_KEYFRAME_TICKS, OwnerRecord, SnapshotEncoder, decode_owner_chunk, default_quant,
+    encode_owner_chunk, kinematics,
+};
 use vn_gateway::frame::{OutQueues, Shares, build_frame};
 use vn_gateway::interest::{Candidate, ClientView, InterestConfig, Viewer};
 use vn_gateway::mirror::{EntityFlags, Mirror, SpawnIn};
 use vn_gateway::partition::{CellInfo, PartitionUpdate, PartitionView};
 use vn_gateway::types::Aabb2;
 use vn_gateway::wireid::WireIdPermutation;
+use vn_net::SendToken;
 use vn_types::{
-    AuthSpaceId, AuthorityEpoch, CellId, CellLeaseToken, EntityId, LeaseEpoch, NodeId, SpaceId,
-    Tick, Vec3, WireTick,
+    AuthSpaceId, AuthorityEpoch, CellId, CellLeaseToken, ClientSlot, EntityId, LeaseEpoch, NodeId,
+    SpaceId, Tick, Vec3,
 };
 
 fn candidates(n: u64) -> Vec<Candidate> {
@@ -114,8 +121,31 @@ fn benches(c: &mut Criterion) {
     let _ = fview.update(&v, cands.iter().copied(), &cfg, t0);
     let mut queues = OutQueues::new(64 * 1024);
     let shares = Shares::default();
+    let mut snap = SnapshotEncoder::new(default_quant(), DEFAULT_KEYFRAME_TICKS);
     let mut frame_no = 0u64;
     c.bench_function("frame/build_128", |b| {
+        b.iter(|| {
+            frame_no += 1;
+            let now = t0 + Duration::from_millis(50 * frame_no);
+            let f = build_frame(
+                &mut fview,
+                &mirror,
+                &mut queues,
+                1638,
+                &shares,
+                Some(Tick::new(frame_no)),
+                &mut snap,
+                now,
+            );
+            for s in &f.snapshots {
+                snap.on_sent(s.id, Some(SendToken(u64::from(s.id))));
+                snap.on_delivered(SendToken(u64::from(s.id)));
+            }
+            black_box(f)
+        })
+    });
+    let mut cold = SnapshotEncoder::new(default_quant(), DEFAULT_KEYFRAME_TICKS);
+    c.bench_function("frame/build_128_keyframes", |b| {
         b.iter(|| {
             frame_no += 1;
             let now = t0 + Duration::from_millis(50 * frame_no);
@@ -125,11 +155,31 @@ fn benches(c: &mut Criterion) {
                 &mut queues,
                 1638,
                 &shares,
-                WireTick::new(1),
-                &AbsoluteEncoder,
+                Some(Tick::new(frame_no)),
+                &mut cold,
                 now,
             ))
         })
+    });
+    let q = default_quant();
+    let state = q
+        .quantize(&kinematics(
+            Vec3::new(10.0, 20.0, 1.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            9,
+        ))
+        .unwrap();
+    let recs: Vec<OwnerRecord> = (0..8u16)
+        .map(|i| OwnerRecord {
+            slot: ClientSlot::new(i, 0).unwrap(),
+            ownership_epoch: 1,
+            owner_seq: i,
+            state,
+        })
+        .collect();
+    let body = encode_owner_chunk(&recs, &q, 1150).unwrap();
+    c.bench_function("owner/decode_8", |b| {
+        b.iter(|| black_box(decode_owner_chunk(black_box(&body), &q)))
     });
     c.bench_function("mirror/near_425m", |b| {
         b.iter(|| black_box(mirror.near(SpaceId::BASE, Vec3::ZERO, 425.0).count()))

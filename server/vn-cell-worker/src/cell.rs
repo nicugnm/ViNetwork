@@ -800,6 +800,7 @@ impl Cell {
             refuse(self, ctx);
             return;
         }
+        let window = m.window_points();
         let mut record = m.record;
         record.authority_epoch = next;
         let pos = record.kin.pos;
@@ -808,7 +809,7 @@ impl Cell {
             pos,
             m.state_tick.min(ctx.now),
             m.v_d,
-            &m.v_window,
+            &window,
         );
         self.view.record_local(
             e,
@@ -897,14 +898,14 @@ impl Cell {
             decision: None,
         };
         let offer = header.sign(ctx.signer);
-        let msg = OfferMsg {
+        let msg = OfferMsg::new(
             offer,
-            record: h.record.clone(),
-            v_d: h.mover.derived().velocity(),
-            state_tick: h.mover.last_tick(),
-            v_window: h.mover.derived().history(),
-            lineage: h.lineage.clone(),
-        };
+            h.record.clone(),
+            h.mover.derived().velocity(),
+            h.mover.last_tick(),
+            &h.mover.derived().history(),
+            h.lineage.clone(),
+        );
         h.state = EntityState::Offering(Offering {
             offer,
             since: ctx.now,
@@ -1110,7 +1111,7 @@ impl Cell {
                     });
                     self.entities.insert(e, hosted);
                     if !ack_to.is_empty() {
-                        self.pending_acks.insert(e, ack_to);
+                        self.pending_acks.insert(e, ack_to.into_vec());
                     }
                     tracing::info!(cell = %self.id, entity = %e, epoch = %b.epoch, "recovered by Resolve");
                 }
@@ -1198,11 +1199,11 @@ impl Cell {
                 self.self_fenced = true;
             }
             StoreRefusal::Stale => {}
-            StoreRefusal::Invalid(err) => {
+            StoreRefusal::Invalid(kind) => {
                 emit(
                     ctx.events,
                     SecurityEvent {
-                        ty: err.event_kind().as_type(),
+                        ty: kind.as_type(),
                         rule: "C6",
                         tick: ctx.now,
                         cell: Some(self.id),
@@ -1418,6 +1419,7 @@ impl Cell {
                         speed,
                         tick: now,
                         changed,
+                        to: *t,
                     },
                 ));
             }

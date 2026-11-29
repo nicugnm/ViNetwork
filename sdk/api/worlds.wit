@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: the side worlds (ADR-0006 §1 "world = side"; contracts §5.1).
+/// One world per side. Imports are the host API a side's scripts may request (each interface is a
+/// capability unit; ungranted ones do not resolve); exports are the dispatch interfaces through which
+/// the host delivers hooks, events and calls. `shared` is pure code and must be a subset of every
+/// side. The client world never reaches a `server-only` interface (G2, lint `client-server-only`).
+package vn:api@0.1.0;
+
+/// The client executor in `vn-client-core` (one VM per resource).
+@since(version = 0.1.0)
+world client {
+  @since(version = 0.1.0)
+  import vn:types/core@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/log@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/time@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/ids@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/config@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/lifecycle@0.1.0;
+  @since(version = 0.1.0)
+  import vn:events/events@0.1.0;
+  @since(version = 0.1.0)
+  import vn:net/client@0.1.0;
+  @since(version = 0.1.0)
+  import vn:timers/timers@0.1.0;
+  @since(version = 0.1.0)
+  import vn:entities/view@0.1.0;
+  @since(version = 0.1.0)
+  import vn:state/client-view@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/exports@0.1.0;
+  @since(version = 0.1.0)
+  import vn:client/storage@0.1.0;
+  @since(version = 0.1.0)
+  import vn:mgmt/commands@0.1.0;
+  @since(version = 0.1.0)
+  import vn:diag/report@0.1.0;
+
+  @since(version = 0.1.0)
+  export vn:runtime/lifecycle-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:events/events-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:net/client-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:timers/timers-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:state/client-view-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:services/exports-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:mgmt/commands-dispatch@0.1.0;
+}
+
+/// A cell worker's sim executor: synchronous access to its authority entities, read-only ghosts.
+@since(version = 0.1.0)
+world sim {
+  @since(version = 0.1.0)
+  import vn:types/core@0.1.0;
+  @since(version = 0.1.0)
+  import vn:types/server@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/log@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/time@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/ids@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/config@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/lifecycle@0.1.0;
+  @since(version = 0.1.0)
+  import vn:events/events@0.1.0;
+  @since(version = 0.1.0)
+  import vn:events/cluster@0.1.0;
+  @since(version = 0.1.0)
+  import vn:net/server@0.1.0;
+  @since(version = 0.1.0)
+  import vn:timers/timers@0.1.0;
+  @since(version = 0.1.0)
+  import vn:timers/entity-timers@0.1.0;
+  @since(version = 0.1.0)
+  import vn:entities/entities@0.1.0;
+  @since(version = 0.1.0)
+  import vn:entities/components@0.1.0;
+  @since(version = 0.1.0)
+  import vn:entities/entity-hooks@0.1.0;
+  @since(version = 0.1.0)
+  import vn:state/state@0.1.0;
+  @since(version = 0.1.0)
+  import vn:spatial/query@0.1.0;
+  @since(version = 0.1.0)
+  import vn:spatial/areas@0.1.0;
+  @since(version = 0.1.0)
+  import vn:spatial/spaces@0.1.0;
+  @since(version = 0.1.0)
+  import vn:players/players@0.1.0;
+  @since(version = 0.1.0)
+  import vn:players/sessions@0.1.0;
+  @since(version = 0.1.0)
+  import vn:players/identity@0.1.0;
+  @since(version = 0.1.0)
+  import vn:leases/leases@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:links/links@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:links/locks@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:links/placement@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:instances/instances@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:instances/move@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:instances/teleport@0.1.0;
+  @since(version = 0.1.0)
+  import vn:kv/kv@0.1.0;
+  @since(version = 0.1.0)
+  import vn:http/http@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/exports@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/services@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/plugins@0.1.0;
+  @since(version = 0.1.0)
+  import vn:mgmt/commands@0.1.0;
+
+  @since(version = 0.1.0)
+  export vn:runtime/lifecycle-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:events/events-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:events/cluster-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:net/server-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:timers/timers-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:timers/entity-timers-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:entities/entity-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:state/state-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:spatial/areas-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:spatial/spaces-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:players/players-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:services/exports-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:mgmt/commands-dispatch@0.1.0;
+}
+
+/// Service executors: async only, one activation per key (C§5.4); the connection hooks live here.
+@since(version = 0.1.0)
+world service {
+  @since(version = 0.1.0)
+  import vn:types/core@0.1.0;
+  @since(version = 0.1.0)
+  import vn:types/server@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/log@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/time@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/ids@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/config@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/lifecycle@0.1.0;
+  @since(version = 0.1.0)
+  import vn:events/events@0.1.0;
+  @since(version = 0.1.0)
+  import vn:events/cluster@0.1.0;
+  @since(version = 0.1.0)
+  import vn:net/server@0.1.0;
+  @since(version = 0.1.0)
+  import vn:timers/timers@0.1.0;
+  @since(version = 0.1.0)
+  import vn:state/state@0.1.0;
+  @since(version = 0.1.0)
+  import vn:spatial/spaces@0.1.0;
+  @since(version = 0.1.0)
+  import vn:players/players@0.1.0;
+  @since(version = 0.1.0)
+  import vn:players/sessions@0.1.0;
+  @since(version = 0.1.0)
+  import vn:players/identity@0.1.0;
+  @since(version = 0.1.0)
+  import vn:leases/leases@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:links/links@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:links/locks@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:links/placement@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:instances/instances@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:instances/move@0.1.0;
+  @unstable(feature = vn-layers)
+  import vn:instances/teleport@0.1.0;
+  @since(version = 0.1.0)
+  import vn:kv/kv@0.1.0;
+  @since(version = 0.1.0)
+  import vn:http/http@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/exports@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/services@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/serving@0.1.0;
+  @since(version = 0.1.0)
+  import vn:services/plugins@0.1.0;
+  @since(version = 0.1.0)
+  import vn:connect/connection@0.1.0;
+  @since(version = 0.1.0)
+  import vn:mgmt/commands@0.1.0;
+
+  @since(version = 0.1.0)
+  export vn:runtime/lifecycle-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:events/events-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:events/cluster-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:net/server-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:timers/timers-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:state/state-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:spatial/spaces-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:players/players-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:services/exports-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:services/services-dispatch@0.1.0;
+  @since(version = 0.1.0)
+  export vn:connect/hooks@0.1.0;
+  @since(version = 0.1.0)
+  export vn:mgmt/commands-dispatch@0.1.0;
+}
+
+/// Pure code compiled into every side (only `@vn/shared` imports).
+@since(version = 0.1.0)
+world shared {
+  @since(version = 0.1.0)
+  import vn:types/core@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/log@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/ids@0.1.0;
+}

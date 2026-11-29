@@ -118,64 +118,59 @@ fn only_the_current_version_exists() {
 fn offer_digest_binds_every_input() {
     let o = sample_offer(42, sample_token(1, 2), CellId::new(2));
     let d = o.digest();
+    let h = o.offer.header;
     let variants = [
-        msg::Offer {
+        msg::OfferHeader {
             entity: EntityId::new(43).unwrap(),
-            ..o.clone()
+            ..h
         },
-        msg::Offer {
+        msg::OfferHeader {
             epoch: AuthorityEpoch::new(5),
-            ..o.clone()
+            ..h
         },
-        msg::Offer {
+        msg::OfferHeader {
             source: sample_token(9, 2),
-            ..o.clone()
+            ..h
         },
-        msg::Offer {
+        msg::OfferHeader {
             source: sample_token(1, 3),
-            ..o.clone()
+            ..h
         },
-        msg::Offer {
+        msg::OfferHeader {
             target: CellId::new(3),
-            ..o.clone()
+            ..h
         },
-        msg::Offer {
+        msg::OfferHeader {
             decision: None,
-            ..o.clone()
+            ..h
         },
     ];
     for v in variants {
         assert_ne!(v.digest(), d);
     }
     // Fields outside the digest do not change it (they are covered by the transfer itself).
+    let mut other = o.clone();
+    other.record.owner_seq = 1;
+    other.v_d = vn_types::Vec3::new(9.0, 9.0, 9.0);
+    assert_eq!(other.digest(), d);
+    // The bus's helper and vn-repl's header digest are the same function (one definition).
     assert_eq!(
-        msg::Offer {
-            owner_seq: 1,
-            ..o.clone()
-        }
-        .digest(),
+        msg::offer_digest(h.entity, h.epoch, h.source, h.target, h.decision),
         d
     );
-    let ac = vn_bus::testing::sample_authority_changed(42, CellId::new(2), CellId::new(1));
+    let body = |winner| msg::ResolveBody {
+        entity: EntityId::new(42).unwrap(),
+        epoch: AuthorityEpoch::new(5),
+        winner,
+        decision: msg::DecisionId::new(1),
+    };
     assert_ne!(
-        msg::ResolveBody {
-            entity: ac.entity,
-            epoch: ac.epoch,
-            winner: CellId::new(2),
-            winner_lease_epoch: LeaseEpoch::new(1),
-            decision: msg::DecisionId::new(1),
-        }
-        .signing_input()
-        .unwrap(),
-        msg::ResolveBody {
-            entity: ac.entity,
-            epoch: ac.epoch,
-            winner: CellId::new(3),
-            winner_lease_epoch: LeaseEpoch::new(1),
-            decision: msg::DecisionId::new(1),
-        }
-        .signing_input()
-        .unwrap()
+        body(sample_token(2, 1)).digest(),
+        body(sample_token(3, 1)).digest()
+    );
+    assert_ne!(
+        body(sample_token(2, 1)).digest(),
+        body(sample_token(2, 2)).digest()
     );
 }
 

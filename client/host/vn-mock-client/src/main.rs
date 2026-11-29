@@ -7,12 +7,14 @@
 //! (ADR-0005 sec. 5).
 //!
 //! ```text
-//! vn-mock-client --dev-server --scenario circle --frames 600          # in-process dev-server double
-//! vn-mock-client --server 127.0.0.1:30120 --scenario wander --fast    # a running server (loopback dev wire)
+//! vn-mock-client --dev-server --scenario circle --frames 600            # in-process dev-server double
+//! vn-mock-client --token-file join.token --session 17 --scenario wander  # a token from a server's /join
 //! ```
 //!
-//! Until `vn-server run` serves clients over vn-net (wave-1 NEEDS), `--dev-server` starts the client crate's
-//! test double of the server side on 127.0.0.1 and connects to it; `--server` accepts only loopback addresses.
+//! The session runs over vn-net (netcode 1.03 handshake from a 2,048-byte connect token, ChaCha20-Poly1305). Until
+//! `vn-server run` serves clients and `auth`'s `/join` hands out tokens (wave-2 hand-off), `--dev-server` starts the
+//! client crate's test double of the server side on 127.0.0.1, mints a loopback token for it and connects;
+//! `--token-file` takes a token obtained elsewhere (raw 2,048 bytes or 4,096 hex digits).
 //! contracts §4.1 lists `vn-mock-client` under `client/host`; ADR-0001 rev 4 §1 sketches it in C++23. This wave keeps
 //! the Rust binary the scaffold created and adds the C++ `vn::host` + `vn_host_smoke` next to it (client/host/cpp).
 #![allow(unsafe_code)] // loading the adapter and calling both C ABIs; every block carries a SAFETY comment.
@@ -37,9 +39,12 @@ struct Args {
     /// Adapter shared library (default: the vn_adapter_mock library next to this executable).
     #[arg(long)]
     adapter: Option<PathBuf>,
-    /// Server address host:port (loopback only until vn-net lands).
+    /// Connect token file (raw 2,048 bytes, or 4,096 hex digits); the server addresses are inside the token.
     #[arg(long, conflicts_with = "dev_server")]
-    server: Option<String>,
+    token_file: Option<PathBuf>,
+    /// SessionId `/join` returned with the token (reported in the connected event; 0 if unknown).
+    #[arg(long, default_value_t = 0)]
+    session: u64,
     /// Start the in-process dev-server double on 127.0.0.1 and connect to it.
     #[arg(long)]
     dev_server: bool,
@@ -183,6 +188,39 @@ fn event_name(kind: u32) -> &'static str {
     }
 }
 
+/// A connect token from a file: raw 2,048 bytes, or 4,096 hex digits (whitespace ignored).
+fn read_token(path: &std::path::Path) -> Result<Vec<u8>> {
+    let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    if raw.len() == VN_CORE_CONNECT_TOKEN_BYTES {
+        return Ok(raw);
+    }
+    let hex: Vec<u8> = raw
+        .into_iter()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if hex.len() != VN_CORE_CONNECT_TOKEN_BYTES * 2 {
+        bail!(
+            "{}: expected {VN_CORE_CONNECT_TOKEN_BYTES} raw bytes or {} hex digits",
+            path.display(),
+            VN_CORE_CONNECT_TOKEN_BYTES * 2
+        );
+    }
+    let nib = |c: u8| -> Result<u8> {
+        Ok(match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => bail!("{}: not hex", path.display()),
+        })
+    };
+    hex.chunks(2)
+        .map(|p| match p {
+            [h, l] => Ok((nib(*h)? << 4) | nib(*l)?),
+            _ => bail!("odd hex length"),
+        })
+        .collect()
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     if args.fps == 0 || args.fps > 1000 {
@@ -203,10 +241,23 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let address = match (&args.server, &server) {
-        (Some(a), _) => a.clone(),
-        (None, Some(s)) => s.addr().to_string(),
-        (None, None) => bail!("pass --server <host:port> or --dev-server"),
+    let (token, session, address) = match (&args.token_file, &server) {
+        (Some(path), _) => {
+            let token = read_token(path)?;
+            let t = vn_proto::netcode::ConnectToken::decode(&token)
+                .with_context(|| format!("{}: not a connect token", path.display()))?;
+            let first = t
+                .server_addresses
+                .as_slice()
+                .first()
+                .map_or_else(|| "?".to_owned(), ToString::to_string);
+            (token, args.session, first)
+        }
+        (None, Some(s)) => {
+            let (t, session) = s.mint_token().context("minting a dev token")?;
+            (t.to_vec(), session, s.addr().to_string())
+        }
+        (None, None) => bail!("pass --token-file <file> or --dev-server"),
     };
 
     // SAFETY: loading a shared library runs its initialisers; the adapter is a trusted, locally built artefact here
@@ -269,11 +320,11 @@ fn main() -> Result<()> {
         unsafe { destroy(inst) };
         bail!("vn_core_create: {} ({})", status(s), last_error());
     }
-    // SAFETY: live core; the address is borrowed for the call.
-    let s = unsafe { vn_core_connect(core, vn_str::of(&address)) };
+    // SAFETY: live core; the token is borrowed for the call.
+    let s = unsafe { vn_core_connect_token(core, token.as_ptr(), token.len(), session) };
     if s != VN_OK {
         bail!(
-            "vn_core_connect {address}: {} ({})",
+            "vn_core_connect_token {address}: {} ({})",
             status(s),
             last_error()
         );
@@ -384,10 +435,16 @@ fn main() -> Result<()> {
         stats.rtt_us,
         last.interp_delay_ms
     );
-    if let Some(s) = server_stats {
+    if let Some((s, n)) = server_stats {
         println!(
-            "dev-server: sessions_opened={} owner_accepted={} owner_rejected={} snapshots={}",
-            s.sessions_opened, s.owner_accepted, s.owner_rejected, s.snapshots
+            "dev-server: sessions_opened={} owner_accepted={} owner_rejected={} snapshots={} dropped_auth={} \
+             dropped_replay={}",
+            s.sessions_opened,
+            s.owner_accepted,
+            s.owner_rejected,
+            s.snapshots,
+            n.dropped_auth,
+            n.dropped_replay
         );
     }
     if let Some(want) = args.expect_remote

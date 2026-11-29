@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Digests (ADR-0004 b.6) are taken over LF text: keep every text file LF on every platform.
+* text=auto eol=lf
+*.tgz binary

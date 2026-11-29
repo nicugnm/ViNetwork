@@ -1,0 +1,94 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TP10: more than 64 named imports from one module share one local (Luau's 200-local limit).
+
+--- a/dist/transformation/visitors/modules/import.js
++++ b/dist/transformation/visitors/modules/import.js
+@@ -71,6 +71,45 @@
+         return false;
+     return context.resolver.isReferencedAliasDeclaration(importNode);
+ }
++// vn-tsc TP10 (ADR-0004 section b.1, X14): Luau refuses more than 200 live locals per function, and
++// TypeScriptToLua makes every named import a local. A declaration with more than this many named
++// value imports [INVENTED] keeps one local for the module table instead.
++const vnSharedImportThreshold = 64;
++function vnSharedImportModuleName(statement) {
++    const clause = statement.importClause;
++    if (clause === undefined || clause.isTypeOnly || clause.namedBindings === undefined || !ts.isNamedImports(clause.namedBindings)) {
++        return undefined;
++    }
++    const valueImports = clause.namedBindings.elements.filter(element => !element.isTypeOnly);
++    if (valueImports.length <= vnSharedImportThreshold) {
++        return undefined;
++    }
++    const sourceFile = statement.getSourceFile();
++    const index = sourceFile.statements.indexOf(statement);
++    const importPath = ts.isStringLiteral(statement.moduleSpecifier) ? statement.moduleSpecifier.text : "module";
++    return `${(0, safe_names_1.createSafeName)(path.basename(importPath))}_vn${index}`;
++}
++// `<module local>.<name>` for a reference to an import specifier of a shared declaration, else undefined.
++function vnSharedImportAccess(context, importSpecifier, tsOriginal) {
++    if (!ts.isImportSpecifier(importSpecifier) || importSpecifier.isTypeOnly) {
++        return undefined;
++    }
++    const statement = importSpecifier.parent.parent.parent;
++    if (statement === undefined || !ts.isImportDeclaration(statement)) {
++        return undefined;
++    }
++    const moduleName = vnSharedImportModuleName(statement);
++    if (moduleName === undefined) {
++        return undefined;
++    }
++    const type = context.checker.getTypeAtLocation(importSpecifier.name);
++    const customName = (0, identifier_1.getCustomNameFromSymbol)(context, type.getSymbol());
++    const propertyName = customName
++        ? lua.createStringLiteral(customName, importSpecifier.propertyName ?? importSpecifier.name)
++        : (0, literal_1.transformPropertyName)(context, importSpecifier.propertyName ?? importSpecifier.name);
++    return lua.createTableIndexExpression(lua.createIdentifier(moduleName), propertyName, tsOriginal);
++}
++exports.vnSharedImportAccess = vnSharedImportAccess;
+ function transformImportSpecifier(context, importSpecifier, moduleTableName) {
+     var _a, _b;
+     const type = context.checker.getTypeAtLocation(importSpecifier.name);
+@@ -104,7 +143,8 @@
+         : "module";
+     // Create the require statement to extract values.
+     // local ____module = require("module")
+-    const importUniqueName = lua.createIdentifier((0, safe_names_1.createSafeName)(path.basename(importPath)));
++    const vnSharedName = vnSharedImportModuleName(statement);
++    const importUniqueName = lua.createIdentifier(vnSharedName !== null && vnSharedName !== void 0 ? vnSharedName : (0, safe_names_1.createSafeName)(path.basename(importPath)));
+     let usingRequireStatement = false;
+     // import defaultValue from "./module";
+     // local defaultValue = __module.default
+@@ -128,7 +168,11 @@
+     // local a = __module.a
+     // local b = __module.b
+     // local c = __module.c
+-    if (statement.importClause.namedBindings && ts.isNamedImports(statement.importClause.namedBindings)) {
++    if (vnSharedName !== undefined) {
++        // vn-tsc TP10: references read `<module local>.<name>` (vnSharedImportAccess), no local per name.
++        usingRequireStatement = true;
++    }
++    else if (statement.importClause.namedBindings && ts.isNamedImports(statement.importClause.namedBindings)) {
+         const assignmentStatements = statement.importClause.namedBindings.elements
+             .filter(importSpecifier => shouldBeImported(context, importSpecifier))
+             .map(importSpecifier => transformImportSpecifier(context, importSpecifier, importUniqueName));
+--- a/dist/transformation/visitors/identifier.js
++++ b/dist/transformation/visitors/identifier.js
+@@ -124,6 +124,13 @@
+     return lua.createIdentifier(text, identifier, symbolId, identifier.text);
+ }
+ function transformIdentifierWithSymbol(context, node, symbol) {
++    if (symbol && symbol.declarations !== undefined && symbol.declarations.length === 1 && ts.isImportSpecifier(symbol.declarations[0])) {
++        // vn-tsc TP10: see modules/import.js vnSharedImportAccess.
++        const shared = require("./modules/import").vnSharedImportAccess(context, symbol.declarations[0], node);
++        if (shared !== undefined) {
++            return shared;
++        }
++    }
+     if (symbol) {
+         const exportScope = (0, export_1.getSymbolExportScope)(context, symbol);
+         if (exportScope) {

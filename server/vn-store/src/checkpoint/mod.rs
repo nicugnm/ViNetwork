@@ -11,7 +11,10 @@ pub mod validate;
 
 pub use self::core::{CellCheckpoint, CheckpointCore, StoreCommand, StoreResponse, StoredBatch};
 pub use schema::{
-    Aabb, CHECKPOINT_INTERVAL, CheckpointBatch, EntityRecord, InboundLink, MAX_BATCH_BYTES,
-    OfferCopy, OfferTerms, SignedOffer, TOMBSTONE_RETENTION, Tombstone,
+    Aabb, CHECKPOINT_INTERVAL, CheckpointBatch, CheckpointEntity, EntityRecord, InboundLink,
+    Lineage, MAX_BATCH_BYTES, OfferCopy, OfferHeader, SignedOffer, TOMBSTONE_RETENTION, Tombstone,
+    decode_batch, encode_batch,
 };
-pub use validate::{IdBlocks, LeaseView, LinkVerifier, Rejection, ValidationInput, validate_batch};
+pub use validate::{
+    IdBlocks, LeaseHistory, LeaseView, LinkVerifier, Rejection, ValidationInput, validate_batch,
+};

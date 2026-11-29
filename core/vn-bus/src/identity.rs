@@ -342,6 +342,140 @@ pub fn extract_identity_uri(der: &[u8]) -> Result<&str, IdentityError> {
     found.ok_or(IdentityError::MissingIdentity)
 }
 
+/// `id-Ed25519` (RFC 8410): 1.3.101.112.
+const OID_ED25519: &[u8] = &[0x2B, 0x65, 0x70];
+
+/// Returns the raw 32-byte Ed25519 public key of a DER certificate (its `subjectPublicKeyInfo`), the key that signs
+/// the node's Offers (A3) and decisions. Refuses any other key type.
+pub fn extract_ed25519_public_key(der: &[u8]) -> Result<[u8; 32], IdentityError> {
+    let (cert, trailing) = expect_tlv(der, 0x30, "certificate is not a SEQUENCE")?;
+    if !trailing.is_empty() {
+        return Err(IdentityError::BadCertificate("trailing bytes"));
+    }
+    let (tbs, _) = expect_tlv(cert, 0x30, "tbsCertificate is not a SEQUENCE")?;
+    // [0] version (optional), serial, signature, issuer, validity, subject, subjectPublicKeyInfo.
+    let (tag, _, after_version) = read_tlv(tbs)?;
+    let mut rest = if tag == 0xA0 { after_version } else { tbs };
+    let (_, after_serial) = expect_tlv(rest, 0x02, "serial is not an INTEGER")?;
+    rest = after_serial;
+    for what in [
+        "signature is not a SEQUENCE",
+        "issuer is not a SEQUENCE",
+        "validity is not a SEQUENCE",
+        "subject is not a SEQUENCE",
+    ] {
+        let (_, after) = expect_tlv(rest, 0x30, what)?;
+        rest = after;
+    }
+    let (spki, _) = expect_tlv(rest, 0x30, "subjectPublicKeyInfo is not a SEQUENCE")?;
+    let (alg, after_alg) = expect_tlv(spki, 0x30, "algorithm is not a SEQUENCE")?;
+    let (oid, params) = expect_tlv(alg, 0x06, "algorithm id is not an OID")?;
+    if oid != OID_ED25519 || !params.is_empty() {
+        return Err(IdentityError::BadCertificate("key is not Ed25519"));
+    }
+    let (bits, after_bits) = expect_tlv(after_alg, 0x03, "subjectPublicKey is not a BIT STRING")?;
+    if !after_bits.is_empty() {
+        return Err(IdentityError::BadCertificate(
+            "trailing bytes in subjectPublicKeyInfo",
+        ));
+    }
+    match bits.split_first() {
+        Some((0, key)) => key
+            .try_into()
+            .map_err(|_| IdentityError::BadCertificate("Ed25519 key is not 32 bytes")),
+        _ => Err(IdentityError::BadCertificate("bad BIT STRING")),
+    }
+}
+
+/// The 32-byte Ed25519 seed of a PKCS#8 (RFC 5958 v1 or v2) private key, so a node signs its Offers (A3) with the
+/// key of the certificate it authenticates with. The caller owns (and should zeroize) the returned secret.
+pub fn ed25519_seed_from_pkcs8(der: &[u8]) -> Result<[u8; 32], IdentityError> {
+    let (info, trailing) = expect_tlv(der, 0x30, "PrivateKeyInfo is not a SEQUENCE")?;
+    if !trailing.is_empty() {
+        return Err(IdentityError::BadCertificate(
+            "trailing bytes after the key",
+        ));
+    }
+    let (version, rest) = expect_tlv(info, 0x02, "key version is not an INTEGER")?;
+    if version != [0] && version != [1] {
+        return Err(IdentityError::BadCertificate("unsupported PKCS#8 version"));
+    }
+    let (alg, rest) = expect_tlv(rest, 0x30, "key algorithm is not a SEQUENCE")?;
+    let (oid, params) = expect_tlv(alg, 0x06, "key algorithm id is not an OID")?;
+    if oid != OID_ED25519 || !params.is_empty() {
+        return Err(IdentityError::BadCertificate("key is not Ed25519"));
+    }
+    let (outer, _) = expect_tlv(rest, 0x04, "privateKey is not an OCTET STRING")?;
+    let (seed, after) = expect_tlv(outer, 0x04, "CurvePrivateKey is not an OCTET STRING")?;
+    if !after.is_empty() {
+        return Err(IdentityError::BadCertificate(
+            "trailing bytes in the private key",
+        ));
+    }
+    seed.try_into()
+        .map_err(|_| IdentityError::BadCertificate("Ed25519 seed is not 32 bytes"))
+}
+
+/// Most node keys one directory holds `[INVENTED]` (≈200 node sessions at 50k, ADR-0003 §D3, with headroom).
+pub const MAX_PEER_KEYS: usize = 4096;
+
+/// The Ed25519 public keys of authenticated peers, by NodeId: filled from each peer's verified certificate when its
+/// mTLS link comes up (and, in-process, from the key the certificate would carry). Receivers verify Offer
+/// signatures (A3, C6) and lineage against it; a node's key is the key of the certificate it authenticated with.
+///
+/// `TODO(M3)`: the cell manager's signed membership replaces direct-link learning for nodes without a link.
+/// Cloning shares the directory.
+#[derive(Debug, Clone, Default)]
+pub struct PeerKeys {
+    inner: Arc<RwLock<std::collections::HashMap<NodeId, [u8; 32]>>>,
+}
+
+impl PeerKeys {
+    /// An empty directory.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Records `node`'s key; a node never changes key while its identity lives (child certificates are per spawn,
+    /// NodeIds are never reused), so a different key for a known node is refused and `false` is returned.
+    pub fn insert(&self, node: NodeId, key: [u8; 32]) -> bool {
+        let mut m = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        match m.get(&node) {
+            Some(k) => *k == key,
+            None if m.len() >= MAX_PEER_KEYS => false,
+            None => {
+                m.insert(node, key);
+                true
+            }
+        }
+    }
+    /// `node`'s key.
+    pub fn get(&self, node: NodeId) -> Option<[u8; 32]> {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&node)
+            .copied()
+    }
+    /// Forgets deny-listed nodes.
+    pub fn remove(&self, node: NodeId) {
+        self.inner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&node);
+    }
+    /// Number of keys.
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+    /// True if empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Deny list (B11) and expected peers
 // ---------------------------------------------------------------------------------------------------------------

@@ -11,6 +11,9 @@ publish.workspace = true
 
 [dependencies]
 vn-types = { workspace = true }
+# The transport owns the netcode protocol id, the user-data layout and the token AEAD (wave-2 network seam).
+vn-proto = { workspace = true }
+vn-net = { workspace = true, default-features = false }
 chacha20poly1305 = { workspace = true }
 hmac = { workspace = true }
 hkdf = { workspace = true }

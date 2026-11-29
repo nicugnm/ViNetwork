@@ -125,8 +125,8 @@ void Host::on_frame(void* user, const vn_adapter_frame* frame) noexcept {
 
 vn_status Host::step(uint32_t dt_us) noexcept { return api_->step(instance_, dt_us); }
 
-vn_status Host::connect(std::string_view address) noexcept {
-    return vn_core_connect(core_, vn_str{address.data(), address.size()});
+vn_status Host::connect_token(std::span<const uint8_t> token, uint64_t session_id) noexcept {
+    return vn_core_connect_token(core_, token.data(), token.size(), session_id);
 }
 
 Result<vn_core_stats> Host::stats() const noexcept {

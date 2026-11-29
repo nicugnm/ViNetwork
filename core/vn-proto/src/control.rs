@@ -5,15 +5,11 @@
 //! A CONTROL (or any reliable-channel framework) message is `| type u16 | ver u8 | body |`; readers accept the
 //! current schema version N and N−1 (B1) through [`vn_types::codec::decode_versioned`].
 //!
-//! # Type registry [INVENTED ranges, to be logged in `spec/net.md`]
+//! # Type ids
 //!
-//! | Range | Owner |
-//! |---|---|
-//! | `0x0001..=0x00FF` | transport control (`vn-proto`: Hello, Welcome, RouteTicket, RelaySet, Drain, Kick) |
-//! | `0x0100..=0x01FF` | replication control (`vn-repl`: Spawn, Despawn, OwnershipGrant/Revoke, Correction, Teleport) |
-//! | `0x0200..=0x02FF` | CLAIMS (`vn-repl`/gateway: ShotFired, HitClaim, Interact, Promote) |
-//! | `0x1000..=0x7FFF` | IDL-generated script events (M2, ADR-0006) |
-//! | `0x8000..=0xFFFF` | reserved for extensions |
+//! Ids come from the global registry ([`crate::registry`]): transport CONTROL is `0x0001..=0x00FF`, replication
+//! CONTROL ([`crate::replctl`]) `0x0100..=0x01FF`, CLAIMS `0x0200..=0x02FF`, bus messages `0x1000..=0x2FFF`
+//! (never on the client wire) and IDL script events `0x3000..=0x6FFF`.
 
 use vn_types::codec::{
     DecodeError, EncodeError, MessageType, Reader, SchemaVersion, Versioned, Writer,
@@ -26,14 +22,21 @@ use crate::vnr::ROUTE_TICKET_BYTES;
 /// Bytes of the `type u16 | ver u8` envelope.
 pub const ENVELOPE_BYTES: usize = 3;
 
-/// Range of transport control types.
-pub const TRANSPORT_RANGE: core::ops::RangeInclusive<u16> = 0x0001..=0x00FF;
-/// Range reserved for `vn-repl` replication control.
-pub const REPLICATION_RANGE: core::ops::RangeInclusive<u16> = 0x0100..=0x01FF;
-/// Range reserved for CLAIMS.
-pub const CLAIMS_RANGE: core::ops::RangeInclusive<u16> = 0x0200..=0x02FF;
-/// Range reserved for IDL-generated script events (M2).
-pub const SCRIPT_EVENT_RANGE: core::ops::RangeInclusive<u16> = 0x1000..=0x7FFF;
+/// Range of transport control types ([`crate::registry::TRANSPORT`]).
+pub const TRANSPORT_RANGE: core::ops::RangeInclusive<u16> =
+    crate::registry::TRANSPORT.start..=crate::registry::TRANSPORT.end;
+/// Range of replication control types ([`crate::registry::REPLICATION_CONTROL`], [`crate::replctl`]).
+pub const REPLICATION_RANGE: core::ops::RangeInclusive<u16> =
+    crate::registry::REPLICATION_CONTROL.start..=crate::registry::REPLICATION_CONTROL.end;
+/// Range reserved for CLAIMS ([`crate::registry::CLAIMS`]).
+pub const CLAIMS_RANGE: core::ops::RangeInclusive<u16> =
+    crate::registry::CLAIMS.start..=crate::registry::CLAIMS.end;
+/// Range reserved for bus messages ([`crate::registry::BUS`]); never valid on the client wire.
+pub const BUS_RANGE: core::ops::RangeInclusive<u16> =
+    crate::registry::BUS.start..=crate::registry::BUS.end;
+/// Range of IDL-generated script events ([`crate::registry::SCRIPT_EVENTS`], M2).
+pub const SCRIPT_EVENT_RANGE: core::ops::RangeInclusive<u16> =
+    crate::registry::SCRIPT_EVENTS.start..=crate::registry::SCRIPT_EVENTS.end;
 
 /// Transport message type ids.
 pub mod types {
@@ -167,6 +170,16 @@ pub struct Welcome {
     pub route_ticket: [u8; ROUTE_TICKET_BYTES],
     /// Deployment profile.
     pub profile: Profile,
+}
+
+impl Welcome {
+    /// The route ticket, or `None` when the server runs without REBIND (an all-zero ticket, `[INVENTED]`).
+    pub fn ticket(&self) -> Option<&[u8; ROUTE_TICKET_BYTES]> {
+        self.route_ticket
+            .iter()
+            .any(|&b| b != 0)
+            .then_some(&self.route_ticket)
+    }
 }
 
 impl Encode for Welcome {
@@ -321,8 +334,8 @@ impl Versioned for Kick {
     }
 }
 
-// TODO(M2): Spawn/Despawn/OwnershipGrant/Revoke/Correction/Teleport live in `vn-repl` under REPLICATION_RANGE
-// (ADR-0002 §D5, ADR-0003 §D12); CLAIMS messages under CLAIMS_RANGE (ADR-0003 §D8).
+// Spawn/Despawn/OwnershipGrant/Revoke/Correction live in `crate::replctl`; TODO(M2): Teleport, and the CLAIMS
+// messages under CLAIMS_RANGE (ADR-0003 §D8).
 // TODO(M3): RelaySet{relays, epoch} for attack-time relay replacement (contracts §5.7 T6, ADR-0002 §D2.4).
 
 #[cfg(test)]
@@ -375,6 +388,12 @@ mod tests {
             decode_message::<Welcome>(&open_envelope(&env_bytes).unwrap()).unwrap(),
             w
         );
+        assert_eq!(w.ticket(), Some(&[5; 74]));
+        let no_ticket = Welcome {
+            route_ticket: [0; 74],
+            ..w.clone()
+        };
+        assert_eq!(no_ticket.ticket(), None);
         let k = Kick {
             reason: KickReason::CapExceeded,
             message: BoundedString::try_from("slow down").unwrap(),

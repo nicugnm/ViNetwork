@@ -156,14 +156,16 @@ macro_rules! catalogue {
 catalogue! {
     // authority
     Offer, Accept, Have, Refused, Query, Defer, AuthorityChanged, Resolve, AuthorityFetch, AuthorityRecord,
-    AuthorityQuery, AuthorityAnswer, CellFenced, RtjReturn,
+    AuthorityQuery, AuthorityAnswer, CellFenced, RtjReturn, AuthorityEscalate, SweepResult, ForwardedOwner,
+    ArrivalCheckpointed,
     // entity streams
-    Spawn, Ghost, Despawn, CellDelta, Resync, CellSubscribe, CellUnsubscribe, DamageIntent, AreaDamageIntent,
-    ClaimQuery, ClaimAnswer, EntityMessage,
+    Spawn, Ghost, GhostDrop, Despawn, CellDelta, Resync, CellSubscribe, CellUnsubscribe, DamageIntent,
+    AreaDamageIntent, ClaimQuery, ClaimAnswer, EntityMessage,
     // gateway data
     ClientBatch, ClientDelivery,
     // checkpoints
-    CheckpointWrite, CheckpointWriteResult, CheckpointRecover, CheckpointRecovered,
+    CheckpointWrite, CheckpointWriteResult, CheckpointRecover, CheckpointRecovered, CheckpointLatest,
+    CheckpointLatestResult,
     // services
     ServiceCall, ServiceReply,
     // link
@@ -171,7 +173,7 @@ catalogue! {
     // cell-manager control plane
     NodeHeartbeat, HeartbeatAck, CellLeaseGrant, CellLeaseRevoke, CellLeaseRelease, PartitionLeaseGrant,
     PartitionMapDelta, LayerTableDelta, PlaceDecision, FenceCheck, FenceCheckResult, FencedLeaseRecord,
-    EntityIdBlockRequest, EntityIdBlockGrant, CertDenyList,
+    EntityIdBlockRequest, EntityIdBlockGrant, EntityIdBlockNotice, CertDenyList,
     // auth
     SessionBind, SessionBindResult, Evict, SessionRecord, ReceiptKeySet,
     // ca
@@ -200,12 +202,13 @@ fn mismatch(field: &'static str) -> Denial {
     Denial::BodyMismatch { field }
 }
 
-fn token_is(header: &FrameHeader, cell: CellId, lease_epoch: vn_types::LeaseEpoch) -> bool {
-    header.lease == Some(CellLeaseToken { cell, lease_epoch })
+/// A Cell-to-Cell message addressed to the sender's own Cell is malformed.
+fn not_to_self(header: &FrameHeader, to: CellId) -> bool {
+    header.lease.is_some_and(|t| t.cell == to)
 }
 
-fn holder_is_sender_cell(header: &FrameHeader, holder: CellId) -> bool {
-    header.lease.map(|t| t.cell) == Some(holder)
+fn token_is(header: &FrameHeader, cell: CellId, lease_epoch: vn_types::LeaseEpoch) -> bool {
+    header.lease == Some(CellLeaseToken { cell, lease_epoch })
 }
 
 impl BusMessage {
@@ -215,46 +218,87 @@ impl BusMessage {
         let header = ctx.header;
         match self {
             BusMessage::Offer(m) => {
-                if header.lease != Some(m.source) {
+                let h = &m.offer.header;
+                if header.lease != Some(h.source) {
                     return Err(mismatch("Offer.source"));
                 }
-                if m.target == m.source.cell {
+                if h.target == h.source.cell {
                     return Err(mismatch("Offer.target"));
+                }
+                if m.offer.signer != ctx.sender.node() {
+                    return Err(mismatch("Offer.signer"));
                 }
                 Ok(())
             }
             BusMessage::AuthorityChanged(m) => {
-                if holder_is_sender_cell(header, m.holder) {
+                if header.lease == Some(m.holder) {
                     Ok(())
                 } else {
                     Err(mismatch("AuthorityChanged.holder"))
                 }
             }
             BusMessage::CellDelta(m) => {
-                if m.authority
-                    .iter()
-                    .all(|a| holder_is_sender_cell(header, a.holder))
-                {
+                if !token_is(header, m.cell, m.lease_epoch) {
+                    return Err(mismatch("CellDelta.cell"));
+                }
+                if m.authority.iter().all(|a| header.lease == Some(a.holder)) {
                     Ok(())
                 } else {
                     Err(mismatch("CellDelta.authority.holder"))
                 }
             }
             BusMessage::Resync(m) => {
-                if m.entries
-                    .iter()
-                    .all(|a| holder_is_sender_cell(header, a.holder))
+                if token_is(header, m.cell, m.lease_epoch) {
+                    Ok(())
+                } else {
+                    Err(mismatch("Resync.cell"))
+                }
+            }
+            BusMessage::AuthorityEscalate(m) => {
+                if header.lease == Some(m.offer.header.source)
+                    && m.offer.signer == ctx.sender.node()
                 {
                     Ok(())
                 } else {
-                    Err(mismatch("Resync.entries.holder"))
+                    Err(mismatch("AuthorityEscalate.offer.source"))
+                }
+            }
+            BusMessage::Ghost(m) => match &m.changed {
+                _ if not_to_self(header, m.to) => Err(mismatch("Ghost.to")),
+                Some(c) if header.lease != Some(c.holder) || c.entity != m.entity => {
+                    Err(mismatch("Ghost.changed"))
+                }
+                _ => Ok(()),
+            },
+            BusMessage::Accept(Accept { to, .. })
+            | BusMessage::Have(Have { to, .. })
+            | BusMessage::Refused(Refused { to, .. })
+            | BusMessage::Query(Query { to, .. })
+            | BusMessage::Defer(Defer { to, .. })
+            | BusMessage::ForwardedOwner(ForwardedOwner { to, .. })
+            | BusMessage::ArrivalCheckpointed(ArrivalCheckpointed { to, .. })
+            | BusMessage::GhostDrop(GhostDrop { to, .. }) => {
+                if not_to_self(header, *to) {
+                    Err(mismatch("to"))
+                } else {
+                    Ok(())
+                }
+            }
+            BusMessage::RtjReturn(m) => {
+                // Reports name the sender's Cells only; the cell manager checks each Cell's lease holder.
+                if m.reports.iter().all(|r| r.cell != m.fenced.cell) {
+                    Ok(())
+                } else {
+                    Err(mismatch("RtjReturn.reports.cell"))
                 }
             }
             BusMessage::CheckpointWrite(m) => {
-                if token_is(header, m.batch.cell, m.batch.lease_epoch) {
-                    Ok(())
-                } else {
+                if !token_is(header, m.batch.cell, m.batch.lease_epoch) {
                     Err(mismatch("CheckpointWrite.batch"))
+                } else if m.batch.writer != ctx.sender.node() {
+                    Err(mismatch("CheckpointWrite.batch.writer"))
+                } else {
+                    Ok(())
                 }
             }
             BusMessage::CheckpointRecover(m) => {

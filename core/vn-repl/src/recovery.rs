@@ -32,9 +32,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use vn_types::{AuthorityEpoch, CellId, EntityId};
+use vn_types::{
+    AuthorityEpoch, BoundedVec, CellId, Decode, DecodeError, Encode, EncodeError, EntityId, Reader,
+    Writer,
+};
 
-use crate::authority::SignedOffer;
+use crate::authority::{Resolve, SignedOffer};
 use crate::checkpoint::{CheckpointBatch, InboundLink, Lineage, OfferCopy};
 use crate::record::EntityRecord;
 
@@ -84,6 +87,210 @@ pub struct LiveReport {
     pub entity: EntityId,
     /// What it holds.
     pub state: LiveState,
+}
+
+impl Encode for LiveState {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            LiveState::Active {
+                epoch,
+                inbound,
+                record,
+                lineage,
+            } => {
+                w.write_u8(0)?;
+                epoch.encode(w)?;
+                inbound.encode(w)?;
+                record.encode(w)?;
+                lineage.encode(w)
+            }
+            LiveState::Offering {
+                offer,
+                record,
+                inbound,
+                lineage,
+            } => {
+                w.write_u8(1)?;
+                offer.encode(w)?;
+                record.encode(w)?;
+                inbound.encode(w)?;
+                lineage.encode(w)
+            }
+            LiveState::AcceptedCopy(c) => {
+                w.write_u8(2)?;
+                c.encode(w)
+            }
+            LiveState::Passed { offer, lineage } => {
+                w.write_u8(3)?;
+                offer.encode(w)?;
+                lineage.encode(w)
+            }
+        }
+    }
+}
+impl<'de> Decode<'de> for LiveState {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        match r.read_u8()? {
+            0 => Ok(LiveState::Active {
+                epoch: AuthorityEpoch::decode(r)?,
+                inbound: InboundLink::decode(r)?,
+                record: EntityRecord::decode(r)?,
+                lineage: Lineage::decode(r)?,
+            }),
+            1 => Ok(LiveState::Offering {
+                offer: SignedOffer::decode(r)?,
+                record: EntityRecord::decode(r)?,
+                inbound: InboundLink::decode(r)?,
+                lineage: Lineage::decode(r)?,
+            }),
+            2 => Ok(LiveState::AcceptedCopy(OfferCopy::decode(r)?)),
+            3 => Ok(LiveState::Passed {
+                offer: SignedOffer::decode(r)?,
+                lineage: Lineage::decode(r)?,
+            }),
+            _ => Err(DecodeError::InvalidValue { what: "LiveState" }),
+        }
+    }
+}
+
+impl Encode for LiveReport {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.cell.encode(w)?;
+        self.entity.encode(w)?;
+        self.state.encode(w)
+    }
+}
+impl<'de> Decode<'de> for LiveReport {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            cell: CellId::decode(r)?,
+            entity: EntityId::decode(r)?,
+            state: LiveState::decode(r)?,
+        })
+    }
+}
+
+impl LiveReport {
+    /// Every signed Offer this report relies on (its own Offer, its inbound link and its lineage). A4: the cell
+    /// manager verifies each of them before the report counts as evidence ("never a bare report").
+    pub fn offers(&self) -> Vec<&SignedOffer> {
+        let mut v: Vec<&SignedOffer> = Vec::new();
+        let (offer, inbound, lineage) = match &self.state {
+            LiveState::Active {
+                inbound, lineage, ..
+            } => (None, Some(inbound), lineage),
+            LiveState::Offering {
+                offer,
+                inbound,
+                lineage,
+                ..
+            } => (Some(offer), Some(inbound), lineage),
+            LiveState::AcceptedCopy(c) => (Some(&c.offer), Some(&c.inbound), &c.lineage),
+            LiveState::Passed { offer, lineage } => (Some(offer), None, lineage),
+        };
+        v.extend(offer);
+        if let Some(InboundLink::Offer(o)) = inbound {
+            v.push(o);
+        }
+        v.extend(lineage.iter());
+        v
+    }
+    /// The Resolve this report's inbound link relies on, if any (the cell manager checks its own signature).
+    pub fn resolve(&self) -> Option<&Resolve> {
+        let inbound = match &self.state {
+            LiveState::Active { inbound, .. } | LiveState::Offering { inbound, .. } => inbound,
+            LiveState::AcceptedCopy(c) => &c.inbound,
+            LiveState::Passed { .. } => return None,
+        };
+        match inbound {
+            InboundLink::Resolve(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// Most `ack_to` Cells of one [`SweepAction::Activate`] `[INVENTED]`.
+pub const SWEEP_ACK_TO_MAX: usize = 16;
+
+/// One instruction of a sweep result (A4) for one Cell: the vocabulary the cell manager sends and the cell worker
+/// executes (`vn-bus` `SweepResult`, type `0x1010`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SweepAction {
+    /// Take authority of `record` at the Resolve's epoch and announce it with the Resolve.
+    Activate {
+        /// The state to restore.
+        record: Box<EntityRecord>,
+        /// The cm-signed Resolve.
+        resolve: Resolve,
+        /// Cells whose retained Offer copy this restore used: acknowledge them after the first committed
+        /// checkpoint holding the entity (C3), so they release it then and not before.
+        ack_to: BoundedVec<CellId, SWEEP_ACK_TO_MAX>,
+    },
+    /// Drop the entity (another Cell won), if held at an epoch ≤ `upto`. The RTJ is not touched.
+    Drop {
+        /// The entity.
+        entity: EntityId,
+        /// The highest verified epoch of the sweep; newer local state is kept.
+        upto: AuthorityEpoch,
+    },
+    /// Release the retained Offer copy of the entity (its fenced target's fate is settled), if at an epoch ≤ `upto`.
+    /// Ignored while the Cell still holds the entity OFFERING, so a cell manager sends a `Drop` for the same entity
+    /// first.
+    ReleaseCopy {
+        /// The entity.
+        entity: EntityId,
+        /// The highest verified epoch of the sweep.
+        upto: AuthorityEpoch,
+    },
+}
+
+impl Encode for SweepAction {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            SweepAction::Activate {
+                record,
+                resolve,
+                ack_to,
+            } => {
+                w.write_u8(0)?;
+                record.encode(w)?;
+                resolve.encode(w)?;
+                ack_to.encode(w)
+            }
+            SweepAction::Drop { entity, upto } => {
+                w.write_u8(1)?;
+                entity.encode(w)?;
+                upto.encode(w)
+            }
+            SweepAction::ReleaseCopy { entity, upto } => {
+                w.write_u8(2)?;
+                entity.encode(w)?;
+                upto.encode(w)
+            }
+        }
+    }
+}
+impl<'de> Decode<'de> for SweepAction {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        match r.read_u8()? {
+            0 => Ok(SweepAction::Activate {
+                record: Box::new(EntityRecord::decode(r)?),
+                resolve: Resolve::decode(r)?,
+                ack_to: BoundedVec::decode(r)?,
+            }),
+            1 => Ok(SweepAction::Drop {
+                entity: EntityId::decode(r)?,
+                upto: AuthorityEpoch::decode(r)?,
+            }),
+            2 => Ok(SweepAction::ReleaseCopy {
+                entity: EntityId::decode(r)?,
+                upto: AuthorityEpoch::decode(r)?,
+            }),
+            _ => Err(DecodeError::InvalidValue {
+                what: "SweepAction",
+            }),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

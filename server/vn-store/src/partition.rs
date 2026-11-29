@@ -22,8 +22,9 @@ use vn_types::{
 };
 
 use crate::checkpoint::{
-    CHECKPOINT_INTERVAL, CheckpointBatch, CheckpointCore, LeaseView, LinkVerifier, Rejection,
-    StoreCommand, StoreResponse, StoredBatch, ValidationInput, validate_batch,
+    CHECKPOINT_INTERVAL, CheckpointBatch, CheckpointCore, LeaseHistory, LeaseView, LinkVerifier,
+    Rejection, StoreCommand, StoreResponse, StoredBatch, ValidationInput, decode_batch,
+    encode_batch, validate_batch,
 };
 use crate::security;
 use crate::storage::network::SingleVoterNetwork;
@@ -45,6 +46,8 @@ pub const DEFAULT_PARTITIONS: u16 = 16;
 const CONFLICT_RETRIES: usize = 3;
 /// Most id-block grants the view keeps `[INVENTED]`: 50 blocks/s cap × ≈17 s relevance, with headroom.
 const MAX_FOLLOWED_BLOCKS: usize = 4096;
+/// Lease epochs remembered per Cell for Offers signed under earlier leases (lineage, C6) `[INVENTED]`.
+const LEASE_HISTORY: usize = 8;
 
 /// Errors of the store service.
 #[derive(Debug, thiserror::Error)]
@@ -124,12 +127,23 @@ pub struct CommittedBatch {
 #[derive(Debug, Default)]
 pub struct ControlView {
     leases: RwLock<BTreeMap<CellId, LeaseView>>,
+    history: RwLock<BTreeMap<CellId, std::collections::VecDeque<(LeaseEpoch, NodeId)>>>,
     blocks: RwLock<BTreeMap<u64, EntityIdBlock>>,
 }
 
 impl ControlView {
-    /// Sets (or clears) the followed lease of `cell`.
+    /// Sets (or clears) the followed lease of `cell`; every lease ever set is remembered (bounded) as history.
     pub fn set_lease(&self, cell: CellId, lease: Option<LeaseView>) {
+        if let Some(l) = &lease {
+            let mut h = self.history.write().unwrap_or_else(PoisonError::into_inner);
+            let e = h.entry(cell).or_default();
+            if !e.iter().any(|(ep, _)| *ep == l.lease_epoch) {
+                e.push_back((l.lease_epoch, l.holder));
+                while e.len() > LEASE_HISTORY {
+                    e.pop_front();
+                }
+            }
+        }
         let mut m = self.leases.write().unwrap_or_else(PoisonError::into_inner);
         match lease {
             Some(l) => m.insert(cell, l),
@@ -165,6 +179,16 @@ impl ControlView {
                 .saturating_add(CHECKPOINT_INTERVAL)
                 .saturating_add(ENTITY_ID_BLOCK_ACCEPT_GRACE)
         });
+    }
+}
+
+impl LeaseHistory for ControlView {
+    fn holder_at(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<NodeId> {
+        self.history
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cell)
+            .and_then(|h| h.iter().find(|(e, _)| *e == lease_epoch).map(|(_, n)| *n))
     }
 }
 
@@ -311,6 +335,13 @@ impl StoreOptions {
     }
 }
 
+/// The partition key of an identity link: its first 8 bytes (already a keyed hash).
+fn identity_partition_key(key: &[u8; 32]) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(key.get(..8).unwrap_or(&[0; 8]));
+    u64::from_le_bytes(b)
+}
+
 /// splitmix64 finalizer: the stable hash for `key → partition` (changing it is a data migration).
 pub const fn stable_hash(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -423,7 +454,7 @@ impl Store {
         links: &dyn LinkVerifier,
         now: Tick,
     ) -> Result<CheckpointAck, CheckpointError> {
-        let Ok(batch) = CheckpointBatch::from_bytes(bytes) else {
+        let Ok(batch) = decode_batch(bytes) else {
             security::repl(
                 "pair_violation",
                 CellId::new(0),
@@ -453,6 +484,7 @@ impl Store {
                 floor,
                 prev: prev.as_deref(),
                 ids: &self.view,
+                history: &self.view,
                 links,
                 now,
             };
@@ -494,6 +526,31 @@ impl Store {
         Err(CheckpointError::Conflict)
     }
 
+    /// `CheckpointWrite` of a decoded batch (the bus already decoded it with the same bounded codec).
+    pub async fn write_batch(
+        &self,
+        writer: NodeId,
+        batch: &CheckpointBatch,
+        links: &dyn LinkVerifier,
+        now: Tick,
+    ) -> Result<CheckpointAck, CheckpointError> {
+        let bytes = encode_batch(batch).map_err(|_| CheckpointError::Undecodable)?;
+        self.write_checkpoint(writer, &bytes, links, now).await
+    }
+
+    /// The latest committed batch and fence floor of `cell` (the cell manager's sweep evidence; no floor change).
+    pub fn latest(&self, cell: CellId) -> (Option<LeaseEpoch>, Option<Arc<CheckpointBatch>>) {
+        self.partition_of(cell).map_or((None, None), |p| {
+            p.read(|core| {
+                let slot = core.cell(cell);
+                (
+                    slot.and_then(|s| s.floor),
+                    slot.and_then(|s| s.latest.as_ref().map(|l| Arc::clone(&l.batch))),
+                )
+            })
+        })
+    }
+
     /// `CheckpointRecover{cell, lease_epoch}`: raises the floor and returns the last batch, in one apply.
     pub async fn recover(
         &self,
@@ -509,7 +566,7 @@ impl Store {
         {
             StoreResponse::Recovered { floor, batch } => {
                 let batch = match batch {
-                    Some(b) => Some(CheckpointBatch::from_bytes(b.as_slice()).map_err(|_| {
+                    Some(b) => Some(decode_batch(b.as_slice()).map_err(|_| {
                         StoreError::Storage(StorageError::Decode(
                             "stored checkpoint does not decode".into(),
                         ))
@@ -520,6 +577,126 @@ impl Store {
             }
             other => Err(StoreError::Raft(format!("unexpected response {other:?}"))),
         }
+    }
+
+    fn partition_by_key(&self, key: u64) -> Option<&Partition> {
+        let n = u64::try_from(self.partitions.len()).ok()?;
+        let idx = stable_hash(key).checked_rem(n)?;
+        self.partitions.get(usize::try_from(idx).ok()?)
+    }
+
+    async fn record(
+        &self,
+        key: u64,
+        cmd: crate::records::RecordCommand,
+    ) -> Result<crate::records::RecordOutcome, StoreError> {
+        let p = self
+            .partition_by_key(key)
+            .ok_or(StoreError::Options("no partitions"))?;
+        match p.propose(StoreCommand::Record(cmd)).await? {
+            StoreResponse::Record(o) => Ok(o),
+            other => Err(StoreError::Raft(format!("unexpected response {other:?}"))),
+        }
+    }
+
+    /// Persists `auth`'s session record (ADR-0008 §D3; partition key PlayerId). The highest version wins.
+    pub async fn put_session(
+        &self,
+        r: &vn_bus::msg::SessionRecord,
+    ) -> Result<crate::records::RecordOutcome, StoreError> {
+        use vn_bus::msg::SessionState as Bus;
+        let state = match r.state {
+            Bus::Active => crate::records::SessionState::Active,
+            Bus::Linger => crate::records::SessionState::Linger,
+            Bus::Closed => crate::records::SessionState::Closed,
+        };
+        let updated = vn_types::UnixMillis::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        );
+        let entry = crate::records::SessionEntry {
+            session: r.session,
+            player: r.player,
+            gateway: r.gateway,
+            state,
+            version: r.version,
+            updated,
+        };
+        self.record(
+            r.player.get(),
+            crate::records::RecordCommand::PutSession(entry),
+        )
+        .await
+    }
+
+    /// The session records of `player`.
+    pub fn sessions_of(&self, player: vn_types::PlayerId) -> Vec<crate::records::SessionEntry> {
+        self.partition_by_key(player.get())
+            .map(|p| p.read(|c| c.records().sessions_of(player)))
+            .unwrap_or_default()
+    }
+
+    /// Inserts an identity link once (`key` = `auth`'s keyed hash of (provider, subject)).
+    pub async fn put_identity(
+        &self,
+        key: [u8; 32],
+        link: crate::records::IdentityLink,
+    ) -> Result<crate::records::RecordOutcome, StoreError> {
+        self.record(
+            identity_partition_key(&key),
+            crate::records::RecordCommand::PutIdentity { key, link },
+        )
+        .await
+    }
+
+    /// The identity link for `key`.
+    pub fn identity(&self, key: &[u8; 32]) -> Option<crate::records::IdentityLink> {
+        self.partition_by_key(identity_partition_key(key))
+            .and_then(|p| p.read(|c| c.records().identity(key).cloned()))
+    }
+
+    /// Sets `player`'s lock record (L11; the version must increase).
+    pub async fn put_lock(
+        &self,
+        player: vn_types::PlayerId,
+        lock: crate::records::LockRecord,
+    ) -> Result<crate::records::RecordOutcome, StoreError> {
+        self.record(
+            player.get(),
+            crate::records::RecordCommand::PutLock { player, lock },
+        )
+        .await
+    }
+
+    /// Clears `player`'s lock at `version`.
+    pub async fn clear_lock(
+        &self,
+        player: vn_types::PlayerId,
+        version: u64,
+    ) -> Result<crate::records::RecordOutcome, StoreError> {
+        self.record(
+            player.get(),
+            crate::records::RecordCommand::ClearLock { player, version },
+        )
+        .await
+    }
+
+    /// `player`'s lock record.
+    pub fn lock(&self, player: vn_types::PlayerId) -> Option<crate::records::LockRecord> {
+        self.partition_by_key(player.get())
+            .and_then(|p| p.read(|c| c.records().lock(player).cloned()))
+    }
+
+    /// Drops session records last updated before `before` on every partition (30-day retention).
+    pub async fn prune_sessions(&self, before: vn_types::UnixMillis) -> Result<(), StoreError> {
+        for p in &self.partitions {
+            p.propose(StoreCommand::Record(
+                crate::records::RecordCommand::PruneSessions { before },
+            ))
+            .await?;
+        }
+        Ok(())
     }
 
     /// Drops a retired Cell's checkpoint state.

@@ -114,6 +114,7 @@ async fn relay_sending_control_plane_rpc_is_denied() {
         let fetch = AuthorityFetch {
             entity: EntityId::new(1).unwrap(),
             anchor: None,
+            request: vn_bus::msg::FetchId(1),
         };
         let renew = CertRenewRequest {
             csr: BoundedBytes::from_slice(&[0x30; 64]).unwrap(),
@@ -180,6 +181,7 @@ async fn lease_checks_stale_foreign_and_body_mismatch() {
         let acc = Accept {
             entity: EntityId::new(1).unwrap(),
             epoch: AuthorityEpoch::new(1),
+            to: CellId::new(9),
         };
         // Missing token on an authority-bearing type: refused before the lease check.
         l.send_raw_frame(encode_message(&acc, &SendMeta::default(), RpcMeta::None, MAX).unwrap())
@@ -194,11 +196,11 @@ async fn lease_checks_stale_foreign_and_body_mismatch() {
         // An Offer whose body names a different source than the header token.
         let offer = sample_offer(42, sample_token(1, 2), CellId::new(2));
         let mut lying = offer.clone();
-        lying.source = sample_token(2, 3);
+        lying.offer.header.source = sample_token(2, 3);
         l.send_raw_frame(encode_message(&lying, &lease_meta(), RpcMeta::None, MAX).unwrap())
             .unwrap();
         // An AuthorityChanged claiming another holder.
-        let ac = vn_bus::testing::sample_authority_changed(42, CellId::new(2), CellId::new(1));
+        let ac = vn_bus::testing::sample_authority_changed(42, sample_token(2, 2), CellId::new(1));
         l.send_raw_frame(encode_message(&ac, &lease_meta(), RpcMeta::None, MAX).unwrap())
             .unwrap();
         eventually("lease denials", || b.bus.stats().denied == 5).await;
@@ -224,6 +226,7 @@ async fn lease_newer_than_map_waits_for_delta_and_keeps_fifo() {
         let acc = |e: u64| Accept {
             entity: EntityId::new(e).unwrap(),
             epoch: AuthorityEpoch::new(1),
+            to: CellId::new(9),
         };
         // Epoch 3 is newer than the receiver's map (epoch 2): it waits.
         l.send(&acc(1), SendMeta::default().with_lease(sample_token(1, 3)))

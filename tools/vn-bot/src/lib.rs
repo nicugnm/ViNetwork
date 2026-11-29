@@ -11,10 +11,10 @@
 //! |---|---|---|
 //! | `sim` (default) | in-process deterministic network emulator ([`simnet`]) + reference server ([`refserver`]) | implemented; reproducible from the seed; loss/jitter/reorder/duplicate injection |
 //! | `udp-probe` | real UDP sockets to `vn-bot serve-echo` speaking the provisional probe format ([`proto`]) | implemented; loopback/lab only, unauthenticated |
-//! | `vn-net` | the real client through `vn-client-core` / `vn-net` | **not available**: neither crate exposes a client API yet (TODO(M1), see the wave-1 NEEDS) |
+//! | `vn-net` | the real client: one `vn-client-core` `ClientCore` per bot over vn-net ([`vnnet`]) | implemented: in-process against the dev-server double (deterministic), or UDP against any vn-net server (`vn-bot serve-dev`, or tokens from a server's `/join`) |
 //!
-//! The reference server is a test double: it acknowledges every state (RTT) and models downstream volume per
-//! ADR-0003 §D9/§D12. Its numbers characterise this harness, not `vn-server`.
+//! The reference server and the dev-server double are test doubles. Their numbers characterise this harness, not
+//! `vn-server`.
 #![cfg_attr(
     not(test),
     deny(
@@ -33,6 +33,8 @@ pub mod refserver;
 pub mod report;
 pub mod run;
 pub mod simnet;
+pub mod sock;
+pub mod vnnet;
 
 /// Parses a duration such as `90`, `90s`, `1.5m`, `500ms` or `2h` into seconds.
 pub fn parse_duration_s(s: &str) -> Result<f64, String> {

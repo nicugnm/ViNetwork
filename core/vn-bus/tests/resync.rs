@@ -9,12 +9,9 @@ use std::time::Duration;
 
 use common::*;
 use vn_bus::msg::*;
-use vn_bus::testing::{StaticViews, sample_authority_changed, sample_token};
+use vn_bus::testing::{StaticViews, sample_delta, sample_keyframe, sample_offer, sample_token};
 use vn_bus::{BusConfig, BusMessage, SendError, SendMeta};
-use vn_types::{
-    AuthorityEpoch, BoundedBytes, BoundedVec, CellId, EntityId, LeaseEpoch, NodeId, Role, Tick,
-    Vec3,
-};
+use vn_types::{BoundedBytes, CellId, LeaseEpoch, NodeId, Role, Tick};
 
 fn views() -> Arc<StaticViews> {
     let v = Arc::new(StaticViews::new());
@@ -23,11 +20,8 @@ fn views() -> Arc<StaticViews> {
 }
 
 fn delta(tick: u64) -> CellDelta {
-    CellDelta {
-        tick: Tick::new(tick),
-        records: BoundedBytes::new(vec![0xab; 64 * 1024]).unwrap(),
-        authority: BoundedVec::empty(),
-    }
+    // ≈64 KiB: 220 upserts of ≈300 B.
+    sample_delta(sample_token(1, 2), tick, 220, 0)
 }
 
 fn at(tick: u64) -> SendMeta {
@@ -82,16 +76,7 @@ async fn lagging_subscriber_gets_resync() {
                 cell: CellId::new(1)
             })
         );
-        let keyframe = Resync {
-            tick: Tick::new(r + 1),
-            entries: BoundedVec::new(vec![sample_authority_changed(
-                42,
-                CellId::new(1),
-                CellId::new(2),
-            )])
-            .unwrap(),
-            records: BoundedBytes::new(vec![0xcd; 1024]).unwrap(),
-        };
+        let keyframe = sample_keyframe(sample_token(1, 2), r + 1);
         to_gw.send(&keyframe, at(r + 1)).await.unwrap();
         to_gw.send(&delta(r + 2), at(r + 2)).await.unwrap();
 
@@ -125,15 +110,11 @@ async fn lagging_subscriber_gets_resync() {
     }
 }
 
-fn ghost(entity: u64) -> Ghost {
-    Ghost {
-        entity: EntityId::new(entity).unwrap(),
-        epoch: AuthorityEpoch::new(1),
-        tick: Tick::new(1),
-        position: Vec3::ZERO,
-        velocity: Vec3::ZERO,
-        state: BoundedBytes::new(vec![7; 16 * 1024]).unwrap(),
-    }
+/// A ≈17 KiB data-plane frame (an Offer with 16 KiB of opaque timers).
+fn ghost(entity: u64) -> Offer {
+    let mut o = sample_offer(entity, sample_token(1, 2), CellId::new(2));
+    o.timers = BoundedBytes::new(vec![7; 16 * 1024]).unwrap();
+    o
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -185,12 +166,12 @@ async fn backpressure_bounds_the_queue_and_send_waits() {
         assert!(!waiting.is_finished(), "{mode:?}: send must wait for room");
         for e in 1..=accepted {
             match recv(&mut b.inbox).await.message {
-                BusMessage::Ghost(g) => assert_eq!(g.entity.get(), e, "{mode:?}"),
+                BusMessage::Offer(g) => assert_eq!(g.offer.header.entity.get(), e, "{mode:?}"),
                 other => panic!("unexpected {other:?}"),
             }
         }
         match recv(&mut b.inbox).await.message {
-            BusMessage::Ghost(g) => assert_eq!(g.entity.get(), marker),
+            BusMessage::Offer(g) => assert_eq!(g.offer.header.entity.get(), marker),
             other => panic!("unexpected {other:?}"),
         }
         waiting.await.unwrap().unwrap();

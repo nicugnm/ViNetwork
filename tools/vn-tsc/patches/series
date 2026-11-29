@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Applied in this order by scripts/build.mjs.
+0001-tp1-tp2-bitwise-bit32.patch
+0002-tp8-remainder-fmod.patch
+0003-tp9-number-to-string.patch
+0004-tp7-audited-lualib.patch
+0005-tp10-shared-import-local.patch

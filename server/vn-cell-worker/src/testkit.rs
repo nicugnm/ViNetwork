@@ -263,7 +263,7 @@ impl FakeStore {
                 } else {
                     validate_batch(&batch, st.last.as_ref(), &self.view, &self.rules)
                         .err()
-                        .map(StoreRefusal::Invalid)
+                        .map(|e| StoreRefusal::Invalid(e.event_kind()))
                 };
                 let body = match reason {
                     Some(r) => {
@@ -824,7 +824,9 @@ impl Sim {
             Message::Escalate { .. } => {
                 self.cm.stats.escalations = self.cm.stats.escalations.saturating_add(1)
             }
-            Message::RtjReport { fenced, reports } => {
+            Message::RtjReport {
+                fenced, reports, ..
+            } => {
                 if let Endpoint::Worker(n) = env.from {
                     for s in self.cm.sweeps.iter_mut() {
                         if let Some(aw) = s.awaiting.get_mut(&fenced)
@@ -1001,7 +1003,8 @@ impl Sim {
                         .push(SweepAction::Activate {
                             record: Box::new(record),
                             resolve,
-                            ack_to: d.copy_source.into_iter().collect(),
+                            ack_to: vn_types::BoundedVec::new(d.copy_source.into_iter().collect())
+                                .unwrap_or_default(),
                         });
                 }
             }

@@ -10,18 +10,20 @@
 //! ADR-0006 §8) run here before routing, and `@vn attest` / `client->service` events get gateway receipts (P6,
 //! ADR-0002 §D3). Until then the registry is filled programmatically and payloads are opaque bytes.
 //!
-//! Wire form on the EVENTS channel (local `[INVENTED]` until `vn-proto` exports the event envelope):
-//! `type u16 LE ‖ payload`.
+//! Wire form on the EVENTS (and CHAT/UI) channel: the `vn-proto` B1 envelope `type u16 ‖ ver u8 ‖ payload`
+//! ([`vn_proto::control::open_envelope`]), with script event types in `0x3000..=0x6FFF`
+//! ([`vn_proto::registry::SCRIPT_EVENTS`]). Readers accept the schema's version N and N−1 (B1).
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use thiserror::Error;
+use vn_types::codec::SchemaVersion;
 
 use crate::bucket::{Rate, TokenBucket};
 
-/// Largest payload any event may declare (the §5.11 reliable-message cap minus the 2 B type).
-pub const MAX_EVENT_BYTES: usize = 16 * 1024 - 2;
+/// Largest payload any event may declare (the §5.11 reliable-message cap minus the 3 B envelope).
+pub const MAX_EVENT_BYTES: usize = 16 * 1024 - vn_proto::control::ENVELOPE_BYTES;
 
 /// Where an event goes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -50,6 +52,8 @@ pub struct EventSchema {
     pub rate: Rate,
     /// `@vn attest`.
     pub attest: bool,
+    /// Current schema version N (readers accept N and N−1, B1).
+    pub version: SchemaVersion,
 }
 
 /// Why an event schema cannot be registered (the IDL linter refuses these too, ADR-0006).
@@ -64,6 +68,9 @@ pub enum SchemaError {
     /// Duplicate ordinal.
     #[error("duplicate event type {0}")]
     Duplicate(u16),
+    /// The type id is outside the script-event range `0x3000..=0x6FFF`.
+    #[error("event type {0:#06x} outside the script-event range")]
+    Range(u16),
 }
 
 /// The event registry (generated from the IDL at M2).
@@ -80,6 +87,9 @@ impl EventRegistry {
 
     /// Registers a schema.
     pub fn register(&mut self, s: EventSchema) -> Result<(), SchemaError> {
+        if !vn_proto::registry::SCRIPT_EVENTS.contains(s.type_id) {
+            return Err(SchemaError::Range(s.type_id));
+        }
         if s.max_bytes > MAX_EVENT_BYTES {
             return Err(SchemaError::TooLarge);
         }
@@ -112,9 +122,12 @@ impl EventRegistry {
 /// Why an event was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
 pub enum EventReject {
-    /// Shorter than the 2 B type.
+    /// Shorter than the 3 B envelope, or a malformed record.
     #[error("truncated event")]
     Truncated,
+    /// The envelope's schema version is neither N nor N−1.
+    #[error("unsupported event schema version")]
+    Version,
     /// Unknown type.
     #[error("unknown event type")]
     UnknownType,
@@ -137,6 +150,7 @@ impl EventReject {
     pub fn event(self) -> (&'static str, &'static str) {
         match self {
             EventReject::Truncated => ("net.decode_error", "events.envelope"),
+            EventReject::Version => ("val.idl_reject", "B1.version"),
             EventReject::UnknownType => ("val.idl_reject", "IDL.type"),
             EventReject::TooLarge => ("val.idl_reject", "IDL.max-bytes"),
             EventReject::Rate => ("net.cap_exceeded", "IDL.rate"),
@@ -146,17 +160,21 @@ impl EventReject {
     }
 }
 
-/// Splits the EVENTS envelope.
-pub fn decode_event(msg: &[u8]) -> Result<(u16, &[u8]), EventReject> {
-    let (t, payload) = msg.split_at_checked(2).ok_or(EventReject::Truncated)?;
-    let t: [u8; 2] = t.try_into().map_err(|_| EventReject::Truncated)?;
-    Ok((u16::from_le_bytes(t), payload))
+/// Splits the EVENTS envelope into `(type, version, payload)`.
+pub fn decode_event(msg: &[u8]) -> Result<(u16, SchemaVersion, &[u8]), EventReject> {
+    let env = vn_proto::control::open_envelope(msg).map_err(|_| EventReject::Truncated)?;
+    Ok((env.ty.get(), env.version, env.body))
 }
 
-/// Encodes the EVENTS envelope.
-pub fn encode_event(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(payload.len().saturating_add(2));
+/// Encodes the EVENTS envelope at `version`.
+pub fn encode_event(type_id: u16, version: SchemaVersion, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(
+        payload
+            .len()
+            .saturating_add(vn_proto::control::ENVELOPE_BYTES),
+    );
     v.extend_from_slice(&type_id.to_le_bytes());
+    v.push(version.get());
     v.extend_from_slice(payload);
     v
 }
@@ -191,31 +209,46 @@ mod tests {
             max_bytes,
             rate: Rate::new(rate, burst),
             attest: false,
+            version: SchemaVersion::new(1),
         }
     }
 
     #[test]
     fn registry_rules() {
         let mut r = EventRegistry::new();
-        assert!(r.register(schema(1, 64, 10.0, 20.0)).is_ok());
+        assert!(r.register(schema(0x3001, 64, 10.0, 20.0)).is_ok());
         assert_eq!(
-            r.register(schema(1, 64, 10.0, 20.0)),
-            Err(SchemaError::Duplicate(1))
+            r.register(schema(0x3001, 64, 10.0, 20.0)),
+            Err(SchemaError::Duplicate(0x3001))
         );
         assert_eq!(
-            r.register(schema(2, 20_000, 10.0, 20.0)),
+            r.register(schema(0x3002, 20_000, 10.0, 20.0)),
             Err(SchemaError::TooLarge)
         );
-        assert_eq!(r.register(schema(3, 64, 0.0, 20.0)), Err(SchemaError::Rate));
+        assert_eq!(
+            r.register(schema(0x3003, 64, 0.0, 20.0)),
+            Err(SchemaError::Rate)
+        );
+        // Bus and CONTROL ids are never script events.
+        assert_eq!(
+            r.register(schema(0x1201, 64, 1.0, 1.0)),
+            Err(SchemaError::Range(0x1201))
+        );
+        assert_eq!(
+            r.register(schema(0x0001, 64, 1.0, 1.0)),
+            Err(SchemaError::Range(1))
+        );
         assert_eq!(r.len(), 1);
     }
 
     #[test]
     fn envelope_and_rates() {
-        assert_eq!(decode_event(&[1]), Err(EventReject::Truncated));
-        let m = encode_event(0x0102, b"abc");
-        assert_eq!(decode_event(&m), Ok((0x0102, &b"abc"[..])));
-        let s = schema(1, 64, 2.0, 3.0);
+        assert_eq!(decode_event(&[1, 0]), Err(EventReject::Truncated));
+        let v1 = SchemaVersion::new(1);
+        let m = encode_event(0x3102, v1, b"abc");
+        assert_eq!(m[..3], [0x02, 0x31, 1]);
+        assert_eq!(decode_event(&m), Ok((0x3102, v1, &b"abc"[..])));
+        let s = schema(0x3001, 64, 2.0, 3.0);
         let mut rates = SessionEventRates::default();
         let t = Instant::now();
         assert!(rates.admit(&s, t) && rates.admit(&s, t) && rates.admit(&s, t));

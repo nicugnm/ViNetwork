@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: exports, resource services and plugin services (P3, P6, P8; C§5.2, C§5.4).
+/// Cross-resource calls. Generated modules (`@gen/<resource>`, `@plugin/<id>`) wrap these raw
+/// calls with the callee's typed signatures; scripts normally never call them directly.
+/// Every call carries a `caller-context` the callee cannot forge (P6).
+package vn:services@0.1.0;
+
+/// Options of an at-least-once call (`CallOpts` in TS and Luau).
+@since(version = 0.1.0)
+interface call {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{idem-key, lease, receipt};
+
+  /// @vn options
+  @since(version = 0.1.0)
+  record call-opts {
+    /// Defaults to the CallId (P3).
+    idem: option<idem-key>,
+    /// For `fenced` callees: the receiving host requests admission (P4).
+    fence: option<lease>,
+    /// For `receipt=` callees: a fresh receipt of the bound event (P6).
+    receipt: option<receipt>,
+  }
+
+  /// Framework errors of a call (the callee's own errors travel in its result).
+  /// @vn open
+  @since(version = 0.1.0)
+  variant call-error {
+    other,
+    timeout,
+    not-permitted,
+    unavailable,
+    invalid-arguments,
+    invalid-result,
+    stale-lease,
+    receipt-rejected,
+  }
+}
+
+/// Synchronous exports in one executor (C§5.2), between resources with a declared dependency.
+@since(version = 0.1.0)
+interface exports {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{resource-name, handler, subscription};
+  @since(version = 0.1.0)
+  use call.{call-error};
+
+  /// @vn max-len=64
+  @since(version = 0.1.0)
+  type export-name = string;
+
+  /// Call `name` of `target` (checked against its `callers` ACL).
+  /// @vn cost=normal
+  /// @vn param=args max-len=65536
+  @since(version = 0.1.0)
+  invoke: func(target: resource-name, name: export-name, args: list<u8>) -> result<list<u8>, call-error>;
+
+  /// Provide `name`; called by the generated module of this resource's schema.
+  /// @vn handler=fn:exports-dispatch.on-invoke
+  @since(version = 0.1.0)
+  provide: func(name: export-name, fn: handler) -> subscription;
+}
+
+/// Host -> script delivery of export calls.
+@since(version = 0.1.0)
+interface exports-dispatch {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{resource-name};
+  @since(version = 0.1.0)
+  use call.{call-error};
+
+  @since(version = 0.1.0)
+  on-invoke: func(caller: resource-name, args: list<u8>) -> result<list<u8>, call-error>;
+}
+
+/// Async resource services: at-least-once under one CallId with the 20 s deadline; one
+/// non-reentrant activation per key (C§5.4).
+/// @vn server-only
+@since(version = 0.1.0)
+interface services {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{resource-name};
+  @since(version = 0.1.0)
+  use call.{call-opts, call-error};
+
+  /// @vn max-len=64
+  @since(version = 0.1.0)
+  type service-name = string;
+
+  /// @vn max-len=64
+  @since(version = 0.1.0)
+  type method-name = string;
+
+  @since(version = 0.1.0)
+  record service-target {
+    %resource: resource-name,
+    service: service-name,
+    /// For `placement=keyed` services; the key's canonical encoding.
+    /// @vn max-len=256
+    key: option<list<u8>>,
+  }
+
+  /// @vn yields cost=expensive
+  /// @vn param=args max-len=65536
+  @since(version = 0.1.0)
+  call: async func(target: service-target, method: method-name, args: list<u8>, opts: option<call-opts>) -> result<list<u8>, call-error>;
+}
+
+/// Service executors only: serve this resource's `[sides.service.<name>]` entries.
+/// @vn server-only namespace=services
+@since(version = 0.1.0)
+interface serving {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{handler, subscription};
+  @since(version = 0.1.0)
+  use services.{service-name};
+
+  /// Called by the generated module of this resource's schema.
+  /// @vn handler=fn:services-dispatch.on-call
+  @since(version = 0.1.0)
+  serve: func(service: service-name, fn: handler) -> subscription;
+}
+
+/// Host -> script delivery of service calls.
+/// @vn server-only
+@since(version = 0.1.0)
+interface services-dispatch {
+  @since(version = 0.1.0)
+  use vn:types/server@0.1.0.{caller-context};
+  @since(version = 0.1.0)
+  use call.{call-error};
+  @since(version = 0.1.0)
+  use services.{method-name};
+
+  @since(version = 0.1.0)
+  on-call: async func(method: method-name, args: list<u8>, ctx: caller-context) -> result<list<u8>, call-error>;
+}
+
+/// Plugin services (P8): needs the world-config grant `plugin:<plugin>/<service>[#<method>]`; the
+/// plugin host validates arguments and results both ways and verifies receipts (P6).
+/// @vn capability=plugins server-only
+@since(version = 0.1.0)
+interface plugins {
+  @since(version = 0.1.0)
+  use call.{call-opts, call-error};
+
+  @since(version = 0.1.0)
+  record plugin-target {
+    /// @vn max-len=64
+    plugin: string,
+    /// @vn max-len=64
+    service: string,
+  }
+
+  /// @vn yields cost=expensive
+  /// @vn param=method max-len=64
+  /// @vn param=args max-len=65536
+  @since(version = 0.1.0)
+  call: async func(target: plugin-target, method: string, args: list<u8>, opts: option<call-opts>) -> result<list<u8>, call-error>;
+}

@@ -314,6 +314,8 @@ pub(crate) struct BusInner {
     next_link: AtomicU64,
     lease_changed: Arc<Notify>,
     stats: Stats,
+    keys: crate::identity::PeerKeys,
+    local_key: std::sync::OnceLock<[u8; 32]>,
 }
 
 impl core::fmt::Debug for Bus {
@@ -347,6 +349,8 @@ impl Bus {
                 next_link: AtomicU64::new(1),
                 lease_changed: Arc::new(Notify::new()),
                 stats: Stats::default(),
+                keys: crate::identity::PeerKeys::new(),
+                local_key: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -382,6 +386,24 @@ impl Bus {
     /// Bus-wide counters.
     pub fn stats(&self) -> StatsSnapshot {
         self.inner.stats.snapshot()
+    }
+
+    /// The Ed25519 keys of authenticated peers (learned from their certificates when links come up).
+    pub fn peer_keys(&self) -> &crate::identity::PeerKeys {
+        &self.inner.keys
+    }
+
+    /// Sets this node's own Ed25519 public key (from its certificate; the in-process bus hands it to peers as mTLS
+    /// would). The first value wins.
+    pub fn set_local_key(&self, key: [u8; 32]) {
+        let _ = self.inner.local_key.set(key);
+        // A node trusts its own key for its own Offers (its Cells verify their own lineage).
+        let _ = self.inner.keys.insert(self.inner.local.node(), key);
+    }
+
+    /// This node's own Ed25519 public key, if set.
+    pub fn local_key(&self) -> Option<[u8; 32]> {
+        self.inner.local_key.get().copied()
     }
 
     /// Emits a security event through the bus's sink.

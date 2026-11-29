@@ -192,45 +192,97 @@ pub fn sample_receipt(gateway: NodeId, session: SessionId, player: PlayerId) -> 
     }
 }
 
-/// A sample Offer from `source` to `target`.
-pub fn sample_offer(entity: u64, source: CellLeaseToken, target: CellId) -> Offer {
-    Offer {
-        entity: eid(entity),
-        epoch: AuthorityEpoch::new(4),
-        source,
-        target,
-        decision: Some(DecisionId::new(77)),
-        unit: bvec(vec![
-            eid(entity.saturating_add(1)),
-            eid(entity.saturating_add(2)),
-        ]),
-        state_tick: Tick::new(1234),
-        position: Vec3::new(10.5, -3.25, 7.0),
-        velocity: Vec3::new(1.0, 0.0, 0.0),
-        owner: Some(sid(9)),
-        ownership_epoch: OwnershipEpoch::new(3),
-        owner_seq: 17,
-        components: bytes(300, 0xc1),
-        timers: bytes(20, 0x71),
-        links: bytes(8, 0x11),
-        attach: bytes(2, 0),
-        sig: sig(0xa1),
+fn sample_record(entity: u64, epoch: u32) -> vn_repl::EntityRecord {
+    let mut r = vn_repl::EntityRecord::new(
+        eid(entity),
+        3,
+        Kinematics {
+            pos: Vec3::new(10.5, -3.25, 7.0),
+            vel: Vec3::new(1.0, 0.0, 0.0),
+            yaw: 0.5,
+            flags: 1,
+        },
+        Tick::new(1200),
+    );
+    r.authority_epoch = AuthorityEpoch::new(epoch);
+    r.owner = Some(sid(9));
+    r.ownership_epoch = OwnershipEpoch::new(3);
+    r.owner_seq = 17;
+    r
+}
+
+/// A sample signed Offer header from `source` (signed by node 10) to `target` at epoch 4.
+pub fn sample_signed_offer(entity: u64, source: CellLeaseToken, target: CellId) -> SignedOffer {
+    SignedOffer {
+        header: OfferHeader {
+            entity: eid(entity),
+            epoch: AuthorityEpoch::new(4),
+            source,
+            target,
+            decision: Some(DecisionId::new(77)),
+        },
+        signer: NodeId::new(10),
+        signature: sig(0xa1),
     }
 }
 
-/// A sample `AuthorityChanged` held by `holder`.
-pub fn sample_authority_changed(entity: u64, holder: CellId, previous: CellId) -> AuthorityChanged {
+/// A sample Offer from `source` (node 10) to `target`.
+pub fn sample_offer(entity: u64, source: CellLeaseToken, target: CellId) -> Offer {
+    let signed = sample_signed_offer(entity, source, target);
+    let mut o = Offer::new(
+        signed,
+        sample_record(entity, 4),
+        Vec3::new(1.0, 0.0, 0.0),
+        Tick::new(1234),
+        &[
+            (Vec3::new(9.5, -3.25, 7.0), Tick::new(1230)),
+            (Vec3::new(10.5, -3.25, 7.0), Tick::new(1234)),
+        ],
+        bvec(vec![SignedOffer {
+            header: OfferHeader {
+                entity: eid(entity),
+                epoch: AuthorityEpoch::new(3),
+                source: sample_token(source.cell.get().wrapping_add(7), 1),
+                target: source.cell,
+                decision: None,
+            },
+            signer: NodeId::new(11),
+            signature: sig(0xa0),
+        }]),
+    );
+    o.unit = bvec(vec![
+        eid(entity.saturating_add(1)),
+        eid(entity.saturating_add(2)),
+    ]);
+    o.timers = bytes(20, 0x71);
+    o.links = bytes(8, 0x11);
+    o.attach = bytes(2, 0);
+    o
+}
+
+/// A sample `AuthorityChanged` held by `holder` (the frame's token must equal it).
+pub fn sample_authority_changed(
+    entity: u64,
+    holder: CellLeaseToken,
+    previous: CellId,
+) -> AuthorityChanged {
     AuthorityChanged {
         entity: eid(entity),
         epoch: AuthorityEpoch::new(5),
         holder,
-        previous,
+        previous: Some(previous),
         position: Vec3::new(1.0, 2.0, 3.0),
         tick: Tick::new(1235),
-        link: AuthorityLink::Offer(OfferLink {
-            source_lease_epoch: LeaseEpoch::new(2),
-            decision: None,
-            sig: sig(0xa1),
+        link: AuthorityLink::Offer(SignedOffer {
+            header: OfferHeader {
+                entity: eid(entity),
+                epoch: AuthorityEpoch::new(4),
+                source: sample_token(previous.get(), 2),
+                target: holder.cell,
+                decision: None,
+            },
+            signer: NodeId::new(11),
+            signature: sig(0xa1),
         }),
     }
 }
@@ -240,63 +292,120 @@ fn sample_resolve() -> Resolve {
         body: ResolveBody {
             entity: eid(50),
             epoch: AuthorityEpoch::new(9),
-            winner: CellId::new(3),
-            winner_lease_epoch: LeaseEpoch::new(4),
+            winner: sample_token(3, 4),
             decision: DecisionId::new(1001),
         },
-        sig: sig(0xcc),
+        signature: sig(0xcc),
     }
 }
 
-fn sample_batch(cell: CellLeaseToken) -> CheckpointBatch {
+fn centity(entity: u64, epoch: u32, inbound: InboundLink) -> vn_repl::checkpoint::CheckpointEntity {
+    let lineage = match inbound {
+        InboundLink::Offer(o) => bvec(vec![o]),
+        _ => Lineage::empty(),
+    };
+    vn_repl::checkpoint::CheckpointEntity {
+        record: sample_record(entity, epoch),
+        inbound,
+        lineage,
+    }
+}
+
+/// A sample checkpoint batch written by node 10 under `cell`.
+pub fn sample_batch(cell: CellLeaseToken) -> CheckpointBatch {
+    let other = CellId::new(cell.cell.get().wrapping_add(1));
     CheckpointBatch {
         cell: cell.cell,
         auth_space: AuthSpaceId::new(1),
         lease_epoch: cell.lease_epoch,
         tick: Tick::new(150),
+        writer: NodeId::new(10),
         entities: bvec(vec![
-            CheckpointEntity {
-                entity: eid(60),
-                authority_epoch: AuthorityEpoch::new(1),
-                position: Vec3::new(5.0, 5.0, 0.0),
-                inbound: Some(InboundLink::FreshId),
-                components: bytes(40, 1),
-            },
-            CheckpointEntity {
-                entity: eid(61),
-                authority_epoch: AuthorityEpoch::new(6),
-                position: Vec3::new(6.0, 5.0, 0.0),
-                inbound: Some(InboundLink::Offer {
-                    source: sample_token(2, 1),
-                    decision: None,
-                    sig: sig(2),
-                }),
-                components: bytes(10, 2),
-            },
-            CheckpointEntity {
-                entity: eid(62),
-                authority_epoch: AuthorityEpoch::new(11),
-                position: Vec3::new(7.0, 5.0, 0.0),
-                inbound: Some(InboundLink::Resolve(sample_resolve())),
-                components: BoundedBytes::empty(),
-            },
-            CheckpointEntity {
-                entity: eid(63),
-                authority_epoch: AuthorityEpoch::new(2),
-                position: Vec3::new(8.0, 5.0, 0.0),
-                inbound: None,
-                components: BoundedBytes::empty(),
-            },
+            centity(60, 0, InboundLink::Fresh),
+            centity(
+                61,
+                5,
+                InboundLink::Offer(sample_signed_offer(61, sample_token(2, 1), cell.cell)),
+            ),
+            centity(62, 9, InboundLink::Resolve(sample_resolve())),
+            centity(63, 2, InboundLink::Decision(DecisionId::new(4))),
         ]),
-        offer_copies: bvec(vec![sample_offer(
-            70,
-            cell,
-            CellId::new(cell.cell.get().wrapping_add(1)),
-        )]),
+        offer_copies: bvec(vec![OfferCopy {
+            offer: sample_signed_offer(70, cell, other),
+            record: sample_record(70, 4),
+            inbound: InboundLink::Fresh,
+            lineage: Lineage::empty(),
+        }]),
         tombstones: bvec(vec![Tombstone {
             entity: eid(80),
             authority_epoch: AuthorityEpoch::new(3),
+            tick: Tick::new(140),
         }]),
+    }
+}
+
+/// A sample `CellDelta` of `token`'s Cell at `tick` with `upserts` entity updates (components of 64 fields each)
+/// and `changes` authority changes.
+pub fn sample_delta(token: CellLeaseToken, tick: u64, upserts: usize, changes: u64) -> CellDelta {
+    let comp = vn_repl::ComponentValue {
+        id: 1,
+        version: 1,
+        values: bvec((0..64).collect()),
+        last_writer: None,
+    };
+    CellDelta {
+        cell: token.cell,
+        lease_epoch: token.lease_epoch,
+        tick: Tick::new(tick),
+        prev_tick: Tick::new(tick.saturating_sub(1)),
+        upserts: bvec(
+            (0..upserts)
+                .map(|i| EntityUpdate {
+                    entity: eid(1000_u64.saturating_add(i as u64)),
+                    mask: 3,
+                    kin: vn_repl::QuantKin::default(),
+                    components: bvec(vec![comp.clone()]),
+                })
+                .collect(),
+        ),
+        removed: BoundedVec::empty(),
+        authority: bvec(
+            (0..changes)
+                .map(|i| {
+                    sample_authority_changed(
+                        100_u64.saturating_add(i),
+                        token,
+                        CellId::new(token.cell.get().wrapping_add(1)),
+                    )
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// A sample RESYNC keyframe of `token`'s Cell at `tick`.
+pub fn sample_keyframe(token: CellLeaseToken, tick: u64) -> Resync {
+    Resync {
+        cell: token.cell,
+        lease_epoch: token.lease_epoch,
+        tick: Tick::new(tick),
+        entries: bvec(vec![KeyframeEntry {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(5),
+            previous: Some(CellId::new(token.cell.get().wrapping_add(1))),
+            link: None,
+            kin: vn_repl::QuantKin::default(),
+            components: BoundedVec::empty(),
+        }]),
+    }
+}
+
+fn sample_kin() -> Kinematics {
+    Kinematics {
+        pos: Vec3::new(1.5, 0.5, 0.0),
+        vel: Vec3::new(0.0, 2.0, 0.0),
+        yaw: 1.0,
+        flags: 0,
     }
 }
 
@@ -318,49 +427,52 @@ pub fn sample_messages() -> Vec<BusMessage> {
         Accept {
             entity: eid(42),
             epoch: AuthorityEpoch::new(5),
+            to: cell2,
         }
         .into(),
         Have {
             entity: eid(42),
             epoch: AuthorityEpoch::new(5),
+            to: cell2,
         }
         .into(),
         Refused {
             entity: eid(42),
             epoch: AuthorityEpoch::new(4),
             reason: RefuseReason::PairCheck,
+            to: cell2,
         }
         .into(),
         Query {
             entity: eid(42),
             epoch: AuthorityEpoch::new(4),
+            to: cell2,
         }
         .into(),
         Defer {
             entity: eid(42),
             epoch: AuthorityEpoch::new(4),
             retry_after_ms: 250,
+            to: cell2,
         }
         .into(),
-        sample_authority_changed(42, cell1, cell2).into(),
+        sample_authority_changed(42, token, cell2).into(),
         sample_resolve().into(),
         AuthorityFetch {
             entity: eid(42),
-            anchor: Some(FetchAnchor {
-                epoch: AuthorityEpoch::new(3),
-                holder: cell2,
-            }),
+            anchor: Some((AuthorityEpoch::new(3), cell2)),
+            request: FetchId(12),
         }
         .into(),
         AuthorityRecord {
             body: AuthorityRecordBody {
                 entity: eid(42),
                 epoch: AuthorityEpoch::new(5),
-                holder: cell1,
-                holder_lease_epoch: LeaseEpoch::new(2),
-                decision: Some(DecisionId::new(8)),
+                holder: token,
+                decision: DecisionId::new(8),
+                request: FetchId(12),
             },
-            sig: sig(0xcd),
+            signature: sig(0xcd),
         }
         .into(),
         AuthorityQuery { entity: eid(42) }.into(),
@@ -369,37 +481,79 @@ pub fn sample_messages() -> Vec<BusMessage> {
             answer: AnswerKind::Moved {
                 epoch: AuthorityEpoch::new(5),
                 to: cell2,
-                link: OfferLink {
-                    source_lease_epoch: LeaseEpoch::new(2),
-                    decision: Some(DecisionId::new(1)),
-                    sig: sig(7),
-                },
+                link: sample_signed_offer(42, token, cell2),
             },
         }
         .into(),
         CellFenced {
             cell: cell2,
             lease_epoch: LeaseEpoch::new(7),
+            named: bvec(vec![eid(42), eid(43)]),
         }
         .into(),
         RtjReturn {
             fenced: sample_token(2, 7),
-            entries: bvec(vec![
-                RtjEntry {
+            reports: bvec(vec![
+                LiveReport {
+                    cell: cell1,
                     entity: eid(42),
-                    epoch: AuthorityEpoch::new(5),
-                    peer: cell2,
-                    direction: RtjDirection::Outgoing,
-                    offer: Some(sample_offer(42, token, cell2)),
+                    state: LiveState::Offering {
+                        offer: sample_signed_offer(42, token, cell2),
+                        record: sample_record(42, 4),
+                        inbound: InboundLink::Fresh,
+                        lineage: Lineage::empty(),
+                    },
                 },
-                RtjEntry {
+                LiveReport {
+                    cell: cell1,
                     entity: eid(43),
-                    epoch: AuthorityEpoch::new(2),
-                    peer: cell2,
-                    direction: RtjDirection::Incoming,
-                    offer: None,
+                    state: LiveState::Passed {
+                        offer: sample_signed_offer(43, sample_token(2, 7), cell1),
+                        lineage: bvec(vec![sample_signed_offer(43, sample_token(2, 7), cell1)]),
+                    },
                 },
             ]),
+        }
+        .into(),
+        AuthorityEscalate {
+            offer: sample_signed_offer(42, token, cell2),
+        }
+        .into(),
+        SweepResult {
+            cell: token,
+            actions: bvec(vec![
+                SweepAction::Activate {
+                    record: Box::new(sample_record(50, 7)),
+                    resolve: sample_resolve(),
+                    ack_to: bvec(vec![cell2]),
+                },
+                SweepAction::Drop {
+                    entity: eid(51),
+                    upto: AuthorityEpoch::new(3),
+                },
+                SweepAction::ReleaseCopy {
+                    entity: eid(52),
+                    upto: AuthorityEpoch::new(3),
+                },
+            ]),
+        }
+        .into(),
+        ForwardedOwner {
+            session: sid(9),
+            player: pid(6),
+            gateway: NodeId::new(20),
+            entity: eid(42),
+            ownership_epoch: OwnershipEpoch::new(3),
+            owner_seq: 18,
+            kin: sample_kin(),
+            received: Tick::new(1236),
+            to: cell2,
+        }
+        .into(),
+        ArrivalCheckpointed {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(5),
+            to: cell2,
         }
         .into(),
         Spawn {
@@ -412,11 +566,17 @@ pub fn sample_messages() -> Vec<BusMessage> {
         .into(),
         Ghost {
             entity: eid(91),
-            epoch: AuthorityEpoch::new(2),
+            epoch: AuthorityEpoch::new(5),
             tick: Tick::new(10),
-            position: Vec3::new(1.5, 0.5, 0.0),
-            velocity: Vec3::new(0.0, 2.0, 0.0),
-            state: bytes(32, 8),
+            kin: sample_kin(),
+            speed: 2.0,
+            changed: Some(sample_authority_changed(91, token, cell2)),
+            to: cell2,
+        }
+        .into(),
+        GhostDrop {
+            entity: eid(91),
+            to: cell2,
         }
         .into(),
         Despawn {
@@ -426,25 +586,42 @@ pub fn sample_messages() -> Vec<BusMessage> {
         }
         .into(),
         CellDelta {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
             tick: Tick::new(2000),
-            records: bytes(1500, 0xde),
-            authority: bvec(vec![sample_authority_changed(42, cell1, cell2)]),
+            prev_tick: Tick::new(1999),
+            upserts: bvec(vec![EntityUpdate {
+                entity: eid(42),
+                mask: 1,
+                kin: vn_repl::QuantKin::default(),
+                components: BoundedVec::empty(),
+            }]),
+            removed: bvec(vec![eid(43)]),
+            authority: bvec(vec![sample_authority_changed(42, token, cell2)]),
         }
         .into(),
         Resync {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
             tick: Tick::new(2001),
             entries: bvec(vec![
-                sample_authority_changed(42, cell1, cell2),
-                AuthorityChanged {
-                    link: AuthorityLink::Resolve(sample_resolve()),
-                    ..sample_authority_changed(44, cell1, CellId::new(9))
+                KeyframeEntry {
+                    entity: eid(42),
+                    epoch: AuthorityEpoch::new(5),
+                    previous: Some(cell2),
+                    link: Some(AuthorityLink::Resolve(sample_resolve())),
+                    kin: vn_repl::QuantKin::default(),
+                    components: BoundedVec::empty(),
                 },
-                AuthorityChanged {
-                    link: AuthorityLink::Decision(DecisionId::new(5)),
-                    ..sample_authority_changed(45, cell1, CellId::new(9))
+                KeyframeEntry {
+                    entity: eid(45),
+                    epoch: AuthorityEpoch::new(1),
+                    previous: None,
+                    link: Some(AuthorityLink::Decision(DecisionId::new(5))),
+                    kin: vn_repl::QuantKin::default(),
+                    components: BoundedVec::empty(),
                 },
             ]),
-            records: bytes(4000, 0xee),
         }
         .into(),
         CellSubscribe {
@@ -552,6 +729,13 @@ pub fn sample_messages() -> Vec<BusMessage> {
             batch: Some(sample_batch(token)),
         }
         .into(),
+        CheckpointLatest { cell: cell1 }.into(),
+        CheckpointLatestResult {
+            cell: cell1,
+            floor: Some(LeaseEpoch::new(2)),
+            batch: Some(sample_batch(token)),
+        }
+        .into(),
         ServiceCall {
             call_id: CallId::from_parts(1_800_000_000_000, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
             target: resource("shop"),
@@ -605,6 +789,7 @@ pub fn sample_messages() -> Vec<BusMessage> {
             holder: node,
             lease_epoch: LeaseEpoch::new(2),
             map_version: 40,
+            mode: GrantMode::Recover,
         }
         .into(),
         CellLeaseRevoke {
@@ -699,6 +884,14 @@ pub fn sample_messages() -> Vec<BusMessage> {
                 index: EntityIdBlockIndex::new(7).unwrap_or(EntityIdBlockIndex::FIRST),
                 node,
                 grant_tick: Tick::new(30),
+            },
+        }
+        .into(),
+        EntityIdBlockNotice {
+            block: EntityIdBlock {
+                index: EntityIdBlockIndex::new(8).unwrap_or(EntityIdBlockIndex::FIRST),
+                node: NodeId::new(11),
+                grant_tick: Tick::new(31),
             },
         }
         .into(),

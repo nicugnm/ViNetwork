@@ -60,7 +60,9 @@ _Static_assert(sizeof(vn_core_entity) == 24, "vn_core_entity");
 #endif
 
 _Static_assert(VN_ADAPTER_ABI_VERSION == 0x10000u, "adapter ABI v1.0");
-_Static_assert(VN_CORE_ABI_VERSION == 0x10000, "core ABI v1.0");
+_Static_assert(VN_CORE_ABI_VERSION == 0x10001, "core ABI v1.1 (vn_core_connect_token)");
+_Static_assert(VN_CORE_CONNECT_TOKEN_BYTES == 2048, "netcode 1.03 connect token");
+_Static_assert(VN_CORE_DISCONNECT_SERVER_CLOSED == 9, "disconnect reasons 7-9 (ABI 1.1)");
 _Static_assert(VN_CAP_COUNT_V1 == 16u, "16 capability bits in v1.0");
 _Static_assert(VN_E_INTERNAL == -12, "status space");
 

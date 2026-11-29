@@ -3,89 +3,20 @@
 
 use core::fmt;
 
-use sha2::{Digest as _, Sha256};
 use vn_types::{
     AuthorityEpoch, BoundedString, CellId, CellLeaseToken, Decode, DecodeError, Encode,
-    EncodeError, EntityId, LeaseEpoch, NodeId, PlayerId, Reader, ResourceId, SessionId, SpaceRef,
-    Tick, UnixMillis, Vec3, WorldId, Writer,
+    EncodeError, EntityId, NodeId, PlayerId, Reader, ResourceId, SessionId, SpaceRef, Tick,
+    UnixMillis, Vec3, WorldId, Writer,
 };
 
-use super::authority::Resolve;
-
-macro_rules! fixed_bytes {
-    ($(#[$m:meta])* $name:ident, $n:literal) => {
-        $(#[$m])*
-        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-        pub struct $name(pub [u8; $n]);
-
-        impl $name {
-            /// All zero (a placeholder; never a valid signature or digest).
-            pub const ZERO: $name = $name([0; $n]);
-        }
-
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(concat!(stringify!($name), "("))?;
-                for b in self.0.iter().take(8) {
-                    write!(f, "{b:02x}")?;
-                }
-                f.write_str("…)")
-            }
-        }
-
-        impl Encode for $name {
-            fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
-                w.write_raw(&self.0)
-            }
-        }
-
-        impl<'de> Decode<'de> for $name {
-            fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
-                Ok(Self(r.read_array()?))
-            }
-        }
-    };
-}
-
-fixed_bytes!(
-    /// An Ed25519 signature (64 bytes): Offer signatures by the source's child-certificate key (A3), cell-manager
-    /// signatures on Resolve, AuthorityRecord and the decision stream, gateway receipt signatures (P6).
-    Signature,
-    64
-);
-fixed_bytes!(
-    /// A SHA-256 digest.
-    Digest32,
-    32
-);
-
-/// A cell-manager decision id from its signed decision stream (PlaceDecision, teleport epochs, Resolves; A3 link).
-///
-/// `[INVENTED]` width u64; NEEDS: hoist into `vn-types` with the other ids.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct DecisionId(u64);
-
-impl DecisionId {
-    /// Wraps a raw id.
-    pub const fn new(raw: u64) -> Self {
-        Self(raw)
-    }
-    /// The raw id.
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-impl Encode for DecisionId {
-    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
-        w.write_u64(self.0)
-    }
-}
-impl<'de> Decode<'de> for DecisionId {
-    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
-        Ok(Self(r.read_u64()?))
-    }
-}
+// One definition (wave-2 reconciliation): the signature, digest and decision-id types, the A3 decision link and
+// the checkpoint inbound link are `vn-repl`'s; the bus re-exports them under its historical names.
+/// An Ed25519 signature (64 bytes); `vn_repl::Signature64` under its bus name.
+pub use vn_repl::authority::Signature64 as Signature;
+pub use vn_repl::authority::{
+    AuthorityLink, DecisionId, Digest32, OFFER_DIGEST_DOMAIN, OfferHeader, SignedOffer,
+};
+pub use vn_repl::checkpoint::InboundLink;
 
 /// A call id: UUIDv7 (contracts §2.5 `[INVENTED]`), stable across retries of one at-least-once call (P3).
 ///
@@ -307,127 +238,9 @@ impl Receipt {
     }
 }
 
-wire_struct! {
-    /// The previous holder's signed Offer, as a decision link (A3 (ii)). Together with the `AuthorityChanged` that
-    /// carries it, it gives every input of [`offer_digest`]: entity, *k* = epoch − 1, source = `previous`,
-    /// target = `holder`.
-    pub struct OfferLink {
-        /// The source's lease epoch when it offered.
-        pub source_lease_epoch: LeaseEpoch,
-        /// The cell-manager decision the Offer executed, if any.
-        pub decision: Option<DecisionId>,
-        /// The source's signature over the Offer digest.
-        pub sig: Signature,
-    }
-}
-
-/// The decision link of an `AuthorityChanged` (A3 (ii)).
-#[derive(Debug, Clone, PartialEq)]
-pub enum AuthorityLink {
-    /// The previous holder's signed Offer digest naming the sender.
-    Offer(OfferLink),
-    /// A cell-manager decision id (discontinuous moves: Space changes, teleports, interiors, Instances).
-    Decision(DecisionId),
-    /// A cell-manager `Resolve` naming the sender as winner (A3 "carried with the winner's next AuthorityChanged").
-    Resolve(Resolve),
-}
-
-impl Encode for AuthorityLink {
-    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
-        match self {
-            AuthorityLink::Offer(l) => {
-                w.write_u8(0)?;
-                l.encode(w)
-            }
-            AuthorityLink::Decision(d) => {
-                w.write_u8(1)?;
-                d.encode(w)
-            }
-            AuthorityLink::Resolve(r) => {
-                w.write_u8(2)?;
-                r.encode(w)
-            }
-        }
-    }
-}
-impl<'de> Decode<'de> for AuthorityLink {
-    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
-        match r.read_u8()? {
-            0 => Ok(AuthorityLink::Offer(OfferLink::decode(r)?)),
-            1 => Ok(AuthorityLink::Decision(DecisionId::decode(r)?)),
-            2 => Ok(AuthorityLink::Resolve(Resolve::decode(r)?)),
-            _ => Err(DecodeError::InvalidValue {
-                what: "AuthorityLink",
-            }),
-        }
-    }
-}
-
-/// How an entity new to a Cell got there, as recorded in a checkpoint (contracts C6, ADR-0008 §D4).
-#[derive(Debug, Clone, PartialEq)]
-pub enum InboundLink {
-    /// The predecessor's signed Offer at *k*.
-    Offer {
-        /// The source's fencing token at the Offer.
-        source: CellLeaseToken,
-        /// The decision the Offer executed, if any.
-        decision: Option<DecisionId>,
-        /// The source's signature over the Offer digest.
-        sig: Signature,
-    },
-    /// A cell-manager decision id.
-    Decision(DecisionId),
-    /// A cell-manager Resolve.
-    Resolve(Resolve),
-    /// A fresh id from a block granted to the writer's node.
-    FreshId,
-}
-
-impl Encode for InboundLink {
-    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
-        match self {
-            InboundLink::Offer {
-                source,
-                decision,
-                sig,
-            } => {
-                w.write_u8(0)?;
-                source.encode(w)?;
-                decision.encode(w)?;
-                sig.encode(w)
-            }
-            InboundLink::Decision(d) => {
-                w.write_u8(1)?;
-                d.encode(w)
-            }
-            InboundLink::Resolve(r) => {
-                w.write_u8(2)?;
-                r.encode(w)
-            }
-            InboundLink::FreshId => w.write_u8(3),
-        }
-    }
-}
-impl<'de> Decode<'de> for InboundLink {
-    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
-        match r.read_u8()? {
-            0 => Ok(InboundLink::Offer {
-                source: CellLeaseToken::decode(r)?,
-                decision: Option::<DecisionId>::decode(r)?,
-                sig: Signature::decode(r)?,
-            }),
-            1 => Ok(InboundLink::Decision(DecisionId::decode(r)?)),
-            2 => Ok(InboundLink::Resolve(Resolve::decode(r)?)),
-            3 => Ok(InboundLink::FreshId),
-            _ => Err(DecodeError::InvalidValue {
-                what: "InboundLink",
-            }),
-        }
-    }
-}
-
-/// The Offer digest the source signs (contracts A3 pair continuity): SHA-256 over a domain-separated encoding of
-/// (entity, *k*, source cell and lease_epoch, target cell, decision id).
+/// The Offer digest the source signs (contracts A3 pair continuity): SHA-256 over
+/// `"vn-bus/offer-digest/v1\0"` ‖ entity u64 ‖ *k* u32 ‖ source cell u32 ‖ source lease_epoch u32 ‖ target u32 ‖
+/// decision (tag u8, u64), little-endian. The one implementation is [`OfferHeader::digest`].
 pub fn offer_digest(
     entity: EntityId,
     epoch: AuthorityEpoch,
@@ -435,21 +248,14 @@ pub fn offer_digest(
     target: CellId,
     decision: Option<DecisionId>,
 ) -> Digest32 {
-    let mut h = Sha256::new();
-    h.update(b"vn-bus/offer-digest/v1\0");
-    h.update(entity.get().to_le_bytes());
-    h.update(epoch.get().to_le_bytes());
-    h.update(source.cell.get().to_le_bytes());
-    h.update(source.lease_epoch.get().to_le_bytes());
-    h.update(target.get().to_le_bytes());
-    match decision {
-        None => h.update([0u8]),
-        Some(d) => {
-            h.update([1u8]);
-            h.update(d.get().to_le_bytes());
-        }
+    OfferHeader {
+        entity,
+        epoch,
+        source,
+        target,
+        decision,
     }
-    Digest32(h.finalize().into())
+    .digest()
 }
 
 /// Domain-separated signing input for a signed body: `"vn-bus/<domain>/v1\0" ‖ canonical encoding`.

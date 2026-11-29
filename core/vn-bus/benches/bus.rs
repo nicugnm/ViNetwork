@@ -9,26 +9,13 @@ use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use vn_bus::authz::{check_kind, check_lease, check_receiver, check_sender};
 use vn_bus::frame::{DEFAULT_MAX_FRAME_LEN, RpcMeta, SendMeta, decode_frame, encode_message};
 use vn_bus::msg::{Accept, CellDelta, rule_for};
-use vn_bus::testing::{
-    RecordingSink, StaticViews, sample_authority_changed, sample_messages, sample_token,
-};
+use vn_bus::testing::{RecordingSink, StaticViews, sample_delta, sample_messages, sample_token};
 use vn_bus::{AuthzViews, Bus, BusConfig, BusMessage, PeerIdentity, inproc};
-use vn_types::{
-    AuthorityEpoch, BoundedBytes, BoundedVec, CellId, EntityId, LeaseEpoch, NodeId, Role, RoleSet,
-    Tick,
-};
+use vn_types::{AuthorityEpoch, CellId, EntityId, LeaseEpoch, NodeId, Role, RoleSet, Tick};
 
-fn delta(records: usize) -> CellDelta {
-    CellDelta {
-        tick: Tick::new(1000),
-        records: BoundedBytes::new(vec![0x5a; records]).unwrap(),
-        authority: BoundedVec::new(
-            (0..8)
-                .map(|i| sample_authority_changed(100 + i, CellId::new(1), CellId::new(2)))
-                .collect(),
-        )
-        .unwrap(),
-    }
+/// A delta of roughly `bytes` encoded bytes: ≈300 B per upsert (64 component fields) plus 8 authority changes.
+fn delta(bytes: usize) -> CellDelta {
+    sample_delta(sample_token(1, 2), 1000, (bytes / 300).max(1), 8)
 }
 
 fn codec(c: &mut Criterion) {
@@ -123,6 +110,7 @@ fn inproc_round_trip(c: &mut Criterion) {
     let msg = Accept {
         entity: EntityId::new(1).unwrap(),
         epoch: AuthorityEpoch::new(1),
+        to: CellId::new(9),
     };
     const BATCH: u64 = 1000;
     let mut g = c.benchmark_group("inproc");

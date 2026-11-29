@@ -57,6 +57,10 @@ pub struct ClientConfig {
     pub rebind_id_ttl: Duration,
     /// Event queue bound.
     pub max_events: usize,
+    /// Answer every server TIMESYNC at once with a client TIMESYNC echoing its `path_token` (default on). The
+    /// server stops sending payloads on a path that echoes nothing for 2 s (§D2.5 step 5), so a host that sends its
+    /// own TIMESYNCs may turn this off. [INVENTED default]
+    pub auto_timesync_echo: bool,
     /// Deterministic RNG seed (tests).
     pub rng_seed: Option<[u8; 32]>,
 }
@@ -75,6 +79,7 @@ impl ClientConfig {
             rebind_interval: Duration::from_millis(600),
             rebind_id_ttl: Duration::from_secs(3),
             max_events: 65_536,
+            auto_timesync_echo: true,
             rng_seed: None,
         }
     }
@@ -207,6 +212,7 @@ pub struct Client {
     rebinds: VecDeque<(u64, Instant, SocketAddr)>,
     last_rebind_sent: Option<Instant>,
     last_path_token: u32,
+    interp_delay: u8,
     events: VecDeque<ClientEvent>,
     transmits: VecDeque<Transmit>,
 }
@@ -245,6 +251,7 @@ impl Client {
             rebinds: VecDeque::new(),
             last_rebind_sent: None,
             last_path_token: 0,
+            interp_delay: 50,
             events: VecDeque::new(),
             transmits: VecDeque::new(),
         }
@@ -396,6 +403,12 @@ impl Client {
             .as_mut()
             .ok_or(SendError::NotConnected)?
             .send_chunk(chunk, track)
+    }
+
+    /// Sets the interpolation delay automatic TIMESYNC echoes report, in 2 ms units (default 50 = 100 ms; the
+    /// server clamps to 66-200 ms, V8).
+    pub fn set_interp_delay(&mut self, units_2ms: u8) {
+        self.interp_delay = units_2ms;
     }
 
     /// Queues a TIMESYNC echoing the last `path_token` received (§D2.5 step 5).
@@ -589,6 +602,33 @@ impl Client {
                         && let Some(t) = body.get(10..14).and_then(|b| <[u8; 4]>::try_from(b).ok())
                     {
                         self.last_path_token = u32::from_le_bytes(t);
+                        if self.cfg.auto_timesync_echo {
+                            // S→C layout: client_time u32, server_tick u32, tick_phase u16, path_token u32.
+                            let u32_at = |a: usize| {
+                                body.get(a..a.saturating_add(4))
+                                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                                    .map_or(0, u32::from_le_bytes)
+                            };
+                            let phase = body
+                                .get(8..10)
+                                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                                .map_or(0, u16::from_le_bytes);
+                            let since = self
+                                .connect_started
+                                .map_or(0, |t| now.saturating_duration_since(t).as_micros());
+                            // Wrapping 32-bit microsecond clock (§D5 `client_time u32 µs`).
+                            let client_time = (since & u128::from(u32::MAX)) as u32;
+                            let _ = conn.send_chunk(
+                                &Chunk::TimeSync(TimeSync::ClientToServer {
+                                    client_time_us: client_time,
+                                    server_tick: u32_at(4),
+                                    tick_phase: phase,
+                                    interp_delay: self.interp_delay,
+                                    echo: self.last_path_token,
+                                }),
+                                false,
+                            );
+                        }
                     }
                     self.push_event(ClientEvent::Chunk {
                         chunk_type: ty,

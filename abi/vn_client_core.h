@@ -19,15 +19,16 @@
 #define VN_CORE_ABI_MAJOR 1
 
 // ABI minor of `vn_client_core.h`.
-#define VN_CORE_ABI_MINOR 0
+#define VN_CORE_ABI_MINOR 1
 
-// `major << 16 | minor`.
+// `major << 16 | minor`. Minor 1 (wave 2): `vn_core_connect_token`, disconnect reasons 7-9; `vn_core_connect` (the
+// plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`.
 #define VN_CORE_ABI_VERSION ((VN_CORE_ABI_MAJOR << 16) | VN_CORE_ABI_MINOR)
 
 // Connection states (`vn_core_get_state`, `vn_core_pump_out.state`).
 #define VN_CORE_STATE_DISCONNECTED 0
 
-// Hello sent, waiting for Welcome.
+// Handshake (netcode 1.03) or Hello in flight, waiting for Welcome.
 #define VN_CORE_STATE_CONNECTING 1
 
 // Session established.
@@ -72,7 +73,7 @@
 // Disconnect reasons (`value` of `VN_CORE_EVENT_DISCONNECTED`).
 #define VN_CORE_DISCONNECT_REQUESTED 1
 
-// No datagram for 10 s.
+// The session went silent (10 s).
 #define VN_CORE_DISCONNECT_TIMEOUT 2
 
 // The server kicked the client.
@@ -84,8 +85,20 @@
 // The core faulted.
 #define VN_CORE_DISCONNECT_FAULTED 5
 
-// No Welcome within 10 s.
+// No Welcome (or no handshake progress) within 10 s.
 #define VN_CORE_DISCONNECT_HELLO_TIMEOUT 6
+
+// The connect token was refused: denied, invalid or expired (ABI 1.1).
+#define VN_CORE_DISCONNECT_DENIED 7
+
+// The server is draining; reconnect through `auth` later (ABI 1.1).
+#define VN_CORE_DISCONNECT_DRAINED 8
+
+// The server closed the connection (ABI 1.1).
+#define VN_CORE_DISCONNECT_SERVER_CLOSED 9
+
+// Length of a connect token (netcode 1.03).
+#define VN_CORE_CONNECT_TOKEN_BYTES 2048
 
 // `vn_core_entity.flags`: this client simulates it.
 #define VN_CORE_ENTITY_OWNED 1
@@ -243,13 +256,29 @@ VN_ADAPTER_NOEXCEPT;
 // `core` must be null or a live pointer from [`vn_core_create`], used on its creating thread.
 void vn_core_destroy(struct vn_core *core) VN_ADAPTER_NOEXCEPT;
 
-// Connect to a loopback `host:port` (dev transport until vn-net lands). The Hello goes out on the next pump.
+// Withdrawn in ABI 1.1: the plaintext, loopback-only dev wire is gone (ADR-0002: AEAD from the first packet).
+// Always fails: `VN_E_UNSUPPORTED` on a live core (`VN_E_FAULTED` when faulted). Use [`vn_core_connect_token`].
 //
 // # Safety
-// `core` as for [`vn_core_destroy`]; `address` points to `len` readable bytes for the call.
+// `core` as for [`vn_core_destroy`]; `address` is not read.
 vn_status vn_core_connect(struct vn_core *core, vn_str address) VN_ADAPTER_NOEXCEPT;
 
-// End the session (best-effort Bye). Remote entities are despawned on the next pump.
+// Start a session with a connect token (`VN_CORE_CONNECT_TOKEN_BYTES` bytes from `auth`'s `/join`, contracts
+// sec. 5.7): netcode 1.03 handshake to the token's server addresses, ChaCha20-Poly1305 from the first packet
+// (ADR-0002). `session_id` is the SessionId `/join` returned with the token (reported in
+// `VN_CORE_EVENT_CONNECTED`; 0 if unknown). The core opens its own non-blocking UDP socket; the handshake starts on
+// the next pump. The token is copied; the caller may wipe its buffer after the call.
+//
+// # Safety
+// `core` as for [`vn_core_destroy`]; `token` points to `token_len` readable bytes for the call.
+vn_status vn_core_connect_token(struct vn_core *core,
+                                const uint8_t *token,
+                                size_t token_len,
+                                uint64_t session_id)
+VN_ADAPTER_NOEXCEPT;
+
+// End the session (redundant netcode disconnect packets, best effort). Remote entities are despawned on the next
+// pump.
 //
 // # Safety
 // As for [`vn_core_destroy`].

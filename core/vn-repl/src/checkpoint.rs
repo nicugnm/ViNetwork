@@ -12,8 +12,12 @@
 //! - an entity new to the Cell (or at a new epoch) carries its inbound link at exactly *k* + 1: the predecessor's
 //!   signed Offer at *k* naming this Cell, a cm decision id, a Resolve at that epoch, or a fresh id from a block
 //!   granted to the writer's node within its issue window;
-//! - Offer copies are signed by this Cell as source; tombstones name only entities the previous batch held (or
-//!   already tombstoned, since tombstones ride for 3C).
+//! - Offer copies are signed by this Cell as source, under a lease epoch it held, to another Cell, once per entity;
+//!   tombstones name only entities the previous batch held (or already tombstoned, since tombstones ride for 3C),
+//!   once each and never next to a live record of the same entity.
+//!
+//! This is the **one** C6 implementation (wave 2): `vn-store` runs it after its own fence-floor, stamp and lease
+//! checks, the simulator's fake store runs it unchanged.
 
 use std::collections::{HashMap, HashSet};
 
@@ -441,12 +445,19 @@ pub fn validate_batch(
                 .collect()
         })
         .unwrap_or_default();
+    let mut copied = HashSet::with_capacity(batch.offer_copies.len());
     for c in batch.offer_copies.iter() {
         let h = &c.offer.header;
         let id = c.record.id;
         let k = c.record.authority_epoch;
+        if !copied.insert(id) {
+            return Err(BatchError::Duplicate(id));
+        }
         let carried = prev_epochs.get(&id) == Some(&k) || prev_copies.get(&id) == Some(&k);
+        // This Cell's own Offer, under a lease epoch it held, to another Cell.
         let ok = h.source.cell == batch.cell
+            && h.target != batch.cell
+            && h.source.lease_epoch <= batch.lease_epoch
             && h.entity == id
             && h.epoch == k
             && ctx.verify_offer(&c.offer)
@@ -468,7 +479,11 @@ pub fn validate_batch(
     let prev_tombs: HashSet<EntityId> = previous
         .map(|p| p.tombstones.iter().map(|t| t.entity).collect())
         .unwrap_or_default();
+    let mut tombed = HashSet::with_capacity(batch.tombstones.len());
     for t in batch.tombstones.iter() {
+        if !tombed.insert(t.entity) || seen.contains(&t.entity) {
+            return Err(BatchError::Duplicate(t.entity));
+        }
         if !(prev_epochs.contains_key(&t.entity) || prev_tombs.contains(&t.entity)) {
             return Err(BatchError::Tombstone(t.entity));
         }
@@ -581,7 +596,14 @@ mod tests {
             ],
         );
         validate_batch(&b1, None, &Ctx, &BatchRules::default()).unwrap();
-        let mut b2 = batch(350, b1.entities.as_slice().to_vec());
+        // Entity 5 was despawned: its tombstone replaces its record (never both, C3).
+        let kept: Vec<CheckpointEntity> = b1
+            .entities
+            .iter()
+            .filter(|e| e.record.id != EntityId::new(5).unwrap())
+            .cloned()
+            .collect();
+        let mut b2 = batch(350, kept);
         b2.tombstones = BoundedVec::new(vec![Tombstone {
             entity: EntityId::new(5).unwrap(),
             authority_epoch: AuthorityEpoch::ZERO,
@@ -591,6 +613,13 @@ mod tests {
         validate_batch(&b2, Some(&b1), &Ctx, &BatchRules::default()).unwrap();
         let bytes = encode_to_vec(&b2, MAX_BATCH_BYTES).unwrap();
         assert_eq!(decode_exact::<CheckpointBatch>(&bytes).unwrap(), b2);
+        // A tombstone next to a live record of the same entity is refused.
+        let mut b3 = batch(400, b1.entities.as_slice().to_vec());
+        b3.tombstones = b2.tombstones.clone();
+        assert_eq!(
+            validate_batch(&b3, Some(&b1), &Ctx, &BatchRules::default()),
+            Err(BatchError::Duplicate(EntityId::new(5).unwrap()))
+        );
     }
 
     #[test]

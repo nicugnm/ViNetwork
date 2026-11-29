@@ -1,0 +1,22 @@
+{
+    "compilerOptions": {
+        "target": "ES2022",
+        "lib": ["ES2022"],
+        "module": "nodenext",
+        "moduleResolution": "nodenext",
+        "types": ["node"],
+        "strict": true,
+        "noUnusedLocals": true,
+        "noUnusedParameters": true,
+        "noImplicitReturns": true,
+        "noFallthroughCasesInSwitch": true,
+        "skipLibCheck": true,
+        "newLine": "lf",
+        "rootDir": "src",
+        "outDir": "build/vn-tsc",
+        "sourceMap": false,
+        "declaration": false,
+        "removeComments": false
+    },
+    "include": ["src/**/*.ts"]
+}

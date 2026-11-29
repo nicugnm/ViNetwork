@@ -29,6 +29,13 @@ pub fn connect_expect(
     let id_b: PeerIdentity = *b.local();
     admit_peer(&id_a, &id_b, a.deny_list(), expect_b)?;
     admit_peer(&id_b, &id_a, b.deny_list(), expect_a)?;
+    // Hand over each side's certificate key as the mTLS handshake would.
+    if let Some(k) = b.local_key() {
+        let _ = a.peer_keys().insert(id_b.node(), k);
+    }
+    if let Some(k) = a.local_key() {
+        let _ = b.peer_keys().insert(id_a.node(), k);
+    }
     let (tx_ab, rx_ab) = tokio::sync::mpsc::channel(a.config().wire_frames.max(1));
     let (tx_ba, rx_ba) = tokio::sync::mpsc::channel(b.config().wire_frames.max(1));
     let la = a.attach(

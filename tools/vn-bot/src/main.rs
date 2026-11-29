@@ -6,10 +6,14 @@
 //! vn-bot run -n 2000 -s drive -d 2m --loss 0.02 --jitter-ms 30          # chaos (ADR-0003 S11)
 //! vn-bot serve-echo --bind 127.0.0.1:47000                              # UDP reference server
 //! vn-bot run --transport udp-probe --server 127.0.0.1:47000 -n 500      # real sockets, loopback
+//! vn-bot run --transport vn-net -n 200 -s walk -d 60s                   # real client, in-process double
+//! vn-bot serve-dev --bind 127.0.0.1:47100 --key-out dev.key             # dev-server double over UDP
+//! vn-bot run --transport vn-net --server 127.0.0.1:47100 --token-key-file dev.key -n 2000
+//! vn-bot run --transport vn-net --server <addr> --tokens-file tokens.txt -n 200   # tokens from /join
 //! vn-bot scenarios | vn-bot validate-map [--map data/mockworld/regions.toml]
 //! ```
 
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -22,7 +26,10 @@ use vn_bot::parse_duration_s;
 use vn_bot::refserver::RefServerConfig;
 use vn_bot::run::{RunConfig, run_sim, run_udp, serve_echo};
 use vn_bot::simnet::{LinkConditions, NetConditions};
-use vn_mockworld::{MockMap, Scenario, ValidateOptions, validate};
+use vn_bot::sock::{DEFAULT_RCVBUF, bind_udp};
+use vn_bot::vnnet::{Target, Tokens, VnNetConfig, run_vn_net};
+use vn_client_core::devserver::{DEV_WORLD_ID, DevServerConfig, UdpDevServer};
+use vn_mockworld::{MockMap, MockWorld, Scenario, ValidateOptions, validate};
 
 /// Writes to stdout. A closed pipe (e.g. `| head`) ends the program quietly with status 0 instead of the panic
 /// `println!` would raise; any other write error exits with status 1.
@@ -66,6 +73,8 @@ enum Cmd {
     Run(RunArgs),
     /// Run the UDP reference server (test double) for `--transport udp-probe`.
     ServeEcho(ServeArgs),
+    /// Run the dev-server double (vn-net server endpoint, test fixture) over UDP for `--transport vn-net`.
+    ServeDev(ServeDevArgs),
     /// List the scenarios.
     Scenarios,
     /// Validate a mock-world map file (contracts R1, G4, G7, V9, R3).
@@ -82,7 +91,7 @@ enum Transport {
     Sim,
     /// UDP to `vn-bot serve-echo` with the provisional probe format (loopback/lab only).
     UdpProbe,
-    /// The real ViNetwork client (vn-client-core / vn-net): not available yet.
+    /// The real ViNetwork client (vn-client-core over vn-net): in-process double without --server, else UDP.
     VnNet,
 }
 
@@ -100,9 +109,37 @@ struct RunArgs {
     /// Transport.
     #[arg(long, value_enum, default_value_t = Transport::Sim)]
     transport: Transport,
-    /// Server address (udp-probe, vn-net).
-    #[arg(long, default_value = "127.0.0.1:47000")]
-    server: String,
+    /// Server address (udp-probe: default 127.0.0.1:47000; vn-net: none = the in-process dev-server double).
+    #[arg(long)]
+    server: Option<String>,
+    /// vn-net over UDP: the server's connect-token key (64 hex digits, `serve-dev --key-out`); bots mint loopback
+    /// dev tokens with it.
+    #[arg(long, conflicts_with = "tokens_file")]
+    token_key_file: Option<PathBuf>,
+    /// vn-net over UDP: tokens obtained from the server (one `<session id> <4096 hex digits>` line per bot).
+    #[arg(long)]
+    tokens_file: Option<PathBuf>,
+    /// vn-net dev tokens: world id in the token user data (default: the dev-server double's).
+    #[arg(long, default_value_t = DEV_WORLD_ID)]
+    world_id: u64,
+    /// vn-net dev tokens: session id of bot 0 (bot i uses first + i).
+    #[arg(long, default_value_t = 1)]
+    first_session: u64,
+    /// vn-net: frames per second each bot pumps its client core at.
+    #[arg(long, default_value_t = 60)]
+    fps: u32,
+    /// vn-net over UDP: worker threads (0 = available cores, at most 8).
+    #[arg(long, default_value_t = 0)]
+    threads: usize,
+    /// vn-net in-process: NPCs of the double.
+    #[arg(long, default_value_t = 4)]
+    npcs: u32,
+    /// vn-net in-process: most other avatars in each bot's view.
+    #[arg(long, default_value_t = 64)]
+    max_visible: usize,
+    /// vn-net over UDP: do not bind each bot to its own 127.x.y.z source address.
+    #[arg(long)]
+    no_spread_sources: bool,
     /// Seed for the world and the emulator.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -157,6 +194,40 @@ struct ServeArgs {
     no_downstream: bool,
 }
 
+#[derive(Debug, Args)]
+struct ServeDevArgs {
+    /// Address to bind (loopback: dev tokens list loopback addresses only).
+    #[arg(long, default_value = "127.0.0.1:47100")]
+    bind: String,
+    /// Write the freshly generated connect-token key here (hex, mode 0600) for `run --token-key-file`.
+    #[arg(long)]
+    key_out: PathBuf,
+    /// Stop after this long (default: run until killed).
+    #[arg(short, long, value_parser = parse_duration_s)]
+    duration: Option<f64>,
+    /// NPCs.
+    #[arg(long, default_value_t = 4)]
+    npcs: u32,
+    /// Most sessions.
+    #[arg(long, default_value_t = 10_000)]
+    max_sessions: u32,
+    /// Most other avatars in each client's view.
+    #[arg(long, default_value_t = 64)]
+    max_visible: usize,
+    /// Spawn avatars where this many bots of `--scenario`/`--seed` start (match the `run` you will point at it).
+    #[arg(long)]
+    bots: Option<usize>,
+    /// Scenario for the spawn points.
+    #[arg(short, long, default_value = "walk")]
+    scenario: String,
+    /// Seed for the spawn points.
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+    /// Map file (default: built-in mockworld).
+    #[arg(long)]
+    map: Option<PathBuf>,
+}
+
 fn load_map(path: Option<&PathBuf>) -> Result<MockMap, String> {
     match path {
         Some(p) => MockMap::load(p).map_err(|e| format!("{}: {e}", p.display())),
@@ -189,14 +260,6 @@ fn resolve(addr: &str) -> Result<SocketAddr, String> {
 
 fn cmd_run(a: &RunArgs) -> Result<(), (u8, String)> {
     let usage = |m: String| (2u8, m);
-    if a.transport == Transport::VnNet {
-        return Err(usage(
-            "vn-bot: --transport vn-net is not available yet: vn-net and vn-client-core expose no client API in \
-             this build (TODO(M1): connect through vn-client-core, contracts §4.1, ADR-0003 rev 4 §D15). \
-             Use --transport sim or --transport udp-probe."
-                .to_owned(),
-        ));
-    }
     if a.bots == 0 || a.bots > MAX_BOTS {
         return Err(usage(format!(
             "--bots must be in 1..={MAX_BOTS}, got {}",
@@ -228,43 +291,235 @@ fn cmd_run(a: &RunArgs) -> Result<(), (u8, String)> {
             ..RefServerConfig::default()
         },
     };
-    let report = match a.transport {
-        Transport::Sim => run_sim(&cfg),
-        Transport::UdpProbe => {
-            let addr = resolve(&a.server).map_err(usage)?;
-            run_udp(&cfg, addr, a.sockets)
+    let (text, json) = match a.transport {
+        Transport::Sim | Transport::UdpProbe => {
+            let report = if a.transport == Transport::Sim {
+                run_sim(&cfg)
+            } else {
+                let addr = resolve(a.server.as_deref().unwrap_or("127.0.0.1:47000")).map_err(usage)?;
+                run_udp(&cfg, addr, a.sockets)
+            }
+            .map_err(|e| (1u8, format!("vn-bot: {e}")))?;
+            (report.to_text(), report.to_json())
         }
-        Transport::VnNet => unreachable_vn_net(),
-    }
-    .map_err(|e| (1u8, format!("vn-bot: {e}")))?;
+        Transport::VnNet => {
+            let vcfg = vn_net_config(a, cfg.fleet).map_err(usage)?;
+            let report = run_vn_net(&vcfg).map_err(|e| (1u8, format!("vn-bot: {e}")))?;
+            (report.to_text(), report.to_json())
+        }
+    };
     match a.json.as_deref() {
         Some("-") => {
-            let j = report.to_json().map_err(|e| (1u8, format!("json: {e}")))?;
+            let j = json.map_err(|e| (1u8, format!("json: {e}")))?;
             outln!("{j}");
         }
         Some(path) => {
-            out!("{}", report.to_text());
-            let j = report.to_json().map_err(|e| (1u8, format!("json: {e}")))?;
+            out!("{text}");
+            let j = json.map_err(|e| (1u8, format!("json: {e}")))?;
             std::fs::write(path, j).map_err(|e| (1u8, format!("{path}: {e}")))?;
         }
-        None => out!("{}", report.to_text()),
+        None => out!("{text}"),
     }
     Ok(())
 }
 
-/// Handled before dispatch; kept separate so the match above stays exhaustive without a panic path.
-fn unreachable_vn_net() -> Result<vn_bot::report::BotReport, vn_bot::run::RunError> {
-    Err(vn_bot::run::RunError::Config(
-        "--transport vn-net is not available yet (TODO(M1))".to_owned(),
-    ))
+fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return Err("odd number of hex digits".to_owned());
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| {
+            s.get(i..i + 2)
+                .and_then(|p| u8::from_str_radix(p, 16).ok())
+                .ok_or_else(|| "not hex".to_owned())
+        })
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn read_key(path: &PathBuf) -> Result<[u8; 32], String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = parse_hex(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| format!("{}: a connect-token key is 32 bytes (64 hex digits)", path.display()))
+}
+
+fn read_tokens(path: &PathBuf) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(session), Some(tok), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("{}:{}: expected `<session id> <hex token>`", path.display(), n + 1));
+        };
+        let session: u64 = session
+            .parse()
+            .map_err(|_| format!("{}:{}: bad session id", path.display(), n + 1))?;
+        let tok = parse_hex(tok).map_err(|e| format!("{}:{}: {e}", path.display(), n + 1))?;
+        if tok.len() != vn_proto::netcode::CONNECT_TOKEN_BYTES {
+            return Err(format!("{}:{}: a token is 2048 bytes", path.display(), n + 1));
+        }
+        out.push((session, tok));
+    }
+    Ok(out)
+}
+
+fn vn_net_config(a: &RunArgs, fleet: FleetConfig) -> Result<VnNetConfig, String> {
+    let threads = if a.threads == 0 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    } else {
+        a.threads.min(64)
+    };
+    let target = match &a.server {
+        None => {
+            if a.token_key_file.is_some() || a.tokens_file.is_some() {
+                return Err("--token-key-file / --tokens-file need --server".to_owned());
+            }
+            Target::InProcess {
+                npcs: a.npcs.min(256),
+                max_visible: a.max_visible,
+            }
+        }
+        Some(server) => {
+            let server = resolve(server)?;
+            let tokens = match (&a.token_key_file, &a.tokens_file) {
+                (Some(k), None) => Tokens::DevKey {
+                    key: read_key(k)?,
+                    world: a.world_id,
+                    first_session: a.first_session,
+                },
+                (None, Some(t)) => Tokens::Given(Arc::new(read_tokens(t)?)),
+                _ => {
+                    return Err(
+                        "--transport vn-net --server needs --token-key-file (dev server) or --tokens-file".to_owned(),
+                    );
+                }
+            };
+            Target::Udp {
+                server,
+                tokens,
+                spread_sources: !a.no_spread_sources,
+            }
+        }
+    };
+    Ok(VnNetConfig {
+        fleet,
+        duration_s: a.duration,
+        fps: a.fps,
+        threads,
+        target,
+    })
+}
+
+fn write_key(path: &PathBuf, key: &[u8; 32]) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // An existing file keeps its old mode on open: tighten it.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    writeln!(f, "{}", hex(key)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn cmd_serve_dev(a: &ServeDevArgs) -> Result<(), (u8, String)> {
+    let addr = resolve(&a.bind).map_err(|e| (2u8, e))?;
+    if !addr.ip().is_loopback() {
+        return Err((
+            2,
+            "serve-dev binds loopback only: its dev tokens are loopback-only (vn_net::DevTokenMint)".to_owned(),
+        ));
+    }
+    let spawn_points = match a.bots {
+        Some(n) if n > 0 => {
+            let scenario: Scenario = a.scenario.parse().map_err(|e| (2u8, format!("{e}")))?;
+            let map = Arc::new(load_map(a.map.as_ref()).map_err(|e| (2u8, e))?);
+            let world = MockWorld::new(map, scenario, n.min(MAX_BOTS), a.seed).map_err(|e| (2u8, e.to_string()))?;
+            world.agents().iter().map(|ag| ag.pos().to_vec3()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut key = [0u8; 32];
+    rand::Rng::fill_bytes(&mut rand::make_rng::<rand::rngs::StdRng>(), &mut key);
+    let mut route = [0u8; 32];
+    rand::Rng::fill_bytes(&mut rand::make_rng::<rand::rngs::StdRng>(), &mut route);
+    write_key(&a.key_out, &key).map_err(|e| (1u8, e))?;
+    let (sock, rcvbuf) = bind_udp(addr, DEFAULT_RCVBUF).map_err(|e| (1u8, format!("bind {addr}: {e}")))?;
+    let server = UdpDevServer::spawn_on(
+        sock,
+        DevServerConfig {
+            npcs: a.npcs.min(256),
+            v_max: vn_bot::vnnet::BOT_V_MAX,
+            max_sessions: a.max_sessions.max(1),
+            max_visible_avatars: a.max_visible,
+            token_key: key,
+            route_key: route,
+            rng_seed: None,
+            spawn_points,
+            ..DevServerConfig::default()
+        },
+    )
+    .map_err(|e| (1u8, format!("vn-bot: {e}")))?;
+    eprintln!(
+        "vn-bot serve-dev: dev-server double (vn-net endpoint, test fixture, not vn-server) on udp://{} \
+         (receive buffer {rcvbuf} B); connect-token key in {}",
+        server.addr(),
+        a.key_out.display()
+    );
+    let until = a.duration.map(|d| std::time::Instant::now() + Duration::from_secs_f64(d));
+    while until.is_none_or(|u| std::time::Instant::now() < u) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (s, n) = server.stop();
+    outln!(
+        "serve-dev: sessions {} (closed {}), owner accepted {} rejected {}, snapshots {} records {}, refused sends {}; \
+         vn-net: datagrams in {} out {}, dropped auth {} replay {} rate {} token_auth {}",
+        s.sessions_opened,
+        s.sessions_closed,
+        s.owner_accepted,
+        s.owner_rejected,
+        s.snapshots,
+        s.records,
+        s.send_refused,
+        n.datagrams_in,
+        n.datagrams_out,
+        n.dropped_auth,
+        n.dropped_replay,
+        n.dropped_rate,
+        n.dropped_token_auth
+    );
+    Ok(())
 }
 
 fn cmd_serve(a: &ServeArgs) -> Result<(), (u8, String)> {
     let addr = resolve(&a.bind).map_err(|e| (2u8, e))?;
-    let socket = UdpSocket::bind(addr).map_err(|e| (1u8, format!("bind {addr}: {e}")))?;
+    let (socket, rcvbuf) =
+        bind_udp(addr, DEFAULT_RCVBUF).map_err(|e| (1u8, format!("bind {addr}: {e}")))?;
     let local = socket.local_addr().map_err(|e| (1u8, e.to_string()))?;
     eprintln!(
-        "vn-bot serve-echo: reference server (test double, unauthenticated) on udp://{local}"
+        "vn-bot serve-echo: reference server (test double, unauthenticated) on udp://{local} (receive buffer {rcvbuf} B)"
     );
     let stop = Arc::new(AtomicBool::new(false));
     let duration = a.duration.map(Duration::from_secs_f64);
@@ -292,8 +547,9 @@ fn cmd_serve(a: &ServeArgs) -> Result<(), (u8, String)> {
         rep.stats.rejected_address
     );
     outln!(
-        "  upstream expected {exp} received {rcv} lost {lost} late {late} dup {dup}; send errors {}",
-        rep.send_errors
+        "  upstream expected {exp} received {rcv} lost {lost} late {late} dup {dup}; send errors {}; receive-queue drops {}",
+        rep.send_errors,
+        rep.rx_queue_dropped
     );
     outln!(
         "  snapshot tick µs: n={} p50={} p99={} max={}",
@@ -341,6 +597,7 @@ fn main() -> ExitCode {
     let res = match &cli.cmd {
         Cmd::Run(a) => cmd_run(a),
         Cmd::ServeEcho(a) => cmd_serve(a),
+        Cmd::ServeDev(a) => cmd_serve_dev(a),
         Cmd::Scenarios => {
             for s in Scenario::ALL {
                 outln!("{:<6} {}", s.name(), s.description());

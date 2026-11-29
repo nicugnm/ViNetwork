@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: the per-resource key-value store (P9; ADR-0004 §d.2; ADR-0008).
+/// One namespace per resource; keys <= 256 B, values <= 16 KB, 64 MB and <= 200 writes/s per
+/// resource with a 2 s burst [INVENTED, config]. Single-key, linearizable, durable on ack; no lock
+/// spans a script yield. Owners MAY disable it. Not a ledger: a restore rolls KV back (SR8, S6).
+package vn:kv@0.1.0;
+
+/// @vn capability=kv server-only
+@since(version = 0.1.0)
+interface kv {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{idem-key, lease, resource-name};
+
+  /// @vn max-len=256
+  @since(version = 0.1.0)
+  type kv-key = string;
+
+  /// A per-key version for compare-and-set.
+  /// @vn safe-int
+  @since(version = 0.1.0)
+  type kv-version = u64;
+
+  @since(version = 0.1.0)
+  record entry {
+    /// @vn max-len=16384
+    value: list<u8>,
+    version: kv-version,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  variant kv-error {
+    other,
+    /// The current version, when `if-version` did not match.
+    conflict(kv-version),
+    stale-lease,
+    too-large,
+    quota,
+    rate-limited,
+    disabled,
+    not-permitted,
+  }
+
+  /// Read options: `of` reads another resource's namespace (needs `kv:<res>/<prefix>:r|rw`).
+  /// @vn options
+  @since(version = 0.1.0)
+  record read-opts {
+    of: option<resource-name>,
+  }
+
+  /// @vn options
+  @since(version = 0.1.0)
+  record write-opts {
+    /// Compare-and-set: write only if the key is at this version (0 = absent).
+    if-version: option<kv-version>,
+    /// Refused atomically with the write if the lease is stale (P4).
+    fence: option<lease>,
+    /// Defaults to the CallId (P3).
+    idem: option<idem-key>,
+    of: option<resource-name>,
+  }
+
+  /// @vn options
+  @since(version = 0.1.0)
+  record list-opts {
+    /// @vn max-len=512
+    cursor: option<string>,
+    /// @vn range=1..1000
+    limit: option<u32>,
+    of: option<resource-name>,
+  }
+
+  @since(version = 0.1.0)
+  record page {
+    keys: list<kv-key>,
+    /// @vn max-len=512
+    cursor: option<string>,
+  }
+
+  /// @vn cost=normal
+  @since(version = 0.1.0)
+  get: async func(key: kv-key, opts: option<read-opts>) -> result<option<entry>, kv-error>;
+
+  /// Returns the new version.
+  /// @vn mutating fenced cost=normal
+  /// @vn param=value max-len=16384
+  @since(version = 0.1.0)
+  set: async func(key: kv-key, value: list<u8>, opts: option<write-opts>) -> result<kv-version, kv-error>;
+
+  /// @vn mutating fenced cost=normal
+  @since(version = 0.1.0)
+  delete: async func(key: kv-key, opts: option<write-opts>) -> result<bool, kv-error>;
+
+  /// Keys with `prefix`, paged in key order.
+  /// @vn cost=expensive max-results=1000
+  @since(version = 0.1.0)
+  %list: async func(prefix: kv-key, opts: option<list-opts>) -> result<page, kv-error>;
+}

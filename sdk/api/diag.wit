@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: client error reports (ADR-0006 §3a; ADR-0004 §b.7).
+/// The only client error path: a capped, rate-limited `client->service` event the client runtime
+/// sends for script errors. Frames index the session-signed bundle list, never paths.
+package vn:diag@0.1.0;
+
+@since(version = 0.1.0)
+interface report {
+  @since(version = 0.1.0)
+  record frame {
+    /// @vn range=0..4095
+    bundle: u16,
+    /// @vn range=0..65535
+    chunk: u16,
+    /// @vn range=1..1000000
+    line: u32,
+  }
+
+  /// @vn net-event dir=client->service rate=1/s burst=5 max-bytes=3072
+  @since(version = 0.1.0)
+  record error-report {
+    /// @vn max-len=2048
+    message: string,
+    /// @vn max-len=64
+    frames: list<frame>,
+  }
+}

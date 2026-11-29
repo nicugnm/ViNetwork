@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-storage"
+description = "ViNetwork storage layer: Engine trait over redb, record envelope, group-commit log writer, openraft log and state-machine adapters (ADR-0008 §D1, §D2; contracts §3.6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Shared by vn-store and vn-cell-manager (ADR-0008 §D1 hand-off 1): it sits in core/ because contracts §3.3 B2
+# forbids role-to-role dependencies. Every dependency is a [workspace.dependencies] entry (licences checked there).
+[dependencies]
+openraft = { workspace = true }
+redb = { workspace = true }
+blake3 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+postcard = { workspace = true }
+futures-util = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

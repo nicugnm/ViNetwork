@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// ViNetwork v0 API: identity providers and connection hooks (C§5.20 J1-J4; ADR-0006 §3a).
+/// The login flow's owner hooks. One `connection.request` handler per world (a service method or a
+/// plugin) decides accept, deny or defer; an optional `connection.waitlist` handler orders deferred
+/// joins in a full world. Never an in-world queue (D4, J4).
+package vn:connect@0.1.0;
+
+/// Identity providers are plugins (J1); `device-key` and `oidc` are built in.
+/// @vn plugin-service server-only
+@since(version = 0.1.0)
+interface identity-provider {
+  @since(version = 0.1.0)
+  record claim {
+    /// @vn max-len=64
+    key: string,
+    /// @vn max-len=1024
+    value: string,
+  }
+
+  /// @vn open
+  @since(version = 0.1.0)
+  enum identity-error {
+    other,
+    invalid,
+    expired,
+  }
+
+  /// Verify a proof bound to a single-use `auth` nonce, the world audience and the resume key (J1);
+  /// returns the subject and its claims.
+  /// @vn errors=value
+  /// @vn param=proof max-len=8192
+  @since(version = 0.1.0)
+  verify: async func(proof: list<u8>) -> result<tuple<string, list<claim>>, identity-error>;
+}
+
+/// Registration of the world's connection handlers (`connection.onRequest(fn)`).
+/// @vn capability=connection.hook server-only namespace=connection
+@since(version = 0.1.0)
+interface connection {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{handler, subscription};
+
+  /// Only one handler per world; refused unless world config names this resource (J3).
+  /// @vn handler=fn:hooks.on-request
+  @since(version = 0.1.0)
+  on-request: func(fn: handler) -> subscription;
+
+  /// Optional; orders deferred joins in a full world (J4).
+  /// @vn handler=fn:hooks.on-waitlist
+  @since(version = 0.1.0)
+  on-waitlist: func(fn: handler) -> subscription;
+}
+
+/// One handler per world, a service method or a plugin (J3, J4). A handler that throws or exceeds
+/// 20 s denies with a retry message unless the owner set `fail = open`.
+/// @vn server-only capability=connection.hook
+@since(version = 0.1.0)
+interface hooks {
+  @since(version = 0.1.0)
+  use vn:types/core@0.1.0.{player-id, time-ms};
+  @since(version = 0.1.0)
+  use identity-provider.{claim};
+
+  /// @vn max-len=512
+  @since(version = 0.1.0)
+  type message-text = string;
+
+  /// Card JSON, validated against the client core's card schema (no HTML, no script).
+  /// @vn max-len=16384
+  @since(version = 0.1.0)
+  type message-card = string;
+
+  /// Plain text <= 512 B, or a card.
+  @since(version = 0.1.0)
+  variant message {
+    text(message-text),
+    card(message-card),
+  }
+
+  /// A deferred join; decide within 5 min [INVENTED].
+  @since(version = 0.1.0)
+  resource pending-join {
+    @since(version = 0.1.0)
+    defer: func(m: message);
+    @since(version = 0.1.0)
+    update: func(m: message);
+  }
+
+  @since(version = 0.1.0)
+  variant decision {
+    accept,
+    deny(message),
+  }
+
+  @since(version = 0.1.0)
+  on-request: async func(player: player-id, claims: list<claim>, build: string, join: borrow<pending-join>) -> decision;
+
+  /// Lower rank is admitted first.
+  @since(version = 0.1.0)
+  on-waitlist: async func(player: player-id, since: time-ms) -> s32;
+}

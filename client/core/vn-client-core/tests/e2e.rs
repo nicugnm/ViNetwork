@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Deterministic end-to-end tests: client core ⇄ dev-server double over the in-memory transport, with the mock
-//! adapter driven through its C function table (the same path `vn_core_pump` takes), frame by frame on a virtual
-//! clock. Covers connect, spawn/bind, ~100 ms interpolation against ground truth, owner updates, corrections
-//! (reconciliation under a speed cheat), adapter-lost entities and the session timeout.
+//! Deterministic end-to-end tests: client core ⇄ dev-server double, both on the real vn-net endpoints (netcode 1.03
+//! handshake from a minted connect token, ChaCha20-Poly1305, VNP channels) over the in-memory datagram network, with
+//! the mock adapter driven through its C function table (the same path `vn_core_pump` takes), frame by frame on a
+//! virtual clock. Covers connect, spawn/bind, ~100 ms interpolation against ground truth, owner updates, corrections
+//! (reconciliation under a speed cheat), adapter-lost entities, the session timeout and a refused token.
 #![allow(unsafe_code)] // driving the adapter's C table; every block carries a SAFETY comment.
 
 use core::ffi::c_void;
 use core::mem::size_of;
 
+use std::net::SocketAddr;
 use vn_client_core::abi::*;
+
 use vn_client_core::devserver::{DevServer, DevServerConfig};
 use vn_client_core::{
-    ClientCore, ConnState, CoreConfig, DisconnectReason, EntityKind, Event, FfiAdapter,
-    GameAdapter, MemTransport, PumpInput, Transform, Transport, mem_pair,
+    ClientCore, ConnState, CoreConfig, DatagramIo, DisconnectReason, EntityKind, Event, FfiAdapter,
+    GameAdapter, MemIo, MemNet, PumpInput, Transform,
 };
 
 const DT: u32 = 16_667;
@@ -25,7 +28,12 @@ fn mock_table() -> &'static vn_adapter_api {
     // is a static.
     unsafe { &*p.cast::<vn_adapter_api>() }
 }
-const PEER: u64 = 1;
+fn server_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 40_000))
+}
+fn client_addr() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 2], 50_000))
+}
 
 type Probe = Box<dyn FnMut(&mut Ctx<'_>)>;
 
@@ -52,7 +60,8 @@ struct Harness {
     api: &'static vn_adapter_api,
     inst: *mut vn_adapter_instance,
     st: *mut CbState,
-    srv: MemTransport,
+    srv: MemIo,
+    session: u64,
     deliver: bool,
     now: u64,
 }
@@ -91,6 +100,15 @@ unsafe extern "C" fn on_frame(user: *mut c_void, frame: *const vn_adapter_frame)
 
 impl Harness {
     fn new(config: &str, server_cfg: DevServerConfig) -> Harness {
+        Harness::with_token(config, server_cfg, |_| {})
+    }
+
+    /// `tamper` may corrupt the minted token before the core sees it.
+    fn with_token(
+        config: &str,
+        server_cfg: DevServerConfig,
+        tamper: impl FnOnce(&mut [u8]),
+    ) -> Harness {
         let api = mock_table();
         let ci = vn_adapter_create_info {
             seed: 7,
@@ -103,9 +121,15 @@ impl Harness {
         assert_eq!(status, VN_OK);
         // SAFETY: table and instance from the same adapter, used on this thread.
         let adapter = unsafe { FfiAdapter::new(api, inst) }.unwrap();
-        let (cli, srv) = mem_pair();
+        let net = MemNet::new();
+        let srv = net.endpoint(server_addr());
+        let cli = net.endpoint(client_addr());
+        let mut server = DevServer::new(server_cfg, server_addr(), 0).unwrap();
+        let (mut token, session) = server.mint_token(0).unwrap();
+        tamper(&mut token);
         let mut core = ClientCore::new(CoreConfig {
-            client_build: "e2e".into(),
+            client_build: "42".into(),
+            rng_seed: Some(3),
             ..CoreConfig::default()
         });
         core.set_adapter_identity(
@@ -113,11 +137,11 @@ impl Harness {
             &adapter.info().version,
             adapter.caps().supported,
         );
-        core.connect_transport(Box::new(cli)).unwrap();
+        core.connect_token(&token, session, Box::new(cli)).unwrap();
         let st = Box::into_raw(Box::new(CbState {
             core,
             adapter: Some(adapter),
-            server: DevServer::new(server_cfg),
+            server,
             probe: None,
             pumps: 0,
             pump_errors: 0,
@@ -130,6 +154,7 @@ impl Harness {
             inst,
             st,
             srv,
+            session,
             deliver: true,
             now: 0,
         }
@@ -145,21 +170,24 @@ impl Harness {
         self.now += u64::from(DT);
         let now = self.now;
         let deliver = self.deliver;
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 1500];
+        let mut buf = vec![0u8; 2048];
         let mut inbound = Vec::new();
-        while let Some(n) = self.srv.recv(&mut buf).unwrap() {
-            inbound.push(buf[..n].to_vec());
+        while let Some((n, from)) = self.srv.recv_from(&mut buf).unwrap() {
+            inbound.push((from, buf[..n].to_vec()));
         }
         if deliver {
+            let mut out = Vec::new();
             let server = &mut self.st().server;
-            for d in &inbound {
-                server.handle(PEER, d, now, &mut out);
+            for (from, d) in &inbound {
+                server.handle_datagram(now, *from, d);
             }
-            server.advance(now, &mut out);
-        }
-        for (_, b) in out {
-            self.srv.send(&b).unwrap();
+            server.advance(now);
+            while let Some(t) = server.poll_transmit() {
+                out.push(t);
+            }
+            for t in out {
+                self.srv.send_to(t.to, &t.data).unwrap();
+            }
         }
         let (step, inst) = (self.api.step.unwrap(), self.inst);
         // SAFETY: valid instance; not inside the callback; no reference into CbState is live here.
@@ -292,7 +320,8 @@ fn remote_entities_follow_ground_truth_at_render_time() {
         let tol = match kind {
             EntityKind::Ped => 0.05,
             EntityKind::Vehicle => 0.15,
-            EntityKind::Object => 0.001,
+            // Static: only the 1 cm position quantisation of the kinematic record (vn-repl).
+            EntityKind::Object => 0.01,
         };
         assert!(*d <= tol, "{kind:?} off ground truth by {d} m");
     }
@@ -311,7 +340,8 @@ fn owner_updates_reach_the_server_without_corrections() {
     let mut h = Harness::new("scenario=line;speed=3", DevServerConfig::default());
     h.run_secs(3.0);
     let local = h.local_player();
-    let server = h.server().avatar_transform(PEER).unwrap();
+    let session = h.session;
+    let server = h.server().avatar_transform(session).unwrap();
     assert!(local.position.x > 7.0, "walked: {}", local.position.x);
     assert!(
         (local.position.x - server.position.x).abs() < 0.5,
@@ -334,7 +364,8 @@ fn speed_cheat_is_corrected_and_reconciled() {
     let mut h = Harness::new("scenario=line;speed=40", DevServerConfig::default());
     h.run_secs(4.0);
     let local = h.local_player();
-    let server = h.server().avatar_transform(PEER).unwrap();
+    let session = h.session;
+    let server = h.server().avatar_transform(session).unwrap();
     let s = h.core().stats();
     eprintln!(
         "speed cheat: corrections={} snaps={} server_rejected={} local_x={:.1} server_x={:.1}",
@@ -447,6 +478,40 @@ fn hello_timeout_without_server() {
             reason: DisconnectReason::HelloTimeout
         }
     )));
+}
+
+#[test]
+fn forged_token_never_connects_and_garbage_is_refused_up_front() {
+    // A flipped byte in the sealed private part: the server cannot open it and stays silent (netcode 1.03), so the
+    // client's handshake times out.
+    let mut h = Harness::with_token("scenario=idle", DevServerConfig::default(), |t| {
+        t[100] ^= 0x40;
+    });
+    h.run_secs(3.0);
+    assert_eq!(h.core().state(), ConnState::Disconnected);
+    assert!(h.events().iter().any(|e| matches!(
+        e,
+        Event::Disconnected {
+            reason: DisconnectReason::HelloTimeout
+        }
+    )));
+    assert_eq!(h.server().session_count(), 0);
+    assert!(h.server().net_stats().dropped_token_auth > 0);
+    // Wrong length or protocol id: refused by connect_token itself.
+    let net = MemNet::new();
+    let mut core = ClientCore::new(CoreConfig::default());
+    let err = core
+        .connect_token(&[0u8; 100], 1, Box::new(net.endpoint(client_addr())))
+        .unwrap_err();
+    assert_eq!(err.status(), VN_E_INVALID_ARGUMENT);
+    let mut server = DevServer::new(DevServerConfig::default(), server_addr(), 0).unwrap();
+    let (mut token, _) = server.mint_token(0).unwrap();
+    token[13] ^= 1; // inside the protocol id
+    assert!(
+        core.connect_token(&token, 1, Box::new(net.endpoint(client_addr())))
+            .is_err()
+    );
+    assert_eq!(core.state(), ConnState::Disconnected);
 }
 
 #[test]

@@ -86,6 +86,45 @@ macro_rules! bus_message {
 
         bus_message!(@request $name $kind $($resp)?);
     };
+    // A body whose schema (and `Versioned` impl) lives in `vn-repl` (wave-2 reconciliation: one definition).
+    // Only the rule is declared here; the type id is checked against the foreign `Versioned::TYPE` at compile time.
+    (
+        foreign $name:ident {
+            ty: $ty:literal,
+            plane: $plane:ident,
+            kind: $kind:ident $(($resp:ty))?,
+            from: $from:expr,
+            to: $to:expr,
+            lease: $lease:ident,
+            stream: $stream:ident,
+            monotonic: $mono:literal,
+            delivery: $deliv:ident,
+            clause: $clause:literal $(,)?
+        }
+    ) => {
+        const _: () = assert!(
+            <$name as vn_types::Versioned>::TYPE.get() == $ty,
+            concat!("type id of ", stringify!($name), " differs from its vn-repl schema")
+        );
+
+        impl $crate::authz::Routed for $name {
+            const RULE: $crate::authz::Rule = $crate::authz::Rule {
+                ty: vn_types::MessageType::new($ty),
+                name: stringify!($name),
+                plane: $crate::authz::Plane::$plane,
+                kind: bus_message!(@kind $kind $($resp)?),
+                senders: $from,
+                receivers: $to,
+                lease: bus_message!(@lease $lease),
+                stream: $crate::authz::StreamClass::$stream,
+                monotonic: $mono,
+                delivery: $crate::authz::Delivery::$deliv,
+                clause: $clause,
+            };
+        }
+
+        bus_message!(@request $name $kind $($resp)?);
+    };
     (@kind oneway) => { $crate::authz::Kind::Oneway };
     (@kind response) => { $crate::authz::Kind::Response };
     (@kind request $resp:ty) => {

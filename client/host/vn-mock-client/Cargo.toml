@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 vn-client-core = { workspace = true, features = ["dev-server"] }
+vn-proto = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 # Run-time loading of the adapter shared library (ADR-0005 sec. 1). ISC licence (D10 allow-list), checked on

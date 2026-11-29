@@ -7,12 +7,14 @@
 //!   or account ids (T4). The layout is fixed ([`TokenUserData`]), so no caller can smuggle other bytes into it.
 //! - Sealing uses the current connect-token key of a [`KeyRing`]; gateways open with the accept set (T3).
 //!
-//! [`TokenUserData`]'s byte layout is `[INVENTED]` (magic `VNU1`, little-endian, zero padded to 256 bytes); the
-//! gateway side (`core/vn-net`) must decode the same layout (crate-level NEEDS).
+//! The protocol id ([`vn_proto::PROTOCOL_ID`], ADR-0002 §D8), the user-data layout ([`vn_proto::netcode::VnUserData`],
+//! magic `VNU1`) and the sealing ([`crate::netcode`], on `vn-net`'s AEAD) are the transport's own, so every token
+//! this issuer seals opens at the gateway's `vn_net::Server` (wave-1 hand-off: the old `"VINETWK1"` id never did).
 
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use vn_proto::netcode::VnUserData;
 use vn_types::{SessionId, UnixMillis, WorldId};
 use zeroize::Zeroizing;
 
@@ -25,17 +27,16 @@ use crate::netcode::{
     PrivateConnectToken, TokenError, USER_DATA_BYTES,
 };
 
-/// ViNetwork's netcode protocol id `[INVENTED]` (`"VINETWK1"` little-endian); owned by `core/vn-net` once it
-/// exists (crate-level NEEDS).
-pub const VN_PROTOCOL_ID: u64 = u64::from_le_bytes(*b"VINETWK1");
+/// ViNetwork's netcode protocol id: `vn_proto::PROTOCOL_ID` (`0x564E4554_0001_0000`, "VNET" major 1, ADR-0002 §D8).
+pub const VN_PROTOCOL_ID: u64 = vn_proto::PROTOCOL_ID;
 /// Token lifetime (ADR-0002 §D3: expiry 30 s).
 pub const TOKEN_LIFETIME: Duration = Duration::from_secs(30);
 /// netcode timeout (ADR-0002 §D3: timeout 10 s).
 pub const TOKEN_TIMEOUT_SECONDS: u32 = 10;
 /// Token addresses (T6: the top three of the account's relay pool).
 pub const MAX_TOKEN_ADDRESSES: usize = 3;
-/// User-data magic `[INVENTED]`.
-pub const USER_DATA_MAGIC: [u8; 4] = *b"VNU1";
+/// User-data magic (`vn_proto::netcode::VN_USER_DATA_MAGIC`).
+pub const USER_DATA_MAGIC: [u8; 4] = vn_proto::netcode::VN_USER_DATA_MAGIC;
 
 /// Fixed user-data layout (T4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,54 +51,42 @@ pub struct TokenUserData {
     pub group: u32,
 }
 
-impl TokenUserData {
-    /// Encodes to the 256-byte netcode user data.
-    pub fn encode(&self) -> [u8; USER_DATA_BYTES] {
-        let mut out = [0u8; USER_DATA_BYTES];
-        let fields: [&[u8]; 5] = [
-            &USER_DATA_MAGIC,
-            &self.world.get().to_le_bytes(),
-            &self.session.get().to_le_bytes(),
-            &self.proto_minor.to_le_bytes(),
-            &self.group.to_le_bytes(),
-        ];
-        let mut pos = 0usize;
-        for f in fields {
-            let end = pos.saturating_add(f.len());
-            if let Some(dst) = out.get_mut(pos..end) {
-                dst.copy_from_slice(f);
-            }
-            pos = end;
+impl From<VnUserData> for TokenUserData {
+    fn from(u: VnUserData) -> Self {
+        Self {
+            world: u.world_id,
+            session: u.session_id,
+            proto_minor: u.proto_minor,
+            group: u.group,
         }
-        out
+    }
+}
+
+impl From<TokenUserData> for VnUserData {
+    fn from(u: TokenUserData) -> Self {
+        Self {
+            world_id: u.world,
+            session_id: u.session,
+            proto_minor: u.proto_minor,
+            group: u.group,
+        }
+    }
+}
+
+impl TokenUserData {
+    /// Encodes to the 256-byte netcode user data (`vn_proto::netcode::VnUserData`'s layout).
+    pub fn encode(&self) -> [u8; USER_DATA_BYTES] {
+        VnUserData::from(*self).encode()
     }
 
     /// Decodes; refuses a wrong magic, an invalid SessionId or non-zero padding.
     pub fn decode(bytes: &[u8; USER_DATA_BYTES]) -> Result<Self, TokenError> {
-        let get = |a: usize, b: usize| bytes.get(a..b).ok_or(TokenError::Length);
-        if get(0, 4)? != USER_DATA_MAGIC {
-            return Err(TokenError::Version);
-        }
-        let u64_at = |a: usize| -> Result<u64, TokenError> {
-            let s = get(a, a.saturating_add(8))?;
-            Ok(u64::from_le_bytes(
-                s.try_into().map_err(|_| TokenError::Length)?,
-            ))
-        };
-        let world = WorldId::new(u64_at(4)?);
-        let session = SessionId::new(u64_at(12)?).map_err(|_| TokenError::Length)?;
-        let proto_minor =
-            u16::from_le_bytes(get(20, 22)?.try_into().map_err(|_| TokenError::Length)?);
-        let group = u32::from_le_bytes(get(22, 26)?.try_into().map_err(|_| TokenError::Length)?);
-        if get(26, USER_DATA_BYTES)?.iter().any(|&b| b != 0) {
-            return Err(TokenError::Length);
-        }
-        Ok(Self {
-            world,
-            session,
-            proto_minor,
-            group,
-        })
+        VnUserData::decode(bytes)
+            .map(Self::from)
+            .map_err(|e| match e {
+                vn_proto::ProtoError::Invalid("user data magic") => TokenError::Version,
+                _ => TokenError::Length,
+            })
     }
 }
 

@@ -21,16 +21,19 @@
 //! | [`authority`] | the A3 third-party view: +1 with bounds, reachability and decision link; gaps → cm fetch |
 //! | [`partition`], [`mirror`] | partition-map copy; entity mirrors with a spatial grid |
 //! | [`interest`], [`priority`] | K = 128 selection, tiers, envelope, spawn budget; priority accumulator |
-//! | [`frame`], [`encode`] | 20 Hz frames, channel shares, downstream budget, pacing; record and CONTROL encodings |
+//! | [`frame`], [`encode`] | 20 Hz frames, channel shares, downstream budget, pacing; deltas against acked baselines, OWNER records, CONTROL |
 //! | [`attribution`], [`batch`] | input slots, digests, containment, F-7 drop list; ClientBatch / ServiceEvent |
-//! | [`paths`] | REBIND path validation (candidate, supersede, 3×, promotion) |
+//! | [`edge`] | the edge driver: one [`Gateway`] over one `vn_net::Transport` (events in, frames and kicks out) |
 //! | [`wireid`] | keyed permutation EntityId ↔ wire id |
 //! | [`idhash`] | fast hasher for framework-allocated ids |
 //!
-//! Shims: `vn-net`, `vn-bus`, `vn-repl` and `vn-proto` export no APIs yet, so the transport handle, the decoded Cell
-//! stream, the A3 view, the priority accumulator and the wire encodings are local types here, each documented as a
-//! shim and listed under NEEDS in the wave report. TODO(M2): IDL validators, receipts (P6), `entity-id` translation
-//! of event fields, resource-switch control messages. TODO(M4): layers, attachments, portals, L12 projections.
+//! Network seam (wave 2): the transport handle is `vn_net::ClientId`, channels are `vn_proto::ChannelId`, CONTROL,
+//! EVENTS, OWNER/INPUT and SNAPSHOT use the `vn-proto` layouts with `vn-repl` record bodies, and REBIND path validation
+//! lives in `vn-net` alone. Remaining shims are on the **bus** side (cluster seam): the decoded Cell stream
+//! ([`mirror::CellDeltaIn`]), the A3 view ([`authority`]), the priority accumulator ([`priority`]), the partition map
+//! and the `ClientBatch`/`ServiceEvent`/`FetchRequest` shapes are local types until `vn-bus`/`vn-repl` wiring lands.
+//! TODO(M2): IDL validators, receipts (P6), `entity-id` translation of event fields, resource-switch control
+//! messages. TODO(M4): layers, attachments, portals, L12 projections.
 #![cfg_attr(
     not(test),
     deny(
@@ -48,6 +51,7 @@ pub mod authority;
 pub mod batch;
 pub mod bucket;
 pub mod caps;
+pub mod edge;
 pub mod encode;
 pub mod events;
 pub mod frame;
@@ -56,13 +60,13 @@ pub mod idhash;
 pub mod interest;
 pub mod mirror;
 pub mod partition;
-pub mod paths;
 pub mod priority;
 pub mod security;
 pub mod session;
 pub mod types;
 pub mod wireid;
 
-pub use gateway::{Effect, Gateway, GatewayConfig, GatewayStats, NoTickets, RouteTicketIssuer};
+pub use edge::{Edge, EdgeConfig, EdgeOutput};
+pub use gateway::{Effect, Gateway, GatewayConfig, GatewayStats};
 pub use session::{BindResult, CloseReason, Hello};
-pub use types::{Channel, ConnId};
+pub use types::{ChannelId, ClientId};

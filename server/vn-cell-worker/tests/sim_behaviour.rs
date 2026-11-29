@@ -378,6 +378,7 @@ fn forged_third_party_claims_are_rejected_by_neighbour_cells() {
             speed: 1.0,
             tick: sim.now,
             changed: Some(claim),
+            to: observer,
         };
         let events_before = sim.events.len();
         sim.inject(Envelope {

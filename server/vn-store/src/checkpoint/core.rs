@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use openraft::type_config::alias::LogIdOf;
 use vn_types::codec::{Decode, DecodeError, Encode, EncodeError, Reader, Writer};
-use vn_types::{BoundedBytes, CellId, CheckpointStamp, LeaseEpoch, NodeId, Versioned};
+use vn_types::{BoundedBytes, CellId, CheckpointStamp, LeaseEpoch, NodeId};
 
-use super::schema::{CheckpointBatch, MAX_BATCH_BYTES};
+use super::schema::{CheckpointBatch, MAX_BATCH_BYTES, decode_batch, encode_batch};
 use crate::partition::StoreConfig;
 use crate::storage::{StateMachineCore, StorageError};
 
@@ -53,6 +53,8 @@ pub enum StoreCommand {
         /// The Cell.
         cell: CellId,
     },
+    /// A session, identity or lock record command (ADR-0008 §D3).
+    Record(crate::records::RecordCommand),
 }
 
 /// The response to a [`StoreCommand`].
@@ -89,6 +91,8 @@ pub enum StoreResponse {
         /// The encoded last batch.
         batch: Option<BoundedBytes<MAX_BATCH_BYTES>>,
     },
+    /// A record command's outcome.
+    Record(crate::records::RecordOutcome),
 }
 
 impl Encode for StoreCommand {
@@ -113,6 +117,10 @@ impl Encode for StoreCommand {
                 w.write_u8(3)?;
                 cell.encode(w)
             }
+            Self::Record(c) => {
+                w.write_u8(4)?;
+                c.encode(w)
+            }
         }
     }
 }
@@ -131,6 +139,7 @@ impl<'de> Decode<'de> for StoreCommand {
             3 => Ok(Self::Retire {
                 cell: CellId::decode(r)?,
             }),
+            4 => Ok(Self::Record(crate::records::RecordCommand::decode(r)?)),
             _ => Err(DecodeError::InvalidValue {
                 what: "StoreCommand",
             }),
@@ -147,10 +156,11 @@ impl std::fmt::Display for StoreCommand {
                 write!(f, "CheckpointRecover({cell}, {lease_epoch})")
             }
             Self::Retire { cell } => write!(f, "Retire({cell})"),
+            Self::Record(_) => write!(f, "Record"),
         }
     }
 }
-crate::serde_via_codec!(StoreCommand, MAX_COMMAND_BYTES);
+vn_storage::serde_via_codec!(StoreCommand, MAX_COMMAND_BYTES);
 
 impl Encode for StoreResponse {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
@@ -176,6 +186,10 @@ impl Encode for StoreResponse {
                 floor.encode(w)?;
                 batch.encode(w)
             }
+            Self::Record(o) => {
+                w.write_u8(7)?;
+                w.write_u8(o.to_u8())
+            }
         }
     }
 }
@@ -199,13 +213,18 @@ impl<'de> Decode<'de> for StoreResponse {
                 floor: LeaseEpoch::decode(r)?,
                 batch: Option::decode(r)?,
             }),
+            7 => crate::records::RecordOutcome::from_u8(r.read_u8()?)
+                .map(Self::Record)
+                .ok_or(DecodeError::InvalidValue {
+                    what: "RecordOutcome",
+                }),
             _ => Err(DecodeError::InvalidValue {
                 what: "StoreResponse",
             }),
         }
     }
 }
-crate::serde_via_codec!(StoreResponse, MAX_COMMAND_BYTES);
+vn_storage::serde_via_codec!(StoreResponse, MAX_COMMAND_BYTES);
 
 /// The latest committed batch of one Cell.
 #[derive(Debug, Clone, PartialEq)]
@@ -231,6 +250,7 @@ pub struct CellCheckpoint {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CheckpointCore {
     cells: BTreeMap<CellId, CellCheckpoint>,
+    records: crate::records::FrameworkRecords,
 }
 
 impl CheckpointCore {
@@ -246,6 +266,10 @@ impl CheckpointCore {
     pub fn cells(&self) -> impl Iterator<Item = (&CellId, &CellCheckpoint)> {
         self.cells.iter()
     }
+    /// The session, identity and lock records of this partition.
+    pub fn records(&self) -> &crate::records::FrameworkRecords {
+        &self.records
+    }
 
     /// Applies one command at log index `index` (deterministic).
     pub fn apply_command(&mut self, index: u64, cmd: &StoreCommand) -> StoreResponse {
@@ -255,7 +279,7 @@ impl CheckpointCore {
                 prev,
                 batch,
             } => {
-                let Ok(decoded) = CheckpointBatch::from_bytes(batch.as_slice()) else {
+                let Ok(decoded) = decode_batch(batch.as_slice()) else {
                     return StoreResponse::Undecodable;
                 };
                 let slot = self.cells.entry(decoded.cell).or_default();
@@ -291,7 +315,7 @@ impl CheckpointCore {
                 let batch = slot
                     .latest
                     .as_ref()
-                    .and_then(|s| s.batch.to_bytes().ok())
+                    .and_then(|s| encode_batch(&s.batch).ok())
                     .and_then(|b| BoundedBytes::new(b).ok());
                 StoreResponse::Recovered { floor, batch }
             }
@@ -299,11 +323,14 @@ impl CheckpointCore {
                 self.cells.remove(cell);
                 StoreResponse::Ok
             }
+            StoreCommand::Record(c) => StoreResponse::Record(self.records.apply(c)),
         }
     }
 }
 
-const STATE_FORMAT: u8 = 1;
+/// State format 2 adds the framework records; format 1 (checkpoints only) still decodes.
+const STATE_FORMAT: u8 = 2;
+const STATE_FORMAT_V1: u8 = 1;
 
 impl Encode for CheckpointCore {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
@@ -318,18 +345,19 @@ impl Encode for CheckpointCore {
                     w.write_u8(1)?;
                     s.writer.encode(w)?;
                     w.write_u64(s.index)?;
-                    let bytes = s.batch.to_bytes()?;
+                    let bytes = encode_batch(&s.batch)?;
                     w.write_bytes(&bytes, MAX_BATCH_BYTES)?;
                 }
             }
         }
-        Ok(())
+        self.records.encode(w)
     }
 }
 
 impl<'de> Decode<'de> for CheckpointCore {
     fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
-        if r.read_u8()? != STATE_FORMAT {
+        let format = r.read_u8()?;
+        if format != STATE_FORMAT && format != STATE_FORMAT_V1 {
             return Err(DecodeError::InvalidValue {
                 what: "CheckpointCore format",
             });
@@ -345,10 +373,7 @@ impl<'de> Decode<'de> for CheckpointCore {
                     let writer = NodeId::decode(r)?;
                     let index = r.read_u64()?;
                     let bytes = r.read_bytes(MAX_BATCH_BYTES)?;
-                    let batch = vn_types::codec::decode_versioned::<CheckpointBatch>(
-                        CheckpointBatch::VERSION,
-                        bytes,
-                    )?;
+                    let batch = decode_batch(bytes)?;
                     Some(StoredBatch {
                         writer,
                         index,
@@ -370,7 +395,12 @@ impl<'de> Decode<'de> for CheckpointCore {
                 });
             }
         }
-        Ok(Self { cells })
+        let records = if format == STATE_FORMAT {
+            crate::records::FrameworkRecords::decode(r)?
+        } else {
+            crate::records::FrameworkRecords::default()
+        };
+        Ok(Self { cells, records })
     }
 }
 
