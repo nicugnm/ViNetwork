@@ -1,12 +1,30 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-mgmt"
+description = "ViNetwork management API over a local socket: status, top, kick, lease/partition inspection; peer-credential authorisation (contracts §5.18)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+vn-types = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "sync", "time", "macros"] }
+# New crate (not yet in [workspace.dependencies]; checked on crates.io 2026-11-29, D10):
+serde_json = "1.0.154" # MIT OR Apache-2.0
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] } # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+
+[dev-dependencies]
+proptest = { workspace = true }
+tokio = { workspace = true, features = ["net", "io-util", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [lints]
 workspace = true

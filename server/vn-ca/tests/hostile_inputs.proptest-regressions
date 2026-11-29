@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c077fda1c3e2f1cfd951044a4b7bf7b2fae6396cc28b9d30e1805e75f02f639c # shrinks to pos = Index(0), xor = 1
+cc ef74399e19cd94e8017112402e0d57acfdfd1c41dec13fac4bbaef9bf1f535f9 # shrinks to bytes = []
