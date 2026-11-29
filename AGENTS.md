@@ -32,7 +32,10 @@ This file is the entry point for **every** AI agent working in this repo. Read i
    Do not ship anything that bypasses anti-cheat of the official online mode; ViNetwork is a separate
    standalone-session framework. Flag anything ambiguous to the human.
 9. **Small, reviewable changes.** One concern per commit. Tests accompany code. CI must stay green.
-10. **Honesty over progress.** If something is blocked, unverified or failed, say so plainly in the report.
+10. **Keep README.md current (human rule).** Any change that alters what is implemented, how to run it, the architecture
+    or the API updates README.md in the same change: status per milestone (done / partial / not), the architecture
+    diagram, the quickstart and the examples. Work lands on the existing `main` branch (no feature branches).
+11. **Honesty over progress.** If something is blocked, unverified or failed, say so plainly in the report.
 
 ## Agent roster
 

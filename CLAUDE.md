@@ -8,3 +8,4 @@
 - Launch independent agents in one message (parallel). Give each agent the *specific* question and the relevant file paths — they start cold.
 - When any agent reports a `NEEDS:` line, route it per the protocol before continuing.
 - Keep `instruction/04-open-questions.md` and `instruction/adr/` current as part of finishing any task.
+- Commit and push verified checkpoints to `main` (no feature branches; never switch branches while agents run), and update README.md plus `instruction/implementation-plan.md` at every checkpoint.
