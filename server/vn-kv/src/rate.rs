@@ -57,7 +57,10 @@ mod tests {
 
     #[test]
     fn burst_then_sustained_rate() {
-        let spec = RateSpec { per_s: 200, burst: 400 };
+        let spec = RateSpec {
+            per_s: 200,
+            burst: 400,
+        };
         let mut b = TokenBucket::new(spec, 0);
         for _ in 0..400 {
             b.take(0).unwrap();

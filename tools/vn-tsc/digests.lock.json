@@ -1,0 +1,15 @@
+{
+    "schema": "vn-tsc/digests-lock/1",
+    "comment": "Pinned toolchain digests (ADR-0004 b.6, contracts 5.17). vn verify refuses bundles built with any other set. Regenerate with `node scripts/build.mjs --update-lock` only after review.",
+    "versions": {
+        "vn_tsc_protocol": 1,
+        "typescript": "6.0.2",
+        "typescript_to_lua": "1.37.3",
+        "node": "v22.16.0"
+    },
+    "digests": {
+        "vn_tsc": "c96687a719d33612de7107b5cdea2aead49705191d538b76d41b2159db1286eb",
+        "typescript": "c55f9fcf2e6154a2d8f8f1b6041db9a10cbc8ea9e2f7ae0502f1dea45c413f16",
+        "lualib": "a7358327e55abf6744e983e56445f58cf8230a95a0872c07c8ef6583ebc5260b"
+    }
+}

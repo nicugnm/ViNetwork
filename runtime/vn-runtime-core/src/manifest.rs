@@ -64,8 +64,8 @@ use crate::budget::BudgetClass;
 use crate::bundle::ModulePath;
 use crate::capability::{Capability, HttpDestination, Request, eval_grant_allowed};
 use crate::limits::{
-    MANIFEST_MAX_BYTES, MANIFEST_MAX_NESTING, MAX_AREAS, MAX_CAPABILITIES, MAX_CONFIG_ENTRIES, MAX_DEPENDENCIES,
-    MAX_HTTP_DESTINATIONS, MAX_SERVICES, SHORT_TEXT_MAX_BYTES,
+    MANIFEST_MAX_BYTES, MANIFEST_MAX_NESTING, MAX_AREAS, MAX_CAPABILITIES, MAX_CONFIG_ENTRIES,
+    MAX_DEPENDENCIES, MAX_HTTP_DESTINATIONS, MAX_SERVICES, SHORT_TEXT_MAX_BYTES,
 };
 use crate::side::Side;
 
@@ -111,7 +111,8 @@ impl ApiVersion {
     /// Parses `MAJOR.MINOR`.
     pub fn parse(s: &str) -> Option<Self> {
         let (a, b) = s.split_once('.')?;
-        let digits = |x: &str| !x.is_empty() && x.len() <= 5 && x.bytes().all(|c| c.is_ascii_digit());
+        let digits =
+            |x: &str| !x.is_empty() && x.len() <= 5 && x.bytes().all(|c| c.is_ascii_digit());
         if !digits(a) || !digits(b) {
             return None;
         }
@@ -250,7 +251,9 @@ impl ConfigEntry {
         match (&self.ty, v) {
             (ConfigType::Bool, ConfigValue::Bool(_)) => Ok(()),
             (ConfigType::Int { min, max }, ConfigValue::Int(i)) if i >= min && i <= max => Ok(()),
-            (ConfigType::Number { min, max }, ConfigValue::Number(n)) if n.is_finite() && n >= min && n <= max => {
+            (ConfigType::Number { min, max }, ConfigValue::Number(n))
+                if n.is_finite() && n >= min && n <= max =>
+            {
                 Ok(())
             }
             (ConfigType::Number { min, max }, ConfigValue::Int(i)) => {
@@ -262,7 +265,9 @@ impl ConfigEntry {
                     Err("out of range".into())
                 }
             }
-            (ConfigType::String { max_len }, ConfigValue::String(s)) if s.len() <= *max_len => Ok(()),
+            (ConfigType::String { max_len }, ConfigValue::String(s)) if s.len() <= *max_len => {
+                Ok(())
+            }
             _ => Err("wrong type or out of range".into()),
         }
     }
@@ -377,7 +382,8 @@ fn check_nesting(text: &str) -> Result<(), ManifestError> {
                 }
             }
             b'"' | b'\'' => {
-                let triple = b.get(i.saturating_add(1)) == Some(&c) && b.get(i.saturating_add(2)) == Some(&c);
+                let triple = b.get(i.saturating_add(1)) == Some(&c)
+                    && b.get(i.saturating_add(2)) == Some(&c);
                 if triple {
                     i = i.saturating_add(3);
                     while i < b.len()
@@ -622,7 +628,8 @@ fn hexval(c: u8) -> Option<u8> {
 
 fn config_entry(name: &str, raw: RawConfig) -> Result<ConfigEntry, ManifestError> {
     let field = format!("config.{name}");
-    let int = |v: &toml::Value| -> Option<i64> { v.as_integer().filter(|i| i.abs() <= SAFE_INT_MAX) };
+    let int =
+        |v: &toml::Value| -> Option<i64> { v.as_integer().filter(|i| i.abs() <= SAFE_INT_MAX) };
     let num = |v: &toml::Value| -> Option<f64> {
         #[allow(clippy::cast_precision_loss)]
         v.as_float()
@@ -669,7 +676,9 @@ fn config_entry(name: &str, raw: RawConfig) -> Result<ConfigEntry, ManifestError
     }
     let default = match (&ty, &raw.default) {
         (ConfigType::Bool, toml::Value::Boolean(b)) => ConfigValue::Bool(*b),
-        (ConfigType::Int { .. }, v) => ConfigValue::Int(int(v).ok_or_else(|| invalid(&field, "default type"))?),
+        (ConfigType::Int { .. }, v) => {
+            ConfigValue::Int(int(v).ok_or_else(|| invalid(&field, "default type"))?)
+        }
         (ConfigType::Number { .. }, v) => {
             ConfigValue::Number(num(v).ok_or_else(|| invalid(&field, "default type"))?)
         }
@@ -693,15 +702,21 @@ impl RawManifest {
         let name = ResourceId::new(&r.name).map_err(|e| invalid("resource.name", e))?;
         let v = semver::Version::parse(&r.version).map_err(|e| invalid("resource.version", e))?;
         if !v.pre.is_empty() || !v.build.is_empty() {
-            return Err(invalid("resource.version", "pre-release and build metadata are refused"));
+            return Err(invalid(
+                "resource.version",
+                "pre-release and build metadata are refused",
+            ));
         }
-        let to_u32 = |x: u64| u32::try_from(x).map_err(|_| invalid("resource.version", "component too large"));
+        let to_u32 = |x: u64| {
+            u32::try_from(x).map_err(|_| invalid("resource.version", "component too large"))
+        };
         let version = ResourceVersion {
             major: to_u32(v.major)?,
             minor: to_u32(v.minor)?,
             patch: to_u32(v.patch)?,
         };
-        let api = ApiVersion::parse(&r.api).ok_or_else(|| invalid("resource.api", "expected MAJOR.MINOR"))?;
+        let api = ApiVersion::parse(&r.api)
+            .ok_or_else(|| invalid("resource.api", "expected MAJOR.MINOR"))?;
         let schema = r
             .schema
             .as_deref()
@@ -716,7 +731,10 @@ impl RawManifest {
         let mut features = BTreeSet::new();
         for f in r.features {
             if !f.starts_with("vn-") || !ident(&f) {
-                return Err(invalid("resource.features", format!("{f:?} is not vn-<name>")));
+                return Err(invalid(
+                    "resource.features",
+                    format!("{f:?} is not vn-<name>"),
+                ));
             }
             features.insert(f);
         }
@@ -724,9 +742,11 @@ impl RawManifest {
         for p in r.provides {
             if p.is_empty()
                 || p.len() > SHORT_TEXT_MAX_BYTES
-                || !p
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'/' | b'.'))
+                || !p.bytes().all(|c| {
+                    c.is_ascii_lowercase()
+                        || c.is_ascii_digit()
+                        || matches!(c, b'-' | b'_' | b'/' | b'.')
+                })
             {
                 return Err(invalid("resource.provides", format!("bad entry {p:?}")));
             }
@@ -735,21 +755,29 @@ impl RawManifest {
 
         // Dependencies.
         if self.dependencies.len() > MAX_DEPENDENCIES {
-            return Err(invalid("dependencies", format!("more than {MAX_DEPENDENCIES}")));
+            return Err(invalid(
+                "dependencies",
+                format!("more than {MAX_DEPENDENCIES}"),
+            ));
         }
         let mut dependencies = BTreeMap::new();
         let mut plugin_dependencies = BTreeMap::new();
         for (dep, range) in self.dependencies {
-            let req = semver::VersionReq::parse(&range).map_err(|e| invalid(format!("dependencies.{dep}"), e))?;
+            let req = semver::VersionReq::parse(&range)
+                .map_err(|e| invalid(format!("dependencies.{dep}"), e))?;
             if let Some(plugin) = dep.strip_prefix("plugin:") {
                 if !ident(plugin) {
                     return Err(invalid(format!("dependencies.{dep}"), "bad plugin id"));
                 }
                 plugin_dependencies.insert(plugin.to_owned(), req);
             } else {
-                let id = ResourceId::new(&dep).map_err(|e| invalid(format!("dependencies.{dep}"), e))?;
+                let id =
+                    ResourceId::new(&dep).map_err(|e| invalid(format!("dependencies.{dep}"), e))?;
                 if id == name {
-                    return Err(invalid(format!("dependencies.{dep}"), "a resource cannot depend on itself"));
+                    return Err(invalid(
+                        format!("dependencies.{dep}"),
+                        "a resource cannot depend on itself",
+                    ));
                 }
                 dependencies.insert(id, req);
             }
@@ -774,9 +802,9 @@ impl RawManifest {
                 for a in &s.areas {
                     if a.is_empty()
                         || a.len() > SHORT_TEXT_MAX_BYTES
-                        || !a
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
+                        || !a.bytes().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':')
+                        })
                     {
                         return Err(invalid("sides.sim.areas", format!("bad area set {a:?}")));
                     }
@@ -789,7 +817,10 @@ impl RawManifest {
             None => None,
         };
         if self.sides.service.len() > MAX_SERVICES {
-            return Err(invalid("sides.service", format!("more than {MAX_SERVICES}")));
+            return Err(invalid(
+                "sides.service",
+                format!("more than {MAX_SERVICES}"),
+            ));
         }
         let mut services = BTreeMap::new();
         for (svc, raw) in self.sides.service {
@@ -799,8 +830,15 @@ impl RawManifest {
             }
             let placement = match (raw.placement.as_str(), raw.key) {
                 ("singleton", None) => Placement::Singleton,
-                ("keyed", Some(key)) if matches!(key.as_str(), "string" | "safe-int") => Placement::Keyed { key },
-                ("keyed", _) => return Err(invalid(&field, "keyed services need key = \"string\" | \"safe-int\"")),
+                ("keyed", Some(key)) if matches!(key.as_str(), "string" | "safe-int") => {
+                    Placement::Keyed { key }
+                }
+                ("keyed", _) => {
+                    return Err(invalid(
+                        &field,
+                        "keyed services need key = \"string\" | \"safe-int\"",
+                    ));
+                }
                 ("singleton", Some(_)) => return Err(invalid(&field, "singletons take no key")),
                 _ => return Err(invalid(&field, "placement is singleton or keyed")),
             };
@@ -813,12 +851,18 @@ impl RawManifest {
             );
         }
         if client.is_none() && sim.is_none() && services.is_empty() {
-            return Err(invalid("sides", "a resource needs a client, sim or service side"));
+            return Err(invalid(
+                "sides",
+                "a resource needs a client, sim or service side",
+            ));
         }
 
         // Capabilities.
         if self.capabilities.request.len() > MAX_CAPABILITIES {
-            return Err(invalid("capabilities.request", format!("more than {MAX_CAPABILITIES}")));
+            return Err(invalid(
+                "capabilities.request",
+                format!("more than {MAX_CAPABILITIES}"),
+            ));
         }
         let mut capabilities = BTreeSet::new();
         for c in &self.capabilities.request {
@@ -830,21 +874,36 @@ impl RawManifest {
         let mut http_destinations = BTreeSet::new();
         if let Some(h) = self.capabilities.http {
             if !capabilities.contains(&Capability::Http) {
-                return Err(invalid("capabilities.http", "destinations without the http capability"));
+                return Err(invalid(
+                    "capabilities.http",
+                    "destinations without the http capability",
+                ));
             }
             if h.destinations.is_empty() || h.destinations.len() > MAX_HTTP_DESTINATIONS {
-                return Err(invalid("capabilities.http.destinations", "1 to 32 destinations"));
+                return Err(invalid(
+                    "capabilities.http.destinations",
+                    "1 to 32 destinations",
+                ));
             }
             for d in h.destinations {
-                let dest = HttpDestination::parse(&d)
-                    .map_err(|e| invalid("capabilities.http.destinations", format!("{d:?}: {e}")))?;
+                let dest = HttpDestination::parse(&d).map_err(|e| {
+                    invalid("capabilities.http.destinations", format!("{d:?}: {e}"))
+                })?;
                 http_destinations.insert(dest);
             }
         } else if capabilities.contains(&Capability::Http) {
-            return Err(invalid("capabilities.http", "http needs [capabilities.http] destinations"));
+            return Err(invalid(
+                "capabilities.http",
+                "http needs [capabilities.http] destinations",
+            ));
         }
-        if capabilities.contains(&Capability::ScriptEval) && capabilities.contains(&Capability::Http) {
-            return Err(invalid("capabilities.request", "script.eval and http are exclusive"));
+        if capabilities.contains(&Capability::ScriptEval)
+            && capabilities.contains(&Capability::Http)
+        {
+            return Err(invalid(
+                "capabilities.request",
+                "script.eval and http are exclusive",
+            ));
         }
         let server_side = sim.is_some() || !services.is_empty();
         for c in &capabilities {
@@ -864,7 +923,10 @@ impl RawManifest {
         let mut eval_grants = BTreeSet::new();
         if let Some(s) = self.script {
             if !s.eval_grants.is_empty() && !capabilities.contains(&Capability::ScriptEval) {
-                return Err(invalid("script.eval_grants", "eval grants without script.eval"));
+                return Err(invalid(
+                    "script.eval_grants",
+                    "eval grants without script.eval",
+                ));
             }
             for g in s.eval_grants {
                 let cap = Capability::parse(&g).map_err(|e| invalid("script.eval_grants", e))?;
@@ -881,7 +943,8 @@ impl RawManifest {
 
         let budget = match self.budget.class.as_deref() {
             None => BudgetClass::Standard,
-            Some(c) => BudgetClass::parse(c).ok_or_else(|| invalid("budget.class", "light, standard or heavy"))?,
+            Some(c) => BudgetClass::parse(c)
+                .ok_or_else(|| invalid("budget.class", "light, standard or heavy"))?,
         };
 
         if self.config.len() > MAX_CONFIG_ENTRIES {
@@ -1017,11 +1080,16 @@ views = ["ui/shop.luau"]
         assert_eq!(m.api, ApiVersion { major: 1, minor: 4 });
         assert_eq!(m.isolation, Isolation::Dedicated);
         assert_eq!(m.budget, BudgetClass::Heavy);
-        assert!(m.dependencies.contains_key(&ResourceId::new("acme-map").unwrap()));
+        assert!(
+            m.dependencies
+                .contains_key(&ResourceId::new("acme-map").unwrap())
+        );
         assert!(m.plugin_dependencies.contains_key("acme-bank"));
         assert_eq!(
             m.services.get("orders").unwrap().placement,
-            Placement::Keyed { key: "string".into() }
+            Placement::Keyed {
+                key: "string".into()
+            }
         );
         assert_eq!(m.request.http_destinations.len(), 2);
         assert!(m.uses_typescript());
@@ -1044,20 +1112,44 @@ views = ["ui/shop.luau"]
     #[test]
     fn refusals() {
         let cases: &[(&str, &str)] = &[
-            ("[capabilities]\nrequest = [\"script.eval\", \"http\"]\n[capabilities.http]\ndestinations = [\"a.example\"]\n", "exclusive"),
+            (
+                "[capabilities]\nrequest = [\"script.eval\", \"http\"]\n[capabilities.http]\ndestinations = [\"a.example\"]\n",
+                "exclusive",
+            ),
             ("[capabilities]\nrequest = [\"http\"]\n", "destinations"),
-            ("[capabilities]\nrequest = [\"mgmt.resources\"]\n", "reserved"),
+            (
+                "[capabilities]\nrequest = [\"mgmt.resources\"]\n",
+                "reserved",
+            ),
             ("[capabilities]\nrequest = [\"kv\", \"kv\"]\n", "duplicate"),
-            ("[capabilities]\nrequest = [\"microphone\"]\n", "client-only"),
-            ("[capabilities]\nrequest = [\"script.eval\"]\n[script]\neval_grants = [\"http\"]\n", "never an eval grant"),
-            ("[capabilities]\nrequest = [\"script.eval\"]\n[script]\neval_grants = [\"kv\"]\n", "not requested"),
+            (
+                "[capabilities]\nrequest = [\"microphone\"]\n",
+                "client-only",
+            ),
+            (
+                "[capabilities]\nrequest = [\"script.eval\"]\n[script]\neval_grants = [\"http\"]\n",
+                "never an eval grant",
+            ),
+            (
+                "[capabilities]\nrequest = [\"script.eval\"]\n[script]\neval_grants = [\"kv\"]\n",
+                "not requested",
+            ),
             ("[script]\neval_grants = [\"kv\"]\n", "without script.eval"),
             ("[dependencies]\nr = \"^1\"\n", "itself"),
-            ("[dependencies]\nother = \"not a range\"\n", "dependencies.other"),
+            (
+                "[dependencies]\nother = \"not a range\"\n",
+                "dependencies.other",
+            ),
             ("[budget]\nclass = \"huge\"\n", "budget.class"),
             ("[unknown]\nx = 1\n", "syntax"),
-            ("[config.x]\ntype = \"int\"\ndefault = 5\nmin = 10\n", "default"),
-            ("[config.x]\ntype = \"int\"\ndefault = 9007199254740993\n", "default type"),
+            (
+                "[config.x]\ntype = \"int\"\ndefault = 5\nmin = 10\n",
+                "default",
+            ),
+            (
+                "[config.x]\ntype = \"int\"\ndefault = 9007199254740993\n",
+                "default type",
+            ),
         ];
         for (extra, expect) in cases {
             let err = Manifest::parse(&minimal(extra)).unwrap_err().to_string();
@@ -1072,7 +1164,8 @@ views = ["ui/shop.luau"]
         }
         // No side at all.
         assert!(
-            Manifest::parse("[resource]\nname = \"r\"\nversion = \"1.0.0\"\napi = \"1.0\"\n").is_err()
+            Manifest::parse("[resource]\nname = \"r\"\nversion = \"1.0.0\"\napi = \"1.0\"\n")
+                .is_err()
         );
         // Pre-release versions and bad api strings.
         assert!(Manifest::parse(&minimal("").replace("1.0.0", "1.0.0-beta")).is_err());
@@ -1088,7 +1181,9 @@ views = ["ui/shop.luau"]
         let deep = format!("x = {}{}", "[".repeat(10_000), "]".repeat(10_000));
         assert_eq!(Manifest::parse(&deep), Err(ManifestError::TooDeep));
         // Brackets inside strings and comments do not count.
-        let ok = minimal("# [[[[[[[[[[[[[[[[[[[[\n[config.x]\ntype = \"string\"\ndefault = \"[[[[[[[[[[[[[[[[[[[[[[\"\n");
+        let ok = minimal(
+            "# [[[[[[[[[[[[[[[[[[[[\n[config.x]\ntype = \"string\"\ndefault = \"[[[[[[[[[[[[[[[[[[[[[[\"\n",
+        );
         assert!(Manifest::parse(&ok).is_ok());
     }
 

@@ -74,6 +74,8 @@ world sim {
   @since(version = 0.1.0)
   import vn:runtime/lifecycle@0.1.0;
   @since(version = 0.1.0)
+  import vn:runtime/eval@0.1.0;
+  @since(version = 0.1.0)
   import vn:events/events@0.1.0;
   @since(version = 0.1.0)
   import vn:events/cluster@0.1.0;
@@ -175,6 +177,8 @@ world service {
   import vn:runtime/config@0.1.0;
   @since(version = 0.1.0)
   import vn:runtime/lifecycle@0.1.0;
+  @since(version = 0.1.0)
+  import vn:runtime/eval@0.1.0;
   @since(version = 0.1.0)
   import vn:events/events@0.1.0;
   @since(version = 0.1.0)

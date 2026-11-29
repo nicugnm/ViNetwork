@@ -72,7 +72,10 @@ pub fn usage_key(ns: &ResourceId) -> Vec<u8> {
 pub fn range_end(prefix: &[u8], max_suffix: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(prefix.len().saturating_add(max_suffix).saturating_add(1));
     v.extend_from_slice(prefix);
-    v.resize(prefix.len().saturating_add(max_suffix).saturating_add(1), 0xFF);
+    v.resize(
+        prefix.len().saturating_add(max_suffix).saturating_add(1),
+        0xFF,
+    );
     v
 }
 

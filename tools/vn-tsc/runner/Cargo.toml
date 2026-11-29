@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# vn-tsc-runner: the Luau side of the vn-tsc differential suite (ADR-0004 b.4, contracts 5.17).
+# Executes vn-tsc output (a directory of `.luau` modules) on mlua's Luau, with the vn-tsc host
+# contract (tools/vn-tsc/README.md): bundle-only `require`, `__vn_microtask` drained FIFO at entry end,
+# text-only chunks, CPU and memory caps. Test tooling only; the production host is runtime/vn-runtime-luau.
+[package]
+name = "vn-tsc-runner"
+description = "Runs vn-tsc output on Luau for the TypeScript differential suite (ADR-0004 b.4)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vn_tsc_runner"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vn-tsc-run"
+path = "src/main.rs"
+
+[dependencies]
+# D8 / ADR-0004 F01: Luau is the only dialect (deny.toml bans the others). MIT.
+mlua = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

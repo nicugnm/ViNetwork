@@ -1,0 +1,58 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TF4 (found by the differential suite): try/catch/finally inside async functions uses the pcall
+lowering on Luau (pcall can yield), so await inside try takes one job as in JS (X13).
+
+--- a/dist/transformation/visitors/errors.js
++++ b/dist/transformation/visitors/errors.js
+@@ -111,7 +111,11 @@
+ };
+ const transformTryStatement = (statement, context) => {
+     var _a;
+-    if ((0, typescript_1.isInAsyncFunction)(statement)) {
++    // vn-tsc TF4 (ADR-0004 b.1, X13): Luau's pcall can yield, so try/catch/finally inside an async
++    // function uses the ordinary pcall lowering, where `await` inside try takes the one job it
++    // takes in JS. The promise-chain lowering below (for Lua 5.1, whose pcall cannot yield) adds
++    // jobs and reorders continuations against other promise chains.
++    if ((0, typescript_1.isInAsyncFunction)(statement) && context.luaTarget !== __1.LuaTarget.Luau) {
+         return transformAsyncTry(statement, context);
+     }
+     const [tryBlock, tryScope] = (0, block_1.transformScopeBlock)(context, statement.tryBlock, scope_1.ScopeType.Try);
+--- a/dist/transformation/visitors/return.js
++++ b/dist/transformation/visitors/return.js
+@@ -45,6 +45,7 @@
+ const multi_1 = require("./language-extensions/multi");
+ const diagnostics_1 = require("../utils/diagnostics");
+ const typescript_1 = require("../utils/typescript");
++const CompilerOptions_1 = require("../../CompilerOptions");
+ function transformExpressionsInReturn(context, node) {
+     const expressionType = context.checker.getTypeAtLocation(node);
+     // skip type assertions
+@@ -88,7 +89,11 @@
+     return context.transformExpression(node);
+ }
+ const transformReturnStatement = (statement, context) => {
+-    const asyncTryScope = (0, typescript_1.isInAsyncFunction)(statement) ? (0, scope_1.findAsyncTryScopeInStack)(context) : undefined;
++    // vn-tsc TF4: on Luau a return inside try/catch of an async function bubbles out of the pcall
++    // like in a plain function (see errors.js), instead of the promise-chain flags.
++    const asyncTryScope = (0, typescript_1.isInAsyncFunction)(statement) && context.luaTarget !== CompilerOptions_1.LuaTarget.Luau
++        ? (0, scope_1.findAsyncTryScopeInStack)(context)
++        : undefined;
+     if (statement.expression) {
+         const expressionType = context.checker.getTypeAtLocation(statement.expression);
+         const returnType = context.checker.getContextualType(statement.expression);
+@@ -122,6 +127,11 @@
+ };
+ exports.transformReturnStatement = transformReturnStatement;
+ function createReturnStatement(context, values, node) {
++    if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau && (0, typescript_1.isInAsyncFunction)(node) && isInTryCatch(context)) {
++        // vn-tsc TF4: leave the pcall'ed try or catch function with the "returned" flag; the try
++        // statement returns through ____awaiter_resolve after it ran (or bubbles further).
++        return lua.createReturnStatement([lua.createBooleanLiteral(true), ...values], node);
++    }
+     if ((0, typescript_1.isInAsyncFunction)(node)) {
+         return lua.createReturnStatement([
+             lua.createCallExpression(lua.createIdentifier("____awaiter_resolve"), [lua.createNilLiteral(), ...values]),

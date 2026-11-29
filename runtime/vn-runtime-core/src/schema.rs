@@ -103,7 +103,11 @@ pub struct ValidationError {
 
 fn err(path: &str, reason: impl fmt::Display) -> ValidationError {
     ValidationError {
-        path: if path.is_empty() { "$".into() } else { path.to_owned() },
+        path: if path.is_empty() {
+            "$".into()
+        } else {
+            path.to_owned()
+        },
         reason: reason.to_string(),
     }
 }
@@ -126,15 +130,27 @@ impl RecordSchema {
         let entries: &[(MapKey, Value)] = match v {
             Value::Map(e) => e,
             Value::Array(a) if a.is_empty() => &[],
-            other => return Err(err(path, format!("expected record {}, got {}", self.name, other.type_name()))),
+            other => {
+                return Err(err(
+                    path,
+                    format!("expected record {}, got {}", self.name, other.type_name()),
+                ));
+            }
         };
         let mut seen = BTreeSet::new();
         for (k, fv) in entries {
             let MapKey::Str(kb) = k else {
                 return Err(err(path, "record keys are strings"));
             };
-            let Some(field) = self.fields.iter().find(|f| f.name.as_bytes() == kb.as_slice()) else {
-                return Err(err(path, format!("unknown field {:?}", String::from_utf8_lossy(kb))));
+            let Some(field) = self
+                .fields
+                .iter()
+                .find(|f| f.name.as_bytes() == kb.as_slice())
+            else {
+                return Err(err(
+                    path,
+                    format!("unknown field {:?}", String::from_utf8_lossy(kb)),
+                ));
             };
             seen.insert(field.name.as_str());
             let sub = if path.is_empty() {
@@ -319,7 +335,10 @@ impl EventSchema {
                     reason: "client->* events need rate, burst and max-bytes".into(),
                 });
             }
-            record.fields.iter().try_for_each(|f| lint_client(&f.ty, name))?;
+            record
+                .fields
+                .iter()
+                .try_for_each(|f| lint_client(&f.ty, name))?;
         }
         Ok(Self {
             name: name.to_owned(),
@@ -377,7 +396,10 @@ pub fn record_compat(old: &RecordSchema, new: &RecordSchema) -> Compat {
     }
     for extra in new.fields.iter().skip(old.fields.len()) {
         if !matches!(extra.ty, FieldType::Optional(_)) {
-            return Compat::Incompatible(format!("{}.{}: appended fields must be optional", new.name, extra.name));
+            return Compat::Incompatible(format!(
+                "{}.{}: appended fields must be optional",
+                new.name, extra.name
+            ));
         }
     }
     Compat::AppendOnly
@@ -418,7 +440,10 @@ mod tests {
             vec![
                 Field::new("item", FieldType::Int { min: 1, max: 500 }),
                 Field::new("count", FieldType::Int { min: 1, max: 10 }),
-                Field::new("note", FieldType::Optional(Box::new(FieldType::String { max_len: 8 }))),
+                Field::new(
+                    "note",
+                    FieldType::Optional(Box::new(FieldType::String { max_len: 8 })),
+                ),
                 Field::new(
                     "aim",
                     FieldType::Optional(Box::new(FieldType::Number {
@@ -442,11 +467,21 @@ mod tests {
         assert!(s.validate(&ok).is_ok());
         let cases = [
             rec(&[("item", Value::Number(0.0)), ("count", Value::Number(1.0))]),
-            rec(&[("item", Value::Number(501.0)), ("count", Value::Number(1.0))]),
+            rec(&[
+                ("item", Value::Number(501.0)),
+                ("count", Value::Number(1.0)),
+            ]),
             rec(&[("item", Value::Number(1.5)), ("count", Value::Number(1.0))]),
-            rec(&[("item", Value::Number(f64::NAN)), ("count", Value::Number(1.0))]),
+            rec(&[
+                ("item", Value::Number(f64::NAN)),
+                ("count", Value::Number(1.0)),
+            ]),
             rec(&[("item", Value::Number(1.0))]),
-            rec(&[("item", Value::Number(1.0)), ("count", Value::Number(1.0)), ("extra", Value::Bool(true))]),
+            rec(&[
+                ("item", Value::Number(1.0)),
+                ("count", Value::Number(1.0)),
+                ("extra", Value::Bool(true)),
+            ]),
             rec(&[("item", Value::str("1")), ("count", Value::Number(1.0))]),
             rec(&[
                 ("item", Value::Number(1.0)),
@@ -489,7 +524,9 @@ mod tests {
                 },
             )],
         );
-        assert!(EventSchema::new("e", Direction::ClientToSim, 1, 1, 64, unbounded.clone()).is_err());
+        assert!(
+            EventSchema::new("e", Direction::ClientToSim, 1, 1, 64, unbounded.clone()).is_err()
+        );
         assert!(EventSchema::new("e", Direction::SimToClient, 1, 1, 64, unbounded).is_ok());
         assert!(EventSchema::new("e", Direction::ClientToSim, 0, 1, 64, buy()).is_err());
         let e = EventSchema::new("e", Direction::ClientToSim, 1, 2, 64, buy()).unwrap();
@@ -503,19 +540,29 @@ mod tests {
         let old = buy();
         assert_eq!(record_compat(&old, &old), Compat::Identical);
         let mut appended = old.clone();
-        appended
-            .fields
-            .push(Field::new("tag", FieldType::Optional(Box::new(FieldType::Bool))));
+        appended.fields.push(Field::new(
+            "tag",
+            FieldType::Optional(Box::new(FieldType::Bool)),
+        ));
         assert_eq!(record_compat(&old, &appended), Compat::AppendOnly);
         let mut required = old.clone();
         required.fields.push(Field::new("tag", FieldType::Bool));
-        assert!(matches!(record_compat(&old, &required), Compat::Incompatible(_)));
+        assert!(matches!(
+            record_compat(&old, &required),
+            Compat::Incompatible(_)
+        ));
         let mut changed = old.clone();
         changed.fields[0].ty = FieldType::Int { min: 1, max: 600 };
-        assert!(matches!(record_compat(&old, &changed), Compat::Incompatible(_)));
+        assert!(matches!(
+            record_compat(&old, &changed),
+            Compat::Incompatible(_)
+        ));
         let e1 = EventSchema::new("buy", Direction::ClientToSim, 1, 2, 64, old).unwrap();
         let e2 = EventSchema::new("buy", Direction::ClientToSim, 1, 2, 64, appended).unwrap();
-        assert_eq!(events_compat(&[e1.clone()], &[e2.clone()]), Compat::AppendOnly);
+        assert_eq!(
+            events_compat(std::slice::from_ref(&e1), std::slice::from_ref(&e2)),
+            Compat::AppendOnly
+        );
         assert!(matches!(events_compat(&[e1], &[]), Compat::Incompatible(_)));
     }
 }

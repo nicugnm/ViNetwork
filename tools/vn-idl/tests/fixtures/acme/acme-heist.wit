@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative owner resource schema (ADR-0006 §3b): a test fixture for vn-idl.
+/// A heist resource whose payout claim the bank plugin verifies.
+package acme:heist@1.0.0;
+
+/// Heist schemas.
+interface types {
+  /// Collect this player's share of a finished heist.
+  /// @vn net-event dir=client->sim rate=1/s burst=1 max-bytes=8 attest audience=plugin:acme-bank/bank
+  record collect-share {
+    /// @vn range=1..8
+    slot: u8,
+  }
+}

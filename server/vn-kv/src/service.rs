@@ -65,7 +65,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// The lease authority's admission check for fenced writes (P4).
 pub trait FenceAdmission: Send + Sync + 'static {
     /// Admits `lease` for `principal`.
-    fn admit<'a>(&'a self, principal: &'a KvPrincipal, lease: &'a FencedLease) -> BoxFuture<'a, bool>;
+    fn admit<'a>(
+        &'a self,
+        principal: &'a KvPrincipal,
+        lease: &'a FencedLease,
+    ) -> BoxFuture<'a, bool>;
 }
 
 /// Refuses every fenced write: the default until the cell manager's P4 admission is wired (TODO(M2)).
@@ -224,12 +228,20 @@ impl KvService {
 
     /// Replaces the owner switch.
     pub fn set_switch(&self, switch: KvSwitch) {
-        *self.inner.switch.write().unwrap_or_else(PoisonError::into_inner) = switch;
+        *self
+            .inner
+            .switch
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = switch;
     }
 
     /// Replaces the cross-resource grants (from the signed world config).
     pub fn set_grants(&self, grants: KvGrants) {
-        *self.inner.grants.write().unwrap_or_else(PoisonError::into_inner) = grants;
+        *self
+            .inner
+            .grants
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = grants;
     }
 
     /// Sets the disk-pressure flag (fed by the store child's free-space monitor, ADR-0008 §D2).
@@ -253,7 +265,14 @@ impl KvService {
         Err(e)
     }
 
-    fn check(&self, p: &KvPrincipal, ns: &ResourceId, key: &[u8], mode: Mode, kind: Kind) -> Result<(), KvError> {
+    fn check(
+        &self,
+        p: &KvPrincipal,
+        ns: &ResourceId,
+        key: &[u8],
+        mode: Mode,
+        kind: Kind,
+    ) -> Result<(), KvError> {
         if !self
             .inner
             .switch
@@ -263,7 +282,11 @@ impl KvService {
         {
             return self.refuse(p, ns, KvError::KvDisabled);
         }
-        let grants = self.inner.grants.read().unwrap_or_else(PoisonError::into_inner);
+        let grants = self
+            .inner
+            .grants
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let allowed = match kind {
             Kind::List => grants.allows_list(&p.resource, ns, key),
             Kind::Read | Kind::Write => grants.allows_key(&p.resource, ns, key, mode),
@@ -277,11 +300,13 @@ impl KvService {
         let now = self.inner.clock.mono_ms();
         let l = &self.inner.limits;
         let mut buckets = lock(&self.inner.buckets);
-        let b = buckets.entry(p.resource.clone()).or_insert_with(|| Buckets {
-            writes: TokenBucket::new(l.writes, now),
-            reads: TokenBucket::new(l.reads, now),
-            lists: TokenBucket::new(l.lists, now),
-        });
+        let b = buckets
+            .entry(p.resource.clone())
+            .or_insert_with(|| Buckets {
+                writes: TokenBucket::new(l.writes, now),
+                reads: TokenBucket::new(l.reads, now),
+                lists: TokenBucket::new(l.lists, now),
+            });
         let bucket = match kind {
             Kind::Write => &mut b.writes,
             Kind::Read => &mut b.reads,
@@ -301,7 +326,12 @@ impl KvService {
     }
 
     /// `kv.get` (P9).
-    pub async fn get(&self, p: &KvPrincipal, ns: &ResourceId, key: &[u8]) -> Result<Option<Entry>, KvError> {
+    pub async fn get(
+        &self,
+        p: &KvPrincipal,
+        ns: &ResourceId,
+        key: &[u8],
+    ) -> Result<Option<Entry>, KvError> {
         if key.is_empty() || key.len() > self.inner.limits.max_key {
             return self.refuse(p, ns, KvError::Invalid("key length"));
         }
@@ -347,7 +377,8 @@ impl KvService {
             return self.refuse(p, &ns, KvError::Invalid("value too large"));
         }
         self.check(p, &ns, key, Mode::ReadWrite, Kind::Write)?;
-        if matches!(req.write, KvWrite::Set { .. }) && self.inner.store_full.load(Ordering::SeqCst) {
+        if matches!(req.write, KvWrite::Set { .. }) && self.inner.store_full.load(Ordering::SeqCst)
+        {
             return self.refuse(p, &ns, KvError::StoreFull);
         }
         if let Some(lease) = &req.fence
@@ -364,8 +395,16 @@ impl KvService {
         let pushed = lock(&self.inner.queue).push_kv(ns.clone(), job);
         if pushed.is_err() {
             self.give_back_write(p);
-            let retry = u64::try_from(l.commit_window.as_millis()).unwrap_or(1).max(1);
-            return self.refuse(p, &ns, KvError::RateLimited { retry_after_ms: retry });
+            let retry = u64::try_from(l.commit_window.as_millis())
+                .unwrap_or(1)
+                .max(1);
+            return self.refuse(
+                p,
+                &ns,
+                KvError::RateLimited {
+                    retry_after_ms: retry,
+                },
+            );
         }
         self.inner.wake.notify_one();
         rx.await
@@ -399,7 +438,11 @@ impl KvService {
     }
 
     /// `vn admin kv import <resource>`.
-    pub async fn admin_import(&self, ns: &ResourceId, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<u64, KvError> {
+    pub async fn admin_import(
+        &self,
+        ns: &ResourceId,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<u64, KvError> {
         self.admin(AdminOp::Import(ns.clone(), entries)).await
     }
 
@@ -479,7 +522,9 @@ fn committer(inner: &Inner) {
                     let r = match op {
                         AdminOp::Purge(ns) => core.purge(&ns),
                         AdminOp::Import(ns, e) => core.import(&ns, &e).map(|n| n as u64),
-                        AdminOp::Expire(max) => core.expire(inner.clock.unix_ms(), max).map(|n| n as u64),
+                        AdminOp::Expire(max) => {
+                            core.expire(inner.clock.unix_ms(), max).map(|n| n as u64)
+                        }
                     };
                     let _ = reply.send(r);
                 }
@@ -491,7 +536,12 @@ fn committer(inner: &Inner) {
         let mut writes = Vec::with_capacity(batch.kv.len());
         let mut replies = Vec::with_capacity(batch.kv.len());
         for (_, job) in batch.kv {
-            if let Job::Write { req, reply, enqueued } = job {
+            if let Job::Write {
+                req,
+                reply,
+                enqueued,
+            } = job
+            {
                 writes.push(req);
                 replies.push((reply, enqueued));
             }
@@ -504,7 +554,10 @@ fn committer(inner: &Inner) {
         }
         for ((reply, enqueued), result) in replies.into_iter().zip(applied.results) {
             let us = u64::try_from(enqueued.elapsed().as_micros()).unwrap_or(u64::MAX);
-            inner.stats.write_latency_us.fetch_add(us, Ordering::Relaxed);
+            inner
+                .stats
+                .write_latency_us
+                .fetch_add(us, Ordering::Relaxed);
             inner.stats.writes.fetch_add(1, Ordering::Relaxed);
             let _ = reply.send(result);
         }

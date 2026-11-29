@@ -19,7 +19,6 @@ use vn_types::ResourceId;
 use crate::limits::{KILL_WINDOW, KILLS_TO_SUSPEND, RESTARTS_TO_SUSPEND};
 use crate::side::Side;
 
-const MS: Duration = Duration::from_millis(1);
 const MIB: usize = 1024 * 1024;
 
 /// A resource's budget class (`[budget] class`).
@@ -73,6 +72,10 @@ const fn us(n: u64) -> Duration {
     Duration::from_micros(n)
 }
 
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
 /// The budget table (contracts §5.10, ADR-0004 §h).
 pub fn side_budget(side: Side, class: BudgetClass) -> SideBudget {
     match side {
@@ -86,7 +89,7 @@ pub fn side_budget(side: Side, class: BudgetClass) -> SideBudget {
             SideBudget {
                 ceiling,
                 reservation,
-                entry_deadline: if four < 8 * MS { four } else { 8 * MS },
+                entry_deadline: if four < ms(8) { four } else { ms(8) },
                 memory_ceiling: mem,
                 memory_reservation: mem_res,
             }
@@ -102,7 +105,7 @@ pub fn side_budget(side: Side, class: BudgetClass) -> SideBudget {
             SideBudget {
                 ceiling: Duration::ZERO,
                 reservation: Duration::ZERO,
-                entry_deadline: 250 * MS,
+                entry_deadline: ms(250),
                 memory_ceiling: mem,
                 memory_reservation: mem / 16,
             }
@@ -116,8 +119,8 @@ pub fn side_budget(side: Side, class: BudgetClass) -> SideBudget {
             };
             SideBudget {
                 ceiling,
-                reservation: ceiling / 4,
-                entry_deadline: 8 * MS,
+                reservation: ceiling.checked_div(4).unwrap_or(Duration::ZERO),
+                entry_deadline: ms(8),
                 memory_ceiling: mem,
                 memory_reservation: mem / 8,
             }
@@ -142,8 +145,8 @@ pub struct ExecutorBudget {
 pub fn executor_budget(side: Side) -> ExecutorBudget {
     match side {
         Side::Sim | Side::Shared => ExecutorBudget {
-            aggregate_per_tick: 8 * MS,
-            reservation_sum: 8 * MS,
+            aggregate_per_tick: ms(8),
+            reservation_sum: ms(8),
             heap: 768 * MIB,
             ticks_per_second: 30,
         },
@@ -154,8 +157,8 @@ pub fn executor_budget(side: Side) -> ExecutorBudget {
             ticks_per_second: 1,
         },
         Side::Client => ExecutorBudget {
-            aggregate_per_tick: 2 * MS,
-            reservation_sum: 2 * MS,
+            aggregate_per_tick: ms(2),
+            reservation_sum: ms(2),
             heap: 256 * MIB,
             ticks_per_second: 60,
         },
@@ -236,14 +239,20 @@ impl BudgetLedger {
         self.exec
     }
     /// Registers (or re-registers) a resource with its class.
-    pub fn register(&mut self, id: &ResourceId, class: BudgetClass) -> Result<SideBudget, BudgetError> {
+    pub fn register(
+        &mut self,
+        id: &ResourceId,
+        class: BudgetClass,
+    ) -> Result<SideBudget, BudgetError> {
         let budget = side_budget(self.side, class);
         if !self.exec.reservation_sum.is_zero() {
             let others: Duration = self
                 .accounts
                 .iter()
                 .filter(|(k, _)| *k != id)
-                .fold(Duration::ZERO, |acc, (_, a)| acc.saturating_add(a.budget.reservation));
+                .fold(Duration::ZERO, |acc, (_, a)| {
+                    acc.saturating_add(a.budget.reservation)
+                });
             if others.saturating_add(budget.reservation) > self.exec.reservation_sum {
                 return Err(BudgetError::ReservationsExceeded {
                     limit: self.exec.reservation_sum,
@@ -273,7 +282,9 @@ impl BudgetLedger {
     /// Starts a new tick: rolls each resource's 1 s window.
     pub fn begin_tick(&mut self) {
         self.tick_used = Duration::ZERO;
-        let cap = usize::try_from(self.exec.ticks_per_second).unwrap_or(30).max(1);
+        let cap = usize::try_from(self.exec.ticks_per_second)
+            .unwrap_or(30)
+            .max(1);
         for a in self.accounts.values_mut() {
             a.window.push_back(a.tick_used);
             a.window_sum = a.window_sum.saturating_add(a.tick_used);
@@ -291,7 +302,7 @@ impl BudgetLedger {
             .get(id)
             .map(|a| {
                 let n = u32::try_from(a.window.len()).unwrap_or(u32::MAX).max(1);
-                a.window_sum / n
+                a.window_sum.checked_div(n).unwrap_or_default()
             })
             .unwrap_or_default()
     }
@@ -335,7 +346,13 @@ impl BudgetLedger {
     pub fn record_restart(&mut self, id: &ResourceId, now: Duration) -> StrikeVerdict {
         self.strike(id, now, RESTARTS_TO_SUSPEND, false)
     }
-    fn strike(&mut self, id: &ResourceId, now: Duration, limit: usize, kill: bool) -> StrikeVerdict {
+    fn strike(
+        &mut self,
+        id: &ResourceId,
+        now: Duration,
+        limit: usize,
+        kill: bool,
+    ) -> StrikeVerdict {
         let Some(a) = self.accounts.get_mut(id) else {
             return StrikeVerdict::Counted { in_window: 0 };
         };
@@ -377,8 +394,10 @@ impl BudgetLedger {
 /// Memory pressure (contracts §5.10): past 90 % of `heap_cap`, the resource furthest above its reservation stops.
 /// `usage` is `(resource, used bytes, reservation bytes)`; ties break by resource name.
 pub fn memory_victim(usage: &[(ResourceId, usize, usize)], heap_cap: usize) -> Option<ResourceId> {
-    let total: usize = usage.iter().fold(0usize, |acc, (_, u, _)| acc.saturating_add(*u));
-    let threshold = heap_cap / 10 * 9;
+    let total: usize = usage
+        .iter()
+        .fold(0usize, |acc, (_, u, _)| acc.saturating_add(*u));
+    let threshold = (heap_cap / 10).saturating_mul(9);
     if total <= threshold {
         return None;
     }
@@ -407,7 +426,11 @@ mod tests {
         let h = side_budget(Side::Sim, BudgetClass::Heavy);
         assert_eq!(l.entry_deadline, Duration::from_millis(1));
         assert_eq!(s.entry_deadline, Duration::from_millis(4));
-        assert_eq!(h.entry_deadline, Duration::from_millis(8), "min(16 ms, 8 ms)");
+        assert_eq!(
+            h.entry_deadline,
+            Duration::from_millis(8),
+            "min(16 ms, 8 ms)"
+        );
         assert_eq!(s.memory_ceiling, 64 * MIB);
         assert_eq!(h.reservation, Duration::from_micros(250));
         assert_eq!(
@@ -425,7 +448,8 @@ mod tests {
         let mut l = BudgetLedger::new(Side::Sim);
         // 32 heavy reservations = 8 ms exactly; the 33rd is refused.
         for i in 0..32 {
-            l.register(&rid(&format!("r{i}")), BudgetClass::Heavy).unwrap();
+            l.register(&rid(&format!("r{i}")), BudgetClass::Heavy)
+                .unwrap();
         }
         assert!(l.register(&rid("one-more"), BudgetClass::Heavy).is_err());
         // Re-registering an existing resource does not double count.
@@ -450,7 +474,10 @@ mod tests {
         for _ in 0..40 {
             l.begin_tick();
         }
-        assert!(matches!(l.admit(&a), Admission::Run { .. }), "window rolled off");
+        assert!(
+            matches!(l.admit(&a), Admission::Run { .. }),
+            "window rolled off"
+        );
     }
 
     #[test]
@@ -459,10 +486,19 @@ mod tests {
         let a = rid("a");
         l.register(&a, BudgetClass::Light).unwrap();
         let s = Duration::from_secs;
-        assert_eq!(l.record_kill(&a, s(0)), StrikeVerdict::Counted { in_window: 1 });
-        assert_eq!(l.record_kill(&a, s(30)), StrikeVerdict::Counted { in_window: 2 });
+        assert_eq!(
+            l.record_kill(&a, s(0)),
+            StrikeVerdict::Counted { in_window: 1 }
+        );
+        assert_eq!(
+            l.record_kill(&a, s(30)),
+            StrikeVerdict::Counted { in_window: 2 }
+        );
         // The first kill left the window.
-        assert_eq!(l.record_kill(&a, s(61)), StrikeVerdict::Counted { in_window: 2 });
+        assert_eq!(
+            l.record_kill(&a, s(61)),
+            StrikeVerdict::Counted { in_window: 2 }
+        );
         assert_eq!(l.record_kill(&a, s(62)), StrikeVerdict::Suspend);
         assert_eq!(l.admit(&a), Admission::Suspended);
         l.resume(&a);

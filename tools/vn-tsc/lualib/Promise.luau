@@ -55,21 +55,32 @@ do
         end
     end
 
+    -- The resolving functions take the TypeScriptToLua `self` slot first: resolve(nil, value). A
+    -- user-written thenable whose callback parameter types are declared in a vn-tsc project file
+    -- (noImplicitSelf) calls them without it: resolve(value). TypeScript allows one argument, so
+    -- two arguments always mean the self form and one argument is the value in both forms.
+    local function argument(...)
+        if select("#", ...) >= 2 then
+            return (select(2, ...))
+        end
+        return (...)
+    end
+
     local function createResolvingFunctions(promise)
         local alreadyResolved = false
-        local function resolve(_, resolution)
+        local function resolve(...)
             if alreadyResolved then
                 return
             end
             alreadyResolved = true
-            resolvePromise(promise, resolution)
+            resolvePromise(promise, argument(...))
         end
-        local function reject(_, reason)
+        local function reject(...)
             if alreadyResolved then
                 return
             end
             alreadyResolved = true
-            rejectPromise(promise, reason)
+            rejectPromise(promise, argument(...))
         end
         return resolve, reject
     end
@@ -105,7 +116,9 @@ do
             rejectPromise(promise, __TS__New(TypeError, "Chaining cycle detected for promise"))
             return
         end
-        if type(resolution) ~= "table" then
+        -- Host promises (vn.Promise) may be userdata with a `then` method: adopt them like tables.
+        local kind = type(resolution)
+        if kind ~= "table" and kind ~= "userdata" then
             fulfillPromise(promise, resolution)
             return
         end

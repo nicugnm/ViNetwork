@@ -1,0 +1,146 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TF1 + TF2 (upstream Luau-target bugs found by the differential suite): `continue` in a for statement
+skipped the incrementor (infinite loop), and `for (let ...)` shared one Lua local across iterations,
+so closures created in the body all saw the last value.
+
+--- a/dist/transformation/visitors/break-continue.js
++++ b/dist/transformation/visitors/break-continue.js
+@@ -36,6 +36,7 @@
+ exports.transformContinueStatement = exports.transformBreakStatement = void 0;
+ exports.createBreak = createBreak;
+ exports.createContinue = createContinue;
++const ts = __importStar(require("typescript"));
+ const CompilerOptions_1 = require("../../CompilerOptions");
+ const lua = __importStar(require("../../LuaAST"));
+ const scope_1 = require("../utils/scope");
+@@ -66,7 +67,7 @@
+ function createContinue(context, node, flagIsSet = false) {
+     var _a;
+     const scope = (0, scope_1.findScope)(context, scope_1.ScopeType.Loop);
+-    const continuedWith = {
++    let continuedWith = {
+         [CompilerOptions_1.LuaTarget.Universal]: scope_1.LoopContinued.WithRepeatBreak,
+         [CompilerOptions_1.LuaTarget.Lua50]: scope_1.LoopContinued.WithRepeatBreak,
+         [CompilerOptions_1.LuaTarget.Lua51]: scope_1.LoopContinued.WithRepeatBreak,
+@@ -77,6 +78,12 @@
+         [CompilerOptions_1.LuaTarget.LuaJIT]: scope_1.LoopContinued.WithGoto,
+         [CompilerOptions_1.LuaTarget.Luau]: scope_1.LoopContinued.WithContinue,
+     }[context.luaTarget];
++    // vn-tsc TF1 (ADR-0004 b.1): Luau's `continue` jumps to the loop condition, which would skip
++    // a for statement's incrementor (and the per-iteration copy-back of TF2), so `continue` in a
++    // for statement leaves its body through repeat/break, as on Lua 5.1.
++    if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau && scope && scope.node && ts.isForStatement(scope.node)) {
++        continuedWith = scope_1.LoopContinued.WithRepeatBreak;
++    }
+     if (scope) {
+         scope.loopContinued = continuedWith;
+     }
+--- a/dist/transformation/visitors/loops/for.js
++++ b/dist/transformation/visitors/loops/for.js
+@@ -40,7 +40,102 @@
+ const variable_declaration_1 = require("../variable-declaration");
+ const utils_1 = require("./utils");
+ const scope_1 = require("../../utils/scope");
++const CompilerOptions_1 = require("../../../CompilerOptions");
++const identifier_1 = require("../identifier");
++// vn-tsc TF2 (ADR-0004 b.1): JS gives every iteration of `for (let ...)` its own copy of the loop
++// variables (ECMA-262 CreatePerIterationEnvironment), so closures created in the body see that
++// iteration's values. TypeScriptToLua keeps one Lua local for the whole loop. When a closure in
++// the condition, incrementor or body references a let/const loop variable, the loop is emitted as
++//   local v = init; local ____vn_carry_v = v; local ____vn_first = true
++//   while true do
++//       local v = ____vn_carry_v
++//       if ____vn_first then ____vn_first = false else <incrementor> end
++//       if not <condition> then break end
++//       <body>  (continue leaves it through repeat/break, TF1)
++//       ____vn_carry_v = v
++//   end
++// Loops without such a closure keep TypeScriptToLua's single local (no cost).
++function vnCapturedLoopNames(context, statement) {
++    const initializer = statement.initializer;
++    if (context.luaTarget !== CompilerOptions_1.LuaTarget.Luau || initializer === undefined ||
++        !ts.isVariableDeclarationList(initializer) || (initializer.flags & ts.NodeFlags.BlockScoped) === 0) {
++        return [];
++    }
++    const names = [];
++    const collect = (name) => {
++        if (ts.isIdentifier(name)) {
++            names.push(name);
++        }
++        else {
++            for (const element of name.elements) {
++                if (!ts.isOmittedExpression(element)) {
++                    collect(element.name);
++                }
++            }
++        }
++    };
++    for (const declaration of initializer.declarations) {
++        collect(declaration.name);
++    }
++    const symbols = new Set(names.map(n => context.checker.getSymbolAtLocation(n)).filter(s => s !== undefined));
++    let captured = false;
++    const visit = (node, inFunction) => {
++        if (captured) {
++            return;
++        }
++        if (inFunction) {
++            const symbol = ts.isShorthandPropertyAssignment(node)
++                ? context.checker.getShorthandAssignmentValueSymbol(node)
++                : ts.isIdentifier(node) ? context.checker.getSymbolAtLocation(node) : undefined;
++            if (symbol !== undefined && symbols.has(symbol)) {
++                captured = true;
++                return;
++            }
++        }
++        const childInFunction = inFunction || ts.isFunctionLike(node) || ts.isClassLike(node);
++        ts.forEachChild(node, child => visit(child, childInFunction));
++    };
++    for (const part of [statement.condition, statement.incrementor, statement.statement]) {
++        if (part !== undefined) {
++            visit(part, false);
++        }
++    }
++    return captured ? names : [];
++}
++function vnTransformPerIterationFor(statement, context, names) {
++    const result = [];
++    context.pushScope(scope_1.ScopeType.Loop, statement);
++    (0, variable_declaration_1.checkVariableDeclarationList)(context, statement.initializer);
++    result.push(...statement.initializer.declarations.flatMap(d => (0, variable_declaration_1.transformVariableDeclaration)(context, d)));
++    const loopLocals = names.map(name => (0, identifier_1.transformIdentifier)(context, name));
++    const carries = loopLocals.map(local => lua.createIdentifier(`____vn_carry_${local.text}`));
++    for (const [i, local] of loopLocals.entries()) {
++        result.push(lua.createVariableDeclarationStatement(lua.cloneIdentifier(carries[i]), lua.cloneIdentifier(local)));
++    }
++    const head = loopLocals.map((local, i) => lua.createVariableDeclarationStatement(lua.cloneIdentifier(local), lua.cloneIdentifier(carries[i])));
++    if (statement.incrementor) {
++        const first = lua.createIdentifier("____vn_first");
++        result.push(lua.createVariableDeclarationStatement(lua.cloneIdentifier(first), lua.createBooleanLiteral(true)));
++        const incrementor = context.transformStatements(ts.factory.createExpressionStatement(statement.incrementor));
++        head.push(lua.createIfStatement(lua.cloneIdentifier(first), lua.createBlock([lua.createAssignmentStatement(lua.cloneIdentifier(first), lua.createBooleanLiteral(false))]), lua.createBlock(incrementor)));
++    }
++    if (statement.condition) {
++        const tsCondition = statement.condition;
++        const { precedingStatements, result: condition } = (0, preceding_statements_1.transformInPrecedingStatementScope)(context, () => context.transformExpression(tsCondition));
++        head.push(...precedingStatements);
++        head.push(lua.createIfStatement((0, utils_1.invertCondition)(condition), lua.createBlock([lua.createBreakStatement()]), undefined, statement.condition));
++    }
++    const body = (0, utils_1.transformLoopBody)(context, statement);
++    const tail = loopLocals.map((local, i) => lua.createAssignmentStatement(lua.cloneIdentifier(carries[i]), lua.cloneIdentifier(local)));
++    result.push(lua.createWhileStatement(lua.createBlock([...head, ...body, ...tail]), lua.createBooleanLiteral(true), statement));
++    context.popScope();
++    return lua.createDoStatement(result, statement);
++}
+ const transformForStatement = (statement, context) => {
++    const captured = vnCapturedLoopNames(context, statement);
++    if (captured.length > 0) {
++        return vnTransformPerIterationFor(statement, context, captured);
++    }
+     const result = [];
+     context.pushScope(scope_1.ScopeType.Loop, statement);
+     if (statement.initializer) {

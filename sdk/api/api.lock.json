@@ -1,0 +1,5386 @@
+{
+  "format": 1,
+  "train": "0.1.0",
+  "packages": {
+    "vn:api": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:b4355980a8899ccf1d3e561d6ec83cf703a1ba0979afbe690dc2c1483b851130",
+      "items": {
+        "vn:api/client": {
+          "kind": "world",
+          "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:events/events-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:mgmt/commands-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:net/client-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:runtime/lifecycle-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:services/exports-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:state/client-view-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:timers/timers-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:client/storage": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:diag/report": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:entities/view": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:events/events": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:mgmt/commands": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:net/client": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:runtime/config": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:runtime/ids": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:runtime/lifecycle": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:runtime/log": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:runtime/time": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:services/call": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:services/exports": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:state/client-view": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:timers/timers": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:types/core": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service": {
+          "kind": "world",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:connect/hooks": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:events/cluster-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:events/events-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:mgmt/commands-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:net/server-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:players/players-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:runtime/lifecycle-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:services/exports-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:services/services-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:spatial/spaces-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:state/state-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:timers/timers-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:connect/connection": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:connect/identity-provider": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:events/cluster": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:events/events": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:http/http": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:instances/instances": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/service>import:vn:instances/move": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/service>import:vn:instances/teleport": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/service>import:vn:kv/kv": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:leases/leases": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:links/links": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/service>import:vn:links/locks": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/service>import:vn:links/placement": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/service>import:vn:mgmt/commands": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:net/server": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:players/identity": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:players/players": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:players/sessions": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:runtime/config": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:runtime/eval": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:runtime/ids": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:runtime/lifecycle": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:runtime/log": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:runtime/time": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:services/call": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:services/exports": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:services/plugins": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:services/services": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:services/serving": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:spatial/spaces": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:state/state": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:timers/timers": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:types/core": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:types/server": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/shared": {
+          "kind": "world",
+          "since": "0.1.0"
+        },
+        "vn:api/shared>import:vn:runtime/ids": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/shared>import:vn:runtime/log": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/shared>import:vn:types/core": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim": {
+          "kind": "world",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:entities/entity-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:events/cluster-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:events/events-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:mgmt/commands-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:net/server-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:players/players-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:runtime/lifecycle-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:services/exports-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:spatial/areas-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:spatial/spaces-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:state/state-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:timers/entity-timers-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:timers/timers-dispatch": {
+          "kind": "world-export",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:connect/identity-provider": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:entities/components": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:entities/entities": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:entities/entity-hooks": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:events/cluster": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:events/events": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:http/http": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:instances/instances": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/sim>import:vn:instances/move": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/sim>import:vn:instances/teleport": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/sim>import:vn:kv/kv": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:leases/leases": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:links/links": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/sim>import:vn:links/locks": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/sim>import:vn:links/placement": {
+          "kind": "world-import",
+          "unstable": "vn-layers"
+        },
+        "vn:api/sim>import:vn:mgmt/commands": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:net/server": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:players/identity": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:players/players": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:players/sessions": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:runtime/config": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:runtime/eval": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:runtime/ids": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:runtime/lifecycle": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:runtime/log": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:runtime/time": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:services/call": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:services/exports": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:services/plugins": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:services/services": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:spatial/areas": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:spatial/query": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:spatial/spaces": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:state/state": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:timers/entity-timers": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:timers/timers": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:types/core": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:types/server": {
+          "kind": "world-import",
+          "since": "0.1.0"
+        }
+      }
+    },
+    "vn:client": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:68a4a1ab8b9e90dc0edcb7d1839835d79621abde8f25e16057a46b6158bf1d69",
+      "items": {
+        "vn:client/storage": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:client/storage#delete": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:client/storage.storage-key"
+            }
+          ],
+          "result": "bool"
+        },
+        "vn:client/storage#get": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:client/storage.storage-key"
+            }
+          ],
+          "result": "option<list<u8>>"
+        },
+        "vn:client/storage#set": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:client/storage.storage-key"
+            },
+            {
+              "name": "value",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=65536"
+              }
+            }
+          ],
+          "result": "result<_, vn:client/storage.storage-error>"
+        },
+        "vn:client/storage.storage-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "quota"
+            }
+          ]
+        },
+        "vn:client/storage.storage-key": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=128"
+          },
+          "target": "string"
+        }
+      }
+    },
+    "vn:connect": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:777786a8eeeae65582f98862bb80b34f777762d2e22550a5670909df79dfcc05",
+      "items": {
+        "vn:connect/connection": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=connection.hook",
+            "namespace": "namespace=connection",
+            "server-only": "server-only"
+          }
+        },
+        "vn:connect/connection#on-request": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:hooks.on-request"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:connect/connection#on-waitlist": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:hooks.on-waitlist"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:connect/hooks": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=connection.hook",
+            "server-only": "server-only"
+          }
+        },
+        "vn:connect/hooks#on-request": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "claims",
+              "ty": "list<vn:connect/identity-provider.claim>"
+            },
+            {
+              "name": "build",
+              "ty": "string"
+            },
+            {
+              "name": "join",
+              "ty": "borrow<vn:connect/hooks.pending-join>"
+            }
+          ],
+          "result": "vn:connect/hooks.decision",
+          "is_async": true
+        },
+        "vn:connect/hooks#on-waitlist": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "since",
+              "ty": "vn:types/core.time-ms"
+            }
+          ],
+          "result": "s32",
+          "is_async": true
+        },
+        "vn:connect/hooks#pending-join.defer": {
+          "kind": "method",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "m",
+              "ty": "vn:connect/hooks.message"
+            }
+          ]
+        },
+        "vn:connect/hooks#pending-join.update": {
+          "kind": "method",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "m",
+              "ty": "vn:connect/hooks.message"
+            }
+          ]
+        },
+        "vn:connect/hooks.decision": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "accept"
+            },
+            {
+              "name": "deny",
+              "ty": "vn:connect/hooks.message"
+            }
+          ]
+        },
+        "vn:connect/hooks.message": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "text",
+              "ty": "vn:connect/hooks.message-text"
+            },
+            {
+              "name": "card",
+              "ty": "vn:connect/hooks.message-card"
+            }
+          ]
+        },
+        "vn:connect/hooks.message-card": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=16384"
+          },
+          "target": "string"
+        },
+        "vn:connect/hooks.message-text": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=512"
+          },
+          "target": "string"
+        },
+        "vn:connect/hooks.pending-join": {
+          "kind": "resource",
+          "since": "0.1.0"
+        },
+        "vn:connect/identity-provider": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "plugin-service": "plugin-service",
+            "server-only": "server-only"
+          }
+        },
+        "vn:connect/identity-provider#verify": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "errors": "errors=value"
+          },
+          "members": [
+            {
+              "name": "proof",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=8192"
+              }
+            }
+          ],
+          "result": "result<tuple<string, list<vn:connect/identity-provider.claim>>, vn:connect/identity-provider.identity-error>",
+          "is_async": true
+        },
+        "vn:connect/identity-provider.claim": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "key",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "value",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=1024"
+              }
+            }
+          ]
+        },
+        "vn:connect/identity-provider.identity-error": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "invalid"
+            },
+            {
+              "name": "expired"
+            }
+          ]
+        }
+      }
+    },
+    "vn:diag": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:19a9f04452e53788152416d1d74b7479c8116c94e35a90d1454ac2f15ce41764",
+      "items": {
+        "vn:diag/report": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:diag/report.error-report": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "burst": "burst=5",
+            "dir": "dir=client->service",
+            "max-bytes": "max-bytes=3072",
+            "net-event": "net-event",
+            "rate": "rate=1/s"
+          },
+          "members": [
+            {
+              "name": "message",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=2048"
+              }
+            },
+            {
+              "name": "frames",
+              "ty": "list<vn:diag/report.frame>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            }
+          ]
+        },
+        "vn:diag/report.frame": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "bundle",
+              "ty": "u16",
+              "tags": {
+                "range": "range=0..4095"
+              }
+            },
+            {
+              "name": "chunk",
+              "ty": "u16",
+              "tags": {
+                "range": "range=0..65535"
+              }
+            },
+            {
+              "name": "line",
+              "ty": "u32",
+              "tags": {
+                "range": "range=1..1000000"
+              }
+            }
+          ]
+        }
+      },
+      "ordinals": {
+        "vn:diag/report.error-report": 1
+      }
+    },
+    "vn:entities": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:45690ee90b3c1632eb0f8292dbcb09aece9ca4369382b9ad43a917580d7af7d7",
+      "items": {
+        "vn:entities/components": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:entities/components#get": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap",
+            "payload": "payload=result",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            }
+          ],
+          "result": "option<list<u8>>"
+        },
+        "vn:entities/components#has": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            }
+          ],
+          "result": "bool"
+        },
+        "vn:entities/components#remove": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            }
+          ],
+          "result": "result<bool, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/components#set": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "payload": "payload=payload",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            }
+          ],
+          "result": "result<_, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/entities": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:entities/entities#despawn": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "result<_, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/entities#exists": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "bool"
+        },
+        "vn:entities/entities#heading": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "result<f32, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/entities#is-authority": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "bool"
+        },
+        "vn:entities/entities#kind-of": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "option<vn:entities/entities.entity-kind>"
+        },
+        "vn:entities/entities#owner": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "option<vn:types/core.player-id>"
+        },
+        "vn:entities/entities#position": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "result<vn:types/core.vec3, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/entities#set-heading": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "deg",
+              "ty": "f32",
+              "tags": {
+                "finite": "finite",
+                "range": "range=0..360"
+              }
+            }
+          ],
+          "result": "result<_, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/entities#set-position": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "pos",
+              "ty": "vn:types/core.vec3"
+            }
+          ],
+          "result": "result<_, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/entities#spawn": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "kind",
+              "ty": "vn:entities/entities.entity-kind"
+            },
+            {
+              "name": "pos",
+              "ty": "vn:types/core.vec3"
+            },
+            {
+              "name": "opts",
+              "ty": "vn:entities/entities.spawn-opts"
+            }
+          ],
+          "result": "result<vn:types/core.entity-id, vn:entities/entities.entity-error>"
+        },
+        "vn:entities/entities.entity-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "not-found"
+            },
+            {
+              "name": "not-authority"
+            },
+            {
+              "name": "quota"
+            },
+            {
+              "name": "invalid-model"
+            }
+          ]
+        },
+        "vn:entities/entities.entity-kind": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "ped"
+            },
+            {
+              "name": "vehicle"
+            },
+            {
+              "name": "object"
+            }
+          ]
+        },
+        "vn:entities/entities.spawn-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "model",
+              "ty": "option<string>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "heading",
+              "ty": "option<f32>",
+              "tags": {
+                "finite": "finite",
+                "range": "range=0..360"
+              }
+            },
+            {
+              "name": "owner",
+              "ty": "option<vn:types/core.player-id>"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:entities/entity-dispatch#on-arrived": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:entities/entity-dispatch.entity-arrived"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch#on-despawned": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:entities/entity-dispatch.entity-despawned"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch#on-leaving": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:entities/entity-dispatch.entity-leaving"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch#on-space-changed": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:entities/entity-dispatch.entity-space-changed"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch#on-space-changing": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:entities/entity-dispatch.entity-space-changing"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch#on-spawned": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:entities/entity-dispatch.entity-spawned"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.arrive-reason": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "handoff"
+            },
+            {
+              "name": "space"
+            },
+            {
+              "name": "recovered"
+            },
+            {
+              "name": "reload"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.despawn-reason": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "script"
+            },
+            {
+              "name": "owner-left"
+            },
+            {
+              "name": "recovered-stale"
+            },
+            {
+              "name": "space-closed"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.entity-arrived": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "entity",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "from",
+              "ty": "option<vn:types/server.space-ref>"
+            },
+            {
+              "name": "reason",
+              "ty": "vn:entities/entity-dispatch.arrive-reason"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.entity-despawned": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "entity",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "reason",
+              "ty": "vn:entities/entity-dispatch.despawn-reason"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.entity-leaving": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "entity",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "to",
+              "ty": "option<vn:types/server.space-ref>"
+            },
+            {
+              "name": "reason",
+              "ty": "vn:entities/entity-dispatch.leave-reason"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.entity-space-changed": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "entity",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "from",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "to",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "cause",
+              "ty": "vn:entities/entity-dispatch.space-change-cause"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.entity-space-changing": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "entity",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "to",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "cause",
+              "ty": "vn:entities/entity-dispatch.space-change-cause"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.entity-spawned": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "entity",
+              "ty": "vn:types/core.entity-id"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.leave-reason": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "handoff"
+            },
+            {
+              "name": "space"
+            },
+            {
+              "name": "unload"
+            }
+          ]
+        },
+        "vn:entities/entity-dispatch.space-change-cause": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "edge-cross"
+            },
+            {
+              "name": "rebalance"
+            },
+            {
+              "name": "voluntary"
+            },
+            {
+              "name": "drain"
+            },
+            {
+              "name": "overload"
+            },
+            {
+              "name": "interior-enter"
+            },
+            {
+              "name": "interior-exit"
+            },
+            {
+              "name": "instance-enter"
+            },
+            {
+              "name": "instance-exit"
+            },
+            {
+              "name": "teleport"
+            }
+          ]
+        },
+        "vn:entities/entity-hooks": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:entities/entity-hooks#on-arrived": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:entity-dispatch.on-arrived",
+            "hook": "hook=entity.arrived"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "option<vn:entities/entity-hooks.hook-filter>"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:entities/entity-hooks#on-despawned": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:entity-dispatch.on-despawned",
+            "hook": "hook=entity.despawned"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "option<vn:entities/entity-hooks.hook-filter>"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:entities/entity-hooks#on-leaving": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:entity-dispatch.on-leaving",
+            "hook": "hook=entity.leaving"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "option<vn:entities/entity-hooks.hook-filter>"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:entities/entity-hooks#on-space-changed": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:entity-dispatch.on-space-changed",
+            "hook": "hook=entity.spaceChanged"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "option<vn:entities/entity-hooks.hook-filter>"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:entities/entity-hooks#on-space-changing": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:entity-dispatch.on-space-changing",
+            "hook": "hook=entity.spaceChanging"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "option<vn:entities/entity-hooks.hook-filter>"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:entities/entity-hooks#on-spawned": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:entity-dispatch.on-spawned",
+            "hook": "hook=entity.spawned"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "option<vn:entities/entity-hooks.hook-filter>"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:entities/entity-hooks.hook-filter": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "component",
+              "ty": "option<vn:types/core.schema-id>"
+            }
+          ]
+        },
+        "vn:entities/view": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=entities"
+          }
+        },
+        "vn:entities/view#component": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap",
+            "payload": "payload=result",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            }
+          ],
+          "result": "option<list<u8>>"
+        },
+        "vn:entities/view#exists": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "bool"
+        },
+        "vn:entities/view#local-ped": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "result": "option<vn:types/core.entity-id>"
+        },
+        "vn:entities/view#local-player": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "result": "vn:types/core.player-id"
+        },
+        "vn:entities/view#position": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "option<vn:types/core.vec3>"
+        }
+      }
+    },
+    "vn:events": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:9ef34b0f8f5c4f02cfe4b486e8414946cc65c22af4c36348959ef8b497c5188a",
+      "items": {
+        "vn:events/cluster": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:events/cluster#publish": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            }
+          ]
+        },
+        "vn:events/cluster#subscribe": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:cluster-dispatch.on-message",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:events/cluster-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:events/cluster-dispatch#on-message": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload"
+          },
+          "members": [
+            {
+              "name": "payload",
+              "ty": "list<u8>"
+            }
+          ]
+        },
+        "vn:events/events": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:events/events#emit": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=65536"
+              }
+            }
+          ]
+        },
+        "vn:events/events#on": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:events-dispatch.on-event",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:events/events-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:events/events-dispatch#on-event": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload"
+          },
+          "members": [
+            {
+              "name": "payload",
+              "ty": "list<u8>"
+            }
+          ]
+        }
+      }
+    },
+    "vn:http": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:30bede16a6989aa31ca7577923e946a07e472a90a90ed996e7edb19785fab72a",
+      "items": {
+        "vn:http/http": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=http",
+            "exclusive-with": "exclusive-with=script.eval",
+            "server-only": "server-only"
+          }
+        },
+        "vn:http/http#fetch": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "errors": "errors=value"
+          },
+          "members": [
+            {
+              "name": "url",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=2048"
+              }
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:http/http.fetch-opts>"
+            }
+          ],
+          "result": "result<vn:http/http.response, vn:http/http.http-error>",
+          "is_async": true
+        },
+        "vn:http/http.fetch-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "method",
+              "ty": "option<vn:http/http.method>"
+            },
+            {
+              "name": "headers",
+              "ty": "option<list<vn:http/http.header>>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "body",
+              "ty": "option<list<u8>>",
+              "tags": {
+                "max-len": "max-len=1048576"
+              }
+            },
+            {
+              "name": "idempotent",
+              "ty": "option<bool>"
+            },
+            {
+              "name": "idem",
+              "ty": "option<vn:types/core.idem-key>"
+            },
+            {
+              "name": "fence",
+              "ty": "option<vn:types/core.lease>"
+            },
+            {
+              "name": "receipt",
+              "ty": "option<vn:types/core.receipt>"
+            },
+            {
+              "name": "timeout-ms",
+              "ty": "option<u32>",
+              "tags": {
+                "range": "range=1..20000"
+              }
+            }
+          ]
+        },
+        "vn:http/http.header": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "name",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=256"
+              }
+            },
+            {
+              "name": "value",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=8192"
+              }
+            }
+          ]
+        },
+        "vn:http/http.http-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "destination-denied"
+            },
+            {
+              "name": "timeout"
+            },
+            {
+              "name": "too-large"
+            },
+            {
+              "name": "tls"
+            },
+            {
+              "name": "connect"
+            },
+            {
+              "name": "rate-limited"
+            },
+            {
+              "name": "stale-lease"
+            }
+          ]
+        },
+        "vn:http/http.method": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "get"
+            },
+            {
+              "name": "head"
+            },
+            {
+              "name": "post"
+            },
+            {
+              "name": "put"
+            },
+            {
+              "name": "patch"
+            },
+            {
+              "name": "delete"
+            }
+          ]
+        },
+        "vn:http/http.response": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "status",
+              "ty": "u16"
+            },
+            {
+              "name": "headers",
+              "ty": "list<vn:http/http.header>"
+            },
+            {
+              "name": "body",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=1048576"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "vn:instances": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:b11dae233d1c46e377363414b56f9aaa4b3004f26fdda463de7686ea15a7e7e5",
+      "items": {
+        "vn:instances/instances": {
+          "kind": "interface",
+          "unstable": "vn-layers",
+          "tags": {
+            "capability": "capability=instances.create",
+            "namespace": "namespace=instances",
+            "server-only": "server-only"
+          }
+        },
+        "vn:instances/instances#close": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=expensive",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "space",
+              "ty": "vn:types/server.space-ref"
+            }
+          ],
+          "result": "result<_, vn:instances/instances.instance-error>",
+          "is_async": true
+        },
+        "vn:instances/instances#create": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=expensive",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "opts",
+              "ty": "vn:instances/instances.instance-opts"
+            }
+          ],
+          "result": "result<vn:types/server.space-ref, vn:instances/instances.instance-error>",
+          "is_async": true
+        },
+        "vn:instances/instances.instance-error": {
+          "kind": "variant",
+          "unstable": "vn-layers",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "quota"
+            },
+            {
+              "name": "not-permitted"
+            }
+          ]
+        },
+        "vn:instances/instances.instance-opts": {
+          "kind": "record",
+          "unstable": "vn-layers",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "label",
+              "ty": "option<string>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "capacity",
+              "ty": "option<u32>",
+              "tags": {
+                "range": "range=1..512"
+              }
+            }
+          ]
+        },
+        "vn:instances/move": {
+          "kind": "interface",
+          "unstable": "vn-layers",
+          "tags": {
+            "capability": "capability=instances.move",
+            "namespace": "namespace=instances",
+            "server-only": "server-only"
+          }
+        },
+        "vn:instances/move#move": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=expensive",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "to",
+              "ty": "vn:types/server.space-ref"
+            }
+          ],
+          "result": "result<_, vn:instances/move.move-error>",
+          "is_async": true
+        },
+        "vn:instances/move#move-component": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "capability": "capability=instances.move.locked",
+            "cost": "cost=expensive",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "to",
+              "ty": "vn:types/server.space-ref"
+            }
+          ],
+          "result": "result<_, vn:instances/move.move-error>",
+          "is_async": true
+        },
+        "vn:instances/move.move-error": {
+          "kind": "variant",
+          "unstable": "vn-layers",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "locked"
+            },
+            {
+              "name": "not-permitted"
+            },
+            {
+              "name": "gone"
+            }
+          ]
+        },
+        "vn:instances/teleport": {
+          "kind": "interface",
+          "unstable": "vn-layers",
+          "tags": {
+            "capability": "capability=world.teleport",
+            "namespace": "namespace=world",
+            "server-only": "server-only"
+          }
+        },
+        "vn:instances/teleport#teleport": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=expensive",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "pos",
+              "ty": "vn:types/core.vec3"
+            },
+            {
+              "name": "space",
+              "ty": "option<vn:types/server.space-ref>"
+            }
+          ],
+          "result": "result<_, vn:instances/move.move-error>",
+          "is_async": true
+        }
+      }
+    },
+    "vn:kv": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:5c17e2b5987816b1597d5a79a189324f2ddfaec11395c897543633c3f687b0c7",
+      "items": {
+        "vn:kv/kv": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=kv",
+            "server-only": "server-only"
+          }
+        },
+        "vn:kv/kv#delete": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "fenced": "fenced",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:kv/kv.kv-key"
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:kv/kv.write-opts>"
+            }
+          ],
+          "result": "result<bool, vn:kv/kv.kv-error>",
+          "is_async": true
+        },
+        "vn:kv/kv#get": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:kv/kv.kv-key"
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:kv/kv.read-opts>"
+            }
+          ],
+          "result": "result<option<vn:kv/kv.entry>, vn:kv/kv.kv-error>",
+          "is_async": true
+        },
+        "vn:kv/kv#list": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "max-results": "max-results=1000"
+          },
+          "members": [
+            {
+              "name": "prefix",
+              "ty": "vn:kv/kv.kv-key"
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:kv/kv.list-opts>"
+            }
+          ],
+          "result": "result<vn:kv/kv.page, vn:kv/kv.kv-error>",
+          "is_async": true
+        },
+        "vn:kv/kv#set": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "fenced": "fenced",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:kv/kv.kv-key"
+            },
+            {
+              "name": "value",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:kv/kv.write-opts>"
+            }
+          ],
+          "result": "result<vn:kv/kv.kv-version, vn:kv/kv.kv-error>",
+          "is_async": true
+        },
+        "vn:kv/kv.entry": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "value",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            },
+            {
+              "name": "version",
+              "ty": "vn:kv/kv.kv-version"
+            }
+          ]
+        },
+        "vn:kv/kv.kv-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "conflict",
+              "ty": "vn:kv/kv.kv-version"
+            },
+            {
+              "name": "stale-lease"
+            },
+            {
+              "name": "too-large"
+            },
+            {
+              "name": "quota"
+            },
+            {
+              "name": "rate-limited"
+            },
+            {
+              "name": "disabled"
+            },
+            {
+              "name": "not-permitted"
+            }
+          ]
+        },
+        "vn:kv/kv.kv-key": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=256"
+          },
+          "target": "string"
+        },
+        "vn:kv/kv.kv-version": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:kv/kv.list-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "cursor",
+              "ty": "option<string>",
+              "tags": {
+                "max-len": "max-len=512"
+              }
+            },
+            {
+              "name": "limit",
+              "ty": "option<u32>",
+              "tags": {
+                "range": "range=1..1000"
+              }
+            },
+            {
+              "name": "of",
+              "ty": "option<vn:types/core.resource-name>"
+            }
+          ]
+        },
+        "vn:kv/kv.page": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "keys",
+              "ty": "list<vn:kv/kv.kv-key>"
+            },
+            {
+              "name": "cursor",
+              "ty": "option<string>",
+              "tags": {
+                "max-len": "max-len=512"
+              }
+            }
+          ]
+        },
+        "vn:kv/kv.read-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "of",
+              "ty": "option<vn:types/core.resource-name>"
+            }
+          ]
+        },
+        "vn:kv/kv.write-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "if-version",
+              "ty": "option<vn:kv/kv.kv-version>"
+            },
+            {
+              "name": "fence",
+              "ty": "option<vn:types/core.lease>"
+            },
+            {
+              "name": "idem",
+              "ty": "option<vn:types/core.idem-key>"
+            },
+            {
+              "name": "of",
+              "ty": "option<vn:types/core.resource-name>"
+            }
+          ]
+        }
+      }
+    },
+    "vn:leases": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:7fd05e142a334b9fd972ba6b2710e218fe17523d4be67f83ff40365df7b852ea",
+      "items": {
+        "vn:leases/leases": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=leases",
+            "server-only": "server-only"
+          }
+        },
+        "vn:leases/leases#acquire": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "errors": "errors=value",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:types/core.lease-key"
+            },
+            {
+              "name": "opts",
+              "ty": "vn:leases/leases.acquire-opts"
+            }
+          ],
+          "result": "result<vn:types/core.lease, vn:leases/leases.lease-error>",
+          "is_async": true
+        },
+        "vn:leases/leases#release": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "fenced": "fenced",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "l",
+              "ty": "vn:types/core.lease"
+            }
+          ],
+          "result": "result<_, vn:leases/leases.lease-error>",
+          "is_async": true
+        },
+        "vn:leases/leases#renew": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "fenced": "fenced",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "l",
+              "ty": "vn:types/core.lease"
+            }
+          ],
+          "result": "result<_, vn:leases/leases.lease-error>",
+          "is_async": true
+        },
+        "vn:leases/leases#view": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:types/core.lease-key"
+            }
+          ],
+          "result": "option<vn:leases/leases.lease-view>",
+          "is_async": true
+        },
+        "vn:leases/leases.acquire-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "holder",
+              "ty": "vn:leases/leases.holder"
+            },
+            {
+              "name": "ttl-s",
+              "ty": "u32",
+              "tags": {
+                "range": "range=1..86400"
+              }
+            },
+            {
+              "name": "cooldown-s",
+              "ty": "option<u32>",
+              "tags": {
+                "range": "range=0..604800"
+              }
+            }
+          ]
+        },
+        "vn:leases/leases.holder": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "scene",
+              "ty": "option<list<vn:types/core.entity-id>>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "entity",
+              "ty": "option<vn:types/core.entity-id>"
+            }
+          ]
+        },
+        "vn:leases/leases.lease-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "denied",
+              "ty": "vn:types/core.time-ms"
+            },
+            {
+              "name": "stale-lease"
+            },
+            {
+              "name": "quota"
+            }
+          ]
+        },
+        "vn:leases/leases.lease-view": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "lease",
+              "ty": "vn:types/core.lease"
+            },
+            {
+              "name": "active-space",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "expires",
+              "ty": "vn:types/core.time-ms"
+            }
+          ]
+        }
+      }
+    },
+    "vn:links": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:4976dc191ba23761aaabef67fe3e464a2d53b8aa0a8646d25d44e126ca923b06",
+      "items": {
+        "vn:links/links": {
+          "kind": "interface",
+          "unstable": "vn-layers",
+          "tags": {
+            "capability": "capability=links.set",
+            "server-only": "server-only"
+          }
+        },
+        "vn:links/links#clear": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=normal",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "id",
+              "ty": "vn:links/links.link-id"
+            }
+          ],
+          "result": "result<_, vn:links/links.link-error>",
+          "is_async": true
+        },
+        "vn:links/links#set": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=expensive",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "kind",
+              "ty": "vn:links/links.link-kind"
+            },
+            {
+              "name": "members",
+              "ty": "list<vn:types/core.entity-id>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "opts",
+              "ty": "vn:links/links.link-opts"
+            }
+          ],
+          "result": "result<vn:links/links.link-id, vn:links/links.link-error>",
+          "is_async": true
+        },
+        "vn:links/links.link-error": {
+          "kind": "variant",
+          "unstable": "vn-layers",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "not-permitted"
+            },
+            {
+              "name": "cap-exceeded"
+            },
+            {
+              "name": "rate-limited"
+            },
+            {
+              "name": "invite-pending"
+            }
+          ]
+        },
+        "vn:links/links.link-id": {
+          "kind": "type",
+          "unstable": "vn-layers",
+          "tags": {
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:links/links.link-kind": {
+          "kind": "type",
+          "unstable": "vn-layers",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:links/links.link-opts": {
+          "kind": "record",
+          "unstable": "vn-layers",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "ttl-s",
+              "ty": "option<u32>",
+              "tags": {
+                "range": "range=1..7200"
+              }
+            }
+          ]
+        },
+        "vn:links/locks": {
+          "kind": "interface",
+          "unstable": "vn-layers",
+          "tags": {
+            "capability": "capability=locks.set",
+            "server-only": "server-only"
+          }
+        },
+        "vn:links/locks#clear": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=normal",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "kind",
+              "ty": "vn:links/locks.lock-kind"
+            }
+          ],
+          "result": "result<_, vn:links/locks.lock-error>",
+          "is_async": true
+        },
+        "vn:links/locks#set": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=expensive",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "kind",
+              "ty": "vn:links/locks.lock-kind"
+            },
+            {
+              "name": "opts",
+              "ty": "vn:links/locks.lock-opts"
+            }
+          ],
+          "result": "result<_, vn:links/locks.lock-error>",
+          "is_async": true
+        },
+        "vn:links/locks.lock-error": {
+          "kind": "variant",
+          "unstable": "vn-layers",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "not-permitted"
+            },
+            {
+              "name": "not-found"
+            }
+          ]
+        },
+        "vn:links/locks.lock-kind": {
+          "kind": "type",
+          "unstable": "vn-layers",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:links/locks.lock-opts": {
+          "kind": "record",
+          "unstable": "vn-layers",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "ttl-s",
+              "ty": "option<u32>",
+              "tags": {
+                "range": "range=1..86400"
+              }
+            },
+            {
+              "name": "pause-offline",
+              "ty": "option<bool>"
+            },
+            {
+              "name": "restore-on-reconnect",
+              "ty": "option<bool>"
+            }
+          ]
+        },
+        "vn:links/placement": {
+          "kind": "interface",
+          "unstable": "vn-layers",
+          "tags": {
+            "capability": "capability=placement.hints",
+            "server-only": "server-only"
+          }
+        },
+        "vn:links/placement#hint": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "h",
+              "ty": "vn:links/placement.placement-hint"
+            }
+          ]
+        },
+        "vn:links/placement.affinity": {
+          "kind": "record",
+          "unstable": "vn-layers",
+          "members": [
+            {
+              "name": "tag",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "weight",
+              "ty": "f32",
+              "tags": {
+                "finite": "finite",
+                "range": "range=0..1"
+              }
+            }
+          ]
+        },
+        "vn:links/placement.placement-hint": {
+          "kind": "record",
+          "unstable": "vn-layers",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "affinity",
+              "ty": "option<list<vn:links/placement.affinity>>",
+              "tags": {
+                "max-len": "max-len=16"
+              }
+            },
+            {
+              "name": "role",
+              "ty": "option<string>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            }
+          ]
+        }
+      }
+    },
+    "vn:mgmt": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:c48fb02737479b4666502026ca2cf54ea509a131d83f350ea2a196ea19963e60",
+      "items": {
+        "vn:mgmt/commands": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:mgmt/commands#register": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:commands-dispatch.on-command"
+          },
+          "members": [
+            {
+              "name": "name",
+              "ty": "vn:mgmt/commands.command-name"
+            },
+            {
+              "name": "opts",
+              "ty": "vn:mgmt/commands.command-opts"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:mgmt/commands-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:mgmt/commands-dispatch#on-command": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "inv",
+              "ty": "vn:mgmt/commands-dispatch.invocation"
+            }
+          ]
+        },
+        "vn:mgmt/commands-dispatch.invocation": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "player",
+              "ty": "option<vn:types/core.player-id>"
+            },
+            {
+              "name": "args",
+              "ty": "list<string>",
+              "tags": {
+                "max-len": "max-len=16"
+              }
+            }
+          ]
+        },
+        "vn:mgmt/commands.command-name": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=32"
+          },
+          "target": "string"
+        },
+        "vn:mgmt/commands.command-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "permission",
+              "ty": "option<string>",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "help",
+              "ty": "option<string>",
+              "tags": {
+                "max-len": "max-len=256"
+              }
+            },
+            {
+              "name": "console",
+              "ty": "option<bool>"
+            }
+          ]
+        }
+      }
+    },
+    "vn:net": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:273570d9fece0a500fdad6886300bb13318e10202acc0db10fa74852849611f8",
+      "items": {
+        "vn:net/client": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=net"
+          }
+        },
+        "vn:net/client#emit": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            }
+          ]
+        },
+        "vn:net/client#on": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:client-dispatch.on-event",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:net/client-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:net/client-dispatch#on-event": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload"
+          },
+          "members": [
+            {
+              "name": "payload",
+              "ty": "list<u8>"
+            }
+          ]
+        },
+        "vn:net/server": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=net",
+            "server-only": "server-only"
+          }
+        },
+        "vn:net/server#emit-area": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload",
+            "spatial": "spatial",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "space",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "set",
+              "ty": "vn:types/server.area-set"
+            },
+            {
+              "name": "area",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            }
+          ]
+        },
+        "vn:net/server#emit-near": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload",
+            "spatial": "spatial",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "origin",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "radius",
+              "ty": "f32",
+              "tags": {
+                "range": "range=0..1000"
+              }
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            }
+          ]
+        },
+        "vn:net/server#emit-space": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "space",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            }
+          ]
+        },
+        "vn:net/server#emit-to": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=16384"
+              }
+            }
+          ]
+        },
+        "vn:net/server#on": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:server-dispatch.on-event",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:net/server-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:net/server-dispatch#on-event": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload"
+          },
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>"
+            },
+            {
+              "name": "ctx",
+              "ty": "vn:net/server.event-context"
+            }
+          ]
+        },
+        "vn:net/server.event-context": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "session",
+              "ty": "vn:types/core.session-id"
+            },
+            {
+              "name": "tick",
+              "ty": "vn:types/core.tick"
+            },
+            {
+              "name": "receipt",
+              "ty": "option<vn:types/core.receipt>"
+            }
+          ]
+        }
+      }
+    },
+    "vn:players": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:14e65347074497829645e6cf07badccfb822e0e7bd12c3943b00bcbb894f0de5",
+      "items": {
+        "vn:players/identity": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=identity.claims",
+            "server-only": "server-only"
+          }
+        },
+        "vn:players/identity#account": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=identity.account",
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "vn:types/core.player-id"
+            }
+          ],
+          "result": "option<string>",
+          "is_async": true
+        },
+        "vn:players/identity#claims": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "vn:types/core.player-id"
+            }
+          ],
+          "result": "list<vn:connect/identity-provider.claim>",
+          "is_async": true
+        },
+        "vn:players/identity#ip": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=identity.ip",
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "vn:types/core.player-id"
+            }
+          ],
+          "result": "option<string>",
+          "is_async": true
+        },
+        "vn:players/players": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:players/players#is-online": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "vn:types/core.player-id"
+            }
+          ],
+          "result": "bool"
+        },
+        "vn:players/players#on-joined": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:players-dispatch.on-joined",
+            "hook": "hook=player.joined"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:players/players#on-left": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:players-dispatch.on-left",
+            "hook": "hook=player.left"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:players/players#ped": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "vn:types/core.player-id"
+            }
+          ],
+          "result": "option<vn:types/core.entity-id>"
+        },
+        "vn:players/players#session": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "vn:types/core.player-id"
+            }
+          ],
+          "result": "option<vn:types/core.session-id>"
+        },
+        "vn:players/players-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:players/players-dispatch#on-joined": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:players/players-dispatch.player-joined"
+            }
+          ]
+        },
+        "vn:players/players-dispatch#on-left": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:players/players-dispatch.player-left"
+            }
+          ]
+        },
+        "vn:players/players-dispatch.left-reason": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "quit"
+            },
+            {
+              "name": "timeout"
+            },
+            {
+              "name": "kicked"
+            },
+            {
+              "name": "quarantined"
+            }
+          ]
+        },
+        "vn:players/players-dispatch.player-joined": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "session",
+              "ty": "vn:types/core.session-id"
+            }
+          ]
+        },
+        "vn:players/players-dispatch.player-left": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "session",
+              "ty": "vn:types/core.session-id"
+            },
+            {
+              "name": "reason",
+              "ty": "vn:players/players-dispatch.left-reason"
+            }
+          ]
+        },
+        "vn:players/sessions": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=sessions.kick",
+            "server-only": "server-only"
+          }
+        },
+        "vn:players/sessions#kick": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "reason",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=512"
+              }
+            }
+          ],
+          "result": "result<_, vn:players/sessions.kick-error>",
+          "is_async": true
+        },
+        "vn:players/sessions.kick-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "not-online"
+            },
+            {
+              "name": "not-permitted"
+            }
+          ]
+        }
+      }
+    },
+    "vn:runtime": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:34c7215c790f3766e294c259ff96aa8eea9ab485ebe88fb297ad8a127df6b558",
+      "items": {
+        "vn:runtime/config": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:runtime/config#get": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=128"
+              }
+            }
+          ],
+          "result": "option<vn:runtime/config.config-value>"
+        },
+        "vn:runtime/config.config-value": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "boolean",
+              "ty": "bool"
+            },
+            {
+              "name": "number",
+              "ty": "f64"
+            },
+            {
+              "name": "text",
+              "ty": "string"
+            },
+            {
+              "name": "text-list",
+              "ty": "list<string>"
+            }
+          ]
+        },
+        "vn:runtime/eval": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=script.eval",
+            "exclusive-with": "exclusive-with=http",
+            "namespace": "namespace=script",
+            "provenance": "provenance=first-party",
+            "server-only": "server-only"
+          }
+        },
+        "vn:runtime/eval#eval": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive"
+          },
+          "members": [
+            {
+              "name": "name",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "source",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=65536"
+              }
+            }
+          ],
+          "result": "result<option<string>, vn:runtime/eval.eval-error>"
+        },
+        "vn:runtime/eval.eval-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "syntax",
+              "ty": "string"
+            },
+            {
+              "name": "runtime",
+              "ty": "string"
+            },
+            {
+              "name": "budget"
+            }
+          ]
+        },
+        "vn:runtime/ids": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "root": "root"
+          }
+        },
+        "vn:runtime/ids#call-id": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "result": "vn:types/core.call-id"
+        },
+        "vn:runtime/ids#durable-key": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "parts",
+              "ty": "list<string>",
+              "tags": {
+                "max-len": "max-len=16"
+              }
+            }
+          ],
+          "result": "vn:types/core.idem-key"
+        },
+        "vn:runtime/lifecycle": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:runtime/lifecycle#on-before-reload": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:lifecycle-dispatch.on-before-reload",
+            "hook": "hook=resource.beforeReload"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:runtime/lifecycle#on-start": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:lifecycle-dispatch.on-start",
+            "hook": "hook=resource.start"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:runtime/lifecycle#on-stop": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:lifecycle-dispatch.on-stop",
+            "hook": "hook=resource.stop"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:runtime/lifecycle#reload-state": {
+          "kind": "function",
+          "since": "0.1.0",
+          "result": "option<list<u8>>"
+        },
+        "vn:runtime/lifecycle-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:runtime/lifecycle-dispatch#on-before-reload": {
+          "kind": "function",
+          "since": "0.1.0",
+          "result": "option<list<u8>>"
+        },
+        "vn:runtime/lifecycle-dispatch#on-start": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "info",
+              "ty": "vn:runtime/lifecycle-dispatch.start-info"
+            }
+          ]
+        },
+        "vn:runtime/lifecycle-dispatch#on-stop": {
+          "kind": "function",
+          "since": "0.1.0"
+        },
+        "vn:runtime/lifecycle-dispatch.start-info": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "reloaded",
+              "ty": "bool"
+            }
+          ]
+        },
+        "vn:runtime/log": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=log"
+          }
+        },
+        "vn:runtime/log#debug": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "message",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=4096"
+              }
+            }
+          ]
+        },
+        "vn:runtime/log#error": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "message",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=4096"
+              }
+            }
+          ]
+        },
+        "vn:runtime/log#info": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "message",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=4096"
+              }
+            }
+          ]
+        },
+        "vn:runtime/log#warn": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "message",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=4096"
+              }
+            }
+          ]
+        },
+        "vn:runtime/time": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:runtime/time#now": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "result": "vn:types/core.time-ms"
+        },
+        "vn:runtime/time#tick": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "result": "vn:types/core.tick"
+        },
+        "vn:runtime/time#wall": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "result": "vn:types/core.time-ms"
+        }
+      }
+    },
+    "vn:services": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:b9fc74d7e1e1e6b89b2fd2c2ab427cf4642c81f73cd7abc0d130ca10059da511",
+      "items": {
+        "vn:services/call": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:services/call.call-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "timeout"
+            },
+            {
+              "name": "not-permitted"
+            },
+            {
+              "name": "unavailable"
+            },
+            {
+              "name": "invalid-arguments"
+            },
+            {
+              "name": "invalid-result"
+            },
+            {
+              "name": "stale-lease"
+            },
+            {
+              "name": "receipt-rejected"
+            }
+          ]
+        },
+        "vn:services/call.call-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "idem",
+              "ty": "option<vn:types/core.idem-key>"
+            },
+            {
+              "name": "fence",
+              "ty": "option<vn:types/core.lease>"
+            },
+            {
+              "name": "receipt",
+              "ty": "option<vn:types/core.receipt>"
+            }
+          ]
+        },
+        "vn:services/exports": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:services/exports#invoke": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal"
+          },
+          "members": [
+            {
+              "name": "target",
+              "ty": "vn:types/core.resource-name"
+            },
+            {
+              "name": "name",
+              "ty": "vn:services/exports.export-name"
+            },
+            {
+              "name": "args",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=65536"
+              }
+            }
+          ],
+          "result": "result<list<u8>, vn:services/call.call-error>"
+        },
+        "vn:services/exports#provide": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:exports-dispatch.on-invoke"
+          },
+          "members": [
+            {
+              "name": "name",
+              "ty": "vn:services/exports.export-name"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:services/exports-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:services/exports-dispatch#on-invoke": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "caller",
+              "ty": "vn:types/core.resource-name"
+            },
+            {
+              "name": "args",
+              "ty": "list<u8>"
+            }
+          ],
+          "result": "result<list<u8>, vn:services/call.call-error>"
+        },
+        "vn:services/exports.export-name": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:services/plugins": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "capability": "capability=plugins",
+            "server-only": "server-only"
+          }
+        },
+        "vn:services/plugins#call": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "yields": "yields"
+          },
+          "members": [
+            {
+              "name": "target",
+              "ty": "vn:services/plugins.plugin-target"
+            },
+            {
+              "name": "method",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "args",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=65536"
+              }
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:services/call.call-opts>"
+            }
+          ],
+          "result": "result<list<u8>, vn:services/call.call-error>",
+          "is_async": true
+        },
+        "vn:services/plugins.plugin-target": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "plugin",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            },
+            {
+              "name": "service",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=64"
+              }
+            }
+          ]
+        },
+        "vn:services/services": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:services/services#call": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "yields": "yields"
+          },
+          "members": [
+            {
+              "name": "target",
+              "ty": "vn:services/services.service-target"
+            },
+            {
+              "name": "method",
+              "ty": "vn:services/services.method-name"
+            },
+            {
+              "name": "args",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=65536"
+              }
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:services/call.call-opts>"
+            }
+          ],
+          "result": "result<list<u8>, vn:services/call.call-error>",
+          "is_async": true
+        },
+        "vn:services/services-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:services/services-dispatch#on-call": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "method",
+              "ty": "vn:services/services.method-name"
+            },
+            {
+              "name": "args",
+              "ty": "list<u8>"
+            },
+            {
+              "name": "ctx",
+              "ty": "vn:types/server.caller-context"
+            }
+          ],
+          "result": "result<list<u8>, vn:services/call.call-error>",
+          "is_async": true
+        },
+        "vn:services/services.method-name": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:services/services.service-name": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:services/services.service-target": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "resource",
+              "ty": "vn:types/core.resource-name"
+            },
+            {
+              "name": "service",
+              "ty": "vn:services/services.service-name"
+            },
+            {
+              "name": "key",
+              "ty": "option<list<u8>>",
+              "tags": {
+                "max-len": "max-len=256"
+              }
+            }
+          ]
+        },
+        "vn:services/serving": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=services",
+            "server-only": "server-only"
+          }
+        },
+        "vn:services/serving#serve": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:services-dispatch.on-call"
+          },
+          "members": [
+            {
+              "name": "service",
+              "ty": "vn:services/services.service-name"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        }
+      }
+    },
+    "vn:spatial": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:9efb1e37fbd2e646e159587c5f997f89f21e780013b2322ea45fd82c4dd05acc",
+      "items": {
+        "vn:spatial/areas": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:spatial/areas#at": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "set",
+              "ty": "vn:types/server.area-set"
+            },
+            {
+              "name": "pos",
+              "ty": "vn:types/core.vec3"
+            }
+          ],
+          "result": "option<string>"
+        },
+        "vn:spatial/areas#near": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "set",
+              "ty": "vn:types/server.area-set"
+            },
+            {
+              "name": "radius",
+              "ty": "f32",
+              "tags": {
+                "range": "range=0..500"
+              }
+            }
+          ],
+          "result": "bool"
+        },
+        "vn:spatial/areas#on-enter": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:areas-dispatch.on-enter",
+            "hook": "hook=area.enter"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "vn:spatial/areas.area-filter"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:spatial/areas#on-leave": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:areas-dispatch.on-leave",
+            "hook": "hook=area.leave"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            },
+            {
+              "name": "filter",
+              "ty": "vn:spatial/areas.area-filter"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:spatial/areas-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:spatial/areas-dispatch#on-enter": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:spatial/areas-dispatch.area-event"
+            }
+          ]
+        },
+        "vn:spatial/areas-dispatch#on-leave": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:spatial/areas-dispatch.area-event"
+            }
+          ]
+        },
+        "vn:spatial/areas-dispatch.area-event": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "entity",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "set",
+              "ty": "vn:types/server.area-set"
+            },
+            {
+              "name": "area",
+              "ty": "string"
+            }
+          ]
+        },
+        "vn:spatial/areas.area-filter": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "set",
+              "ty": "vn:types/server.area-set"
+            }
+          ]
+        },
+        "vn:spatial/query": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=world",
+            "server-only": "server-only"
+          }
+        },
+        "vn:spatial/query#in-radius": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=expensive",
+            "max-results": "max-results=256",
+            "spatial": "spatial"
+          },
+          "members": [
+            {
+              "name": "space",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "center",
+              "ty": "vn:types/core.vec3"
+            },
+            {
+              "name": "radius",
+              "ty": "f32",
+              "tags": {
+                "range": "range=0..500"
+              }
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:spatial/query.query-opts>"
+            }
+          ],
+          "result": "list<vn:types/core.entity-id>"
+        },
+        "vn:spatial/query#near": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "max-results": "max-results=256",
+            "spatial": "spatial"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "radius",
+              "ty": "f32",
+              "tags": {
+                "range": "range=0..500"
+              }
+            },
+            {
+              "name": "opts",
+              "ty": "option<vn:spatial/query.query-opts>"
+            }
+          ],
+          "result": "list<vn:types/core.entity-id>"
+        },
+        "vn:spatial/query.query-opts": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "options": "options"
+          },
+          "members": [
+            {
+              "name": "kind",
+              "ty": "option<vn:entities/entities.entity-kind>"
+            },
+            {
+              "name": "limit",
+              "ty": "option<u32>",
+              "tags": {
+                "range": "range=1..256"
+              }
+            }
+          ]
+        },
+        "vn:spatial/spaces": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:spatial/spaces#base": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "result": "vn:types/server.space-ref"
+        },
+        "vn:spatial/spaces#of": {
+          "kind": "function",
+          "unstable": "vn-layers",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            }
+          ],
+          "result": "option<vn:types/server.space-ref>"
+        },
+        "vn:spatial/spaces#on-closing": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:spaces-dispatch.on-closing",
+            "hook": "hook=space.closing"
+          },
+          "members": [
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:spatial/spaces-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:spatial/spaces-dispatch#on-closing": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "ev",
+              "ty": "vn:spatial/spaces-dispatch.space-closing"
+            }
+          ]
+        },
+        "vn:spatial/spaces-dispatch.space-closing": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "space",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "deadline",
+              "ty": "vn:types/core.time-ms"
+            }
+          ]
+        }
+      }
+    },
+    "vn:state": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:cd70546479755f91d2720f20f3031de092bea04ed3c11e5c37ca14b258ac0579",
+      "items": {
+        "vn:state/client-view": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=state"
+          }
+        },
+        "vn:state/client-view#get": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap",
+            "payload": "payload=result",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=128"
+              }
+            }
+          ],
+          "result": "option<list<u8>>"
+        },
+        "vn:state/client-view#subscribe": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:client-view-dispatch.on-change",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=128"
+              }
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:state/client-view-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:state/client-view-dispatch#on-change": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload"
+          },
+          "members": [
+            {
+              "name": "payload",
+              "ty": "option<list<u8>>"
+            }
+          ]
+        },
+        "vn:state/state": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:state/state#delete": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "mutating": "mutating",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "scope",
+              "ty": "vn:state/state.scope"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "vn:state/state.state-key"
+            }
+          ],
+          "result": "result<_, vn:state/state.state-error>",
+          "is_async": true
+        },
+        "vn:state/state#fetch": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "payload": "payload=result",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "scope",
+              "ty": "vn:state/state.scope"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "vn:state/state.state-key"
+            }
+          ],
+          "result": "result<option<list<u8>>, vn:state/state.state-error>",
+          "is_async": true
+        },
+        "vn:state/state#subscribe": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:state-dispatch.on-change",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "scope",
+              "ty": "vn:state/state.scope"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "vn:state/state.state-key"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:state/state#version": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "scope",
+              "ty": "vn:state/state.scope"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "vn:state/state.state-key"
+            }
+          ],
+          "result": "result<option<vn:state/state.state-version>, vn:state/state.state-error>",
+          "is_async": true
+        },
+        "vn:state/state#view": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap",
+            "payload": "payload=result",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "scope",
+              "ty": "vn:state/state.scope"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "vn:state/state.state-key"
+            }
+          ],
+          "result": "option<list<u8>>"
+        },
+        "vn:state/state#write": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "mutating": "mutating",
+            "payload": "payload=payload",
+            "typed": "typed=schema"
+          },
+          "members": [
+            {
+              "name": "scope",
+              "ty": "vn:state/state.scope"
+            },
+            {
+              "name": "schema",
+              "ty": "vn:types/core.schema-id"
+            },
+            {
+              "name": "key",
+              "ty": "vn:state/state.state-key"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=65536"
+              }
+            },
+            {
+              "name": "if-version",
+              "ty": "option<vn:state/state.state-version>"
+            }
+          ],
+          "result": "result<vn:state/state.state-version, vn:state/state.state-error>",
+          "is_async": true
+        },
+        "vn:state/state-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:state/state-dispatch#on-change": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "payload": "payload=payload"
+          },
+          "members": [
+            {
+              "name": "payload",
+              "ty": "option<list<u8>>"
+            }
+          ]
+        },
+        "vn:state/state.scope": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "space",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "region",
+              "ty": "vn:types/server.region-id"
+            },
+            {
+              "name": "world"
+            }
+          ]
+        },
+        "vn:state/state.state-error": {
+          "kind": "variant",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "conflict",
+              "ty": "vn:state/state.state-version"
+            },
+            {
+              "name": "too-large"
+            },
+            {
+              "name": "rate-limited"
+            },
+            {
+              "name": "not-hosted"
+            }
+          ]
+        },
+        "vn:state/state.state-key": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=128"
+          },
+          "target": "string"
+        },
+        "vn:state/state.state-version": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        }
+      }
+    },
+    "vn:timers": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:4ae641ed977d9c2a4b23c8e97f569b23a62cf168ffe65beb7a94a673b8afa078",
+      "items": {
+        "vn:timers/entity-timers": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "namespace": "namespace=timers",
+            "server-only": "server-only"
+          }
+        },
+        "vn:timers/entity-timers#arm": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "name",
+              "ty": "vn:timers/entity-timers.timer-name"
+            },
+            {
+              "name": "ms",
+              "ty": "u32",
+              "tags": {
+                "range": "range=1..86400000"
+              }
+            },
+            {
+              "name": "repeat",
+              "ty": "bool"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>",
+              "tags": {
+                "max-len": "max-len=256"
+              }
+            }
+          ],
+          "result": "result<_, vn:entities/entities.entity-error>"
+        },
+        "vn:timers/entity-timers#disarm": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap"
+          },
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "name",
+              "ty": "vn:timers/entity-timers.timer-name"
+            }
+          ],
+          "result": "result<bool, vn:entities/entities.entity-error>"
+        },
+        "vn:timers/entity-timers#on-fired": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "handler": "handler=fn:entity-timers-dispatch.on-entity-timer"
+          },
+          "members": [
+            {
+              "name": "name",
+              "ty": "vn:timers/entity-timers.timer-name"
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:timers/entity-timers#tick": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=normal",
+            "handler": "handler=fn:entity-timers-dispatch.on-tick"
+          },
+          "members": [
+            {
+              "name": "hz",
+              "ty": "u8",
+              "tags": {
+                "range": "range=1..30"
+              }
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:timers/entity-timers-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:timers/entity-timers-dispatch#on-entity-timer": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "e",
+              "ty": "vn:types/core.entity-id"
+            },
+            {
+              "name": "payload",
+              "ty": "list<u8>"
+            }
+          ]
+        },
+        "vn:timers/entity-timers-dispatch#on-tick": {
+          "kind": "function",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "tick",
+              "ty": "vn:types/core.tick"
+            }
+          ]
+        },
+        "vn:timers/entity-timers.timer-name": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:timers/timers": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:timers/timers#after": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap",
+            "handler": "handler=fn:timers-dispatch.on-timer"
+          },
+          "members": [
+            {
+              "name": "ms",
+              "ty": "u32",
+              "tags": {
+                "range": "range=0..86400000"
+              }
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:timers/timers#every": {
+          "kind": "function",
+          "since": "0.1.0",
+          "tags": {
+            "cost": "cost=cheap",
+            "handler": "handler=fn:timers-dispatch.on-timer"
+          },
+          "members": [
+            {
+              "name": "ms",
+              "ty": "u32",
+              "tags": {
+                "range": "range=1..86400000"
+              }
+            },
+            {
+              "name": "fn",
+              "ty": "vn:types/core.handler"
+            }
+          ],
+          "result": "own<vn:types/core.subscription>"
+        },
+        "vn:timers/timers-dispatch": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:timers/timers-dispatch#on-timer": {
+          "kind": "function",
+          "since": "0.1.0"
+        }
+      }
+    },
+    "vn:types": {
+      "version": "0.1.0",
+      "framework": true,
+      "schema_hash": "sha256:4ecf4ee954339fd03dbc7c17c77c6538e4bb68a06521bf7e9249b3d93dd77e1c",
+      "items": {
+        "vn:types/core": {
+          "kind": "interface",
+          "since": "0.1.0"
+        },
+        "vn:types/core#subscription.cancel": {
+          "kind": "method",
+          "since": "0.1.0"
+        },
+        "vn:types/core.call-id": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "brand": "brand",
+            "max-len": "max-len=36"
+          },
+          "target": "string"
+        },
+        "vn:types/core.entity-id": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "brand": "brand",
+            "entity-id": "entity-id",
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:types/core.epoch": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:types/core.handler": {
+          "kind": "type",
+          "since": "0.1.0",
+          "target": "u32"
+        },
+        "vn:types/core.idem-key": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "brand": "brand",
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:types/core.lease": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "brand": "brand"
+          },
+          "members": [
+            {
+              "name": "key",
+              "ty": "vn:types/core.lease-key"
+            },
+            {
+              "name": "epoch",
+              "ty": "vn:types/core.epoch"
+            }
+          ]
+        },
+        "vn:types/core.lease-key": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=128"
+          },
+          "target": "string"
+        },
+        "vn:types/core.player-id": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "brand": "brand",
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:types/core.receipt": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "brand": "brand",
+            "max-len": "max-len=1024"
+          },
+          "target": "list<u8>"
+        },
+        "vn:types/core.resource-name": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:types/core.schema-id": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=160"
+          },
+          "target": "string"
+        },
+        "vn:types/core.session-id": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "brand": "brand",
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:types/core.subscription": {
+          "kind": "resource",
+          "since": "0.1.0"
+        },
+        "vn:types/core.tick": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:types/core.time-ms": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "safe-int": "safe-int"
+          },
+          "target": "s64"
+        },
+        "vn:types/core.vec3": {
+          "kind": "record",
+          "since": "0.1.0",
+          "tags": {
+            "native-type": "native-type(luau=vector, ts=Vec3, rust=Vec3, c=vn_vec3, cpp=vn::Vec3)"
+          },
+          "members": [
+            {
+              "name": "x",
+              "ty": "f32"
+            },
+            {
+              "name": "y",
+              "ty": "f32"
+            },
+            {
+              "name": "z",
+              "ty": "f32"
+            }
+          ]
+        },
+        "vn:types/server": {
+          "kind": "interface",
+          "since": "0.1.0",
+          "tags": {
+            "server-only": "server-only"
+          }
+        },
+        "vn:types/server.area-set": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "max-len": "max-len=64"
+          },
+          "target": "string"
+        },
+        "vn:types/server.attested": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "player",
+              "ty": "vn:types/core.player-id"
+            },
+            {
+              "name": "event-type",
+              "ty": "string"
+            },
+            {
+              "name": "event",
+              "ty": "list<u8>"
+            }
+          ]
+        },
+        "vn:types/server.caller-context": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "resource",
+              "ty": "vn:types/core.resource-name"
+            },
+            {
+              "name": "side",
+              "ty": "vn:types/server.side"
+            },
+            {
+              "name": "node",
+              "ty": "u32"
+            },
+            {
+              "name": "player",
+              "ty": "option<vn:types/core.player-id>"
+            },
+            {
+              "name": "entity",
+              "ty": "option<vn:types/core.entity-id>"
+            },
+            {
+              "name": "space",
+              "ty": "vn:types/server.space-ref"
+            },
+            {
+              "name": "session",
+              "ty": "option<vn:types/core.session-id>"
+            },
+            {
+              "name": "call-id",
+              "ty": "vn:types/core.call-id"
+            },
+            {
+              "name": "idem",
+              "ty": "vn:types/core.idem-key"
+            },
+            {
+              "name": "fence",
+              "ty": "option<vn:types/core.lease>"
+            },
+            {
+              "name": "receipt",
+              "ty": "option<vn:types/core.receipt>"
+            },
+            {
+              "name": "attested",
+              "ty": "option<vn:types/server.attested>"
+            }
+          ]
+        },
+        "vn:types/server.region-id": {
+          "kind": "type",
+          "since": "0.1.0",
+          "target": "u16"
+        },
+        "vn:types/server.side": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "client"
+            },
+            {
+              "name": "sim"
+            },
+            {
+              "name": "service"
+            }
+          ]
+        },
+        "vn:types/server.space-id": {
+          "kind": "type",
+          "since": "0.1.0",
+          "tags": {
+            "safe-int": "safe-int"
+          },
+          "target": "u64"
+        },
+        "vn:types/server.space-kind": {
+          "kind": "enum",
+          "since": "0.1.0",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "base"
+            },
+            {
+              "name": "layer"
+            },
+            {
+              "name": "interior"
+            },
+            {
+              "name": "instance"
+            }
+          ]
+        },
+        "vn:types/server.space-ref": {
+          "kind": "record",
+          "since": "0.1.0",
+          "members": [
+            {
+              "name": "id",
+              "ty": "vn:types/server.space-id"
+            },
+            {
+              "name": "kind",
+              "ty": "vn:types/server.space-kind"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -4,6 +4,10 @@
 //   VNTS3001 (TP7) code needs a lualib feature the audited lualib does not provide;
 //   VNTS3002 the output would include a Lua file that is not compiled from the project's TypeScript
 //            (no prebuilt Lua from node_modules or the disk: everything shipped is compiled here).
+// It also carries a module's licence line into its Luau: TypeScriptToLua drops comments, so a
+// source that starts with `// SPDX-License-Identifier: <expr>` gets `-- SPDX-License-Identifier:
+// <expr>` as the first Luau line (licence notices of third-party code survive the build); the
+// source map is shifted by that line.
 
 import ts = require("typescript");
 import { readFileSync } from "node:fs";
@@ -21,6 +25,24 @@ export function curatedFeatures(): ReadonlySet<string> {
         curated = new Set(Object.keys(info));
     }
     return curated;
+}
+
+const SPDX_LINE = /^\/\/ SPDX-License-Identifier: ([A-Za-z0-9.+() -]{1,200})$/;
+
+/** `-- SPDX-License-Identifier: <expr>` for a source whose first line is an SPDX line, else undefined. */
+export function spdxHeaderOf(source: ts.SourceFile): string | undefined {
+    const text = source.text.startsWith("\uFEFF") ? source.text.slice(1) : source.text;
+    const end = text.indexOf("\n");
+    const first = (end < 0 ? text : text.slice(0, end)).replace(/\r$/, "").trimEnd();
+    const match = SPDX_LINE.exec(first);
+    return match === null ? undefined : `-- SPDX-License-Identifier: ${match[1].trim()}`;
+}
+
+/** Prepends one generated line to a source map v3 (each ";" in mappings starts a generated line). */
+function shiftSourceMap(sourceMap: string): string {
+    const map = JSON.parse(sourceMap) as { mappings?: string };
+    map.mappings = ";" + (map.mappings ?? "");
+    return JSON.stringify(map);
 }
 
 export function createVnPlugin(projectFiles: ReadonlySet<string>): Tstl.Plugin {
@@ -42,6 +64,11 @@ export function createVnPlugin(projectFiles: ReadonlySet<string>): Tstl.Plugin {
             const diagnostics: ts.Diagnostic[] = [];
             for (const file of result) {
                 const sources = file.sourceFiles ?? [];
+                const header = sources.length === 1 ? spdxHeaderOf(sources[0]) : undefined;
+                if (header !== undefined) {
+                    file.code = header + "\n" + file.code;
+                    if (file.sourceMap !== undefined) file.sourceMap = shiftSourceMap(file.sourceMap);
+                }
                 const fromProject = sources.length > 0 && sources.every(sf => projectFiles.has(normalize(sf.fileName)));
                 const isLualib = sources.length === 0 && /(^|[\\/])lualib_bundle\.luau$/.test(file.outputPath);
                 if (!fromProject && !isLualib) {

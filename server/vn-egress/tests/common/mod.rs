@@ -61,10 +61,19 @@ async fn route(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallib
     let query = req.uri().query().unwrap_or("").to_owned();
     let mut echo = String::new();
     for (n, v) in req.headers() {
-        echo.push_str(&format!("{}: {}\n", n, String::from_utf8_lossy(v.as_bytes())));
+        echo.push_str(&format!(
+            "{}: {}\n",
+            n,
+            String::from_utf8_lossy(v.as_bytes())
+        ));
     }
     let method = req.method().clone();
-    let body = req.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+    let body = req
+        .into_body()
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default();
     let resp = match path.as_str() {
         "/ok" => Response::new(Full::new(Bytes::from_static(b"hello"))),
         "/echo" => Response::new(Full::new(Bytes::from(format!(
@@ -191,7 +200,12 @@ impl ScriptedResolver {
         self.answers.lock().unwrap().insert(host.to_owned(), v);
     }
     pub fn lookup_count(&self, host: &str) -> usize {
-        self.lookups.lock().unwrap().iter().filter(|h| *h == host).count()
+        self.lookups
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|h| *h == host)
+            .count()
     }
 }
 

@@ -88,7 +88,13 @@ impl ExportRegistry {
     }
     /// Declares an export of `owner`. An empty `callers` set means `self`.
     pub fn declare(&mut self, owner: &ResourceId, mut decl: ExportDecl) -> Result<(), VnError> {
-        if decl.name.is_empty() || decl.name.len() > 64 || !decl.name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        if decl.name.is_empty()
+            || decl.name.len() > 64
+            || !decl
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        {
             return Err(VnError::validation("export names are [A-Za-z0-9_]{1,64}"));
         }
         if decl.callers.is_empty() {
@@ -113,12 +119,19 @@ impl ExportRegistry {
             .unwrap_or_default()
     }
     /// Authorizes a call of `owner.name` by `caller`.
-    pub fn authorize(&self, caller: &Caller<'_>, owner: &ResourceId, name: &str) -> Result<&ExportDecl, VnError> {
+    pub fn authorize(
+        &self,
+        caller: &Caller<'_>,
+        owner: &ResourceId,
+        name: &str,
+    ) -> Result<&ExportDecl, VnError> {
         let decl = self
             .by_owner
             .get(owner)
             .and_then(|t| t.get(name))
-            .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("{owner} has no export {name}")))?;
+            .ok_or_else(|| {
+                VnError::new(ErrorKind::NotFound, format!("{owner} has no export {name}"))
+            })?;
         let same = caller.resource == owner;
         let ok = decl.callers.iter().any(|acl| match acl {
             CallerAcl::SelfOnly => same,
@@ -141,7 +154,10 @@ impl ExportRegistry {
         if ok && dep_ok {
             Ok(decl)
         } else {
-            Err(VnError::denied(format!("{} may not call {owner}.{name}", caller.resource)))
+            Err(VnError::denied(format!(
+                "{} may not call {owner}.{name}",
+                caller.resource
+            )))
         }
     }
 }
@@ -165,9 +181,11 @@ mod tests {
     fn acl_rules() {
         let (map, app, stranger) = (rid("map"), rid("app"), rid("stranger"));
         let mut reg = ExportRegistry::new();
-        reg.declare(&map, decl("route", &[CallerAcl::Dependents])).unwrap();
+        reg.declare(&map, decl("route", &[CallerAcl::Dependents]))
+            .unwrap();
         reg.declare(&map, decl("internal", &[])).unwrap();
-        reg.declare(&map, decl("granted", &[CallerAcl::Granted])).unwrap();
+        reg.declare(&map, decl("granted", &[CallerAcl::Granted]))
+            .unwrap();
         assert!(reg.declare(&map, decl("bad name", &[])).is_err());
         let deps: BTreeSet<_> = [map.clone()].into_iter().collect();
         let none = BTreeSet::new();
@@ -192,11 +210,17 @@ mod tests {
         };
         assert!(reg.authorize(&app_caller, &map, "route").is_ok());
         assert!(reg.authorize(&stranger_caller, &map, "route").is_err());
-        assert!(reg.authorize(&app_caller, &map, "internal").is_err(), "default is self");
+        assert!(
+            reg.authorize(&app_caller, &map, "internal").is_err(),
+            "default is self"
+        );
         assert!(reg.authorize(&self_caller, &map, "internal").is_ok());
         assert!(reg.authorize(&app_caller, &map, "missing").is_err());
         assert!(reg.authorize(&stranger_caller, &map, "granted").is_err());
-        let grant = EffectiveCaps::from_caps(Side::Sim, [Capability::parse("svc:map.exports/granted").unwrap()]);
+        let grant = EffectiveCaps::from_caps(
+            Side::Sim,
+            [Capability::parse("svc:map.exports/granted").unwrap()],
+        );
         let granted_caller = Caller {
             resource: &stranger,
             side: Side::Sim,

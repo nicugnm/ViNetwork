@@ -18,14 +18,16 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use vn_types::{EntityId, FencedLease, LeaseKey, NodeId, PlayerId, ResourceId, SessionId, SpaceRef};
+use vn_types::{
+    EntityId, FencedLease, LeaseKey, NodeId, PlayerId, ResourceId, SessionId, SpaceRef,
+};
 
 use crate::capability::EffectiveCaps;
 use crate::error::{ErrorKind, VnError};
 use crate::idem::{CallId, IdemKey};
 use crate::limits::{
-    HTTP_BODY_MAX_BYTES, HTTP_MAX_HEADERS, HTTP_URL_MAX_BYTES, KV_KEY_MAX_BYTES, KV_LIST_MAX_LIMIT, KV_VALUE_MAX_BYTES,
-    LEASE_MAX_TTL, LINK_MAX_MEMBERS, LINK_MAX_TTL,
+    HTTP_BODY_MAX_BYTES, HTTP_MAX_HEADERS, HTTP_URL_MAX_BYTES, KV_KEY_MAX_BYTES, KV_LIST_MAX_LIMIT,
+    KV_VALUE_MAX_BYTES, LEASE_MAX_TTL, LINK_MAX_MEMBERS, LINK_MAX_TTL,
 };
 use crate::scheduler::PendingId;
 use crate::side::Side;
@@ -95,7 +97,13 @@ pub struct CallerContext {
 
 impl CallerContext {
     /// Builds a context for a call of `resource` on `side` at `node` (runtime-internal; hosts and tests use it too).
-    pub fn new(resource: ResourceId, side: Side, node: NodeId, call_id: CallId, trace: TraceId) -> Self {
+    pub fn new(
+        resource: ResourceId,
+        side: Side,
+        node: NodeId,
+        call_id: CallId,
+        trace: TraceId,
+    ) -> Self {
         Self {
             resource,
             side,
@@ -208,10 +216,13 @@ pub trait CompletionSink: Send + Sync {
     fn push(&self, pending: PendingId, result: Result<Value, VnError>);
 }
 
+/// One delivered host result.
+pub type Completion = (PendingId, Result<Value, VnError>);
+
 /// The executor's completion queue.
 #[derive(Debug, Clone, Default)]
 pub struct CompletionQueue {
-    inner: Arc<Mutex<VecDeque<(PendingId, Result<Value, VnError>)>>>,
+    inner: Arc<Mutex<VecDeque<Completion>>>,
 }
 
 impl CompletionQueue {
@@ -220,15 +231,21 @@ impl CompletionQueue {
         Self::default()
     }
     /// Takes everything delivered so far, in arrival order.
-    pub fn drain(&self) -> Vec<(PendingId, Result<Value, VnError>)> {
-        let mut q = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub fn drain(&self) -> Vec<Completion> {
+        let mut q = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         q.drain(..).collect()
     }
 }
 
 impl CompletionSink for CompletionQueue {
     fn push(&self, pending: PendingId, result: Result<Value, VnError>) {
-        let mut q = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut q = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         q.push_back((pending, result));
     }
 }
@@ -369,7 +386,9 @@ impl KvKey {
     /// Validates a key.
     pub fn new(k: &str) -> Result<Self, VnError> {
         if k.is_empty() || k.len() > KV_KEY_MAX_BYTES || k.chars().any(char::is_control) {
-            return Err(VnError::validation(format!("kv keys are 1..={KV_KEY_MAX_BYTES} bytes, no control characters")));
+            return Err(VnError::validation(format!(
+                "kv keys are 1..={KV_KEY_MAX_BYTES} bytes, no control characters"
+            )));
         }
         Ok(Self(k.to_owned()))
     }
@@ -433,16 +452,27 @@ impl KvOp {
     pub fn check(&self, caller: &ResourceId, caps: &EffectiveCaps) -> Result<(), VnError> {
         let (owner, key, write) = match self {
             KvOp::Get { owner, key } => (owner, key.as_str(), false),
-            KvOp::Set { owner, key, value, .. } => {
+            KvOp::Set {
+                owner, key, value, ..
+            } => {
                 if value.len() > KV_VALUE_MAX_BYTES {
-                    return Err(VnError::validation(format!("kv values are ≤{KV_VALUE_MAX_BYTES} bytes")));
+                    return Err(VnError::validation(format!(
+                        "kv values are ≤{KV_VALUE_MAX_BYTES} bytes"
+                    )));
                 }
                 (owner, key.as_str(), true)
             }
             KvOp::Delete { owner, key } => (owner, key.as_str(), true),
-            KvOp::List { owner, prefix, limit, .. } => {
+            KvOp::List {
+                owner,
+                prefix,
+                limit,
+                ..
+            } => {
                 if *limit == 0 || *limit > KV_LIST_MAX_LIMIT {
-                    return Err(VnError::validation(format!("list limit is 1..={KV_LIST_MAX_LIMIT}")));
+                    return Err(VnError::validation(format!(
+                        "list limit is 1..={KV_LIST_MAX_LIMIT}"
+                    )));
                 }
                 if prefix.len() > KV_KEY_MAX_BYTES {
                     return Err(VnError::validation("prefix too long"));
@@ -503,7 +533,9 @@ impl AcquireOpts {
         if let LeaseHolder::Scene(m) = &self.holder
             && (m.is_empty() || m.len() > LINK_MAX_MEMBERS)
         {
-            return Err(VnError::validation(format!("a scene holder has 1..={LINK_MAX_MEMBERS} members")));
+            return Err(VnError::validation(format!(
+                "a scene holder has 1..={LINK_MAX_MEMBERS} members"
+            )));
         }
         Ok(())
     }
@@ -546,7 +578,10 @@ impl LinkKind {
     pub fn new(s: &str) -> Result<Self, VnError> {
         let ok = matches!(s, "scene" | "party" | "interaction")
             || s.strip_prefix("custom:").is_some_and(|k| {
-                !k.is_empty() && k.len() <= 64 && k.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                !k.is_empty()
+                    && k.len() <= 64
+                    && k.bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             });
         if ok {
             Ok(Self(s.to_owned()))
@@ -595,7 +630,9 @@ impl LinkOp {
         match self {
             LinkOp::SetLink { members, ttl, .. } => {
                 if members.len() < 2 || members.len() > LINK_MAX_MEMBERS {
-                    return Err(VnError::validation(format!("links have 2..={LINK_MAX_MEMBERS} members")));
+                    return Err(VnError::validation(format!(
+                        "links have 2..={LINK_MAX_MEMBERS} members"
+                    )));
                 }
                 let mut sorted = members.clone();
                 sorted.sort();
@@ -704,7 +741,8 @@ impl HttpRequest {
         body: Vec<u8>,
         idempotent: bool,
     ) -> Result<Self, VnError> {
-        let method = HttpMethod::parse(method).ok_or_else(|| VnError::validation("unsupported method"))?;
+        let method =
+            HttpMethod::parse(method).ok_or_else(|| VnError::validation("unsupported method"))?;
         if url.len() > HTTP_URL_MAX_BYTES {
             return Err(VnError::validation("url too long"));
         }
@@ -719,13 +757,22 @@ impl HttpRequest {
             return Err(VnError::denied("userinfo in URLs is refused"));
         }
         let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| VnError::validation("bad port"))?),
+            Some((h, p)) => (
+                h,
+                p.parse::<u16>()
+                    .map_err(|_| VnError::validation("bad port"))?,
+            ),
             None => (authority, 443),
         };
         if !caps.allows_http(host, port) {
-            return Err(VnError::capability(format!("http destination {host}:{port}")));
+            return Err(VnError::capability(format!(
+                "http destination {host}:{port}"
+            )));
         }
-        if path.bytes().any(|c| c.is_ascii_control() || c == b' ' || c == b'#') {
+        if path
+            .bytes()
+            .any(|c| c.is_ascii_control() || c == b' ' || c == b'#')
+        {
             return Err(VnError::validation("bad path"));
         }
         if headers.len() > HTTP_MAX_HEADERS {
@@ -733,7 +780,10 @@ impl HttpRequest {
         }
         for (k, v) in &headers {
             let lower = k.to_ascii_lowercase();
-            if k.is_empty() || k.len() > 64 || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+            if k.is_empty()
+                || k.len() > 64
+                || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            {
                 return Err(VnError::validation("bad header name"));
             }
             if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
@@ -845,6 +895,19 @@ pub trait ClusterHost {
     fn publish(&self, ctx: &CallerContext, topic: &str, payload: &Value) -> Result<(), VnError>;
 }
 
+/// Client natives (contracts §5.12, ADR-0006 §7): invoked by name at the adapter safe point. The VM only ever sees
+/// natives that passed the client ceiling for its capabilities ([`crate::ceiling::NativeTable`]); the host gets the
+/// declaration it resolved, never a raw hash from script code.
+pub trait NativeHost {
+    /// Invokes `native` with marshalled arguments (synchronous; the adapter runs on the game thread).
+    fn invoke(
+        &self,
+        ctx: &CallerContext,
+        native: &crate::ceiling::NativeDecl,
+        args: &Value,
+    ) -> Result<Value, VnError>;
+}
+
 /// Entities of this executor that carry a resource's components (for `entity.arrived{recovered|reload}`).
 pub trait EntityDirectory {
     /// The entities, in ascending id order.
@@ -880,6 +943,8 @@ pub struct Hosts {
     pub net: Option<Rc<dyn NetHost>>,
     /// Cluster messages.
     pub cluster: Option<Rc<dyn ClusterHost>>,
+    /// Client natives (client executors only).
+    pub natives: Option<Rc<dyn NativeHost>>,
 }
 
 impl fmt::Debug for Hosts {
@@ -893,13 +958,17 @@ impl fmt::Debug for Hosts {
             .field("services", &self.services.is_some())
             .field("net", &self.net.is_some())
             .field("cluster", &self.cluster.is_some())
+            .field("natives", &self.natives.is_some())
             .finish()
     }
 }
 
 /// Builds a "not available" error for a host that is not wired (e.g. KV disabled by the owner).
 pub fn unavailable(what: &str) -> VnError {
-    VnError::new(ErrorKind::Unavailable, format!("{what} is not available on this node"))
+    VnError::new(
+        ErrorKind::Unavailable,
+        format!("{what} is not available on this node"),
+    )
 }
 
 #[cfg(test)]
@@ -913,24 +982,75 @@ mod tests {
         let other = ResourceId::new("other").unwrap();
         let caps = EffectiveCaps::from_caps(
             Side::Sim,
-            [Capability::Kv, Capability::parse("kv:other/prefs/:r").unwrap()],
+            [
+                Capability::Kv,
+                Capability::parse("kv:other/prefs/:r").unwrap(),
+            ],
         );
         let k = |s: &str| KvKey::new(s).unwrap();
-        assert!(KvOp::Get { owner: me.clone(), key: k("a") }.check(&me, &caps).is_ok());
-        assert!(KvOp::Get { owner: other.clone(), key: k("prefs/x") }.check(&me, &caps).is_ok());
-        assert!(KvOp::Get { owner: other.clone(), key: k("secret") }.check(&me, &caps).is_err());
-        assert!(KvOp::Delete { owner: other.clone(), key: k("prefs/x") }.check(&me, &caps).is_err());
         assert!(
-            KvOp::Set { owner: me.clone(), key: k("a"), value: vec![0; KV_VALUE_MAX_BYTES + 1], opts: KvSetOpts::default() }
-                .check(&me, &caps)
-                .is_err()
+            KvOp::Get {
+                owner: me.clone(),
+                key: k("a")
+            }
+            .check(&me, &caps)
+            .is_ok()
         );
-        assert!(KvOp::List { owner: me.clone(), prefix: String::new(), cursor: None, limit: 0 }.check(&me, &caps).is_err());
+        assert!(
+            KvOp::Get {
+                owner: other.clone(),
+                key: k("prefs/x")
+            }
+            .check(&me, &caps)
+            .is_ok()
+        );
+        assert!(
+            KvOp::Get {
+                owner: other.clone(),
+                key: k("secret")
+            }
+            .check(&me, &caps)
+            .is_err()
+        );
+        assert!(
+            KvOp::Delete {
+                owner: other.clone(),
+                key: k("prefs/x")
+            }
+            .check(&me, &caps)
+            .is_err()
+        );
+        assert!(
+            KvOp::Set {
+                owner: me.clone(),
+                key: k("a"),
+                value: vec![0; KV_VALUE_MAX_BYTES + 1],
+                opts: KvSetOpts::default()
+            }
+            .check(&me, &caps)
+            .is_err()
+        );
+        assert!(
+            KvOp::List {
+                owner: me.clone(),
+                prefix: String::new(),
+                cursor: None,
+                limit: 0
+            }
+            .check(&me, &caps)
+            .is_err()
+        );
         assert!(KvKey::new(&"k".repeat(257)).is_err());
         assert!(KvKey::new("a\nb").is_err());
         let none = EffectiveCaps::none(Side::Sim);
         assert_eq!(
-            KvOp::Get { owner: me.clone(), key: k("a") }.check(&me, &none).unwrap_err().kind(),
+            KvOp::Get {
+                owner: me.clone(),
+                key: k("a")
+            }
+            .check(&me, &none)
+            .unwrap_err()
+            .kind(),
             ErrorKind::Capability
         );
     }
@@ -939,8 +1059,19 @@ mod tests {
     fn http_requests_are_allow_listed() {
         let caps = EffectiveCaps::from_caps(Side::Service, [Capability::Http])
             .with_http_destinations([HttpDestination::parse("api.example.com").unwrap()]);
-        let ok = HttpRequest::build(&caps, "POST", "https://api.example.com/v1/x?y=1", vec![("X-Trace".into(), "1".into())], b"{}".to_vec(), true).unwrap();
-        assert_eq!((ok.host.as_str(), ok.port, ok.path.as_str()), ("api.example.com", 443, "/v1/x?y=1"));
+        let ok = HttpRequest::build(
+            &caps,
+            "POST",
+            "https://api.example.com/v1/x?y=1",
+            vec![("X-Trace".into(), "1".into())],
+            b"{}".to_vec(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            (ok.host.as_str(), ok.port, ok.path.as_str()),
+            ("api.example.com", 443, "/v1/x?y=1")
+        );
         for (m, url) in [
             ("GET", "http://api.example.com/"),
             ("GET", "https://evil.example.com/"),
@@ -950,27 +1081,66 @@ mod tests {
             ("CONNECT", "https://api.example.com/"),
             ("GET", "https://api.example.com/a b"),
         ] {
-            assert!(HttpRequest::build(&caps, m, url, vec![], vec![], false).is_err(), "{m} {url}");
+            assert!(
+                HttpRequest::build(&caps, m, url, vec![], vec![], false).is_err(),
+                "{m} {url}"
+            );
         }
         for h in ["Host", "Idempotency-Key", "Transfer-Encoding", "bad header"] {
-            assert!(HttpRequest::build(&caps, "GET", "https://api.example.com/", vec![(h.into(), "x".into())], vec![], false).is_err(), "{h}");
+            assert!(
+                HttpRequest::build(
+                    &caps,
+                    "GET",
+                    "https://api.example.com/",
+                    vec![(h.into(), "x".into())],
+                    vec![],
+                    false
+                )
+                .is_err(),
+                "{h}"
+            );
         }
-        assert!(HttpRequest::build(&caps, "GET", "https://api.example.com/", vec![("X-A".into(), "a\r\nB: c".into())], vec![], false).is_err());
+        assert!(
+            HttpRequest::build(
+                &caps,
+                "GET",
+                "https://api.example.com/",
+                vec![("X-A".into(), "a\r\nB: c".into())],
+                vec![],
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn link_kinds_and_caps() {
         assert!(LinkKind::new("scene").is_ok());
         assert!(LinkKind::new("custom:duel").is_ok());
-        assert_eq!(LinkKind::new("attach").unwrap_err().kind(), ErrorKind::Denied);
+        assert_eq!(
+            LinkKind::new("attach").unwrap_err().kind(),
+            ErrorKind::Denied
+        );
         assert!(LinkKind::new("custom:").is_err());
         let e = |n| EntityId::new(n).unwrap();
         let kind = LinkKind::new("party").unwrap();
-        let ok = LinkOp::SetLink { kind: kind.clone(), members: vec![e(1), e(2)], ttl: Duration::from_secs(60) };
+        let ok = LinkOp::SetLink {
+            kind: kind.clone(),
+            members: vec![e(1), e(2)],
+            ttl: Duration::from_secs(60),
+        };
         assert!(ok.check().is_ok());
-        let dup = LinkOp::SetLink { kind: kind.clone(), members: vec![e(1), e(1)], ttl: Duration::from_secs(60) };
+        let dup = LinkOp::SetLink {
+            kind: kind.clone(),
+            members: vec![e(1), e(1)],
+            ttl: Duration::from_secs(60),
+        };
         assert!(dup.check().is_err());
-        let long = LinkOp::SetLink { kind, members: vec![e(1), e(2)], ttl: LINK_MAX_TTL + Duration::from_secs(1) };
+        let long = LinkOp::SetLink {
+            kind,
+            members: vec![e(1), e(2)],
+            ttl: LINK_MAX_TTL + Duration::from_secs(1),
+        };
         assert!(long.check().is_err());
     }
 

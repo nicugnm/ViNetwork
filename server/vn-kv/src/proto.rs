@@ -391,7 +391,8 @@ impl<'de> Decode<'de> for KvResponse {
 impl Versioned for KvResponse {
     const TYPE: MessageType = MessageType::new(0x1502);
     const VERSION: SchemaVersion = SchemaVersion::new(1);
-    const MAX_ENCODED_LEN: usize = 16 + 3 + MAX_PAGE * (3 + MAX_KEY + 8 + 3 + MAX_VALUE) + 3 + MAX_KEY;
+    const MAX_ENCODED_LEN: usize =
+        16 + 3 + MAX_PAGE * (3 + MAX_KEY + 8 + 3 + MAX_VALUE) + 3 + MAX_KEY;
     fn decode_body(_v: SchemaVersion, r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Self::decode(r)
     }
@@ -409,7 +410,13 @@ impl KvService {
                 cursor,
                 limit,
             } => self
-                .list(principal, &ns, &prefix, cursor.as_deref(), usize::from(limit))
+                .list(
+                    principal,
+                    &ns,
+                    &prefix,
+                    cursor.as_deref(),
+                    usize::from(limit),
+                )
                 .await
                 .map(KvReply::Page),
             KvOp::Set {

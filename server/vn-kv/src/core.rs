@@ -194,8 +194,14 @@ impl KvReader {
     }
 
     fn decode_entry(&self, ns: &ResourceId, skey: &[u8], raw: &[u8]) -> Result<Entry, KvError> {
-        let payload = envelope::open(&self.tag, self.scope(ns, DATA, skey), RecordKind::Generic, raw)?;
-        let version = read_u64(payload, 0).ok_or_else(|| KvError::Unavailable("short kv record".into()))?;
+        let payload = envelope::open(
+            &self.tag,
+            self.scope(ns, DATA, skey),
+            RecordKind::Generic,
+            raw,
+        )?;
+        let version =
+            read_u64(payload, 0).ok_or_else(|| KvError::Unavailable("short kv record".into()))?;
         Ok(Entry {
             value: payload.get(8..).unwrap_or_default().to_vec(),
             version,
@@ -236,9 +242,13 @@ impl KvReader {
             }
         };
         let end = range_end(&base, max_key.saturating_sub(prefix.len()));
-        let rows = self
-            .engine
-            .scan(DATA, &start, &end, Order::Ascending, limit.saturating_add(1))?;
+        let rows = self.engine.scan(
+            DATA,
+            &start,
+            &end,
+            Order::Ascending,
+            limit.saturating_add(1),
+        )?;
         let mut page = Page::default();
         let mut bytes = 0usize;
         let mut cut = rows.len() > limit;
@@ -320,7 +330,11 @@ struct BatchState {
 impl KvCore {
     /// Opens KV state on `engine` (loads the version counter and every namespace's usage).
     pub fn open(engine: Arc<dyn Engine>, tag: TagKey, limits: KvLimits) -> Result<Self, KvError> {
-        let reader = KvReader { engine, tag, limits };
+        let reader = KvReader {
+            engine,
+            tag,
+            limits,
+        };
         let seq_scope = Scope {
             domain: SEQ_DOMAIN,
             table: META.name(),
@@ -337,7 +351,9 @@ impl KvCore {
         let mut world: u64 = 0;
         let start = [USAGE_PREFIX];
         let end = range_end(&start, 1 + vn_types::ResourceId::MAX_LEN);
-        let rows = reader.engine.scan(META, &start, &end, Order::Ascending, usize::MAX)?;
+        let rows = reader
+            .engine
+            .scan(META, &start, &end, Order::Ascending, usize::MAX)?;
         for (k, raw) in rows {
             let ns = k
                 .get(2..)
@@ -345,7 +361,12 @@ impl KvCore {
                 .and_then(|n| std::str::from_utf8(n).ok())
                 .and_then(|n| ResourceId::new(n).ok())
                 .ok_or_else(|| KvError::Unavailable("bad usage key".into()))?;
-            let p = envelope::open(&reader.tag, reader.scope(&ns, META, &k), RecordKind::Control, &raw)?;
+            let p = envelope::open(
+                &reader.tag,
+                reader.scope(&ns, META, &k),
+                RecordKind::Control,
+                &raw,
+            )?;
             let u = Usage {
                 bytes: read_u64(p, 0).unwrap_or(0),
                 keys: read_u64(p, 8).unwrap_or(0),
@@ -354,7 +375,12 @@ impl KvCore {
             world = world.saturating_add(u.bytes);
             usage.insert(ns, u);
         }
-        tracing::info!(seq, namespaces = usage.len(), world_bytes = world, "kv opened");
+        tracing::info!(
+            seq,
+            namespaces = usage.len(),
+            world_bytes = world,
+            "kv opened"
+        );
         Ok(Self {
             reader,
             seq,
@@ -413,19 +439,42 @@ impl KvCore {
                 .and_then(|b| <[u8; 16]>::try_from(b).ok())
                 .and_then(CallId::new)
                 .ok_or_else(|| KvError::Unavailable("bad dedupe key".into()))?;
-            let p = envelope::open(&self.reader.tag, self.reader.scope(ns, DEDUPE, &k), RecordKind::Generic, &raw)?;
-            let rec = decode_record(p).ok_or_else(|| KvError::Unavailable("bad dedupe record".into()))?;
+            let p = envelope::open(
+                &self.reader.tag,
+                self.reader.scope(ns, DEDUPE, &k),
+                RecordKind::Generic,
+                &raw,
+            )?;
+            let rec =
+                decode_record(p).ok_or_else(|| KvError::Unavailable("bad dedupe record".into()))?;
             table.insert(id, rec, usize::MAX);
         }
         self.dedupe.insert(ns.clone(), table);
         Ok(())
     }
 
-    fn seal(&self, ns: &ResourceId, table: vn_storage::Table, key: &[u8], kind: RecordKind, payload: &[u8]) -> Result<Vec<u8>, KvError> {
-        Ok(envelope::seal(&self.reader.tag, self.reader.scope(ns, table, key), kind, payload)?)
+    fn seal(
+        &self,
+        ns: &ResourceId,
+        table: vn_storage::Table,
+        key: &[u8],
+        kind: RecordKind,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, KvError> {
+        Ok(envelope::seal(
+            &self.reader.tag,
+            self.reader.scope(ns, table, key),
+            kind,
+            payload,
+        )?)
     }
 
-    fn current(&self, st: &BatchState, ns: &ResourceId, skey: &[u8]) -> Result<Option<(u64, usize)>, KvError> {
+    fn current(
+        &self,
+        st: &BatchState,
+        ns: &ResourceId,
+        skey: &[u8],
+    ) -> Result<Option<(u64, usize)>, KvError> {
         if let Some(s) = st.keys.get(skey) {
             return Ok(*s);
         }
@@ -470,7 +519,13 @@ impl KvCore {
         Ok(())
     }
 
-    fn apply_one(&mut self, st: &mut BatchState, w: &WriteRequest, now_ms: u64, dedupe: bool) -> Result<Outcome, KvError> {
+    fn apply_one(
+        &mut self,
+        st: &mut BatchState,
+        w: &WriteRequest,
+        now_ms: u64,
+        dedupe: bool,
+    ) -> Result<Outcome, KvError> {
         self.validate(w)?;
         let ns = &w.namespace;
         let digest = w.digest();
@@ -478,12 +533,19 @@ impl KvCore {
         if dedupe {
             self.ensure_dedupe(ns)?;
             if let Some((d, o)) = st.ids.get(&(ns.clone(), id)) {
-                return if *d == digest { Ok(*o) } else { Err(KvError::Invalid("call id reused for a different request")) };
+                return if *d == digest {
+                    Ok(*o)
+                } else {
+                    Err(KvError::Invalid("call id reused for a different request"))
+                };
             }
             let l = &self.reader.limits;
             let retention = u64::try_from(l.dedupe_retention.as_millis()).unwrap_or(u64::MAX);
             let future = u64::try_from(l.max_future_skew.as_millis()).unwrap_or(u64::MAX);
-            let table = self.dedupe.get(ns).ok_or_else(|| KvError::Unavailable("dedupe table".into()))?;
+            let table = self
+                .dedupe
+                .get(ns)
+                .ok_or_else(|| KvError::Unavailable("dedupe table".into()))?;
             if let Some(rec) = table.get(&id) {
                 return if rec.digest == digest {
                     tracing::debug!(namespace = %ns, "kv write deduplicated");
@@ -514,9 +576,13 @@ impl KvCore {
         let skey = data_key(ns, key);
         let cur = self.current(st, ns, &skey)?;
         match (w.if_version, cur) {
-            (Some(IfVersion::Absent), Some((v, _))) => return Err(KvError::CasMismatch { current: Some(v) }),
+            (Some(IfVersion::Absent), Some((v, _))) => {
+                return Err(KvError::CasMismatch { current: Some(v) });
+            }
             (Some(IfVersion::Is(want)), c) if c.map(|(v, _)| v) != Some(want) => {
-                return Err(KvError::CasMismatch { current: c.map(|(v, _)| v) });
+                return Err(KvError::CasMismatch {
+                    current: c.map(|(v, _)| v),
+                });
             }
             _ => {}
         }
@@ -526,9 +592,16 @@ impl KvCore {
         let outcome = match &w.write {
             KvWrite::Set { value, .. } => {
                 let new_cost = entry_cost(key.len(), value.len());
-                let bytes = usage.bytes.saturating_sub(old_cost).saturating_add(new_cost);
+                let bytes = usage
+                    .bytes
+                    .saturating_sub(old_cost)
+                    .saturating_add(new_cost);
                 let world = st.world.saturating_sub(old_cost).saturating_add(new_cost);
-                let keys = if cur.is_none() { usage.keys.saturating_add(1) } else { usage.keys };
+                let keys = if cur.is_none() {
+                    usage.keys.saturating_add(1)
+                } else {
+                    usage.keys
+                };
                 if cur.is_none() && keys > l.quota_keys {
                     return Err(KvError::QuotaExceeded(Quota::Keys));
                 }
@@ -538,7 +611,10 @@ impl KvCore {
                 if new_cost > old_cost && world > l.world_bytes {
                     return Err(KvError::QuotaExceeded(Quota::World));
                 }
-                let version = st.seq.checked_add(1).ok_or_else(|| KvError::Unavailable("version space exhausted".into()))?;
+                let version = st
+                    .seq
+                    .checked_add(1)
+                    .ok_or_else(|| KvError::Unavailable("version space exhausted".into()))?;
                 let mut payload = Vec::with_capacity(value.len().saturating_add(8));
                 payload.extend_from_slice(&version.to_le_bytes());
                 payload.extend_from_slice(value);
@@ -559,11 +635,19 @@ impl KvCore {
                     st.world = st.world.saturating_sub(old_cost);
                     st.keys.insert(skey, None);
                 }
-                Outcome::Deleted { existed: cur.is_some() }
+                Outcome::Deleted {
+                    existed: cur.is_some(),
+                }
             }
         };
         if let (Some((fkey, epoch)), Some(lease)) = (new_floor, &w.fence) {
-            let sealed = self.seal(&lease.resource, FENCE, &fkey, RecordKind::Control, &epoch.to_le_bytes())?;
+            let sealed = self.seal(
+                &lease.resource,
+                FENCE,
+                &fkey,
+                RecordKind::Control,
+                &epoch.to_le_bytes(),
+            )?;
             st.batch.put(FENCE, fkey.clone(), sealed);
             st.floors.insert(fkey, epoch);
         }
@@ -577,11 +661,15 @@ impl KvCore {
             let sealed = self.seal(ns, DEDUPE, &dkey, RecordKind::Generic, &encode_record(&rec))?;
             st.batch.put(DEDUPE, dkey, sealed);
             let cap = l.dedupe_entries;
-            let table = self.dedupe.get_mut(ns).ok_or_else(|| KvError::Unavailable("dedupe table".into()))?;
+            let table = self
+                .dedupe
+                .get_mut(ns)
+                .ok_or_else(|| KvError::Unavailable("dedupe table".into()))?;
             let evicted = table.insert(id, rec, cap);
             usage.watermark_ms = table.watermark_ms();
             for old in evicted {
-                st.batch.delete(DEDUPE, join(&ns_prefix(ns), old.as_bytes()));
+                st.batch
+                    .delete(DEDUPE, join(&ns_prefix(ns), old.as_bytes()));
             }
             st.ids.insert((ns.clone(), id), (digest, outcome));
         }
@@ -589,7 +677,11 @@ impl KvCore {
         Ok(outcome)
     }
 
-    fn finish(&mut self, mut st: BatchState, results: &mut [Result<Outcome, KvError>]) -> Result<(), KvError> {
+    fn finish(
+        &mut self,
+        mut st: BatchState,
+        results: &mut [Result<Outcome, KvError>],
+    ) -> Result<(), KvError> {
         if st.seq != self.seq {
             let sealed = envelope::seal(
                 &self.reader.tag,
@@ -619,7 +711,11 @@ impl KvCore {
         let t0 = std::time::Instant::now();
         match self.reader.engine.commit(st.batch, Durability::Immediate) {
             Ok(()) => {
-                tracing::trace!(bytes, micros = t0.elapsed().as_micros() as u64, "kv batch committed");
+                tracing::trace!(
+                    bytes,
+                    micros = t0.elapsed().as_micros() as u64,
+                    "kv batch committed"
+                );
                 self.seq = st.seq;
                 self.world_bytes = st.world;
                 self.usage.extend(st.usage);
@@ -659,8 +755,10 @@ impl KvCore {
             };
         }
         let mut st = self.new_state(extra);
-        let mut results: Vec<Result<Outcome, KvError>> =
-            writes.iter().map(|w| self.apply_one(&mut st, w, now_ms, true)).collect();
+        let mut results: Vec<Result<Outcome, KvError>> = writes
+            .iter()
+            .map(|w| self.apply_one(&mut st, w, now_ms, true))
+            .collect();
         let commit = self.finish(st, &mut results);
         Applied { commit, results }
     }
@@ -671,7 +769,11 @@ impl KvCore {
         self.guard()?;
         let nsp = ns_prefix(ns);
         let mut st = self.new_state(WriteBatch::new());
-        st.batch.delete_range(DATA, nsp.clone(), range_end(&nsp, self.reader.limits.max_key));
+        st.batch.delete_range(
+            DATA,
+            nsp.clone(),
+            range_end(&nsp, self.reader.limits.max_key),
+        );
         let mut u = self.usage(ns);
         let removed = u.keys;
         st.world = st.world.saturating_sub(u.bytes);
@@ -684,7 +786,11 @@ impl KvCore {
     }
 
     /// Imports entries as plain sets (owner command `vn admin kv import`): quotas and sizes apply, dedupe does not.
-    pub fn import(&mut self, ns: &ResourceId, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<usize, KvError> {
+    pub fn import(
+        &mut self,
+        ns: &ResourceId,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<usize, KvError> {
         self.guard()?;
         let mut st = self.new_state(WriteBatch::new());
         let filler = CallId::from_parts(0, [0; 10]);
@@ -708,7 +814,8 @@ impl KvCore {
     /// Drops dedupe entries older than the retention horizon from loaded tables (bounded work per call).
     pub fn expire(&mut self, now_ms: u64, max: usize) -> Result<usize, KvError> {
         self.guard()?;
-        let retention = u64::try_from(self.reader.limits.dedupe_retention.as_millis()).unwrap_or(u64::MAX);
+        let retention =
+            u64::try_from(self.reader.limits.dedupe_retention.as_millis()).unwrap_or(u64::MAX);
         let before = now_ms.saturating_sub(retention);
         let mut st = self.new_state(WriteBatch::new());
         let mut n = 0usize;

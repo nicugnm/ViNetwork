@@ -72,7 +72,10 @@ impl Default for KvLimits {
                 per_s: 1000,
                 burst: 2000,
             },
-            lists: RateSpec { per_s: 20, burst: 40 },
+            lists: RateSpec {
+                per_s: 20,
+                burst: 40,
+            },
             list_max_keys: 100,
             list_max_bytes: 256 * 1024,
             max_pending: 64,

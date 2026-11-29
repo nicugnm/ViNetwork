@@ -104,7 +104,10 @@ impl VnError {
     }
     /// Shorthand for [`ErrorKind::Capability`].
     pub fn capability(what: impl fmt::Display) -> Self {
-        Self::new(ErrorKind::Capability, format!("capability not granted: {what}"))
+        Self::new(
+            ErrorKind::Capability,
+            format!("capability not granted: {what}"),
+        )
     }
     /// Shorthand for [`ErrorKind::Validation`].
     pub fn validation(message: impl Into<String>) -> Self {

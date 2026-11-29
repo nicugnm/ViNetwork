@@ -1,0 +1,35 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TF5 (found by the differential suite): arr.push(x) evaluated `#arr + 1` before x, so an x with an
+await, or a call that pushes to arr, overwrote an element.
+
+--- a/dist/transformation/builtins/array.js
++++ b/dist/transformation/builtins/array.js
+@@ -75,8 +75,24 @@
+  * array[#array+1] = el
+  * return (#array + 1)
+  */
++// vn-tsc TF5 (ADR-0004 b.1): `array[#array + 1] = el` computes the index before `el`, but JS
++// evaluates the argument first and reads the length when push runs. An argument with an await or
++// a call that pushes to the same array would overwrite that slot, so on Luau such an argument goes
++// through table.insert (arguments first, then the append) or, when the result is used, a temp.
++function vnIsSideEffectFree(expression) {
++    return lua.isIdentifier(expression) || lua.isStringLiteral(expression) || lua.isNumericLiteral(expression) ||
++        lua.isBooleanLiteral(expression) || lua.isNilLiteral(expression) || lua.isFunctionExpression(expression);
++}
+ function transformSingleElementArrayPush(context, node, caller, param) {
+     const arrayIdentifier = lua.isIdentifier(caller) ? caller : (0, expression_list_1.moveToPrecedingTemp)(context, caller);
++    if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau && !vnIsSideEffectFree(param)) {
++        if (!(0, typescript_1.expressionResultIsUsed)(node)) {
++            const insert = lua.createTableIndexExpression(lua.createIdentifier("table"), lua.createStringLiteral("insert"));
++            context.addPrecedingStatements(lua.createExpressionStatement(lua.createCallExpression(insert, [lua.cloneIdentifier(arrayIdentifier), param], node)));
++            return lua.createNilLiteral();
++        }
++        param = (0, expression_list_1.moveToPrecedingTemp)(context, param);
++    }
+     // #array + 1
+     let lengthExpression = lua.createBinaryExpression(createTableLengthExpression(context, arrayIdentifier), lua.createNumericLiteral(1), lua.SyntaxKind.AdditionOperator);
+     const expressionIsUsed = (0, typescript_1.expressionResultIsUsed)(node);

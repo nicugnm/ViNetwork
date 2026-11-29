@@ -111,7 +111,12 @@ impl ResourceMonitor {
                 capabilities: self.caps.get(id).cloned().unwrap_or_default(),
             })
             .collect();
-        rows.sort_by(|a, b| b.counters.cpu.cmp(&a.counters.cpu).then_with(|| a.resource.cmp(&b.resource)));
+        rows.sort_by(|a, b| {
+            b.counters
+                .cpu
+                .cmp(&a.counters.cpu)
+                .then_with(|| a.resource.cmp(&b.resource))
+        });
         rows
     }
     /// The counters of a resource, if any.

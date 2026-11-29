@@ -33,8 +33,12 @@ fn hex(b: &[u8]) -> String {
     const H: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(b.len().saturating_mul(2));
     for x in b {
-        s.push(char::from(H.get(usize::from(x >> 4)).copied().unwrap_or(b'0')));
-        s.push(char::from(H.get(usize::from(x & 15)).copied().unwrap_or(b'0')));
+        s.push(char::from(
+            H.get(usize::from(x >> 4)).copied().unwrap_or(b'0'),
+        ));
+        s.push(char::from(
+            H.get(usize::from(x & 15)).copied().unwrap_or(b'0'),
+        ));
     }
     s
 }
@@ -79,18 +83,40 @@ pub fn parse(text: &str, limits: &KvLimits) -> Result<Pairs, JsonlError> {
         if raw.trim().is_empty() {
             continue;
         }
-        let max_line = limits.max_key.saturating_add(limits.max_value).saturating_mul(2).saturating_add(128);
+        let max_line = limits
+            .max_key
+            .saturating_add(limits.max_value)
+            .saturating_mul(2)
+            .saturating_add(128);
         if raw.len() > max_line {
-            return Err(JsonlError { line, why: "line too long" });
+            return Err(JsonlError {
+                line,
+                why: "line too long",
+            });
         }
-        let l: Line = serde_json::from_str(raw).map_err(|_| JsonlError { line, why: "not a kv line" })?;
-        let key = unhex(&l.key).ok_or(JsonlError { line, why: "key is not hex" })?;
-        let value = unhex(&l.value).ok_or(JsonlError { line, why: "value is not hex" })?;
+        let l: Line = serde_json::from_str(raw).map_err(|_| JsonlError {
+            line,
+            why: "not a kv line",
+        })?;
+        let key = unhex(&l.key).ok_or(JsonlError {
+            line,
+            why: "key is not hex",
+        })?;
+        let value = unhex(&l.value).ok_or(JsonlError {
+            line,
+            why: "value is not hex",
+        })?;
         if key.is_empty() || key.len() > limits.max_key {
-            return Err(JsonlError { line, why: "key length" });
+            return Err(JsonlError {
+                line,
+                why: "key length",
+            });
         }
         if value.len() > limits.max_value {
-            return Err(JsonlError { line, why: "value too large" });
+            return Err(JsonlError {
+                line,
+                why: "value too large",
+            });
         }
         out.push((key, value));
     }
@@ -104,12 +130,27 @@ mod tests {
     #[test]
     fn round_trip() {
         let e = vec![
-            (b"a".to_vec(), Entry { value: vec![0, 255], version: 3 }),
-            (vec![0xff; 4], Entry { value: vec![], version: 9 }),
+            (
+                b"a".to_vec(),
+                Entry {
+                    value: vec![0, 255],
+                    version: 3,
+                },
+            ),
+            (
+                vec![0xff; 4],
+                Entry {
+                    value: vec![],
+                    version: 9,
+                },
+            ),
         ];
         let text = export(&e);
         let back = parse(&text, &KvLimits::default()).unwrap();
-        assert_eq!(back, vec![(b"a".to_vec(), vec![0, 255]), (vec![0xff; 4], vec![])]);
+        assert_eq!(
+            back,
+            vec![(b"a".to_vec(), vec![0, 255]), (vec![0xff; 4], vec![])]
+        );
     }
 
     #[test]
@@ -119,7 +160,10 @@ mod tests {
         assert!(parse("{\"key\":\"\",\"value\":\"\"}", &l).is_err());
         assert!(parse("{\"key\":\"61\",\"value\":\"\",\"extra\":1}", &l).is_err());
         assert!(parse("not json", &l).is_err());
-        let big = format!("{{\"key\":\"61\",\"value\":\"{}\"}}", "00".repeat(16 * 1024 + 1));
+        let big = format!(
+            "{{\"key\":\"61\",\"value\":\"{}\"}}",
+            "00".repeat(16 * 1024 + 1)
+        );
         assert!(parse(&big, &l).is_err());
     }
 }

@@ -4,11 +4,12 @@
 
 mod common;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::*;
 use proptest::prelude::*;
+use vn_kv::dedupe::call_time_ms;
 use vn_kv::{IfVersion, KvCore, KvError, KvLimits, KvWrite, Outcome, WriteRequest};
 use vn_storage::{MemEngine, TagKey, WriteBatch};
 use vn_types::{FenceEpoch, FencedLease, LeaseKey};
@@ -17,8 +18,18 @@ const NS: [&str; 3] = ["a", "ab", "b"];
 
 #[derive(Debug, Clone)]
 enum Op {
-    Set { ns: usize, key: u8, len: usize, cas: u8, fence: Option<u64> },
-    Delete { ns: usize, key: u8, cas: u8 },
+    Set {
+        ns: usize,
+        key: u8,
+        len: usize,
+        cas: u8,
+        fence: Option<u64>,
+    },
+    Delete {
+        ns: usize,
+        key: u8,
+        cas: u8,
+    },
     Retry(usize),
 }
 
@@ -31,7 +42,7 @@ fn arb_op() -> impl Strategy<Value = Op> {
     ]
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Model {
     data: BTreeMap<(usize, u8), (u64, usize)>,
     floor: BTreeMap<usize, u64>,
@@ -51,54 +62,63 @@ proptest! {
         let engine = Arc::new(MemEngine::new());
         let mut core = KvCore::open(engine, TagKey::insecure_test_key(), limits).unwrap();
         let mut model = Model::default();
-        // Issued requests (for retries) with their first outcome, if it applied.
+        // Every request built so far (retries pick one) and the outcome of its first applied attempt.
         let mut issued: Vec<(WriteRequest, Option<Outcome>, (usize, u8))> = Vec::new();
         let mut t = T0 - 10_000;
-        let mut reqs: Vec<(WriteRequest, Option<usize>, (usize, u8))> = Vec::new();
-        for op in &ops {
-            t += 1;
-            let (req, retry_of, slot) = match op {
-                Op::Set { ns, key, len, cas: c, fence } => {
-                    let mut w = set(NS[*ns], &[*key], &vec![*key; *len], t);
-                    w.if_version = cas_of(&model, *c, (*ns, *key));
-                    w.fence = fence.map(|e| FencedLease {
-                        resource: r(NS[*ns]),
-                        key: LeaseKey::new("L").unwrap(),
-                        epoch: FenceEpoch::new(e),
-                    });
-                    (w, None, (*ns, *key))
-                }
-                Op::Delete { ns, key, cas: c } => {
-                    let mut w = del(NS[*ns], &[*key], t);
-                    w.if_version = cas_of(&model, *c, (*ns, *key));
-                    (w, None, (*ns, *key))
-                }
-                Op::Retry(i) => {
-                    if issued.is_empty() && reqs.is_empty() {
-                        continue;
-                    }
-                    let all: Vec<_> = issued.iter().map(|(w, _, s)| (w.clone(), *s)).chain(reqs.iter().map(|(w, _, s)| (w.clone(), *s))).collect();
-                    let idx = i % all.len();
-                    (all[idx].0.clone(), Some(idx), all[idx].1)
-                }
-            };
-            reqs.push((req, retry_of, slot));
-        }
-        let mut seen_ids: HashSet<[u8; 16]> = HashSet::new();
-        let mut cursor = 0usize;
+        let mut next_op = ops.iter();
+        let mut done = false;
         for size in batch_sizes.iter().cycle() {
-            if cursor >= reqs.len() {
+            if done {
                 break;
             }
-            let end = (cursor + size).min(reqs.len());
-            let chunk: Vec<WriteRequest> = reqs[cursor..end].iter().map(|(w, _, _)| w.clone()).collect();
-            let applied = core.apply(WriteBatch::new(), &chunk, T0);
+            // Build one batch against the model as it stands before the batch, so CAS versions are live and
+            // writes earlier in the same batch race them.
+            let mut chunk: Vec<(WriteRequest, (usize, u8))> = Vec::new();
+            while chunk.len() < *size {
+                let Some(op) = next_op.next() else {
+                    done = true;
+                    break;
+                };
+                t += 1;
+                let built = match op {
+                    Op::Set { ns, key, len, cas: c, fence } => {
+                        let mut w = set(NS[*ns], &[*key], &vec![*key; *len], t);
+                        w.if_version = cas_of(&model, *c, (*ns, *key));
+                        w.fence = fence.map(|e| FencedLease {
+                            resource: r(NS[*ns]),
+                            key: LeaseKey::new("L").unwrap(),
+                            epoch: FenceEpoch::new(e),
+                        });
+                        (w, (*ns, *key))
+                    }
+                    Op::Delete { ns, key, cas: c } => {
+                        let mut w = del(NS[*ns], &[*key], t);
+                        w.if_version = cas_of(&model, *c, (*ns, *key));
+                        (w, (*ns, *key))
+                    }
+                    Op::Retry(i) => {
+                        let pool: Vec<(WriteRequest, (usize, u8))> = issued
+                            .iter()
+                            .map(|(w, _, s)| (w.clone(), *s))
+                            .chain(chunk.iter().cloned())
+                            .collect();
+                        if pool.is_empty() {
+                            continue;
+                        }
+                        pool[i % pool.len()].clone()
+                    }
+                };
+                chunk.push(built);
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+            let writes: Vec<WriteRequest> = chunk.iter().map(|(w, _)| w.clone()).collect();
+            let applied = core.apply(WriteBatch::new(), &writes, T0);
             prop_assert!(applied.commit.is_ok());
-            for ((w, retry_of, slot), res) in reqs[cursor..end].iter().zip(applied.results) {
-                let id = *w.call_id.as_bytes();
-                let first_time = seen_ids.insert(id);
+            for ((w, slot), res) in chunk.iter().zip(applied.results) {
                 let prior = issued.iter().find(|(x, _, _)| x.call_id == w.call_id).and_then(|(_, o, _)| *o);
-                if !first_time && prior.is_some() {
+                if prior.is_some() {
                     // P3: a retry of an applied call is deduplicated (same outcome) or refused Expired; never re-applied.
                     match res {
                         Ok(o) => prop_assert_eq!(Some(o), prior),
@@ -107,23 +127,34 @@ proptest! {
                     }
                     continue;
                 }
-                let _ = retry_of;
-                let expect = model_apply(&mut model, w, *slot);
+                // The model step is committed only when the core applied the call (a refusal changes nothing).
+                let mut trial = model.clone();
+                let expect = model_apply(&mut trial, w, *slot);
                 match (&res, &expect) {
-                    (Ok(got), Ok(want)) => prop_assert_eq!(got, want),
+                    (Ok(got), Ok(want)) => {
+                        prop_assert_eq!(got, want);
+                        model = trial;
+                    }
                     (Err(KvError::CasMismatch { current: a }), Err(KvError::CasMismatch { current: b })) => prop_assert_eq!(a, b),
                     (Err(KvError::StaleLease { floor: a }), Err(KvError::StaleLease { floor: b })) => prop_assert_eq!(a, b),
-                    // An evicted, never-applied call may also be refused by the watermark.
-                    (Err(KvError::Expired), Err(_)) if dedupe_cap < 200_000 => {}
+                    // P3 / ADR-0008 §D7: once the table evicted entries, any call at or below the watermark is refused
+                    // `Expired` whether or not it ever applied (the core cannot know). The watermark only rises, so the
+                    // final one bounds the one in force when the call was refused.
+                    (Err(KvError::Expired), _) => {
+                        prop_assert!(dedupe_cap < 200_000, "Expired without eviction for {:?}", w);
+                        let wm = core.usage(&w.namespace).watermark_ms;
+                        prop_assert!(call_time_ms(&w.call_id) <= wm, "Expired above the watermark {} for {:?}", wm, w);
+                    }
                     _ => prop_assert!(false, "core {:?} vs model {:?} for {:?}", res, expect, w),
                 }
                 if let Some(entry) = issued.iter_mut().find(|(x, _, _)| x.call_id == w.call_id) {
-                    if entry.1.is_none() { entry.1 = res.ok(); }
+                    if entry.1.is_none() {
+                        entry.1 = res.ok();
+                    }
                 } else {
                     issued.push((w.clone(), res.ok(), *slot));
                 }
             }
-            cursor = end;
         }
         // Final state equals the model, per namespace, and usage matches.
         let reader = core.reader();
@@ -142,6 +173,7 @@ fn cas_of(m: &Model, c: u8, slot: (usize, u8)) -> Option<IfVersion> {
     match c {
         0 | 1 => None,
         2 => Some(IfVersion::Absent),
+        // The live version when the batch was built (a write earlier in the same batch makes it stale).
         _ => Some(IfVersion::Is(m.data.get(&slot).map_or(1, |(v, _)| *v))),
     }
 }
@@ -157,9 +189,13 @@ fn model_apply(m: &mut Model, w: &WriteRequest, slot: (usize, u8)) -> Result<Out
         new_floor = Some(f.epoch.get().max(floor));
     }
     match (w.if_version, cur) {
-        (Some(IfVersion::Absent), Some((v, _))) => return Err(KvError::CasMismatch { current: Some(v) }),
+        (Some(IfVersion::Absent), Some((v, _))) => {
+            return Err(KvError::CasMismatch { current: Some(v) });
+        }
         (Some(IfVersion::Is(want)), c) if c.map(|(v, _)| v) != Some(want) => {
-            return Err(KvError::CasMismatch { current: c.map(|(v, _)| v) });
+            return Err(KvError::CasMismatch {
+                current: c.map(|(v, _)| v),
+            });
         }
         _ => {}
     }
@@ -170,8 +206,12 @@ fn model_apply(m: &mut Model, w: &WriteRequest, slot: (usize, u8)) -> Result<Out
         KvWrite::Set { value, .. } => {
             m.last_version += 1;
             m.data.insert(slot, (m.last_version, value.len()));
-            Ok(Outcome::Set { version: m.last_version })
+            Ok(Outcome::Set {
+                version: m.last_version,
+            })
         }
-        KvWrite::Delete { .. } => Ok(Outcome::Deleted { existed: m.data.remove(&slot).is_some() }),
+        KvWrite::Delete { .. } => Ok(Outcome::Deleted {
+            existed: m.data.remove(&slot).is_some(),
+        }),
     }
 }

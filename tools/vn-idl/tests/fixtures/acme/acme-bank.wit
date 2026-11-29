@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative owner plugin package (ADR-0006 §3b): the owner's DB plugin `acme-bank`.
+/// The owner's database plugin; any database.
+package acme:bank@1.0.0;
+
+/// Shared types.
+interface types {
+  /// No player and no amount: the plugin acts for ctx.attested's player and prices from its own data.
+  record purchase {
+    item: u16,
+    count: u8,
+  }
+
+  /// @vn open
+  enum bank-error {
+    other,
+    insufficient,
+    stale-fence,
+    nothing-due,
+  }
+}
+
+/// Purchases.
+/// @vn plugin-service
+interface shop {
+  use types.{purchase, bank-error};
+
+  /// Prices from the owner's catalog; debit and item grant in one transaction of the owner's database.
+  /// @vn mutating receipt=acme:shop/types.buy-request receipt-bind(p.item = item, p.count = count) errors=value
+  buy: async func(p: purchase) -> result<_, bank-error>;
+}
+
+/// Payouts.
+/// @vn plugin-service
+interface bank {
+  use types.{bank-error};
+
+  /// Pays the verified player's share of the fenced (key, epoch) once; the amount comes from the
+  /// plugin's own table.
+  /// @vn mutating fenced receipt=acme:heist/types.collect-share errors=value
+  credit: async func() -> result<_, bank-error>;
+}

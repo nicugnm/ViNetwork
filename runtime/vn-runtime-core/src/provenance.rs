@@ -62,7 +62,9 @@ pub fn classify(record: Option<&ProvenanceRecord>, operator: &PublisherId) -> Pr
         None => ProvenanceClass::Unknown,
         Some(r) if &r.operator != operator => ProvenanceClass::ThirdParty,
         Some(r) if r.packages.is_empty() => ProvenanceClass::Unknown,
-        Some(r) if r.packages.iter().all(|p| &p.publisher == operator) => ProvenanceClass::FirstParty,
+        Some(r) if r.packages.iter().all(|p| &p.publisher == operator) => {
+            ProvenanceClass::FirstParty
+        }
         Some(_) => ProvenanceClass::ThirdParty,
     }
 }
@@ -155,7 +157,10 @@ mod tests {
             operator: PublisherId("someone".into()),
             packages: vec![pkg("someone")],
         };
-        assert_eq!(classify(Some(&other_operator), &op()), ProvenanceClass::ThirdParty);
+        assert_eq!(
+            classify(Some(&other_operator), &op()),
+            ProvenanceClass::ThirdParty
+        );
         assert_eq!(classify(None, &op()), ProvenanceClass::Unknown);
     }
 
@@ -168,13 +173,31 @@ mod tests {
         assert_eq!(p.grants, [Capability::Kv].into_iter().collect());
         // Production: first party only.
         assert_eq!(
-            check_eval(Side::Sim, &eval, Profile::Production, ProvenanceClass::ThirdParty),
+            check_eval(
+                Side::Sim,
+                &eval,
+                Profile::Production,
+                ProvenanceClass::ThirdParty
+            ),
             Err(EvalRefusal::Provenance(ProvenanceClass::ThirdParty))
         );
-        assert!(check_eval(Side::Sim, &eval, Profile::Production, ProvenanceClass::FirstParty).is_ok());
+        assert!(
+            check_eval(
+                Side::Sim,
+                &eval,
+                Profile::Production,
+                ProvenanceClass::FirstParty
+            )
+            .is_ok()
+        );
         // Never on clients, never without the grant, never with http.
         assert_eq!(
-            check_eval(Side::Client, &eval, Profile::Dev, ProvenanceClass::FirstParty),
+            check_eval(
+                Side::Client,
+                &eval,
+                Profile::Dev,
+                ProvenanceClass::FirstParty
+            ),
             Err(EvalRefusal::Client)
         );
         let plain = EffectiveCaps::from_caps(Side::Sim, [Capability::Kv]);

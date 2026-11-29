@@ -45,7 +45,11 @@ struct Harness {
 
 impl Harness {
     fn dialled_ips(&self) -> Vec<IpAddr> {
-        self.connector.dialled().iter().map(SocketAddr::ip).collect()
+        self.connector
+            .dialled()
+            .iter()
+            .map(SocketAddr::ip)
+            .collect()
     }
     fn assert_only_public_dialled(&self) {
         for ip in self.dialled_ips() {
@@ -142,12 +146,19 @@ async fn not_allow_listed_never_resolves_or_dials() {
         "https://evil.example/ok",
         "https://8.8.8.8/",
     ] {
-        let e = h.broker.fetch(&shop(), HttpRequest::get(url)).await.unwrap_err();
+        let e = h
+            .broker
+            .fetch(&shop(), HttpRequest::get(url))
+            .await
+            .unwrap_err();
         assert!(matches!(e, EgressError::NotAllowed { .. }), "{url}: {e:?}");
     }
     let e = h
         .broker
-        .fetch(&Caller::new(res("nobody")), HttpRequest::get("https://api.example.com/ok"))
+        .fetch(
+            &Caller::new(res("nobody")),
+            HttpRequest::get("https://api.example.com/ok"),
+        )
         .await
         .unwrap_err();
     assert_eq!(e, EgressError::NoCapability);
@@ -159,8 +170,10 @@ async fn not_allow_listed_never_resolves_or_dials() {
 async fn dns_rebinding_never_reaches_the_second_answer() {
     let h = harness(vec![dest("https://rebind.example.com")]).await;
     // First answer public, every later answer loopback / metadata (classic rebinding).
-    h.resolver
-        .set("rebind.example.com", &[&[PUBLIC_A], &["127.0.0.1"], &["169.254.169.254"]]);
+    h.resolver.set(
+        "rebind.example.com",
+        &[&[PUBLIC_A], &["127.0.0.1"], &["169.254.169.254"]],
+    );
     let ok = h
         .broker
         .fetch(&shop(), HttpRequest::get("https://rebind.example.com/ok"))
@@ -175,7 +188,13 @@ async fn dns_rebinding_never_reaches_the_second_answer() {
         .await
         .unwrap_err();
     assert!(
-        matches!(e, EgressError::DeniedAddress { class: AddrClass::Loopback, .. }),
+        matches!(
+            e,
+            EgressError::DeniedAddress {
+                class: AddrClass::Loopback,
+                ..
+            }
+        ),
         "{e:?}"
     );
     let e = h
@@ -184,7 +203,13 @@ async fn dns_rebinding_never_reaches_the_second_answer() {
         .await
         .unwrap_err();
     assert!(
-        matches!(e, EgressError::DeniedAddress { class: AddrClass::Metadata, .. }),
+        matches!(
+            e,
+            EgressError::DeniedAddress {
+                class: AddrClass::Metadata,
+                ..
+            }
+        ),
         "{e:?}"
     );
     assert_eq!(h.dialled_ips(), vec![PUBLIC_A.parse::<IpAddr>().unwrap()]);
@@ -194,14 +219,21 @@ async fn dns_rebinding_never_reaches_the_second_answer() {
 #[tokio::test]
 async fn mixed_answers_are_refused_whole() {
     let h = harness(vec![dest("https://mixed.example.com")]).await;
-    h.resolver.set("mixed.example.com", &[&[PUBLIC_A, "10.0.0.7"]]);
+    h.resolver
+        .set("mixed.example.com", &[&[PUBLIC_A, "10.0.0.7"]]);
     let e = h
         .broker
         .fetch(&shop(), HttpRequest::get("https://mixed.example.com/ok"))
         .await
         .unwrap_err();
     assert!(
-        matches!(e, EgressError::DeniedAddress { class: AddrClass::Private, .. }),
+        matches!(
+            e,
+            EgressError::DeniedAddress {
+                class: AddrClass::Private,
+                ..
+            }
+        ),
         "{e:?}"
     );
     assert!(h.connector.dialled().is_empty());
@@ -302,7 +334,11 @@ async fn decimal_hex_octal_and_short_ipv4_hosts_are_refused() {
         "https://api.example.com@2130706433/",
         "https://api.example.com:443@127.0.0.1/",
     ] {
-        let e = h.broker.fetch(&shop(), HttpRequest::get(url)).await.unwrap_err();
+        let e = h
+            .broker
+            .fetch(&shop(), HttpRequest::get(url))
+            .await
+            .unwrap_err();
         assert!(matches!(e, EgressError::Url(_)), "{url}: {e:?}");
     }
     assert!(h.resolver.lookups.lock().unwrap().is_empty());
@@ -334,33 +370,63 @@ async fn every_redirect_hop_is_rechecked() {
     ])
     .await;
     h.resolver.set("internal.example.com", &[&["192.168.1.10"]]);
-    let cases: &[(&str, fn(&EgressError) -> bool)] = &[
+    type Check = fn(&EgressError) -> bool;
+    let cases: &[(&str, Check)] = &[
         // https → http downgrade to metadata
-        ("http://169.254.169.254/latest/meta-data", |e| *e == EgressError::PlainHttp),
+        ("http://169.254.169.254/latest/meta-data", |e| {
+            *e == EgressError::PlainHttp
+        }),
         // metadata over https, not allow-listed
-        ("https://169.254.169.254/latest", |e| matches!(e, EgressError::NotAllowed { .. })),
+        ("https://169.254.169.254/latest", |e| {
+            matches!(e, EgressError::NotAllowed { .. })
+        }),
         // allow-listed name that resolves privately
         ("https://internal.example.com/ok", |e| {
-            matches!(e, EgressError::DeniedAddress { class: AddrClass::Private, .. })
+            matches!(
+                e,
+                EgressError::DeniedAddress {
+                    class: AddrClass::Private,
+                    ..
+                }
+            )
         }),
         // not allow-listed name
-        ("https://evil.example/ok", |e| matches!(e, EgressError::NotAllowed { .. })),
+        ("https://evil.example/ok", |e| {
+            matches!(e, EgressError::NotAllowed { .. })
+        }),
         // decimal IP in Location
-        ("https://2130706433/", |e| matches!(e, EgressError::BadRedirect(_))),
+        ("https://2130706433/", |e| {
+            matches!(e, EgressError::BadRedirect(_))
+        }),
         // userinfo in Location
-        ("https://api.example.com%40127.0.0.1/", |e| matches!(e, EgressError::BadRedirect(_))),
-        ("https://x@other.example.com/ok", |e| matches!(e, EgressError::BadRedirect(_))),
+        ("https://api.example.com%40127.0.0.1/", |e| {
+            matches!(e, EgressError::BadRedirect(_))
+        }),
+        ("https://x@other.example.com/ok", |e| {
+            matches!(e, EgressError::BadRedirect(_))
+        }),
         // mapped IPv6 literal in Location
-        ("https://[::ffff:127.0.0.1]/", |e| matches!(e, EgressError::NotAllowed { .. })),
+        ("https://[::ffff:127.0.0.1]/", |e| {
+            matches!(e, EgressError::NotAllowed { .. })
+        }),
     ];
     for (to, check) in cases {
         let enc: String = to
             .bytes()
-            .map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") })
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
             .collect();
         let e = h
             .broker
-            .fetch(&shop(), HttpRequest::get(format!("https://api.example.com/redirect?to={enc}")))
+            .fetch(
+                &shop(),
+                HttpRequest::get(format!("https://api.example.com/redirect?to={enc}")),
+            )
             .await
             .unwrap_err();
         assert!(check(&e), "redirect to {to}: {e:?}");
@@ -371,7 +437,9 @@ async fn every_redirect_hop_is_rechecked() {
         .broker
         .fetch(
             &shop(),
-            HttpRequest::get("https://api.example.com/redirect?to=https%3A%2F%2Fother.example.com%2Fok"),
+            HttpRequest::get(
+                "https://api.example.com/redirect?to=https%3A%2F%2Fother.example.com%2Fok",
+            ),
         )
         .await
         .unwrap();
@@ -397,7 +465,11 @@ async fn credentials_are_injected_per_hop_and_never_caller_chosen() {
     let mut creds = CredentialStore::new();
     let api = vn_egress::url::parse_origin("https://api.example.com").unwrap();
     creds
-        .insert(res("shop"), api, Credential::Bearer(Secret::new("tok-shop")))
+        .insert(
+            res("shop"),
+            api,
+            Credential::Bearer(Secret::new("tok-shop")),
+        )
         .unwrap();
     let h = harness_with(
         default_policy(vec![
@@ -416,7 +488,15 @@ async fn credentials_are_injected_per_hop_and_never_caller_chosen() {
         .unwrap();
     assert!(body_str(&r.body).contains("authorization: Bearer tok-shop\n"));
     // A caller may not set the injected header, Host, framing or framework headers.
-    for name in ["Authorization", "Host", "Transfer-Encoding", "Content-Length", "Connection", "VN-Fence", "Proxy-Foo"] {
+    for name in [
+        "Authorization",
+        "Host",
+        "Transfer-Encoding",
+        "Content-Length",
+        "Connection",
+        "VN-Fence",
+        "Proxy-Foo",
+    ] {
         let mut req = HttpRequest::get("https://api.example.com/echo");
         req.headers.push((name.into(), b"x".to_vec()));
         let e = h.broker.fetch(&shop(), req).await.unwrap_err();
@@ -424,10 +504,16 @@ async fn credentials_are_injected_per_hop_and_never_caller_chosen() {
     }
     // Header injection through values is refused.
     let mut req = HttpRequest::get("https://api.example.com/echo");
-    req.headers.push(("x-a".into(), b"1\r\nAuthorization: Bearer stolen".to_vec()));
-    assert!(matches!(h.broker.fetch(&shop(), req).await.unwrap_err(), EgressError::BadHeader(_)));
+    req.headers
+        .push(("x-a".into(), b"1\r\nAuthorization: Bearer stolen".to_vec()));
+    assert!(matches!(
+        h.broker.fetch(&shop(), req).await.unwrap_err(),
+        EgressError::BadHeader(_)
+    ));
     // A redirect to another origin: no credential there, and the caller's cookie is dropped.
-    let mut req = HttpRequest::get("https://api.example.com/redirect?to=https%3A%2F%2Fother.example.com%2Fecho");
+    let mut req = HttpRequest::get(
+        "https://api.example.com/redirect?to=https%3A%2F%2Fother.example.com%2Fecho",
+    );
     req.headers.push(("cookie".into(), b"session=1".to_vec()));
     let r = h.broker.fetch(&shop(), req).await.unwrap();
     let echo = body_str(&r.body);
@@ -436,11 +522,18 @@ async fn credentials_are_injected_per_hop_and_never_caller_chosen() {
     assert!(!echo.contains("cookie"), "{echo}");
     // Another resource gets no credential for the same origin.
     let mut p = default_policy(vec![dest("https://api.example.com")]);
-    p.set(res("other"), PrincipalPolicy::allow([dest("https://api.example.com")])).unwrap();
+    p.set(
+        res("other"),
+        PrincipalPolicy::allow([dest("https://api.example.com")]),
+    )
+    .unwrap();
     h.broker.set_policy(p);
     let r = h
         .broker
-        .fetch(&Caller::new(res("other")), HttpRequest::get("https://api.example.com/echo"))
+        .fetch(
+            &Caller::new(res("other")),
+            HttpRequest::get("https://api.example.com/echo"),
+        )
         .await
         .unwrap();
     assert!(!body_str(&r.body).contains("authorization"));
@@ -481,15 +574,24 @@ async fn size_and_time_caps() {
     // The caller's own deadline can only shorten the destination's.
     let mut req = HttpRequest::get("https://api.example.com/stall");
     req.timeout = Some(Duration::from_millis(200));
-    assert_eq!(h.broker.fetch(&shop(), req).await.unwrap_err(), EgressError::Timeout);
+    assert_eq!(
+        h.broker.fetch(&shop(), req).await.unwrap_err(),
+        EgressError::Timeout
+    );
     let mut req = HttpRequest::get("https://api.example.com/echo");
     req.method = Method::POST;
     req.body = Bytes::from(vec![0u8; (1 << 20) + 1]);
-    assert_eq!(h.broker.fetch(&shop(), req).await.unwrap_err(), EgressError::RequestTooLarge);
+    assert_eq!(
+        h.broker.fetch(&shop(), req).await.unwrap_err(),
+        EgressError::RequestTooLarge
+    );
     for m in [Method::CONNECT, Method::TRACE] {
         let mut req = HttpRequest::get("https://api.example.com/ok");
         req.method = m;
-        assert_eq!(h.broker.fetch(&shop(), req).await.unwrap_err(), EgressError::BadMethod);
+        assert_eq!(
+            h.broker.fetch(&shop(), req).await.unwrap_err(),
+            EgressError::BadMethod
+        );
     }
 }
 
@@ -505,7 +607,13 @@ async fn rate_and_in_flight_limits_fail_at_once() {
         },
     )
     .unwrap();
-    let h = harness_with(p, CredentialStore::new(), Arc::new(NoLeaseAuthority), BrokerConfig::default()).await;
+    let h = harness_with(
+        p,
+        CredentialStore::new(),
+        Arc::new(NoLeaseAuthority),
+        BrokerConfig::default(),
+    )
+    .await;
     for _ in 0..2 {
         h.broker
             .fetch(&shop(), HttpRequest::get("https://api.example.com/ok"))
@@ -517,7 +625,9 @@ async fn rate_and_in_flight_limits_fail_at_once() {
         .fetch(&shop(), HttpRequest::get("https://api.example.com/ok"))
         .await
         .unwrap_err();
-    assert!(matches!(e, EgressError::RateLimited { retry_after_ms } if retry_after_ms > 0 && retry_after_ms <= 1000));
+    assert!(
+        matches!(e, EgressError::RateLimited { retry_after_ms } if retry_after_ms > 0 && retry_after_ms <= 1000)
+    );
 }
 
 #[tokio::test]
@@ -553,7 +663,10 @@ async fn fenced_calls_need_admission_and_carry_the_fence() {
     let h = harness(vec![dest("https://api.example.com")]).await;
     let mut req = HttpRequest::get("https://api.example.com/echo");
     req.fence = Some(lease("shop"));
-    assert_eq!(h.broker.fetch(&shop(), req).await.unwrap_err(), EgressError::StaleLease);
+    assert_eq!(
+        h.broker.fetch(&shop(), req).await.unwrap_err(),
+        EgressError::StaleLease
+    );
     let h = harness_with(
         default_policy(vec![dest("https://api.example.com")]),
         CredentialStore::new(),
@@ -567,13 +680,19 @@ async fn fenced_calls_need_admission_and_carry_the_fence() {
     req.receipt = Some(Bytes::from_static(&[0xfb, 0xff]));
     let r = h.broker.fetch(&shop(), req).await.unwrap();
     let echo = body_str(&r.body);
-    assert!(echo.contains("vn-fence: shop/heist%2Fvault%201;epoch=7\n"), "{echo}");
+    assert!(
+        echo.contains("vn-fence: shop/heist%2Fvault%201;epoch=7\n"),
+        "{echo}"
+    );
     assert!(echo.contains("idempotency-key: k-1\n"), "{echo}");
     assert!(echo.contains("vn-receipt: -_8\n"), "{echo}");
     // Another resource's lease is refused even by an admitting authority.
     let mut req = HttpRequest::get("https://api.example.com/echo");
     req.fence = Some(lease("bank"));
-    assert_eq!(h.broker.fetch(&shop(), req).await.unwrap_err(), EgressError::StaleLease);
+    assert_eq!(
+        h.broker.fetch(&shop(), req).await.unwrap_err(),
+        EgressError::StaleLease
+    );
 }
 
 #[tokio::test]
@@ -594,26 +713,70 @@ async fn resources_never_get_raw_sockets_plugins_only_with_grants() {
         },
     )
     .unwrap();
-    let h = harness_with(p, CredentialStore::new(), Arc::new(NoLeaseAuthority), BrokerConfig::default()).await;
+    let h = harness_with(
+        p,
+        CredentialStore::new(),
+        Arc::new(NoLeaseAuthority),
+        BrokerConfig::default(),
+    )
+    .await;
     h.resolver.set("db.internal.example", &[&["10.0.0.5"]]);
     h.resolver.set("noapproval.example", &[&["10.0.0.6"]]);
     // TD3: a resource principal has no raw path at all.
     assert_eq!(
-        h.broker.connect_raw(&shop(), "api.example.com:443").await.unwrap_err(),
+        h.broker
+            .connect_raw(&shop(), "api.example.com:443")
+            .await
+            .unwrap_err(),
         EgressError::NotPermitted
     );
     let pg = Caller::new(plugin("pg"));
-    let s = h.broker.connect_raw(&pg, "db.internal.example:5432").await.unwrap();
+    let s = h
+        .broker
+        .connect_raw(&pg, "db.internal.example:5432")
+        .await
+        .unwrap();
     drop(s);
     assert_eq!(h.dialled_ips(), vec!["10.0.0.5".parse::<IpAddr>().unwrap()]);
-    let e = h.broker.connect_raw(&pg, "noapproval.example:5432").await.unwrap_err();
-    assert!(matches!(e, EgressError::DeniedAddress { class: AddrClass::Private, .. }), "{e:?}");
-    let e = h.broker.connect_raw(&pg, "db.internal.example:5433").await.unwrap_err();
+    let e = h
+        .broker
+        .connect_raw(&pg, "noapproval.example:5432")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            EgressError::DeniedAddress {
+                class: AddrClass::Private,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    let e = h
+        .broker
+        .connect_raw(&pg, "db.internal.example:5433")
+        .await
+        .unwrap_err();
     assert!(matches!(e, EgressError::NotAllowed { .. }), "{e:?}");
     // Approved-private never opens metadata or link-local.
-    h.resolver.set("db.internal.example", &[&["169.254.169.254"]]);
-    let e = h.broker.connect_raw(&pg, "db.internal.example:5432").await.unwrap_err();
-    assert!(matches!(e, EgressError::DeniedAddress { class: AddrClass::Metadata, .. }), "{e:?}");
+    h.resolver
+        .set("db.internal.example", &[&["169.254.169.254"]]);
+    let e = h
+        .broker
+        .connect_raw(&pg, "db.internal.example:5432")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            EgressError::DeniedAddress {
+                class: AddrClass::Metadata,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
 }
 
 #[tokio::test]
@@ -624,14 +787,33 @@ async fn operator_blocks_cover_cluster_addresses() {
         },
         false,
     );
-    p.set(res("shop"), PrincipalPolicy::allow([dest("https://api.example.com")])).unwrap();
-    let h = harness_with(p, CredentialStore::new(), Arc::new(NoLeaseAuthority), BrokerConfig::default()).await;
+    p.set(
+        res("shop"),
+        PrincipalPolicy::allow([dest("https://api.example.com")]),
+    )
+    .unwrap();
+    let h = harness_with(
+        p,
+        CredentialStore::new(),
+        Arc::new(NoLeaseAuthority),
+        BrokerConfig::default(),
+    )
+    .await;
     let e = h
         .broker
         .fetch(&shop(), HttpRequest::get("https://api.example.com/ok"))
         .await
         .unwrap_err();
-    assert!(matches!(e, EgressError::DeniedAddress { class: AddrClass::ExtraDenied, .. }), "{e:?}");
+    assert!(
+        matches!(
+            e,
+            EgressError::DeniedAddress {
+                class: AddrClass::ExtraDenied,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
     assert!(h.connector.dialled().is_empty());
 }
 
@@ -642,7 +824,11 @@ async fn plain_http_only_with_the_dev_switch() {
     resolver.set("api.example.com", &[&[PUBLIC_A]]);
     let connector = Arc::new(RoutingConnector::new(server));
     let mut p = EgressPolicy::new(AddressRule::default(), true);
-    p.set(res("shop"), PrincipalPolicy::allow([dest("http://api.example.com")])).unwrap();
+    p.set(
+        res("shop"),
+        PrincipalPolicy::allow([dest("http://api.example.com")]),
+    )
+    .unwrap();
     let broker = EgressBroker::with_seams(
         BrokerConfig::default(),
         p,
@@ -652,9 +838,19 @@ async fn plain_http_only_with_the_dev_switch() {
         Arc::new(NoLeaseAuthority),
     )
     .unwrap();
-    let r = broker.fetch(&shop(), HttpRequest::get("http://api.example.com/ok")).await.unwrap();
+    let r = broker
+        .fetch(&shop(), HttpRequest::get("http://api.example.com/ok"))
+        .await
+        .unwrap();
     assert_eq!(r.body, Bytes::from_static(b"hello"));
     assert_eq!(connector.dialled()[0].port(), 80);
     let mut strict = EgressPolicy::default();
-    assert!(strict.set(res("shop"), PrincipalPolicy::allow([dest("http://api.example.com")])).is_err());
+    assert!(
+        strict
+            .set(
+                res("shop"),
+                PrincipalPolicy::allow([dest("http://api.example.com")])
+            )
+            .is_err()
+    );
 }

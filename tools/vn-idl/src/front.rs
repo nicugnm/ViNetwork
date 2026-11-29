@@ -12,12 +12,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 use wit_parser::{
-    FunctionKind, Handle, Resolve, Stability, Type, TypeDefKind, TypeId, TypeOwner, UnresolvedPackageGroup,
+    FunctionKind, Handle, Resolve, Stability, Type, TypeDefKind, TypeId, TypeOwner,
+    UnresolvedPackageGroup,
 };
 
 use crate::ir::{
-    Api, Case, EnumCase, Field, FnKind, Function, Gate, IR_FORMAT, Interface, Package, Param, Ty, TypeDef, TypeKind,
-    TypeRef, Use, World, WorldItem,
+    Api, Case, EnumCase, Field, FnKind, Function, Gate, IR_FORMAT, Interface, Package, Param, Ty,
+    TypeDef, TypeKind, TypeRef, Use, World, WorldItem,
 };
 use crate::lint::{Diagnostic, Severity};
 use crate::tags::{Tags, parse_tag_line, split_docs};
@@ -51,7 +52,8 @@ impl Loaded {
 
 /// Read every `*.wit` file directly in `dir`, sorted by file name. `label` prefixes the names.
 pub fn read_dir(dir: &Path, label: &str, external: bool) -> Result<Vec<Source>, IdlError> {
-    let entries = std::fs::read_dir(dir).map_err(|e| IdlError::Io(dir.display().to_string(), e.to_string()))?;
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| IdlError::Io(dir.display().to_string(), e.to_string()))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| IdlError::Io(dir.display().to_string(), e.to_string()))?;
@@ -63,14 +65,30 @@ pub fn read_dir(dir: &Path, label: &str, external: bool) -> Result<Vec<Source>, 
     paths.sort();
     let mut out = Vec::new();
     for p in paths {
-        let meta = std::fs::metadata(&p).map_err(|e| IdlError::Io(p.display().to_string(), e.to_string()))?;
+        let meta = std::fs::metadata(&p)
+            .map_err(|e| IdlError::Io(p.display().to_string(), e.to_string()))?;
         if meta.len() > MAX_SOURCE_BYTES as u64 {
-            return Err(IdlError::Limit(format!("{} is larger than {MAX_SOURCE_BYTES} bytes", p.display())));
+            return Err(IdlError::Limit(format!(
+                "{} is larger than {MAX_SOURCE_BYTES} bytes",
+                p.display()
+            )));
         }
-        let text = std::fs::read_to_string(&p).map_err(|e| IdlError::Io(p.display().to_string(), e.to_string()))?;
-        let file = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-        let name = if label.is_empty() { file } else { format!("{label}/{file}") };
-        out.push(Source { name, text, external });
+        let text = std::fs::read_to_string(&p)
+            .map_err(|e| IdlError::Io(p.display().to_string(), e.to_string()))?;
+        let file = p
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let name = if label.is_empty() {
+            file
+        } else {
+            format!("{label}/{file}")
+        };
+        out.push(Source {
+            name,
+            text,
+            external,
+        });
     }
     Ok(out)
 }
@@ -81,11 +99,18 @@ pub fn load(sources: &[Source]) -> Result<Loaded, IdlError> {
         return Err(IdlError::Parse("no .wit sources".into()));
     }
     if sources.len() > MAX_SOURCES {
-        return Err(IdlError::Limit(format!("more than {MAX_SOURCES} .wit sources")));
+        return Err(IdlError::Limit(format!(
+            "more than {MAX_SOURCES} .wit sources"
+        )));
     }
-    let total: usize = sources.iter().map(|s| s.text.len()).fold(0usize, usize::saturating_add);
+    let total: usize = sources
+        .iter()
+        .map(|s| s.text.len())
+        .fold(0usize, usize::saturating_add);
     if total > MAX_SOURCE_BYTES.saturating_mul(4) {
-        return Err(IdlError::Limit("WIT sources exceed the total size limit".into()));
+        return Err(IdlError::Limit(
+            "WIT sources exceed the total size limit".into(),
+        ));
     }
     let result = catch_unwind(AssertUnwindSafe(|| resolve_sources(sources)));
     match result {
@@ -98,9 +123,14 @@ fn resolve_sources(sources: &[Source]) -> Result<Loaded, IdlError> {
     let mut groups: Vec<UnresolvedPackageGroup> = Vec::new();
     let mut external_pkgs: BTreeSet<String> = BTreeSet::new();
     for s in sources {
-        let g = UnresolvedPackageGroup::parse(&s.name, &s.text).map_err(|(map, e)| IdlError::Parse(e.render(&map)))?;
+        let text = blank_plain_comments(&s.text);
+        let g = UnresolvedPackageGroup::parse(&s.name, &text)
+            .map_err(|(map, e)| IdlError::Parse(e.render(&map)))?;
         if !g.nested.is_empty() {
-            return Err(IdlError::Parse(format!("{}: nested packages are outside the ViNetwork profile", s.name)));
+            return Err(IdlError::Parse(format!(
+                "{}: nested packages are outside the ViNetwork profile",
+                s.name
+            )));
         }
         let name = format!("{}:{}", g.main.name.namespace, g.main.name.name);
         if s.external {
@@ -118,9 +148,41 @@ fn resolve_sources(sources: &[Source]) -> Result<Loaded, IdlError> {
     if let Err(e) = resolve.push_groups(main, deps) {
         return Err(IdlError::Resolve(e.render(&resolve.source_map)));
     }
-    let mut b = Builder { resolve: &resolve, loaded: Loaded::default() };
+    let mut b = Builder {
+        resolve: &resolve,
+        loaded: Loaded::default(),
+    };
     b.build(&external_pkgs);
     Ok(b.loaded)
+}
+
+/// wit-parser 0.263 keeps plain `//` comments in `Docs` together with `///` lines, so licence
+/// headers and implementation notes would reach published docs and could break the "tags are the
+/// last doc lines" rule. Replace every plain line comment with spaces (byte offsets, and so
+/// diagnostics, are unchanged). `///` lines and `/* */` blocks are kept. WIT has no string
+/// literals, so a `//` outside a doc line always starts a comment.
+pub fn blank_plain_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        match line.find("//") {
+            Some(at) if !line.get(at..).is_some_and(|r| r.starts_with("///")) => {
+                let (code, comment) = (line.get(..at).unwrap_or(""), line.get(at..).unwrap_or(""));
+                out.push_str(code);
+                for ch in comment.chars() {
+                    if ch == '\n' || ch == '\r' {
+                        out.push(ch);
+                    } else {
+                        // Keep the byte length of multi-byte characters.
+                        for _ in 0..ch.len_utf8() {
+                            out.push(' ');
+                        }
+                    }
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
 }
 
 struct Builder<'r> {
@@ -131,12 +193,17 @@ struct Builder<'r> {
 fn gate_of(s: &Stability) -> Gate {
     match s {
         Stability::Unknown => Gate::None,
-        Stability::Stable { since, deprecated } => {
-            Gate::Stable { since: since.to_string(), deprecated: deprecated.as_ref().map(|v| v.to_string()) }
-        }
-        Stability::Unstable { feature, deprecated } => {
-            Gate::Unstable { feature: feature.clone(), deprecated: deprecated.as_ref().map(|v| v.to_string()) }
-        }
+        Stability::Stable { since, deprecated } => Gate::Stable {
+            since: since.to_string(),
+            deprecated: deprecated.as_ref().map(|v| v.to_string()),
+        },
+        Stability::Unstable {
+            feature,
+            deprecated,
+        } => Gate::Unstable {
+            feature: feature.clone(),
+            deprecated: deprecated.as_ref().map(|v| v.to_string()),
+        },
     }
 }
 
@@ -158,7 +225,11 @@ impl Builder<'_> {
     }
 
     /// Split docs and parse tags; `param=` lines are returned separately keyed by parameter.
-    fn docs_tags(&mut self, item: &str, docs: &wit_parser::Docs) -> (String, Tags, BTreeMap<String, Tags>) {
+    fn docs_tags(
+        &mut self,
+        item: &str,
+        docs: &wit_parser::Docs,
+    ) -> (String, Tags, BTreeMap<String, Tags>) {
         let split = split_docs(docs.contents.as_deref());
         if split.misplaced {
             let loc = self.loaded.loc(item);
@@ -199,13 +270,18 @@ impl Builder<'_> {
     }
 
     fn iface_path(&self, id: wit_parser::InterfaceId) -> String {
-        let Some(iface) = self.resolve.interfaces.get(id) else { return "<unknown>".into() };
+        let Some(iface) = self.resolve.interfaces.get(id) else {
+            return "<unknown>".into();
+        };
         let pkg = iface
             .package
             .and_then(|p| self.resolve.packages.get(p))
             .map(|p| format!("{}:{}", p.name.namespace, p.name.name))
             .unwrap_or_else(|| "<anon>".into());
-        let name = iface.name.clone().unwrap_or_else(|| format!("<inline-{}>", id.index()));
+        let name = iface
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("<inline-{}>", id.index()));
         format!("{pkg}/{name}")
     }
 
@@ -213,7 +289,12 @@ impl Builder<'_> {
         match owner {
             TypeOwner::Interface(i) => self.iface_path(*i),
             TypeOwner::World(w) => {
-                let name = self.resolve.worlds.get(*w).map(|w| w.name.clone()).unwrap_or_default();
+                let name = self
+                    .resolve
+                    .worlds
+                    .get(*w)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default();
                 format!("<world {name}>")
             }
             TypeOwner::None => "<none>".into(),
@@ -247,12 +328,17 @@ impl Builder<'_> {
     fn type_ref(&self, id: TypeId) -> Option<TypeRef> {
         let id = self.canonical(id);
         let td = self.resolve.types.get(id)?;
-        Some(TypeRef { iface: self.owner_path(&td.owner), name: td.name.clone()? })
+        Some(TypeRef {
+            iface: self.owner_path(&td.owner),
+            name: td.name.clone()?,
+        })
     }
 
     fn ty(&self, t: &Type, depth: u32) -> Ty {
         if depth > 64 {
-            return Ty::Unsupported { what: "type nesting deeper than 64".into() };
+            return Ty::Unsupported {
+                what: "type nesting deeper than 64".into(),
+            };
         }
         match t {
             Type::Bool => Ty::Bool,
@@ -268,7 +354,9 @@ impl Builder<'_> {
             Type::F64 => Ty::F64,
             Type::Char => Ty::Char,
             Type::String => Ty::String,
-            Type::ErrorContext => Ty::Unsupported { what: "error-context".into() },
+            Type::ErrorContext => Ty::Unsupported {
+                what: "error-context".into(),
+            },
             Type::Id(id) => self.ty_id(*id, depth.saturating_add(1)),
         }
     }
@@ -276,43 +364,73 @@ impl Builder<'_> {
     fn ty_id(&self, id: TypeId, depth: u32) -> Ty {
         let id = self.canonical(id);
         let Some(td) = self.resolve.types.get(id) else {
-            return Ty::Unsupported { what: "dangling type".into() };
+            return Ty::Unsupported {
+                what: "dangling type".into(),
+            };
         };
         if td.name.is_some() {
             return match self.type_ref(id) {
                 Some(r) => Ty::Named { r#ref: r },
-                None => Ty::Unsupported { what: "unnamed".into() },
+                None => Ty::Unsupported {
+                    what: "unnamed".into(),
+                },
             };
         }
         let sub = |t: &Type| Box::new(self.ty(t, depth));
         match &td.kind {
             TypeDefKind::List(t) => Ty::List { elem: sub(t) },
             TypeDefKind::Option(t) => Ty::Option { inner: sub(t) },
-            TypeDefKind::Result(r) => Ty::Result { ok: r.ok.as_ref().map(sub), err: r.err.as_ref().map(sub) },
-            TypeDefKind::Tuple(t) => Ty::Tuple { items: t.types.iter().map(|x| self.ty(x, depth)).collect() },
+            TypeDefKind::Result(r) => Ty::Result {
+                ok: r.ok.as_ref().map(sub),
+                err: r.err.as_ref().map(sub),
+            },
+            TypeDefKind::Tuple(t) => Ty::Tuple {
+                items: t.types.iter().map(|x| self.ty(x, depth)).collect(),
+            },
             TypeDefKind::Handle(Handle::Own(r)) => match self.type_ref(*r) {
                 Some(r) => Ty::Own { r#ref: r },
-                None => Ty::Unsupported { what: "own of unnamed".into() },
+                None => Ty::Unsupported {
+                    what: "own of unnamed".into(),
+                },
             },
             TypeDefKind::Handle(Handle::Borrow(r)) => match self.type_ref(*r) {
                 Some(r) => Ty::Borrow { r#ref: r },
-                None => Ty::Unsupported { what: "borrow of unnamed".into() },
+                None => Ty::Unsupported {
+                    what: "borrow of unnamed".into(),
+                },
             },
             TypeDefKind::Type(t) => self.ty(t, depth),
             TypeDefKind::Map(..) => Ty::Unsupported { what: "map".into() },
-            TypeDefKind::FixedLengthList(..) => Ty::Unsupported { what: "fixed-length list".into() },
-            TypeDefKind::Future(_) => Ty::Unsupported { what: "future".into() },
-            TypeDefKind::Stream(_) => Ty::Unsupported { what: "stream".into() },
-            other => Ty::Unsupported { what: format!("anonymous {}", other.as_str()) },
+            TypeDefKind::FixedLengthList(..) => Ty::Unsupported {
+                what: "fixed-length list".into(),
+            },
+            TypeDefKind::Future(_) => Ty::Unsupported {
+                what: "future".into(),
+            },
+            TypeDefKind::Stream(_) => Ty::Unsupported {
+                what: "stream".into(),
+            },
+            other => Ty::Unsupported {
+                what: format!("anonymous {}", other.as_str()),
+            },
         }
     }
 
-    fn function(&mut self, iface_path: &str, f: &wit_parser::Function, owner_res: Option<&str>) -> Function {
+    fn function(
+        &mut self,
+        iface_path: &str,
+        f: &wit_parser::Function,
+        owner_res: Option<&str>,
+    ) -> Function {
         let local = match &f.kind {
             FunctionKind::Method(_)
             | FunctionKind::AsyncMethod(_)
             | FunctionKind::Static(_)
-            | FunctionKind::AsyncStatic(_) => f.name.rsplit_once('.').map(|(_, n)| n.to_string()).unwrap_or_default(),
+            | FunctionKind::AsyncStatic(_) => f
+                .name
+                .rsplit_once('.')
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_default(),
             FunctionKind::Constructor(_) => "constructor".to_string(),
             _ => f.name.clone(),
         };
@@ -348,7 +466,11 @@ impl Builder<'_> {
                 continue; // the implicit `self: borrow<T>`
             }
             let tags = ptags.remove(&p.name).unwrap_or_default();
-            params.push(Param { name: p.name.clone(), ty: self.ty(&p.ty, 0), tags });
+            params.push(Param {
+                name: p.name.clone(),
+                ty: self.ty(&p.ty, 0),
+                tags,
+            });
         }
         for name in ptags.keys() {
             let loc = self.loaded.loc(&item);
@@ -364,7 +486,16 @@ impl Builder<'_> {
         if kind == FnKind::Constructor {
             result = None;
         }
-        Function { name: local, docs, tags, gate: gate_of(&f.stability), kind, is_async, params, result }
+        Function {
+            name: local,
+            docs,
+            tags,
+            gate: gate_of(&f.stability),
+            kind,
+            is_async,
+            params,
+            result,
+        }
     }
 
     fn typedef(&mut self, iface_path: &str, name: &str, id: TypeId) -> Option<TypeDef> {
@@ -379,7 +510,12 @@ impl Builder<'_> {
                     let fitem = format!("{item}.{}", f.name);
                     self.loc(&fitem, f.span);
                     let (fd, ft, _) = self.docs_tags(&fitem, &f.docs);
-                    fields.push(Field { name: f.name.clone(), docs: fd, tags: ft, ty: self.ty(&f.ty, 0) });
+                    fields.push(Field {
+                        name: f.name.clone(),
+                        docs: fd,
+                        tags: ft,
+                        ty: self.ty(&f.ty, 0),
+                    });
                 }
                 TypeKind::Record { fields }
             }
@@ -398,40 +534,71 @@ impl Builder<'_> {
                 cases: e
                     .cases
                     .iter()
-                    .map(|c| EnumCase { name: c.name.clone(), docs: split_docs(c.docs.contents.as_deref()).text })
+                    .map(|c| EnumCase {
+                        name: c.name.clone(),
+                        docs: split_docs(c.docs.contents.as_deref()).text,
+                    })
                     .collect(),
             },
             TypeDefKind::Flags(f) => TypeKind::Flags {
                 flags: f
                     .flags
                     .iter()
-                    .map(|c| EnumCase { name: c.name.clone(), docs: split_docs(c.docs.contents.as_deref()).text })
+                    .map(|c| EnumCase {
+                        name: c.name.clone(),
+                        docs: split_docs(c.docs.contents.as_deref()).text,
+                    })
                     .collect(),
             },
-            TypeDefKind::Resource => TypeKind::Resource { methods: Vec::new() },
-            TypeDefKind::Type(t) => TypeKind::Alias { target: self.ty(t, 0) },
-            other => TypeKind::Alias { target: self.ty_id_anon(other) },
+            TypeDefKind::Resource => TypeKind::Resource {
+                methods: Vec::new(),
+            },
+            TypeDefKind::Type(t) => TypeKind::Alias {
+                target: self.ty(t, 0),
+            },
+            other => TypeKind::Alias {
+                target: self.ty_id_anon(other),
+            },
         };
-        Some(TypeDef { name: name.to_string(), docs, tags, gate: gate_of(&td.stability), kind })
+        Some(TypeDef {
+            name: name.to_string(),
+            docs,
+            tags,
+            gate: gate_of(&td.stability),
+            kind,
+        })
     }
 
     fn ty_id_anon(&self, kind: &TypeDefKind) -> Ty {
         match kind {
-            TypeDefKind::List(t) => Ty::List { elem: Box::new(self.ty(t, 1)) },
-            TypeDefKind::Option(t) => Ty::Option { inner: Box::new(self.ty(t, 1)) },
-            TypeDefKind::Tuple(t) => Ty::Tuple { items: t.types.iter().map(|x| self.ty(x, 1)).collect() },
+            TypeDefKind::List(t) => Ty::List {
+                elem: Box::new(self.ty(t, 1)),
+            },
+            TypeDefKind::Option(t) => Ty::Option {
+                inner: Box::new(self.ty(t, 1)),
+            },
+            TypeDefKind::Tuple(t) => Ty::Tuple {
+                items: t.types.iter().map(|x| self.ty(x, 1)).collect(),
+            },
             TypeDefKind::Result(r) => Ty::Result {
                 ok: r.ok.as_ref().map(|t| Box::new(self.ty(t, 1))),
                 err: r.err.as_ref().map(|t| Box::new(self.ty(t, 1))),
             },
-            other => Ty::Unsupported { what: other.as_str().to_string() },
+            other => Ty::Unsupported {
+                what: other.as_str().to_string(),
+            },
         }
     }
 
     fn build(&mut self, external: &BTreeSet<String>) {
-        let mut api = Api { format: IR_FORMAT, packages: Vec::new() };
+        let mut api = Api {
+            format: IR_FORMAT,
+            packages: Vec::new(),
+        };
         for pkg_id in self.resolve.topological_packages() {
-            let Some(pkg) = self.resolve.packages.get(pkg_id) else { continue };
+            let Some(pkg) = self.resolve.packages.get(pkg_id) else {
+                continue;
+            };
             let name = format!("{}:{}", pkg.name.namespace, pkg.name.name);
             let mut out = Package {
                 name: name.clone(),
@@ -445,7 +612,9 @@ impl Builder<'_> {
                 worlds: Vec::new(),
             };
             for (iname, iid) in &pkg.interfaces {
-                let Some(iface) = self.resolve.interfaces.get(*iid) else { continue };
+                let Some(iface) = self.resolve.interfaces.get(*iid) else {
+                    continue;
+                };
                 let path = format!("{name}/{iname}");
                 self.loc(&path, iface.span);
                 let (docs, tags, _) = self.docs_tags(&path, &iface.docs);
@@ -454,7 +623,10 @@ impl Builder<'_> {
                 for (tname, tid) in &iface.types {
                     if self.use_target(*tid).is_some() {
                         if let Some(target) = self.type_ref(*tid) {
-                            uses.push(Use { name: tname.clone(), target });
+                            uses.push(Use {
+                                name: tname.clone(),
+                                target,
+                            });
                         }
                         continue;
                     }
@@ -469,14 +641,18 @@ impl Builder<'_> {
                         | FunctionKind::AsyncMethod(r)
                         | FunctionKind::Static(r)
                         | FunctionKind::AsyncStatic(r)
-                        | FunctionKind::Constructor(r) => self.resolve.types.get(*r).and_then(|t| t.name.clone()),
+                        | FunctionKind::Constructor(r) => {
+                            self.resolve.types.get(*r).and_then(|t| t.name.clone())
+                        }
                         _ => None,
                     };
                     match res_name {
                         Some(rn) => {
                             let func = self.function(&path, f, Some(&rn));
-                            if let Some(TypeDef { kind: TypeKind::Resource { methods }, .. }) =
-                                types.iter_mut().find(|t| t.name == rn)
+                            if let Some(TypeDef {
+                                kind: TypeKind::Resource { methods },
+                                ..
+                            }) = types.iter_mut().find(|t| t.name == rn)
                             {
                                 methods.push(func);
                             }
@@ -498,7 +674,9 @@ impl Builder<'_> {
                 });
             }
             for (wname, wid) in &pkg.worlds {
-                let Some(world) = self.resolve.worlds.get(*wid) else { continue };
+                let Some(world) = self.resolve.worlds.get(*wid) else {
+                    continue;
+                };
                 let path = format!("{name}/{wname}");
                 self.loc(&path, world.span);
                 let (docs, tags, _) = self.docs_tags(&path, &world.docs);
@@ -518,8 +696,16 @@ impl Builder<'_> {
                                 let iface = self.iface_path(*id);
                                 let gate = gate_of(stability);
                                 let implicit = gate.is_none();
-                                let wi = WorldItem { iface, gate, implicit };
-                                if export { w.exports.push(wi) } else { w.imports.push(wi) }
+                                let wi = WorldItem {
+                                    iface,
+                                    gate,
+                                    implicit,
+                                };
+                                if export {
+                                    w.exports.push(wi)
+                                } else {
+                                    w.imports.push(wi)
+                                }
                             }
                             wit_parser::WorldItem::Function(f) => {
                                 let loc = self.loaded.loc(&path);
@@ -545,7 +731,9 @@ impl Builder<'_> {
                                     code: "world-shape".into(),
                                     item: path.clone(),
                                     loc,
-                                    message: format!("world type `{n}`: define types in interfaces"),
+                                    message: format!(
+                                        "world type `{n}`: define types in interfaces"
+                                    ),
                                 });
                             }
                         }

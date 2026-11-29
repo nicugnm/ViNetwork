@@ -374,14 +374,16 @@ impl EgressFetchResult {
     pub fn from_broker(call_id: CallId, r: Result<HttpResponse, EgressError>) -> Self {
         let outcome = match r {
             Ok(resp) => {
-                let hb = resp
-                    .headers
-                    .iter()
-                    .fold(0usize, |a, (n, v)| a.saturating_add(n.len()).saturating_add(v.len()));
+                let hb = resp.headers.iter().fold(0usize, |a, (n, v)| {
+                    a.saturating_add(n.len()).saturating_add(v.len())
+                });
                 if hb > MAX_RESULT_HEADER_BYTES
                     || resp.headers.len() > MAX_HEADERS
                     || resp.body.len() > MAX_RESPONSE_BYTES
-                    || resp.headers.iter().any(|(n, v)| n.len() > MAX_HEADER_NAME || v.len() > MAX_HEADER_VALUE)
+                    || resp
+                        .headers
+                        .iter()
+                        .any(|(n, v)| n.len() > MAX_HEADER_NAME || v.len() > MAX_HEADER_VALUE)
                 {
                     FetchOutcome::Error {
                         code: ErrorCode::ResponseTooLarge,
@@ -501,13 +503,25 @@ mod tests {
     fn round_trips() {
         let f = sample();
         let bytes = encode_versioned(&f).unwrap();
-        assert_eq!(decode_versioned::<EgressFetch>(SchemaVersion::new(1), &bytes).unwrap(), f);
+        assert_eq!(
+            decode_versioned::<EgressFetch>(SchemaVersion::new(1), &bytes).unwrap(),
+            f
+        );
         let req = f.to_request().unwrap();
         assert_eq!(req.method, Method::POST);
-        assert_eq!(req.idempotency_key.as_deref(), Some(hex(cid().as_bytes()).as_str()));
-        let res = EgressFetchResult::from_broker(cid(), Err(EgressError::RateLimited { retry_after_ms: 50 }));
+        assert_eq!(
+            req.idempotency_key.as_deref(),
+            Some(hex(cid().as_bytes()).as_str())
+        );
+        let res = EgressFetchResult::from_broker(
+            cid(),
+            Err(EgressError::RateLimited { retry_after_ms: 50 }),
+        );
         let bytes = encode_versioned(&res).unwrap();
-        assert_eq!(decode_versioned::<EgressFetchResult>(SchemaVersion::new(1), &bytes).unwrap(), res);
+        assert_eq!(
+            decode_versioned::<EgressFetchResult>(SchemaVersion::new(1), &bytes).unwrap(),
+            res
+        );
     }
 
     #[test]

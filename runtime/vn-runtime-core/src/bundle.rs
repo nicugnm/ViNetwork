@@ -93,7 +93,14 @@ impl ModulePath {
             (Vec::new(), r)
         } else if spec.starts_with("./") || spec.starts_with("../") {
             let d = self.dir();
-            (if d.is_empty() { Vec::new() } else { d.split('/').collect() }, spec)
+            (
+                if d.is_empty() {
+                    Vec::new()
+                } else {
+                    d.split('/').collect()
+                },
+                spec,
+            )
         } else {
             return Err(bad("module paths start with ./, ../ or @self/"));
         };
@@ -160,7 +167,9 @@ pub struct Bundle {
 
 impl Bundle {
     /// Builds a bundle, enforcing the contracts §5.17 caps.
-    pub fn new<'a>(modules: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Self, BundleError> {
+    pub fn new<'a>(
+        modules: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, BundleError> {
         let mut map = BTreeMap::new();
         let mut total = 0usize;
         for (path, source) in modules {
@@ -220,7 +229,12 @@ mod tests {
         }
         let p = ModulePath::new("src/sim/main.ts").unwrap();
         assert_eq!(p.luau_counterpart().unwrap().as_str(), "src/sim/main.luau");
-        assert!(ModulePath::new("README.md").unwrap().luau_counterpart().is_err());
+        assert!(
+            ModulePath::new("README.md")
+                .unwrap()
+                .luau_counterpart()
+                .is_err()
+        );
     }
 
     #[test]
@@ -231,7 +245,10 @@ mod tests {
             m.resolve("../shared/math").unwrap().as_str(),
             "src/shared/math.luau"
         );
-        assert_eq!(m.resolve("@self/lib/x.luau").unwrap().as_str(), "lib/x.luau");
+        assert_eq!(
+            m.resolve("@self/lib/x.luau").unwrap().as_str(),
+            "lib/x.luau"
+        );
         assert!(m.resolve("../../../etc/passwd").is_err());
         assert!(m.resolve("util").is_err());
         assert!(m.resolve("/abs").is_err());

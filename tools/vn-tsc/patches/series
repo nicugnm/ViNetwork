@@ -5,3 +5,7 @@
 0003-tp9-number-to-string.patch
 0004-tp7-audited-lualib.patch
 0005-tp10-shared-import-local.patch
+0006-tf1-tf2-luau-for-loops.patch
+0007-tf3-math.patch
+0008-tf4-luau-async-try.patch
+0009-tf5-push-evaluation-order.patch

@@ -135,3 +135,33 @@ interface lifecycle-dispatch {
   @since(version = 0.1.0)
   on-before-reload: func() -> option<list<u8>>;
 }
+
+/// Dynamic code (`script.eval`, C§5.12): never on clients; in production only for first-party
+/// provenance (TD2) and never together with `http`, also across dependencies and callers (RES-14).
+/// Eval'd chunks see only pure modules unless the manifest lists operator-approved
+/// `script.eval.grants`, which never include `http`, `plugin:*` or `script.eval`; `vn check` flags
+/// arguments derived from net events, exports or service results (ADR-0004 §h).
+/// @vn capability=script.eval exclusive-with=http provenance=first-party server-only namespace=script
+@since(version = 0.1.0)
+interface eval {
+  /// Why a chunk did not run to completion.
+  /// @vn open
+  @since(version = 0.1.0)
+  variant eval-error {
+    other,
+    /// The source failed to compile; the compiler's message.
+    syntax(string),
+    /// The chunk raised an error; its message.
+    runtime(string),
+    /// The chunk exceeded the entry's CPU or memory budget (C§5.10).
+    budget,
+  }
+
+  /// Compile `source` as a fresh chunk named `name` and run it in this VM under the caller's
+  /// budget. Returns the chunk's first result as text, if any.
+  /// @vn cost=expensive
+  /// @vn param=name max-len=64
+  /// @vn param=source max-len=65536
+  @since(version = 0.1.0)
+  eval: func(name: string, source: string) -> result<option<string>, eval-error>;
+}

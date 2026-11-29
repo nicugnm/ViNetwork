@@ -10,6 +10,7 @@
 //   VNTS1005 a standard global outside the dialect (X8, X15)
 //   VNTS1006 the `arguments` object            VNTS1013 decorators
 //   VNTS1007 import(), import.meta             VNTS1014 `using` declarations
+//                                              VNTS1015 ECMAScript private names (#x)
 
 import ts = require("typescript");
 import type { Side } from "./protocol";
@@ -134,6 +135,11 @@ export function checkPortability(program: ts.Program, files: readonly ts.SourceF
             case ts.SyntaxKind.Decorator:
                 out.push(createDiagnostic(node, 1013, "decorators are not available in the ViNetwork dialect"));
                 break;
+            case ts.SyntaxKind.PrivateIdentifier:
+                // TypeScriptToLua turns #x into an ordinary "#x" key (visible to Object.keys, `in`)
+                // and crashes on static ones, so neither is faithful.
+                out.push(createDiagnostic(node, 1015, "ECMAScript private names (#x) are not available in the ViNetwork dialect; use the TypeScript `private` modifier"));
+                break;
             case ts.SyntaxKind.MetaProperty:
                 out.push(createDiagnostic(node, 1007, "import.meta is not available in the ViNetwork dialect"));
                 break;
@@ -167,8 +173,9 @@ export function checkPortability(program: ts.Program, files: readonly ts.SourceF
                 }
                 break;
             case ts.SyntaxKind.VariableDeclarationList: {
-                const flags = (node as ts.VariableDeclarationList).flags;
-                if ((flags & ts.NodeFlags.Using) !== 0 || (flags & ts.NodeFlags.AwaitUsing) !== 0) {
+                // AwaitUsing is Const | Using, so compare the block-scope bits, not single flags.
+                const kind = (node as ts.VariableDeclarationList).flags & ts.NodeFlags.BlockScoped;
+                if (kind === ts.NodeFlags.Using || kind === ts.NodeFlags.AwaitUsing) {
                     out.push(createDiagnostic(node, 1014, "using declarations are not available in the ViNetwork dialect yet"));
                 }
                 break;

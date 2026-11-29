@@ -17,7 +17,9 @@ use std::collections::{BTreeMap, VecDeque};
 use vn_types::{ResourceId, ResourceVersion};
 
 use crate::capability::{Approval, Escalation, Request, escalations};
-use crate::limits::{BEFORE_RELOAD_MAX_BYTES, RELOAD_EVENT_HOLD, RELOAD_EVENT_HOLD_MAX, ROLLING_WINDOW};
+use crate::limits::{
+    BEFORE_RELOAD_MAX_BYTES, RELOAD_EVENT_HOLD, RELOAD_EVENT_HOLD_MAX, ROLLING_WINDOW,
+};
 use crate::schema::{Compat, EventSchema, events_compat};
 use crate::value::Value;
 
@@ -31,7 +33,9 @@ pub enum ReloadError {
     #[error("a switch of {0} is already in progress")]
     Busy(ResourceId),
     /// The new version is not newer and not the previous one (rollback).
-    #[error("{resource}: {from} -> {to} is neither an upgrade nor a rollback to the previous version")]
+    #[error(
+        "{resource}: {from} -> {to} is neither an upgrade nor a rollback to the previous version"
+    )]
     Version {
         /// The resource.
         resource: ResourceId,
@@ -48,13 +52,20 @@ pub enum ReloadError {
 /// Refuses a reload whose manifest asks for more than was approved.
 pub fn check_escalation(approved: &Approval, new: &Request) -> Result<(), ReloadError> {
     let e = escalations(approved, new);
-    if e.is_empty() { Ok(()) } else { Err(ReloadError::Escalation(e)) }
+    if e.is_empty() {
+        Ok(())
+    } else {
+        Err(ReloadError::Escalation(e))
+    }
 }
 
 /// `resource.beforeReload` returns ≤64 KB; anything larger is dropped (the new VM starts without it).
 pub fn check_before_reload(state: Value) -> Option<Value> {
     match state.check_limits() {
-        Ok(stats) if stats.bytes <= BEFORE_RELOAD_MAX_BYTES && state.approx_size() <= BEFORE_RELOAD_MAX_BYTES => {
+        Ok(stats)
+            if stats.bytes <= BEFORE_RELOAD_MAX_BYTES
+                && state.approx_size() <= BEFORE_RELOAD_MAX_BYTES =>
+        {
             Some(state)
         }
         _ => None,
@@ -207,7 +218,9 @@ impl VersionRegistry {
     }
     /// Every node has switched: only N remains.
     pub fn finish(&mut self, id: &ResourceId) {
-        if let Some(VersionState::Rolling { old, new, .. } | VersionState::Epoch { old, new, .. }) = self.state.get(id).cloned() {
+        if let Some(VersionState::Rolling { old, new, .. } | VersionState::Epoch { old, new, .. }) =
+            self.state.get(id).cloned()
+        {
             self.previous.insert(id.clone(), old);
             self.state.insert(id.clone(), VersionState::Stable(new));
         }
@@ -217,7 +230,9 @@ impl VersionRegistry {
         let due: Vec<ResourceId> = self
             .state
             .iter()
-            .filter(|(_, s)| matches!(s, VersionState::Rolling { deadline, .. } if now >= *deadline))
+            .filter(
+                |(_, s)| matches!(s, VersionState::Rolling { deadline, .. } if now >= *deadline),
+            )
             .map(|(id, _)| id.clone())
             .collect();
         for id in due {
@@ -241,7 +256,13 @@ impl VersionRegistry {
         }
     }
     /// Whether a message or node on version `v` is accepted.
-    pub fn accepts(&mut self, id: &ResourceId, v: ResourceVersion, now: Duration, tick: u64) -> bool {
+    pub fn accepts(
+        &mut self,
+        id: &ResourceId,
+        v: ResourceVersion,
+        now: Duration,
+        tick: u64,
+    ) -> bool {
         self.live(id, now, tick).contains(&v)
     }
 }
@@ -252,7 +273,11 @@ mod tests {
     use crate::capability::Capability;
 
     fn v(major: u32, minor: u32) -> ResourceVersion {
-        ResourceVersion { major, minor, patch: 0 }
+        ResourceVersion {
+            major,
+            minor,
+            patch: 0,
+        }
     }
 
     #[test]
@@ -270,7 +295,9 @@ mod tests {
     #[test]
     fn before_reload_state_is_capped() {
         assert!(check_before_reload(Value::str("small")).is_some());
-        assert!(check_before_reload(Value::String(vec![b'x'; BEFORE_RELOAD_MAX_BYTES + 1])).is_none());
+        assert!(
+            check_before_reload(Value::String(vec![b'x'; BEFORE_RELOAD_MAX_BYTES + 1])).is_none()
+        );
     }
 
     #[test]
@@ -288,7 +315,9 @@ mod tests {
             ..Request::default()
         };
         assert!(check_escalation(&approved, &same).is_ok());
-        assert!(matches!(check_escalation(&approved, &more), Err(ReloadError::Escalation(e)) if e.len() == 1));
+        assert!(
+            matches!(check_escalation(&approved, &more), Err(ReloadError::Escalation(e)) if e.len() == 1)
+        );
     }
 
     #[test]
@@ -297,19 +326,39 @@ mod tests {
         let id = ResourceId::new("r").unwrap();
         let mut reg = VersionRegistry::new();
         reg.deploy(&id, v(1, 0));
-        assert!(reg.begin(&id, v(1, 0), &SwitchMode::Rolling, s(0), 0).is_err(), "not newer");
-        reg.begin(&id, v(1, 1), &SwitchMode::Rolling, s(0), 0).unwrap();
+        assert!(
+            reg.begin(&id, v(1, 0), &SwitchMode::Rolling, s(0), 0)
+                .is_err(),
+            "not newer"
+        );
+        reg.begin(&id, v(1, 1), &SwitchMode::Rolling, s(0), 0)
+            .unwrap();
         assert_eq!(reg.live(&id, s(10), 0), vec![v(1, 0), v(1, 1)]);
-        assert!(reg.begin(&id, v(1, 2), &SwitchMode::Rolling, s(10), 0).is_err(), "busy");
+        assert!(
+            reg.begin(&id, v(1, 2), &SwitchMode::Rolling, s(10), 0)
+                .is_err(),
+            "busy"
+        );
         // The 30 s window closes on its own.
         assert_eq!(reg.live(&id, s(30), 0), vec![v(1, 1)]);
         assert!(!reg.accepts(&id, v(1, 0), s(31), 0));
         // Rollback to the previous version is allowed; anything older is not.
-        reg.begin(&id, v(1, 0), &SwitchMode::Rolling, s(40), 0).unwrap();
+        reg.begin(&id, v(1, 0), &SwitchMode::Rolling, s(40), 0)
+            .unwrap();
         reg.finish(&id);
-        assert!(reg.begin(&id, v(0, 9), &SwitchMode::Rolling, s(50), 0).is_err());
+        assert!(
+            reg.begin(&id, v(0, 9), &SwitchMode::Rolling, s(50), 0)
+                .is_err()
+        );
         // Epoch switch: old until the barrier tick, new from it, never both.
-        reg.begin(&id, v(2, 0), &SwitchMode::Epoch { reason: "x".into() }, s(60), 900).unwrap();
+        reg.begin(
+            &id,
+            v(2, 0),
+            &SwitchMode::Epoch { reason: "x".into() },
+            s(60),
+            900,
+        )
+        .unwrap();
         assert_eq!(reg.live(&id, s(61), 899), vec![v(1, 0)]);
         assert_eq!(reg.live(&id, s(61), 900), vec![v(2, 0)]);
         reg.finish(&id);

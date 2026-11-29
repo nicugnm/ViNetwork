@@ -10,6 +10,7 @@
 //   VNTS2005 max-locals                   warning  X14: Luau allows 200 live locals per function
 //   VNTS2006 restrict-plus-operands       error    `+` picks Luau `..` or `+` from the static types
 //   VNTS2007 no-host-import-in-shared     error    shared code imports only @vn/shared (ADR-0004 c)
+//   VNTS2008 no-nullable-array-element    error    X2, X11: nil cannot be stored in a Luau array
 
 import ts = require("typescript");
 import { createDiagnostic } from "./portability";
@@ -100,6 +101,11 @@ function isBooleanContext(node: ts.Expression): boolean {
         // the left operand decides the result; the right one matters when the whole is a condition
         return parent.left === node || isBooleanContext(parent);
     }
+    if (ts.isBinaryExpression(parent) && parent.left === node &&
+        (parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken || parent.operatorToken.kind === ts.SyntaxKind.BarBarEqualsToken)) {
+        // `a ||= b` and `a &&= b` test the truthiness of a
+        return true;
+    }
     return false;
 }
 
@@ -127,6 +133,29 @@ function countFunctionLocals(body: ts.Node): number {
         ts.forEachChild(body, visit);
     }
     return count;
+}
+
+/** True when `type` admits undefined, null or void (unknown and any are left to the author). */
+function admitsNil(type: ts.Type): boolean {
+    const parts = type.isUnion() ? type.types : [type];
+    return parts.some(t => (t.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) !== 0);
+}
+
+/** The element types of an array or tuple type whose elements may be nil, as text, else undefined. */
+function nullableElement(checker: ts.TypeChecker, type: ts.Type): string | undefined {
+    if (checker.isArrayType(type)) {
+        const [element] = checker.getTypeArguments(type as ts.TypeReference);
+        return element !== undefined && admitsNil(element) ? checker.typeToString(element) : undefined;
+    }
+    if (checker.isTupleType(type)) {
+        const target = (type as ts.TypeReference).target as ts.TupleType;
+        const elements = checker.getTypeArguments(type as ts.TypeReference);
+        for (const [i, element] of elements.entries()) {
+            const optional = (target.elementFlags[i] & ts.ElementFlags.Optional) !== 0;
+            if (admitsNil(element) || optional) return checker.typeToString(element);
+        }
+    }
+    return undefined;
 }
 
 function isRelative(specifier: string): boolean {
@@ -186,6 +215,15 @@ export function lintPortable(
                     if (!ok) {
                         out.push(createDiagnostic(node, 2006, `+ with operand types '${checker.typeToString(lt)}' and '${checker.typeToString(rt)}': vn-tsc picks Luau's .. or + from the static types, so both must be numbers or one a string; convert explicitly`));
                     }
+                }
+            }
+            // X2, X11: an array type whose elements may be undefined or null, where it is declared
+            // (array literals with them are VNTS1009). Optional tuple elements count too.
+            if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node) ||
+                ts.isPropertySignature(node)) && node.type !== undefined) {
+                const element = nullableElement(checker, checker.getTypeFromTypeNode(node.type));
+                if (element !== undefined) {
+                    out.push(createDiagnostic(node.type, 2008, `array elements of type '${element}' may be undefined or null, which is nil in Luau: storing it ends the array (ADR-0004 X2, X11); use a sentinel value or a Map`));
                 }
             }
             if (ts.isForInStatement(node)) {

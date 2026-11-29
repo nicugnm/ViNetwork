@@ -76,6 +76,15 @@ TP10: more than 64 named imports from one module share one local (Luau's 200-loc
          const assignmentStatements = statement.importClause.namedBindings.elements
              .filter(importSpecifier => shouldBeImported(context, importSpecifier))
              .map(importSpecifier => transformImportSpecifier(context, importSpecifier, importUniqueName));
+@@ -177,7 +221,9 @@
+         result.push(...assignmentStatements);
+     }
+-    if (result.length === 0) {
++    // vn-tsc TP10: a shared declaration has no per-name statements but still needs its require.
++    if (result.length === 0 && !usingRequireStatement) {
+         // With verbatimModuleSyntax, `import { type a } from "./module"` still loads the module,
+         // like TypeScript's `import {} from "./module"`.
+         if (context.options.verbatimModuleSyntax) {
 --- a/dist/transformation/visitors/identifier.js
 +++ b/dist/transformation/visitors/identifier.js
 @@ -124,6 +124,13 @@

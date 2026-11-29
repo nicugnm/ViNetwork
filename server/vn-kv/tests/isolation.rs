@@ -14,52 +14,126 @@ use vn_storage::{Engine, MemEngine, TagKey, WriteBatch};
 #[tokio::test]
 async fn other_namespaces_are_denied_without_a_grant() {
     let s = service();
-    s.svc.write(&p("shop2"), set("shop2", b"secret", b"x", T0)).await.unwrap();
-    s.svc.write(&p("sho"), set("sho", b"secret", b"y", T0)).await.unwrap();
+    s.svc
+        .write(&p("shop2"), set("shop2", b"secret", b"x", T0))
+        .await
+        .unwrap();
+    s.svc
+        .write(&p("sho"), set("sho", b"secret", b"y", T0))
+        .await
+        .unwrap();
     let a = p("shop");
     for ns in ["shop2", "sho", "bank"] {
-        assert_eq!(s.svc.get(&a, &r(ns), b"secret").await, Err(KvError::Denied), "{ns}");
-        assert_eq!(s.svc.list(&a, &r(ns), b"", None, 100).await, Err(KvError::Denied), "{ns}");
-        assert_eq!(s.svc.write(&a, set(ns, b"secret", b"z", T0)).await, Err(KvError::Denied), "{ns}");
+        assert_eq!(
+            s.svc.get(&a, &r(ns), b"secret").await,
+            Err(KvError::Denied),
+            "{ns}"
+        );
+        assert_eq!(
+            s.svc.list(&a, &r(ns), b"", None, 100).await,
+            Err(KvError::Denied),
+            "{ns}"
+        );
+        assert_eq!(
+            s.svc.write(&a, set(ns, b"secret", b"z", T0)).await,
+            Err(KvError::Denied),
+            "{ns}"
+        );
     }
     // Its own namespace lists nothing of the prefix-related neighbours.
-    s.svc.write(&a, set("shop", b"mine", b"1", T0)).await.unwrap();
+    s.svc
+        .write(&a, set("shop", b"mine", b"1", T0))
+        .await
+        .unwrap();
     let page = s.svc.list(&a, &r("shop"), b"", None, 100).await.unwrap();
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].0, b"mine");
-    assert_eq!(s.svc.get(&p("shop2"), &r("shop2"), b"secret").await.unwrap().unwrap().value, b"x");
+    assert_eq!(
+        s.svc
+            .get(&p("shop2"), &r("shop2"), b"secret")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"x"
+    );
 }
 
 #[tokio::test]
 async fn grants_are_mode_and_prefix_bound() {
     let s = service();
-    s.svc.write(&p("bank"), set("bank", b"pub/rate", b"1.5", T0)).await.unwrap();
-    s.svc.write(&p("bank"), set("bank", b"priv/key", b"hunter2", T0)).await.unwrap();
+    s.svc
+        .write(&p("bank"), set("bank", b"pub/rate", b"1.5", T0))
+        .await
+        .unwrap();
+    s.svc
+        .write(&p("bank"), set("bank", b"priv/key", b"hunter2", T0))
+        .await
+        .unwrap();
     let mut g = KvGrants::new();
     g.add(r("shop"), KvGrant::parse("kv:bank/pub/:r", 256).unwrap());
     g.add(r("audit"), KvGrant::parse("kv:bank/:rw", 256).unwrap());
     s.svc.set_grants(g);
     let shop = p("shop");
-    assert_eq!(s.svc.get(&shop, &r("bank"), b"pub/rate").await.unwrap().unwrap().value, b"1.5");
-    assert_eq!(s.svc.get(&shop, &r("bank"), b"priv/key").await, Err(KvError::Denied));
-    assert_eq!(s.svc.write(&shop, set("bank", b"pub/rate", b"0", T0)).await, Err(KvError::Denied));
-    assert_eq!(s.svc.list(&shop, &r("bank"), b"", None, 100).await, Err(KvError::Denied));
-    let page = s.svc.list(&shop, &r("bank"), b"pub/", None, 100).await.unwrap();
+    assert_eq!(
+        s.svc
+            .get(&shop, &r("bank"), b"pub/rate")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"1.5"
+    );
+    assert_eq!(
+        s.svc.get(&shop, &r("bank"), b"priv/key").await,
+        Err(KvError::Denied)
+    );
+    assert_eq!(
+        s.svc.write(&shop, set("bank", b"pub/rate", b"0", T0)).await,
+        Err(KvError::Denied)
+    );
+    assert_eq!(
+        s.svc.list(&shop, &r("bank"), b"", None, 100).await,
+        Err(KvError::Denied)
+    );
+    let page = s
+        .svc
+        .list(&shop, &r("bank"), b"pub/", None, 100)
+        .await
+        .unwrap();
     assert_eq!(page.entries.len(), 1);
     // A cursor cannot walk out of the listed prefix.
     assert!(matches!(
-        s.svc.list(&shop, &r("bank"), b"pub/", Some(b"priv/".as_slice()), 100).await,
+        s.svc
+            .list(&shop, &r("bank"), b"pub/", Some(b"priv/".as_slice()), 100)
+            .await,
         Err(KvError::Invalid(_))
     ));
-    s.svc.write(&p("audit"), set("bank", b"priv/key", b"rotated", T0)).await.unwrap();
-    assert_eq!(s.svc.get(&p("bank"), &r("bank"), b"priv/key").await.unwrap().unwrap().value, b"rotated");
+    s.svc
+        .write(&p("audit"), set("bank", b"priv/key", b"rotated", T0))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.svc
+            .get(&p("bank"), &r("bank"), b"priv/key")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"rotated"
+    );
 }
 
 #[test]
 fn a_record_moved_to_another_namespace_fails_verification() {
     let engine = Arc::new(MemEngine::new());
-    let mut core = KvCore::open(engine.clone(), TagKey::insecure_test_key(), test_limits()).unwrap();
-    let a = core.apply(WriteBatch::new(), &[set("bank", b"k", b"bank-secret", T0)], T0);
+    let mut core =
+        KvCore::open(engine.clone(), TagKey::insecure_test_key(), test_limits()).unwrap();
+    let a = core.apply(
+        WriteBatch::new(),
+        &[set("bank", b"k", b"bank-secret", T0)],
+        T0,
+    );
     assert!(a.commit.is_ok());
     let src = vn_kv::layout::data_key(&r("bank"), b"k");
     let dst = vn_kv::layout::data_key(&r("shop"), b"k");
@@ -68,8 +142,14 @@ fn a_record_moved_to_another_namespace_fails_verification() {
     b.put(vn_kv::layout::DATA, dst, raw);
     engine.commit(b, vn_storage::Durability::Immediate).unwrap();
     let reader: KvReader = core.reader();
-    assert!(matches!(reader.get(&r("shop"), b"k"), Err(KvError::Unavailable(_))));
-    assert!(matches!(reader.list(&r("shop"), b"", None, 100), Err(KvError::Unavailable(_))));
+    assert!(matches!(
+        reader.get(&r("shop"), b"k"),
+        Err(KvError::Unavailable(_))
+    ));
+    assert!(matches!(
+        reader.list(&r("shop"), b"", None, 100),
+        Err(KvError::Unavailable(_))
+    ));
 }
 
 #[tokio::test]
@@ -83,9 +163,15 @@ async fn cross_namespace_requests_never_consume_the_victims_rate() {
     );
     // shop is denied (no grant) and charged nothing of bank's bucket.
     for _ in 0..5 {
-        assert_eq!(s.svc.write(&p("shop"), set("bank", b"k", b"v", T0)).await, Err(KvError::Denied));
+        assert_eq!(
+            s.svc.write(&p("shop"), set("bank", b"k", b"v", T0)).await,
+            Err(KvError::Denied)
+        );
     }
-    s.svc.write(&p("bank"), set("bank", b"k", b"v", T0)).await.unwrap();
+    s.svc
+        .write(&p("bank"), set("bank", b"k", b"v", T0))
+        .await
+        .unwrap();
 }
 
 const NAMES: [&str; 5] = ["a", "ab", "abc", "b", "a-b"];

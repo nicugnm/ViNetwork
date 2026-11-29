@@ -172,9 +172,9 @@ fn is_ident(s: &str, max: usize) -> bool {
         Some((first, rest)) => {
             b.len() <= max
                 && first.is_ascii_lowercase()
-                && rest
-                    .iter()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
+                && rest.iter().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_'
+                })
         }
         None => false,
     }
@@ -339,7 +339,11 @@ impl Capability {
                     prefix: np,
                     mode: nm,
                 },
-            ) => r == nr && np.starts_with(p.as_str()) && (*mode == KvMode::ReadWrite || *nm == KvMode::Read),
+            ) => {
+                r == nr
+                    && np.starts_with(p.as_str())
+                    && (*mode == KvMode::ReadWrite || *nm == KvMode::Read)
+            }
             _ => false,
         }
     }
@@ -605,14 +609,21 @@ impl EffectiveCaps {
                 resource,
                 prefix,
                 mode,
-            } => resource == owner && key.starts_with(prefix.as_str()) && (!write || *mode == KvMode::ReadWrite),
+            } => {
+                resource == owner
+                    && key.starts_with(prefix.as_str())
+                    && (!write || *mode == KvMode::ReadWrite)
+            }
             _ => false,
         })
     }
     /// Whether an `http` destination is allowed.
     pub fn allows_http(&self, host: &str, port: u16) -> bool {
         self.caps.contains(&Capability::Http)
-            && self.http.iter().any(|d| d.host() == host && d.port() == port)
+            && self
+                .http
+                .iter()
+                .any(|d| d.host() == host && d.port() == port)
     }
     /// The eval grants (capabilities eval'd chunks may use).
     pub fn eval_grants(&self) -> &BTreeSet<Capability> {
@@ -711,8 +722,11 @@ pub enum PolicyViolation {
 /// Checks the `script.eval` ⟂ `http` rules over every resource of a world (contracts §5.12, RES-14). Violations are
 /// load failures ("refused combinations fail at load").
 pub fn check_world_policy(entries: &[PolicyEntry<'_>]) -> Vec<PolicyViolation> {
-    let by_id: BTreeMap<&ResourceId, &PolicyEntry<'_>> = entries.iter().map(|e| (e.resource, e)).collect();
-    let has = |id: &ResourceId, cap: &Capability| by_id.get(id).is_some_and(|e| e.capabilities.contains(cap));
+    let by_id: BTreeMap<&ResourceId, &PolicyEntry<'_>> =
+        entries.iter().map(|e| (e.resource, e)).collect();
+    let has = |id: &ResourceId, cap: &Capability| {
+        by_id.get(id).is_some_and(|e| e.capabilities.contains(cap))
+    };
     // Transitive dependency closure per resource.
     let closure = |start: &ResourceId| -> BTreeSet<ResourceId> {
         let mut seen = BTreeSet::new();
@@ -766,7 +780,9 @@ pub fn check_world_policy(entries: &[PolicyEntry<'_>]) -> Vec<PolicyViolation> {
                         });
                     }
                 }
-                Capability::KvOther { resource, .. } if eval && has(resource, &Capability::Http) => {
+                Capability::KvOther { resource, .. }
+                    if eval && has(resource, &Capability::Http) =>
+                {
                     out.push(PolicyViolation::EvalReadsHttpKv {
                         eval: e.resource.clone(),
                         http: resource.clone(),
@@ -860,7 +876,9 @@ mod tests {
     fn destinations() {
         assert!(HttpDestination::parse("api.example.com").is_ok());
         assert_eq!(
-            HttpDestination::parse("api.example.com:8443").unwrap().port(),
+            HttpDestination::parse("api.example.com:8443")
+                .unwrap()
+                .port(),
             8443
         );
         for bad in [
@@ -897,7 +915,10 @@ mod tests {
         ));
         let dev = EffectiveCaps::bind(Side::Sim, &req, &none, Profile::Dev).unwrap();
         assert!(dev.has(&Capability::Kv));
-        assert!(!dev.has(&Capability::Microphone), "client cap not bound on sim");
+        assert!(
+            !dev.has(&Capability::Microphone),
+            "client cap not bound on sim"
+        );
         assert!(dev.allows_http("api.example.com", 443));
         assert!(!dev.allows_http("api.example.com", 8443));
         let client = EffectiveCaps::bind(Side::Client, &req, &none, Profile::Dev).unwrap();
@@ -930,7 +951,9 @@ mod tests {
         let dep_c: BTreeSet<_> = [c.clone()].into_iter().collect();
         let eval: BTreeSet<_> = [Capability::ScriptEval].into_iter().collect();
         let http: BTreeSet<_> = [Capability::Http].into_iter().collect();
-        let both: BTreeSet<_> = [Capability::ScriptEval, Capability::Http].into_iter().collect();
+        let both: BTreeSet<_> = [Capability::ScriptEval, Capability::Http]
+            .into_iter()
+            .collect();
         let kv_grant: BTreeSet<_> = [
             Capability::ScriptEval,
             Capability::parse("kv:fetcher/:r").unwrap(),

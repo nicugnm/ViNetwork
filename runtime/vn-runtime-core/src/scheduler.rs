@@ -94,9 +94,18 @@ pub enum Wake {
 
 #[derive(Debug, Clone)]
 enum Item {
-    Sleep { vm: VmKey, task: TaskId },
-    Timer { vm: VmKey, timer: TimerId, period: Option<Duration> },
-    Deadline { pending: PendingId },
+    Sleep {
+        vm: VmKey,
+        task: TaskId,
+    },
+    Timer {
+        vm: VmKey,
+        timer: TimerId,
+        period: Option<Duration>,
+    },
+    Deadline {
+        pending: PendingId,
+    },
 }
 
 /// Scheduler counters.
@@ -140,6 +149,13 @@ impl Scheduler {
         self.queue.insert(key, item);
         key
     }
+    /// Moves the scheduler's clock forward to `now` without popping anything (due items wake at the next
+    /// [`Scheduler::advance`]). Waits and timers are relative to this clock, so callers set it before arming.
+    pub fn set_now(&mut self, now: Duration) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
     /// Records that `task` of `vm` waits.
     pub fn wait(&mut self, vm: VmKey, task: TaskId, wait: WaitFor) {
         match wait {
@@ -155,7 +171,13 @@ impl Scheduler {
         }
     }
     /// Arms (or re-arms) a VM-local timer.
-    pub fn arm_timer(&mut self, vm: VmKey, timer: TimerId, after: Duration, period: Option<Duration>) {
+    pub fn arm_timer(
+        &mut self,
+        vm: VmKey,
+        timer: TimerId,
+        after: Duration,
+        period: Option<Duration>,
+    ) {
         self.cancel_timer(&vm, timer);
         let at = self.now.saturating_add(after);
         let key = self.push(
@@ -185,7 +207,10 @@ impl Scheduler {
                     value: WakeValue::Completion(result),
                 });
             }
-            None => self.counters.orphan_completions = self.counters.orphan_completions.saturating_add(1),
+            None => {
+                self.counters.orphan_completions =
+                    self.counters.orphan_completions.saturating_add(1)
+            }
         }
     }
     /// Cancels everything of one VM generation (reload, taint, stop). In-flight host calls keep running at the host
@@ -343,11 +368,18 @@ impl EntityTimers {
         payload: Vec<u8>,
         now: Duration,
     ) -> Result<(), VnError> {
-        if name.is_empty() || name.len() > 64 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        {
             return Err(VnError::validation("timer names are [A-Za-z0-9_.-]{1,64}"));
         }
         if payload.len() > ENTITY_TIMER_PAYLOAD_MAX {
-            return Err(VnError::validation(format!("timer payload over {ENTITY_TIMER_PAYLOAD_MAX} bytes")));
+            return Err(VnError::validation(format!(
+                "timer payload over {ENTITY_TIMER_PAYLOAD_MAX} bytes"
+            )));
         }
         if period < ENTITY_TIMER_MIN_PERIOD {
             return Err(VnError::validation("timer period below one tick"));
@@ -359,7 +391,9 @@ impl EntityTimers {
             .take_while(|((e, r, _), _)| *e == entity && r == resource)
             .count();
         if !self.timers.contains_key(&key) && existing >= ENTITY_TIMERS_PER_OWNER {
-            return Err(VnError::denied(format!("more than {ENTITY_TIMERS_PER_OWNER} timers on this entity")));
+            return Err(VnError::denied(format!(
+                "more than {ENTITY_TIMERS_PER_OWNER} timers on this entity"
+            )));
         }
         self.cancel(entity, resource, name);
         let at = now.saturating_add(period);
@@ -463,6 +497,33 @@ mod tests {
     }
 
     #[test]
+    fn set_now_makes_waits_relative_to_the_current_clock() {
+        let mut s = Scheduler::new();
+        let vm = VmKey {
+            resource: ResourceId::new("r").unwrap(),
+            unit: VmUnit::Sim,
+            generation: 1,
+        };
+        s.set_now(Duration::from_secs(100));
+        s.wait(
+            vm.clone(),
+            TaskId(1),
+            WaitFor::Sleep(Duration::from_millis(10)),
+        );
+        assert!(
+            s.advance(Duration::from_millis(100_005)).is_empty(),
+            "not due 5 ms in"
+        );
+        assert_eq!(s.advance(Duration::from_millis(100_010)).len(), 1);
+        s.set_now(Duration::from_secs(1));
+        assert_eq!(
+            s.now(),
+            Duration::from_millis(100_010),
+            "the clock never moves back"
+        );
+    }
+
+    #[test]
     fn sleeps_fire_in_time_then_sequence_order() {
         let mut s = Scheduler::new();
         s.wait(vm(1), TaskId(1), WaitFor::Sleep(ms(20)));
@@ -547,7 +608,8 @@ mod tests {
         let r = ResourceId::new("r").unwrap();
         let e = EntityId::new(10).unwrap();
         let mut t = EntityTimers::new();
-        t.every(e, &r, "regen", ms(100), b"hp".to_vec(), ms(0)).unwrap();
+        t.every(e, &r, "regen", ms(100), b"hp".to_vec(), ms(0))
+            .unwrap();
         assert!(t.every(e, &r, "big", ms(100), vec![0; 257], ms(0)).is_err());
         assert!(t.every(e, &r, "fast", ms(1), vec![], ms(0)).is_err());
         assert!(t.every(e, &r, "bad name", ms(100), vec![], ms(0)).is_err());
@@ -566,7 +628,11 @@ mod tests {
         for i in 0..ENTITY_TIMERS_PER_OWNER {
             let _ = other.every(e, &r, &format!("t{i}"), ms(100), vec![], ms(0));
         }
-        assert!(other.every(e, &r, "overflow", ms(100), vec![], ms(0)).is_err());
+        assert!(
+            other
+                .every(e, &r, "overflow", ms(100), vec![], ms(0))
+                .is_err()
+        );
         other.remove_entity(e);
         assert!(other.is_empty());
     }

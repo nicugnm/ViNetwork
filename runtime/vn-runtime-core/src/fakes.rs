@@ -20,8 +20,9 @@ use vn_types::{EntityId, FenceEpoch, FencedLease, LeaseKey, ResourceId, SpaceRef
 use crate::error::{ErrorKind, VnError};
 use crate::events::NetTarget;
 use crate::host::{
-    CallerContext, Completer, EntityDirectory, HttpHost, HttpRequest, KvHost, KvOp, LeaseHolder, LeaseHost, LeaseOp,
-    LinkHost, LinkOp, NetHost, PluginCall, PluginHost, ServiceCall, ServiceHost,
+    CallerContext, Completer, EntityDirectory, HttpHost, HttpRequest, KvHost, KvOp, LeaseHolder,
+    LeaseHost, LeaseOp, LinkHost, LinkOp, NetHost, PluginCall, PluginHost, ServiceCall,
+    ServiceHost,
 };
 use crate::idem::{Dedupe, DedupeTable, IdemKey, TokenBucket};
 use crate::limits::{DEDUPE_RETENTION, KV_BURST_S, KV_WRITES_PER_S};
@@ -113,7 +114,11 @@ impl FakeLeases {
     }
     /// The placer moves a lease's holder component to another Space (the active Space follows, P4).
     pub fn move_holder(&self, resource: &ResourceId, key: &str, to: SpaceRef) {
-        if let Some(l) = self.leases.borrow_mut().get_mut(&(resource.clone(), key.to_owned())) {
+        if let Some(l) = self
+            .leases
+            .borrow_mut()
+            .get_mut(&(resource.clone(), key.to_owned()))
+        {
             l.active = Some(to);
             for m in &l.members {
                 self.spaces.borrow_mut().insert(*m, to);
@@ -154,7 +159,9 @@ impl FakeLeases {
                     if now < l.expires {
                         return Ok(denied(l.expires));
                     }
-                    if let Some(until) = l.cooldown_until.or(l.cooldown.map(|c| l.expires.saturating_add(c)))
+                    if let Some(until) = l
+                        .cooldown_until
+                        .or(l.cooldown.map(|c| l.expires.saturating_add(c)))
                         && now < until
                     {
                         return Ok(denied(until));
@@ -165,11 +172,16 @@ impl FakeLeases {
                     LeaseHolder::Entity(e) => vec![*e],
                     LeaseHolder::Scene(m) => {
                         let spaces = self.spaces.borrow();
-                        m.iter().copied().filter(|e| spaces.get(e).copied() == caller_space).collect()
+                        m.iter()
+                            .copied()
+                            .filter(|e| spaces.get(e).copied() == caller_space)
+                            .collect()
                     }
                 };
                 if members.is_empty() {
-                    return Err(VnError::validation("no holder member is present in the caller's Space"));
+                    return Err(VnError::validation(
+                        "no holder member is present in the caller's Space",
+                    ));
                 }
                 let epoch = current.map_or(1, |l| l.epoch.saturating_add(1));
                 leases.insert(
@@ -183,7 +195,10 @@ impl FakeLeases {
                         cooldown_until: None,
                     },
                 );
-                Ok(Value::record([("ok", Value::Bool(true)), ("lease", lease_value(key.as_str(), epoch))]))
+                Ok(Value::record([
+                    ("ok", Value::Bool(true)),
+                    ("lease", lease_value(key.as_str(), epoch)),
+                ]))
             }
             LeaseOp::Renew(f) | LeaseOp::Release(f) if f.resource != res => {
                 Err(VnError::new(ErrorKind::StaleLease, "foreign lease"))
@@ -229,12 +244,18 @@ fn denied(until: Duration) -> Value {
     Value::record([
         ("ok", Value::Bool(false)),
         ("error", Value::str("denied")),
-        ("untilMs", num(u64::try_from(until.as_millis()).unwrap_or(u64::MAX))),
+        (
+            "untilMs",
+            num(u64::try_from(until.as_millis()).unwrap_or(u64::MAX)),
+        ),
     ])
 }
 
 fn stale_value() -> Value {
-    Value::record([("ok", Value::Bool(false)), ("error", Value::str("stale-lease"))])
+    Value::record([
+        ("ok", Value::Bool(false)),
+        ("error", Value::str("stale-lease")),
+    ])
 }
 
 /// The script-visible lease value `{ key, epoch }`.
@@ -269,12 +290,15 @@ impl LeaseHost for FakeLeases {
 // KV (P9)
 // ------------------------------------------------------------------------------------------------------------------
 
+/// `(resource, key)` → `(value, version)`.
+type KvData = BTreeMap<(ResourceId, String), (Vec<u8>, u64)>;
+
 /// A fake `store` KV: per-resource namespaces, versions, CAS, P3 dedupe of writes, fenced writes admitted at the
 /// "store" atomically with the write, the 200 writes/s (2 s burst) limit.
 #[derive(Debug)]
 pub struct FakeKv {
     now: RefCell<Duration>,
-    data: RefCell<BTreeMap<(ResourceId, String), (Vec<u8>, u64)>>,
+    data: RefCell<KvData>,
     dedupe: RefCell<DedupeTable<Value>>,
     rates: RefCell<BTreeMap<ResourceId, TokenBucket>>,
     leases: Option<Rc<FakeLeases>>,
@@ -325,14 +349,22 @@ impl FakeKv {
             // The fake has one clock; a real store compares the CallId's first-attempt time to its watermark.
             match self.dedupe.borrow_mut().check(&key, now, now) {
                 Dedupe::Replay(v) => return Ok(v),
-                Dedupe::BehindWatermark => return Err(VnError::denied("call is behind the dedupe watermark")),
+                Dedupe::BehindWatermark => {
+                    return Err(VnError::denied("call is behind the dedupe watermark"));
+                }
                 Dedupe::New => {}
             }
             let ok = self
                 .rates
                 .borrow_mut()
                 .entry(ctx.resource().clone())
-                .or_insert_with(|| TokenBucket::new(KV_WRITES_PER_S, KV_WRITES_PER_S.saturating_mul(KV_BURST_S), now))
+                .or_insert_with(|| {
+                    TokenBucket::new(
+                        KV_WRITES_PER_S,
+                        KV_WRITES_PER_S.saturating_mul(KV_BURST_S),
+                        now,
+                    )
+                })
                 .try_take(1, now);
             if !ok {
                 return Err(VnError::new(ErrorKind::RateLimited, "kv writes"));
@@ -348,10 +380,17 @@ impl FakeKv {
         let mut data = self.data.borrow_mut();
         let result = match op {
             KvOp::Get { owner, key } => match data.get(&(owner, key.as_str().to_owned())) {
-                Some((v, ver)) => Value::record([("value", Value::String(v.clone())), ("version", num(*ver))]),
+                Some((v, ver)) => {
+                    Value::record([("value", Value::String(v.clone())), ("version", num(*ver))])
+                }
                 None => Value::Nil,
             },
-            KvOp::Set { owner, key, value, opts } => {
+            KvOp::Set {
+                owner,
+                key,
+                value,
+                opts,
+            } => {
                 let k = (owner, key.as_str().to_owned());
                 let cur = data.get(&k).map(|(_, v)| *v);
                 if let Some(expected) = opts.if_version
@@ -379,7 +418,11 @@ impl FakeKv {
                     .filter(|(o, k)| *o == owner && k.starts_with(&prefix))
                     .map(|(_, k)| k.clone())
                     .filter(|k| start.as_ref().is_none_or(|s| k > s))
-                    .take(usize::try_from(limit).unwrap_or(usize::MAX).saturating_add(1))
+                    .take(
+                        usize::try_from(limit)
+                            .unwrap_or(usize::MAX)
+                            .saturating_add(1),
+                    )
                     .collect();
                 let lim = usize::try_from(limit).unwrap_or(usize::MAX);
                 let more = keys.len() > lim;
@@ -394,7 +437,9 @@ impl FakeKv {
         if write {
             let n = self.writes_applied.borrow().saturating_add(1);
             *self.writes_applied.borrow_mut() = n;
-            self.dedupe.borrow_mut().record(ctx.idem().clone(), result.clone(), now);
+            self.dedupe
+                .borrow_mut()
+                .record(ctx.idem().clone(), result.clone(), now);
         }
         Ok(result)
     }
@@ -429,8 +474,14 @@ impl FakeHttp {
 
 impl HttpHost for FakeHttp {
     fn fetch(&self, ctx: &CallerContext, req: HttpRequest, done: Completer) {
-        self.requests.borrow_mut().push((req, ctx.idem().to_string()));
-        let (status, body) = self.responses.borrow_mut().pop_front().unwrap_or((200, "ok".into()));
+        self.requests
+            .borrow_mut()
+            .push((req, ctx.idem().to_string()));
+        let (status, body) = self
+            .responses
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or((200, "ok".into()));
         done.complete(Ok(Value::record([
             ("status", num(u64::from(status))),
             ("body", Value::str(&body)),
@@ -498,7 +549,11 @@ impl PluginHost for FakePlugins {
             let h = self
                 .handlers
                 .borrow()
-                .get(&(call.plugin.clone(), call.service.clone(), call.method.clone()))
+                .get(&(
+                    call.plugin.clone(),
+                    call.service.clone(),
+                    call.method.clone(),
+                ))
                 .cloned()
                 .ok_or_else(|| VnError::new(ErrorKind::NotFound, "no such plugin method"))?;
             let v = h(ctx, &call.args)?;
@@ -551,7 +606,11 @@ impl ServiceHost for FakeServices {
             let h = self
                 .handlers
                 .borrow()
-                .get(&(call.resource.clone(), call.service.clone(), call.method.clone()))
+                .get(&(
+                    call.resource.clone(),
+                    call.service.clone(),
+                    call.method.clone(),
+                ))
                 .cloned()
                 .ok_or_else(|| VnError::new(ErrorKind::NotFound, "no such service method"))?;
             let v = h(ctx, &call.args)?;
@@ -605,10 +664,19 @@ impl FakeNet {
 }
 
 impl NetHost for FakeNet {
-    fn emit(&self, ctx: &CallerContext, target: &NetTarget, event: &str, payload: &Value) -> Result<(), VnError> {
-        self.sent
-            .borrow_mut()
-            .push((ctx.resource().clone(), target.clone(), event.to_owned(), payload.clone()));
+    fn emit(
+        &self,
+        ctx: &CallerContext,
+        target: &NetTarget,
+        event: &str,
+        payload: &Value,
+    ) -> Result<(), VnError> {
+        self.sent.borrow_mut().push((
+            ctx.resource().clone(),
+            target.clone(),
+            event.to_owned(),
+            payload.clone(),
+        ));
         Ok(())
     }
 }
@@ -633,7 +701,12 @@ impl FakeEntities {
 
 impl EntityDirectory for FakeEntities {
     fn entities_with_components_of(&self, resource: &ResourceId) -> Vec<EntityId> {
-        let mut v = self.by_resource.borrow().get(resource).cloned().unwrap_or_default();
+        let mut v = self
+            .by_resource
+            .borrow()
+            .get(resource)
+            .cloned()
+            .unwrap_or_default();
         v.sort();
         v
     }
@@ -655,17 +728,33 @@ pub fn field_str(v: &Value, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{AcquireOpts, KvKey, KvSetOpts, PendingIds, CompletionQueue, TraceId};
+    use crate::host::{AcquireOpts, CompletionQueue, KvKey, KvSetOpts, PendingIds, TraceId};
     use crate::idem::CallIdGen;
     use crate::side::Side;
     use std::sync::Arc;
     use vn_types::{NodeId, SpaceId, SpaceKind};
 
-    fn ctx(ids_gen: &mut CallIdGen, r: &ResourceId, e: Option<EntityId>, s: Option<SpaceRef>) -> CallerContext {
-        CallerContext::new(r.clone(), Side::Sim, NodeId::new(1), ids_gen.next(1_000), TraceId(1)).with_entity(e, s)
+    fn ctx(
+        ids_gen: &mut CallIdGen,
+        r: &ResourceId,
+        e: Option<EntityId>,
+        s: Option<SpaceRef>,
+    ) -> CallerContext {
+        CallerContext::new(
+            r.clone(),
+            Side::Sim,
+            NodeId::new(1),
+            ids_gen.next(1_000),
+            TraceId(1),
+        )
+        .with_entity(e, s)
     }
 
-    fn run<F: FnOnce(Completer)>(q: &CompletionQueue, ids: &PendingIds, f: F) -> Result<Value, VnError> {
+    fn run<F: FnOnce(Completer)>(
+        q: &CompletionQueue,
+        ids: &PendingIds,
+        f: F,
+    ) -> Result<Value, VnError> {
         f(Completer::new(ids.next(), Arc::new(q.clone())));
         q.drain().pop().map(|(_, r)| r).unwrap()
     }

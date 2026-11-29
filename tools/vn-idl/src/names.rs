@@ -44,7 +44,13 @@ pub fn pascal(kebab: &str) -> String {
 pub fn snake(kebab: &str) -> String {
     kebab
         .chars()
-        .map(|c| if c == '-' || c == '.' || c == ':' || c == '/' { '_' } else { c })
+        .map(|c| {
+            if c == '-' || c == '.' || c == ':' || c == '/' {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -54,10 +60,11 @@ pub fn screaming(kebab: &str) -> String {
 }
 
 const RUST_KEYWORDS: &[&str] = &[
-    "as", "break", "const", "continue", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let",
-    "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static", "struct", "trait", "true", "type",
-    "unsafe", "use", "where", "while", "async", "await", "dyn", "abstract", "become", "box", "do", "final",
-    "macro", "override", "priv", "typeof", "unsized", "virtual", "yield", "try", "gen",
+    "as", "break", "const", "continue", "else", "enum", "extern", "false", "fn", "for", "if",
+    "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "static",
+    "struct", "trait", "true", "type", "unsafe", "use", "where", "while", "async", "await", "dyn",
+    "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof", "unsized",
+    "virtual", "yield", "try", "gen",
 ];
 const RUST_NON_RAW: &[&str] = &["self", "Self", "super", "crate", "_"];
 
@@ -85,17 +92,65 @@ pub fn rust_mod(kebab: &str) -> String {
 }
 
 const TS_RESERVED: &[&str] = &[
-    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
-    "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
-    "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
-    "let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "arguments",
-    "eval", "undefined",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "let",
+    "static",
+    "implements",
+    "interface",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "await",
+    "arguments",
+    "eval",
+    "undefined",
 ];
 
 /// A TypeScript parameter or binding name (camelCase, reserved words suffixed with `_`).
 pub fn ts_param(kebab: &str) -> String {
     let c = camel(kebab);
-    if TS_RESERVED.contains(&c.as_str()) { format!("{c}_") } else { c }
+    if TS_RESERVED.contains(&c.as_str()) {
+        format!("{c}_")
+    } else {
+        c
+    }
 }
 
 /// A TypeScript property name: reserved words are legal property names, so only camelCase.
@@ -104,20 +159,29 @@ pub fn ts_prop(kebab: &str) -> String {
 }
 
 const LUAU_RESERVED: &[&str] = &[
-    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not",
-    "or", "repeat", "return", "then", "true", "until", "while", "continue", "type", "export", "typeof",
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local",
+    "nil", "not", "or", "repeat", "return", "then", "true", "until", "while", "continue", "type",
+    "export", "typeof",
 ];
 
 /// A Luau parameter name.
 pub fn luau_param(kebab: &str) -> String {
     let c = camel(kebab);
-    if LUAU_RESERVED.contains(&c.as_str()) { format!("{c}_") } else { c }
+    if LUAU_RESERVED.contains(&c.as_str()) {
+        format!("{c}_")
+    } else {
+        c
+    }
 }
 
 /// A Luau table key in a type or constructor: `name` or `["end"]` for reserved words.
 pub fn luau_key(kebab: &str) -> String {
     let c = camel(kebab);
-    if LUAU_RESERVED.contains(&c.as_str()) { format!("[\"{c}\"]") } else { c }
+    if LUAU_RESERVED.contains(&c.as_str()) {
+        format!("[\"{c}\"]")
+    } else {
+        c
+    }
 }
 
 /// Escape text for a double-quoted string literal in Rust, TS or Luau (ASCII-safe subset).

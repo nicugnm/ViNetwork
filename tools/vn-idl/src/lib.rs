@@ -20,9 +20,9 @@
     )
 )]
 
+pub mod codegen;
 pub mod diff;
 pub mod front;
-pub mod codegen;
 pub mod ir;
 pub mod lint;
 pub mod names;

@@ -54,7 +54,9 @@ impl Connector for TcpConnector {
             let s = TcpStream::connect(addr).await?;
             // Pinning check: the kernel connected where we asked (defence in depth).
             if s.peer_addr()? != addr {
-                return Err(io::Error::other("connected peer differs from the checked address"));
+                return Err(io::Error::other(
+                    "connected peer differs from the checked address",
+                ));
             }
             s.set_nodelay(true)?;
             Ok(s)

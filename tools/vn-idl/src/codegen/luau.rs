@@ -19,7 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::model::{
-    Names, SideModel, doc_lines, fn_facts, handler_target, header_lines, schema_kind, side_worlds, type_closure,
+    Grants, Names, SideModel, doc_lines, fn_facts, handler_target, header_lines, schema_kind,
+    side_worlds, type_closure,
 };
 use crate::ir::{Api, Function, Index, Interface, Package, Ty, TypeDef, TypeKind, TypeRef};
 use crate::names;
@@ -213,13 +214,28 @@ impl LuauMapper<'_> {
             Ty::List { elem } => format!("{{ {} }}", self.ty(elem, subst)),
             Ty::Option { inner } => {
                 let s = self.ty(inner, subst);
-                if s.contains('|') || s.contains("->") || s.ends_with('?') { format!("({s})?") } else { format!("{s}?") }
+                if s.contains('|') || s.contains("->") || s.ends_with('?') {
+                    format!("({s})?")
+                } else {
+                    format!("{s}?")
+                }
             }
             Ty::Result { ok, err } => {
-                format!("VnResult<{}, {}>", self.opt(ok.as_deref(), subst), self.opt(err.as_deref(), false))
+                format!(
+                    "VnResult<{}, {}>",
+                    self.opt(ok.as_deref(), subst),
+                    self.opt(err.as_deref(), false)
+                )
             }
             Ty::Tuple { items } => {
-                format!("{{ {} }}", items.iter().map(|t| self.ty(t, subst)).collect::<Vec<_>>().join(" | "))
+                format!(
+                    "{{ {} }}",
+                    items
+                        .iter()
+                        .map(|t| self.ty(t, subst))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                )
             }
             Ty::Named { r#ref } | Ty::Own { r#ref } | Ty::Borrow { r#ref } => self.name(r#ref),
             _ => "any".into(),
@@ -237,15 +253,33 @@ impl LuauMapper<'_> {
             Some(Ty::Result { ok, .. }) if !f.errors_as_values() => match ok.as_deref() {
                 None => "()".into(),
                 Some(Ty::Tuple { items }) => {
-                    format!("({})", items.iter().map(|t| self.ty(t, subst)).collect::<Vec<_>>().join(", "))
+                    format!(
+                        "({})",
+                        items
+                            .iter()
+                            .map(|t| self.ty(t, subst))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
                 }
                 Some(t) => self.ty(t, subst),
             },
             Some(Ty::Result { ok, err }) => {
-                format!("VnResult<{}, {}>", self.opt(ok.as_deref(), subst), self.opt(err.as_deref(), false))
+                format!(
+                    "VnResult<{}, {}>",
+                    self.opt(ok.as_deref(), subst),
+                    self.opt(err.as_deref(), false)
+                )
             }
             Some(Ty::Tuple { items }) => {
-                format!("({})", items.iter().map(|t| self.ty(t, subst)).collect::<Vec<_>>().join(", "))
+                format!(
+                    "({})",
+                    items
+                        .iter()
+                        .map(|t| self.ty(t, subst))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
             Some(t) => self.ty(t, subst),
         }
@@ -291,7 +325,12 @@ impl LuauMapper<'_> {
         format!("(({}) -> {ret})", params.join(", "))
     }
 
-    pub fn fn_type(&self, f: &Function, target: Option<&Function>, extra: Option<String>) -> String {
+    pub fn fn_type(
+        &self,
+        f: &Function,
+        target: Option<&Function>,
+        extra: Option<String>,
+    ) -> String {
         let generic = if f.tags.has("typed") { "<T>" } else { "" };
         let mut params = self.params(f, target);
         if let Some(e) = extra {
@@ -304,7 +343,10 @@ impl LuauMapper<'_> {
 
 /// Emit one `export type` declaration.
 pub fn emit_type(out: &mut String, m: &LuauMapper<'_>, i: &Interface, t: &TypeDef) {
-    let r = TypeRef { iface: i.path.clone(), name: t.name.clone() };
+    let r = TypeRef {
+        iface: i.path.clone(),
+        name: t.name.clone(),
+    };
     let name = m.names.get(&r);
     let mut doc = doc_lines(&t.docs);
     doc.push(format!("`{}`, {}", r.path(), t.gate.describe()));
@@ -329,7 +371,12 @@ pub fn emit_type(out: &mut String, m: &LuauMapper<'_>, i: &Interface, t: &TypeDe
                     d.push(format!("@vn {tags}"));
                 }
                 comment(out, "\t", &d);
-                let _ = writeln!(out, "\t{}: {},", names::luau_key(&f.name), m.ty(&f.ty, false));
+                let _ = writeln!(
+                    out,
+                    "\t{}: {},",
+                    names::luau_key(&f.name),
+                    m.ty(&f.ty, false)
+                );
             }
             let _ = writeln!(out, "}}");
         }
@@ -338,19 +385,34 @@ pub fn emit_type(out: &mut String, m: &LuauMapper<'_>, i: &Interface, t: &TypeDe
                 .iter()
                 .map(|c| match &c.ty {
                     None => format!("{{ tag: {} }}", names::luau_quote(&c.name)),
-                    Some(t) => format!("{{ tag: {}, val: {} }}", names::luau_quote(&c.name), m.ty(t, false)),
+                    Some(t) => format!(
+                        "{{ tag: {}, val: {} }}",
+                        names::luau_quote(&c.name),
+                        m.ty(t, false)
+                    ),
                 })
                 .collect();
-            let body = if parts.is_empty() { "never".to_string() } else { parts.join("\n\t| ") };
+            let body = if parts.is_empty() {
+                "never".to_string()
+            } else {
+                parts.join("\n\t| ")
+            };
             let _ = writeln!(out, "export type {name} =\n\t| {body}");
         }
         TypeKind::Enum { cases } => {
             let parts: Vec<String> = cases.iter().map(|c| names::luau_quote(&c.name)).collect();
-            let body = if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
+            let body = if parts.is_empty() {
+                "never".to_string()
+            } else {
+                parts.join(" | ")
+            };
             let _ = writeln!(out, "export type {name} = {body}");
         }
         TypeKind::Flags { flags } => {
-            let parts: Vec<String> = flags.iter().map(|c| format!("{}: boolean?", names::luau_key(&c.name))).collect();
+            let parts: Vec<String> = flags
+                .iter()
+                .map(|c| format!("{}: boolean?", names::luau_key(&c.name)))
+                .collect();
             let _ = writeln!(out, "export type {name} = {{ {} }}", parts.join(", "));
         }
         TypeKind::Resource { methods } => {
@@ -359,9 +421,18 @@ pub fn emit_type(out: &mut String, m: &LuauMapper<'_>, i: &Interface, t: &TypeDe
                 comment(out, "\t", &doc_lines(&f.docs));
                 let mut params = vec![format!("self: {name}")];
                 params.extend(m.params(f, None));
-                let _ = writeln!(out, "\t{}: ({}) -> {},", names::luau_key(&f.name), params.join(", "), m.ret(f, false));
+                let _ = writeln!(
+                    out,
+                    "\t{}: ({}) -> {},",
+                    names::luau_key(&f.name),
+                    params.join(", "),
+                    m.ret(f, false)
+                );
             }
-            let _ = writeln!(out, "\t-- Release the handle now (also on garbage collection).");
+            let _ = writeln!(
+                out,
+                "\t-- Release the handle now (also on garbage collection)."
+            );
             let _ = writeln!(out, "\tclose: (self: {name}) -> (),");
             let _ = writeln!(out, "}}");
         }
@@ -398,7 +469,11 @@ fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &st
     let member = names::camel(&f.name);
     let typed = f.tags.value("typed");
     let handler = f.handler().map(|(p, _, _)| p);
-    let params: Vec<String> = f.params.iter().map(|p| names::luau_param(&p.name)).collect();
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| names::luau_param(&p.name))
+        .collect();
     let args: Vec<String> = f
         .params
         .iter()
@@ -420,9 +495,18 @@ fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &st
         _ => format!("return prelude.unwrap({call})"),
     };
     let _ = writeln!(out, "{indent}do");
-    let _ = writeln!(out, "{indent}\tlocal raw = host[{}]", names::luau_quote(&key));
+    let _ = writeln!(
+        out,
+        "{indent}\tlocal raw = host[{}]",
+        names::luau_quote(&key)
+    );
     let _ = writeln!(out, "{indent}\tif raw ~= nil then");
-    let _ = writeln!(out, "{indent}\t\t{tbl}[{}] = function({})", names::luau_quote(&member), params.join(", "));
+    let _ = writeln!(
+        out,
+        "{indent}\t\t{tbl}[{}] = function({})",
+        names::luau_quote(&member),
+        params.join(", ")
+    );
     let _ = writeln!(out, "{indent}\t\t\t{body}");
     let _ = writeln!(out, "{indent}\t\tend");
     let _ = writeln!(out, "{indent}\tend");
@@ -431,22 +515,42 @@ fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &st
 
 /// Every generated Luau file.
 pub fn generate(api: &Api) -> Vec<(String, String)> {
+    generate_with(api, &Grants::all())
+}
+
+/// The files with side modules filtered to `grants` (per-resource typings, ADR-0006 §1).
+pub fn generate_with(api: &Api, grants: &Grants) -> Vec<(String, String)> {
     let index = Index::new(api);
     let mut files = Vec::new();
     let mut prelude = String::new();
     let _ = writeln!(prelude, "-- SPDX-License-Identifier: MIT OR Apache-2.0");
-    let _ = writeln!(prelude, "-- @generated by vn-idl {} (ADR-0006); do not edit. The `@vn/prelude` module.", crate::VERSION);
+    let _ = writeln!(
+        prelude,
+        "-- @generated by vn-idl {} (ADR-0006); do not edit. The `@vn/prelude` module.",
+        crate::VERSION
+    );
     prelude.push_str(PRELUDE);
     files.push(("luau/prelude.luau".to_string(), prelude));
 
-    let fw_ifaces: Vec<&Interface> = api.packages.iter().filter(|p| p.framework).flat_map(|p| p.interfaces.iter()).collect();
+    let fw_ifaces: Vec<&Interface> = api
+        .packages
+        .iter()
+        .filter(|p| p.framework)
+        .flat_map(|p| p.interfaces.iter())
+        .collect();
     let fw_types = type_closure(&index, &fw_ifaces);
     let fw_names = Names::new(fw_types.iter().copied());
-    let m = LuauMapper { index: &index, names: &fw_names };
+    let m = LuauMapper {
+        index: &index,
+        names: &fw_names,
+    };
 
     for w in side_worlds(api) {
-        let side = SideModel::build(&index, w);
-        files.push((format!("luau/{}.d.luau", side.side), side_types(&m, &index, &side)));
+        let side = SideModel::build_with(&index, w, grants);
+        files.push((
+            format!("luau/{}.d.luau", side.side),
+            side_types(&m, &index, &side),
+        ));
         files.push((format!("luau/{}.luau", side.side), side_glue(&index, &side)));
     }
     for p in api.packages.iter().filter(|p| !p.framework && !p.external) {
@@ -468,7 +572,14 @@ fn emit_closure(out: &mut String, m: &LuauMapper<'_>, types: &[(&Interface, &Typ
 
 fn side_types(m: &LuauMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> String {
     let mut out = String::new();
-    header(&mut out, &format!("Types of the `@vn/{}` module ({}) for luau-lsp.", side.side, side.world.path), "--!strict");
+    header(
+        &mut out,
+        &format!(
+            "Types of the `@vn/{}` module ({}) for luau-lsp.",
+            side.side, side.world.path
+        ),
+        "--!strict",
+    );
     comment(&mut out, "", &doc_lines(&side.world.docs));
     out.push_str(BASE_TYPES);
     let ifaces: Vec<&Interface> = side.interfaces().copied().collect();
@@ -481,7 +592,11 @@ fn side_types(m: &LuauMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> St
                 let target = handler_target(index, i, f);
                 let mut c = String::new();
                 comment(&mut c, "\t", &fn_comment(index.package_of(&i.path), i, f));
-                module_fields.push(format!("{c}\t{}: {},", names::luau_key(&f.name), m.fn_type(f, target, None)));
+                module_fields.push(format!(
+                    "{c}\t{}: {},",
+                    names::luau_key(&f.name),
+                    m.fn_type(f, target, None)
+                ));
             }
             continue;
         }
@@ -491,7 +606,12 @@ fn side_types(m: &LuauMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> St
         for (i, f) in &ns.members {
             let target = handler_target(index, i, f);
             comment(&mut out, "\t", &fn_comment(index.package_of(&i.path), i, f));
-            let _ = writeln!(out, "\t{}: {},", names::luau_key(&f.name), m.fn_type(f, target, None));
+            let _ = writeln!(
+                out,
+                "\t{}: {},",
+                names::luau_key(&f.name),
+                m.fn_type(f, target, None)
+            );
         }
         let _ = writeln!(out, "}}");
         module_fields.push(format!("\t{}: {tname},", names::luau_key(&ns.name)));
@@ -506,12 +626,18 @@ fn side_types(m: &LuauMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> St
                 format!("(({}) -> {})", params.join(", "), m.ret(h.func, false))
             })
             .collect();
-        let _ = writeln!(out, "\n-- on(name, fn, filter?): the C§5.5 hooks of this side");
+        let _ = writeln!(
+            out,
+            "\n-- on(name, fn, filter?): the C§5.5 hooks of this side"
+        );
         let _ = writeln!(out, "export type On =\n\t{}", parts.join("\n\t& "));
         module_fields.push("\ton: On,".into());
     }
     if side.imports.iter().any(|i| i.path == "vn:timers/timers") {
-        module_fields.push("\t-- Yield for `ms` (prelude, on vn:timers/timers).\n\tsleep: (ms: number) -> (),".into());
+        module_fields.push(
+            "\t-- Yield for `ms` (prelude, on vn:timers/timers).\n\tsleep: (ms: number) -> (),"
+                .into(),
+        );
     }
     module_fields.push("\t-- The prelude's error helpers: `vn.isError(e)`, `vn.kind(e)` (\"locked\", \"stale-lease\", ...).".into());
     module_fields.push("\tisError: (e: any) -> boolean,".into());
@@ -529,18 +655,29 @@ fn side_glue(index: &Index<'_>, side: &SideModel<'_>) -> String {
     let mut out = String::new();
     header(
         &mut out,
-        &format!("Glue of the `@vn/{}` module ({}); called by the runtime as glue(host, prelude).", side.side, side.world.path),
+        &format!(
+            "Glue of the `@vn/{}` module ({}); called by the runtime as glue(host, prelude).",
+            side.side, side.world.path
+        ),
         "--!nocheck",
     );
     let _ = writeln!(out, "return function(host, prelude)");
     let _ = writeln!(out, "\tlocal M = {{}}");
     for ns in &side.namespaces {
-        let tbl = if ns.name.is_empty() { "M".to_string() } else { "ns".to_string() };
+        let tbl = if ns.name.is_empty() {
+            "M".to_string()
+        } else {
+            "ns".to_string()
+        };
         let srcs: BTreeSet<&str> = ns.members.iter().map(|(i, _)| i.path.as_str()).collect();
         let _ = writeln!(
             out,
             "\t-- {} ({})",
-            if ns.name.is_empty() { "module root".to_string() } else { format!("namespace {}", ns.name) },
+            if ns.name.is_empty() {
+                "module root".to_string()
+            } else {
+                format!("namespace {}", ns.name)
+            },
             srcs.into_iter().collect::<Vec<_>>().join(", ")
         );
         if !ns.name.is_empty() {
@@ -553,7 +690,11 @@ fn side_glue(index: &Index<'_>, side: &SideModel<'_>) -> String {
         }
         if !ns.name.is_empty() {
             let _ = writeln!(out, "\t\tif next(ns) ~= nil then");
-            let _ = writeln!(out, "\t\t\tM[{}] = table.freeze(ns)", names::luau_quote(&ns.name));
+            let _ = writeln!(
+                out,
+                "\t\t\tM[{}] = table.freeze(ns)",
+                names::luau_quote(&ns.name)
+            );
             let _ = writeln!(out, "\t\tend");
             let _ = writeln!(out, "\tend");
         }
@@ -586,17 +727,31 @@ fn side_glue(index: &Index<'_>, side: &SideModel<'_>) -> String {
 }
 
 fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(String, String)> {
-    let own: Vec<(&Interface, &TypeDef)> = p.interfaces.iter().flat_map(|i| i.types.iter().map(move |t| (i, t))).collect();
+    let own: Vec<(&Interface, &TypeDef)> = p
+        .interfaces
+        .iter()
+        .flat_map(|i| i.types.iter().map(move |t| (i, t)))
+        .collect();
     let ifaces: Vec<&Interface> = p.interfaces.iter().collect();
     let mut closure = type_closure(index, &ifaces);
-    let call_opts = TypeRef { iface: "vn:services/call".into(), name: "call-opts".into() };
+    let call_opts = TypeRef {
+        iface: "vn:services/call".into(),
+        name: "call-opts".into(),
+    };
     let has_plugin = p.interfaces.iter().any(|i| i.tags.has("plugin-service"));
-    let needs_opts = p.interfaces.iter().any(|i| i.tags.has("plugin-service") || i.tags.has("service"));
+    let needs_opts = p
+        .interfaces
+        .iter()
+        .any(|i| i.tags.has("plugin-service") || i.tags.has("service"));
     if needs_opts {
         for r in [&call_opts] {
             let extra = index.iface(&r.iface).map(|i| vec![i]).unwrap_or_default();
             for (i, t) in type_closure(index, &extra) {
-                if i.path == r.iface && t.name == r.name || !closure.iter().any(|(a, b)| a.path == i.path && b.name == t.name) {
+                if i.path == r.iface && t.name == r.name
+                    || !closure
+                        .iter()
+                        .any(|(a, b)| a.path == i.path && b.name == t.name)
+                {
                     closure.push((i, t));
                 }
             }
@@ -604,23 +759,47 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
     }
     // own names first; framework names after, qualified on clash
     let local = Names::new(own.iter().copied());
-    let local_names: BTreeSet<String> = own.iter().map(|(i, t)| local.get(&TypeRef { iface: i.path.clone(), name: t.name.clone() })).collect();
+    let local_names: BTreeSet<String> = own
+        .iter()
+        .map(|(i, t)| {
+            local.get(&TypeRef {
+                iface: i.path.clone(),
+                name: t.name.clone(),
+            })
+        })
+        .collect();
     let mut map = BTreeMap::new();
     for (i, t) in &own {
-        let r = TypeRef { iface: i.path.clone(), name: t.name.clone() };
+        let r = TypeRef {
+            iface: i.path.clone(),
+            name: t.name.clone(),
+        };
         let n = local.get(&r);
         map.insert(r, n);
     }
     for (i, t) in &closure {
-        let r = TypeRef { iface: i.path.clone(), name: t.name.clone() };
+        let r = TypeRef {
+            iface: i.path.clone(),
+            name: t.name.clone(),
+        };
         if map.contains_key(&r) {
             continue;
         }
         let n = fw.names.get(&r);
-        map.insert(r, if local_names.contains(&n) { format!("Vn{n}") } else { n });
+        map.insert(
+            r,
+            if local_names.contains(&n) {
+                format!("Vn{n}")
+            } else {
+                n
+            },
+        );
     }
     let names_map = Names::from_map(map);
-    let m = LuauMapper { index, names: &names_map };
+    let m = LuauMapper {
+        index,
+        names: &names_map,
+    };
     let opts_name = names_map.get(&call_opts);
     let id = names::package_module_id(&p.name);
     let kind = if has_plugin { "plugin" } else { "gen" };
@@ -629,7 +808,14 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
     closure.retain(|(i, t)| seen.insert((i.path.clone(), t.name.clone())));
 
     let mut types = String::new();
-    header(&mut types, &format!("Types of the `@{kind}/{id}` module ({}) for luau-lsp.", p.name), "--!strict");
+    header(
+        &mut types,
+        &format!(
+            "Types of the `@{kind}/{id}` module ({}) for luau-lsp.",
+            p.name
+        ),
+        "--!strict",
+    );
     comment(&mut types, "", &doc_lines(&p.docs));
     types.push_str(BASE_TYPES);
     emit_closure(&mut types, &m, &closure);
@@ -637,18 +823,26 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
     let mut glue = String::new();
     header(
         &mut glue,
-        &format!("Glue of the `@{kind}/{id}` module ({}); called as glue(host, prelude).", p.name),
+        &format!(
+            "Glue of the `@{kind}/{id}` module ({}); called as glue(host, prelude).",
+            p.name
+        ),
         "--!nocheck",
     );
     let _ = writeln!(glue, "return function(host, prelude)");
     let _ = writeln!(glue, "\tlocal M = {{}}");
-    let call = |kind: &str, path: &str, f: &Function, key: &str| -> String {
-        let params: Vec<String> = f.params.iter().map(|p| names::luau_param(&p.name)).collect();
+    let call = |kind: &str, path: &str, f: &Function, key: &str, with_opts: bool| -> String {
+        let params: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| names::luau_param(&p.name))
+            .collect();
+        let opts = if with_opts { "opts" } else { "nil" };
         let mut all = vec![
             names::luau_quote(kind),
             names::luau_quote(path),
             key.to_string(),
-            "opts".to_string(),
+            opts.to_string(),
         ];
         all.extend(params.iter().cloned());
         let raw = format!("host[\"@call\"]({})", all.join(", "));
@@ -658,16 +852,27 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
             _ => format!("return prelude.unwrap({raw})"),
         };
         let mut sig = params;
-        sig.push("opts".into());
+        if with_opts {
+            sig.push("opts".into());
+        }
         format!("function({})\n\t\t\t{body}\n\t\tend", sig.join(", "))
     };
     if !has_plugin {
         for (i, t) in &own {
             if matches!(t.kind, TypeKind::Record { .. }) {
-                let r = TypeRef { iface: i.path.clone(), name: t.name.clone() };
+                let r = TypeRef {
+                    iface: i.path.clone(),
+                    name: t.name.clone(),
+                };
                 let n = names_map.get(&r);
                 let k = schema_kind(t).unwrap_or("event");
-                let _ = writeln!(glue, "\tM[{}] = prelude.schema({}, {})", names::luau_quote(&n), names::luau_quote(&r.path()), names::luau_quote(k));
+                let _ = writeln!(
+                    glue,
+                    "\tM[{}] = prelude.schema({}, {})",
+                    names::luau_quote(&n),
+                    names::luau_quote(&r.path()),
+                    names::luau_quote(k)
+                );
                 fields.push(format!("\t{}: Schema<{n}>,", names::luau_key(&n)));
             }
         }
@@ -683,52 +888,131 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
             }
         };
         if i.tags.has("plugin-service") {
-            let _ = writeln!(types, "\n-- plugin service `{}` (grant `plugin:{id}/{}[#<method>]`)", i.path, i.name);
+            let _ = writeln!(
+                types,
+                "\n-- plugin service `{}` (grant `plugin:{id}/{}[#<method>]`)",
+                i.path, i.name
+            );
             let _ = writeln!(types, "export type {iname}Plugin = {{");
-            let _ = writeln!(glue, "\tM[{}] = table.freeze({{", names::luau_quote(&member));
+            let _ = writeln!(
+                glue,
+                "\tM[{}] = table.freeze({{",
+                names::luau_quote(&member)
+            );
             for f in &i.functions {
                 comment(&mut types, "\t", &fn_comment(Some(p), i, f));
-                let _ = writeln!(types, "\t{}: {},", names::luau_key(&f.name), m.fn_type(f, None, Some(opts_param(f))));
+                let _ = writeln!(
+                    types,
+                    "\t{}: {},",
+                    names::luau_key(&f.name),
+                    m.fn_type(f, None, Some(opts_param(f)))
+                );
                 let path = format!("{}#{}", i.path, f.name);
-                let _ = writeln!(glue, "\t\t[{}] = {},", names::luau_quote(&names::camel(&f.name)), call("plugin", &path, f, "nil"));
+                let _ = writeln!(
+                    glue,
+                    "\t\t[{}] = {},",
+                    names::luau_quote(&names::camel(&f.name)),
+                    call("plugin", &path, f, "nil", true)
+                );
             }
             let _ = writeln!(types, "}}");
             let _ = writeln!(glue, "\t}})");
             fields.push(format!("\t{}: {iname}Plugin,", names::luau_key(&i.name)));
         } else if i.tags.has("service") {
-            let _ = writeln!(types, "\n-- service `{}` (at-least-once, one CallId, 20 s deadline)", i.path);
+            let _ = writeln!(
+                types,
+                "\n-- service `{}` (at-least-once, one CallId, 20 s deadline)",
+                i.path
+            );
             let _ = writeln!(types, "export type {iname}Proxy = {{");
             let _ = writeln!(glue, "\tlocal function {member}Proxy(key)");
             let _ = writeln!(glue, "\t\treturn table.freeze({{");
             for f in &i.functions {
                 comment(&mut types, "\t", &fn_comment(Some(p), i, f));
-                let _ = writeln!(types, "\t{}: {},", names::luau_key(&f.name), m.fn_type(f, None, Some(opts_param(f))));
+                let _ = writeln!(
+                    types,
+                    "\t{}: {},",
+                    names::luau_key(&f.name),
+                    m.fn_type(f, None, Some(opts_param(f)))
+                );
                 let path = format!("{}#{}", i.path, f.name);
-                let c = call("service", &path, f, "key").replace("\n\t\t\t", "\n\t\t\t\t").replace("\n\t\tend", "\n\t\t\tend");
-                let _ = writeln!(glue, "\t\t\t[{}] = {c},", names::luau_quote(&names::camel(&f.name)));
+                let c = call("service", &path, f, "key", true)
+                    .replace("\n\t\t\t", "\n\t\t\t\t")
+                    .replace("\n\t\tend", "\n\t\t\tend");
+                let _ = writeln!(
+                    glue,
+                    "\t\t\t[{}] = {c},",
+                    names::luau_quote(&names::camel(&f.name))
+                );
             }
             let _ = writeln!(types, "}}");
             let _ = writeln!(glue, "\t\t}})");
             let _ = writeln!(glue, "\tend");
             let keyed = i.tags.value("placement") == Some("keyed");
             if keyed {
-                let _ = writeln!(types, "export type {iname}Service = {{ keyed: (key: any) -> {iname}Proxy }}");
-                let _ = writeln!(glue, "\tM[{}] = table.freeze({{ keyed = function(key) return {member}Proxy(key) end }})", names::luau_quote(&member));
+                let key_ty = i.tags.value("key").map_or_else(
+                    || "string".to_string(),
+                    |k| {
+                        let r = i
+                            .uses
+                            .iter()
+                            .find(|u| u.name == k)
+                            .map(|u| u.target.clone())
+                            .unwrap_or(TypeRef {
+                                iface: i.path.clone(),
+                                name: k.to_string(),
+                            });
+                        m.name(&r)
+                    },
+                );
+                let _ = writeln!(
+                    types,
+                    "export type {iname}Service = {{ keyed: (key: {key_ty}) -> {iname}Proxy }}"
+                );
+                let _ = writeln!(
+                    glue,
+                    "\tM[{}] = table.freeze({{ keyed = function(key) return {member}Proxy(key) end }})",
+                    names::luau_quote(&member)
+                );
             } else {
-                let _ = writeln!(types, "export type {iname}Service = {{ singleton: () -> {iname}Proxy }}");
-                let _ = writeln!(glue, "\tM[{}] = table.freeze({{ singleton = function() return {member}Proxy(nil) end }})", names::luau_quote(&member));
+                let _ = writeln!(
+                    types,
+                    "export type {iname}Service = {{ singleton: () -> {iname}Proxy }}"
+                );
+                let _ = writeln!(
+                    glue,
+                    "\tM[{}] = table.freeze({{ singleton = function() return {member}Proxy(nil) end }})",
+                    names::luau_quote(&member)
+                );
             }
             fields.push(format!("\t{}: {iname}Service,", names::luau_key(&i.name)));
         } else {
-            let _ = writeln!(types, "\n-- exports of `{}` (synchronous, one executor)", i.path);
+            let _ = writeln!(
+                types,
+                "\n-- exports of `{}` (synchronous, one executor)",
+                i.path
+            );
             let _ = writeln!(types, "export type {iname}Exports = {{");
-            let _ = writeln!(glue, "\tM[{}] = table.freeze({{", names::luau_quote(&member));
+            let _ = writeln!(
+                glue,
+                "\tM[{}] = table.freeze({{",
+                names::luau_quote(&member)
+            );
             for f in &i.functions {
                 comment(&mut types, "\t", &fn_comment(Some(p), i, f));
-                let _ = writeln!(types, "\t{}: {},", names::luau_key(&f.name), m.fn_type(f, None, None));
+                let _ = writeln!(
+                    types,
+                    "\t{}: {},",
+                    names::luau_key(&f.name),
+                    m.fn_type(f, None, None)
+                );
                 let path = format!("{}#{}", i.path, f.name);
-                let c = call("export", &path, f, "nil").replace(", opts)", ")").replace("nil, opts", "nil, nil");
-                let _ = writeln!(glue, "\t\t[{}] = {c},", names::luau_quote(&names::camel(&f.name)));
+                let c = call("export", &path, f, "nil", false);
+                let _ = writeln!(
+                    glue,
+                    "\t\t[{}] = {c},",
+                    names::luau_quote(&names::camel(&f.name))
+                );
             }
             let _ = writeln!(types, "}}");
             let _ = writeln!(glue, "\t}})");
@@ -743,5 +1027,8 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
     }
     let _ = writeln!(types, "}}");
     let _ = writeln!(types, "\nreturn (nil :: any) :: Module");
-    vec![(format!("luau/{kind}/{id}.d.luau"), types), (format!("luau/{kind}/{id}.luau"), glue)]
+    vec![
+        (format!("luau/{kind}/{id}.d.luau"), types),
+        (format!("luau/{kind}/{id}.luau"), glue),
+    ]
 }

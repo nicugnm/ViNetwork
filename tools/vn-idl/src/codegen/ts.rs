@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::model::{
-    Names, SideModel, doc_lines, fn_facts, handler_target, header_lines, schema_delivery, schema_kind, side_worlds,
-    type_closure,
+    Grants, Names, SideModel, doc_lines, fn_facts, handler_target, header_lines, schema_delivery,
+    schema_kind, side_worlds, type_closure,
 };
 use crate::ir::{Api, Function, Index, Interface, Package, Ty, TypeDef, TypeKind, TypeRef};
 use crate::names;
@@ -133,10 +133,21 @@ impl TsMapper<'_> {
             Ty::List { elem } => format!("readonly {}[]", self.paren(elem, subst)),
             Ty::Option { inner } => format!("{} | undefined", self.paren(inner, subst)),
             Ty::Result { ok, err } => {
-                format!("VnResult<{}, {}>", self.opt(ok.as_deref(), subst), self.opt(err.as_deref(), false))
+                format!(
+                    "VnResult<{}, {}>",
+                    self.opt(ok.as_deref(), subst),
+                    self.opt(err.as_deref(), false)
+                )
             }
             Ty::Tuple { items } => {
-                format!("[{}]", items.iter().map(|t| self.ty(t, subst)).collect::<Vec<_>>().join(", "))
+                format!(
+                    "[{}]",
+                    items
+                        .iter()
+                        .map(|t| self.ty(t, subst))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
             Ty::Named { r#ref } | Ty::Own { r#ref } | Ty::Borrow { r#ref } => self.name(r#ref),
             _ => "unknown".into(),
@@ -149,7 +160,11 @@ impl TsMapper<'_> {
 
     fn paren(&self, ty: &Ty, subst: bool) -> String {
         let s = self.ty(ty, subst);
-        if matches!(ty, Ty::Option { .. } | Ty::Result { .. }) { format!("({s})") } else { s }
+        if matches!(ty, Ty::Option { .. } | Ty::Result { .. }) {
+            format!("({s})")
+        } else {
+            s
+        }
     }
 
     /// The return type of a host function as scripts see it.
@@ -158,11 +173,19 @@ impl TsMapper<'_> {
             None => "void".to_string(),
             Some(Ty::Result { ok, .. }) if !f.errors_as_values() => self.opt(ok.as_deref(), subst),
             Some(Ty::Result { ok, err }) => {
-                format!("VnResult<{}, {}>", self.opt(ok.as_deref(), subst), self.opt(err.as_deref(), false))
+                format!(
+                    "VnResult<{}, {}>",
+                    self.opt(ok.as_deref(), subst),
+                    self.opt(err.as_deref(), false)
+                )
             }
             Some(t) => self.ty(t, subst),
         };
-        if f.is_async { format!("Promise<{inner}>") } else { inner }
+        if f.is_async {
+            format!("Promise<{inner}>")
+        } else {
+            inner
+        }
     }
 
     /// Parameter list text for `f`; `handler` parameters become function types of `target`.
@@ -186,11 +209,11 @@ impl TsMapper<'_> {
                 }
             } else {
                 let subst = Some(p.name.as_str()) == payload;
-                if n >= trailing {
-                    if let Ty::Option { inner } = &p.ty {
-                        out.push(format!("{name}?: {}", self.ty(inner, subst)));
-                        continue;
-                    }
+                if n >= trailing
+                    && let Ty::Option { inner } = &p.ty
+                {
+                    out.push(format!("{name}?: {}", self.ty(inner, subst)));
+                    continue;
                 }
                 self.ty(&p.ty, subst)
             };
@@ -245,7 +268,15 @@ fn type_doc(t: &TypeDef, path: &str) -> Vec<String> {
             facts.push(format!("delivery: {d}"));
         }
     }
-    for k in ["dir", "rate", "burst", "max-bytes", "replicate", "scope", "audience"] {
+    for k in [
+        "dir",
+        "rate",
+        "burst",
+        "max-bytes",
+        "replicate",
+        "scope",
+        "audience",
+    ] {
         if let Some(v) = t.tags.value(k) {
             facts.push(format!("{k}: {v}"));
         }
@@ -266,7 +297,10 @@ fn type_doc(t: &TypeDef, path: &str) -> Vec<String> {
 
 /// Emit one type declaration.
 pub fn emit_type(out: &mut String, m: &TsMapper<'_>, i: &Interface, t: &TypeDef, indent: &str) {
-    let r = TypeRef { iface: i.path.clone(), name: t.name.clone() };
+    let r = TypeRef {
+        iface: i.path.clone(),
+        name: t.name.clone(),
+    };
     if m.native(&r).is_some() {
         return;
     }
@@ -277,7 +311,11 @@ pub fn emit_type(out: &mut String, m: &TsMapper<'_>, i: &Interface, t: &TypeDef,
         TypeKind::Alias { target } => {
             let base = m.ty(target, false);
             if brand {
-                let _ = writeln!(out, "{indent}export type {name} = VnBrand<{base}, {}>;", names::ts_quote(&name));
+                let _ = writeln!(
+                    out,
+                    "{indent}export type {name} = VnBrand<{base}, {}>;",
+                    names::ts_quote(&name)
+                );
             } else {
                 let _ = writeln!(out, "{indent}export type {name} = {base};");
             }
@@ -295,10 +333,18 @@ pub fn emit_type(out: &mut String, m: &TsMapper<'_>, i: &Interface, t: &TypeDef,
                     Ty::Option { inner } => ("?", m.ty(inner, false)),
                     other => ("", m.ty(other, false)),
                 };
-                let _ = writeln!(out, "{indent}    readonly {}{opt}: {ty};", names::ts_prop(&f.name));
+                let _ = writeln!(
+                    out,
+                    "{indent}    readonly {}{opt}: {ty};",
+                    names::ts_prop(&f.name)
+                );
             }
             if brand {
-                let _ = writeln!(out, "{indent}    readonly [__vnBrand]: {};", names::ts_quote(&name));
+                let _ = writeln!(
+                    out,
+                    "{indent}    readonly [__vnBrand]: {};",
+                    names::ts_quote(&name)
+                );
             }
             let _ = writeln!(out, "{indent}}}");
         }
@@ -308,13 +354,21 @@ pub fn emit_type(out: &mut String, m: &TsMapper<'_>, i: &Interface, t: &TypeDef,
                 .map(|c| match &c.ty {
                     None => format!("{{ readonly tag: {} }}", names::ts_quote(&c.name)),
                     Some(t) => {
-                        format!("{{ readonly tag: {}; readonly val: {} }}", names::ts_quote(&c.name), m.ty(t, false))
+                        format!(
+                            "{{ readonly tag: {}; readonly val: {} }}",
+                            names::ts_quote(&c.name),
+                            m.ty(t, false)
+                        )
                     }
                 })
                 .collect();
             let _ = writeln!(out, "{indent}export type {name} =");
             for (n, p) in parts.iter().enumerate() {
-                let end = if n.saturating_add(1) == parts.len() { ";" } else { "" };
+                let end = if n.saturating_add(1) == parts.len() {
+                    ";"
+                } else {
+                    ""
+                };
                 let _ = writeln!(out, "{indent}    | {p}{end}");
             }
             if parts.is_empty() {
@@ -323,13 +377,23 @@ pub fn emit_type(out: &mut String, m: &TsMapper<'_>, i: &Interface, t: &TypeDef,
         }
         TypeKind::Enum { cases } => {
             let parts: Vec<String> = cases.iter().map(|c| names::ts_quote(&c.name)).collect();
-            let body = if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
+            let body = if parts.is_empty() {
+                "never".to_string()
+            } else {
+                parts.join(" | ")
+            };
             let _ = writeln!(out, "{indent}export type {name} = {body};");
         }
         TypeKind::Flags { flags } => {
-            let parts: Vec<String> =
-                flags.iter().map(|c| format!("readonly {}?: boolean", names::ts_prop(&c.name))).collect();
-            let _ = writeln!(out, "{indent}export type {name} = {{ {} }};", parts.join("; "));
+            let parts: Vec<String> = flags
+                .iter()
+                .map(|c| format!("readonly {}?: boolean", names::ts_prop(&c.name)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{indent}export type {name} = {{ {} }};",
+                parts.join("; ")
+            );
         }
         TypeKind::Resource { methods } => {
             let _ = writeln!(out, "{indent}export interface {name} {{");
@@ -344,7 +408,10 @@ pub fn emit_type(out: &mut String, m: &TsMapper<'_>, i: &Interface, t: &TypeDef,
                     m.ret(f, false)
                 );
             }
-            let _ = writeln!(out, "{indent}    /** Release the handle now (also on garbage collection). */");
+            let _ = writeln!(
+                out,
+                "{indent}    /** Release the handle now (also on garbage collection). */"
+            );
             let _ = writeln!(out, "{indent}    dispose(): void;");
             let _ = writeln!(out, "{indent}}}");
         }
@@ -362,7 +429,9 @@ fn fn_doc(pkg: Option<&Package>, i: &Interface, f: &Function, m: &TsMapper<'_>) 
     }
     lines.push(facts.join("; "));
     if f.returns_result() && !f.errors_as_values() {
-        let err = f.error_ty().map_or("unknown".to_string(), |e| m.ty(e, false));
+        let err = f
+            .error_ty()
+            .map_or("unknown".to_string(), |e| m.ty(e, false));
         lines.push(format!("@throws {{VnError<{err}>}}"));
     }
     if let Some(d) = f.gate.deprecated() {
@@ -402,18 +471,30 @@ fn fn_member(
 }
 
 fn framework_types<'a>(index: &Index<'a>, api: &'a Api) -> Vec<(&'a Interface, &'a TypeDef)> {
-    let ifaces: Vec<&Interface> =
-        api.packages.iter().filter(|p| p.framework).flat_map(|p| p.interfaces.iter()).collect();
+    let ifaces: Vec<&Interface> = api
+        .packages
+        .iter()
+        .filter(|p| p.framework)
+        .flat_map(|p| p.interfaces.iter())
+        .collect();
     type_closure(index, &ifaces)
 }
 
 /// Every generated `.d.ts` file: `(relative path, contents)`.
 pub fn generate(api: &Api) -> Vec<(String, String)> {
+    generate_with(api, &Grants::all())
+}
+
+/// The files with side modules filtered to `grants` (per-resource typings, ADR-0006 §1).
+pub fn generate_with(api: &Api, grants: &Grants) -> Vec<(String, String)> {
     let index = Index::new(api);
     let mut files = Vec::new();
     let fw_types = framework_types(&index, api);
     let fw_names = Names::new(fw_types.iter().copied());
-    let m = TsMapper { index: &index, names: &fw_names };
+    let m = TsMapper {
+        index: &index,
+        names: &fw_names,
+    };
 
     let mut lib = String::new();
     header(&mut lib, "Base declarations for TSTL (ViNetwork globals).");
@@ -438,8 +519,11 @@ pub fn generate(api: &Api) -> Vec<(String, String)> {
     }
 
     for w in side_worlds(api) {
-        let side = SideModel::build(&index, w);
-        files.push((format!("ts/{}.d.ts", side.side), side_module(&m, &index, &side)));
+        let side = SideModel::build_with(&index, w, grants);
+        files.push((
+            format!("ts/{}.d.ts", side.side),
+            side_module(&m, &index, &side),
+        ));
     }
 
     for p in api.packages.iter().filter(|p| !p.framework && !p.external) {
@@ -450,7 +534,10 @@ pub fn generate(api: &Api) -> Vec<(String, String)> {
 
 fn side_module(m: &TsMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> String {
     let mut out = String::new();
-    header(&mut out, &format!("The `@vn/{}` module ({}).", side.side, side.world.path));
+    header(
+        &mut out,
+        &format!("The `@vn/{}` module ({}).", side.side, side.world.path),
+    );
     let _ = writeln!(out, "/// <reference path=\"./lib.vn.d.ts\" />");
     let _ = writeln!(out, "/// <reference path=\"./types.d.ts\" />\n");
     jsdoc(&mut out, "", &doc_lines(&side.world.docs));
@@ -459,11 +546,26 @@ fn side_module(m: &TsMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> Str
     let types = type_closure(index, &ifaces);
     let type_names: BTreeSet<String> = types
         .iter()
-        .filter(|(i, t)| m.native(&TypeRef { iface: i.path.clone(), name: t.name.clone() }).is_none())
-        .map(|(i, t)| m.name(&TypeRef { iface: i.path.clone(), name: t.name.clone() }))
+        .filter(|(i, t)| {
+            m.native(&TypeRef {
+                iface: i.path.clone(),
+                name: t.name.clone(),
+            })
+            .is_none()
+        })
+        .map(|(i, t)| {
+            m.name(&TypeRef {
+                iface: i.path.clone(),
+                name: t.name.clone(),
+            })
+        })
         .collect();
     if !type_names.is_empty() {
-        let joined = type_names.iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+        let joined = type_names
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
         let _ = writeln!(out, "    import type {{ {joined} }} from \"@vn/types\";");
         let _ = writeln!(out, "    export type {{ {joined} }} from \"@vn/types\";");
     }
@@ -473,15 +575,37 @@ fn side_module(m: &TsMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> Str
             for (i, f) in &ns.members {
                 let pkg = index.package_of(&i.path);
                 let target = handler_target(index, i, f);
-                fn_member(&mut out, m, pkg, i, f, target, "    ", None, "export function ");
+                fn_member(
+                    &mut out,
+                    m,
+                    pkg,
+                    i,
+                    f,
+                    target,
+                    "    ",
+                    None,
+                    "export function ",
+                );
             }
             continue;
         }
         let iface_name = format!("{}Namespace", names::pascal(&ns.name));
         let _ = writeln!(out);
-        let srcs: Vec<&str> =
-            ns.members.iter().map(|(i, _)| i.path.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
-        jsdoc(&mut out, "    ", &[format!("Namespace `{}` ({}).", ns.name, srcs.join(", ")), "@noSelf".into()]);
+        let srcs: Vec<&str> = ns
+            .members
+            .iter()
+            .map(|(i, _)| i.path.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        jsdoc(
+            &mut out,
+            "    ",
+            &[
+                format!("Namespace `{}` ({}).", ns.name, srcs.join(", ")),
+                "@noSelf".into(),
+            ],
+        );
         let _ = writeln!(out, "    export interface {iface_name} {{");
         for (i, f) in &ns.members {
             let pkg = index.package_of(&i.path);
@@ -493,15 +617,27 @@ fn side_module(m: &TsMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> Str
     }
     if !side.hooks.is_empty() {
         let _ = writeln!(out);
-        let _ = writeln!(out, "    // ---- lifecycle hooks (C§5.5): on(name, fn, filter?)");
+        let _ = writeln!(
+            out,
+            "    // ---- lifecycle hooks (C§5.5): on(name, fn, filter?)"
+        );
         for h in &side.hooks {
             let mut lines = doc_lines(&h.func.docs);
             if !lines.is_empty() {
                 lines.push(String::new());
             }
-            lines.push(format!("Hook `{}` (`{}#{}`), {}.", h.name, h.iface.path, h.func.name, h.func.gate.describe()));
+            lines.push(format!(
+                "Hook `{}` (`{}#{}`), {}.",
+                h.name,
+                h.iface.path,
+                h.func.name,
+                h.func.gate.describe()
+            ));
             jsdoc(&mut out, "    ", &lines);
-            let mut params = vec!["this: void".to_string(), format!("hook: {}", names::ts_quote(&h.name))];
+            let mut params = vec![
+                "this: void".to_string(),
+                format!("hook: {}", names::ts_quote(&h.name)),
+            ];
             params.extend(m.params(h.func, h.target, false));
             let ret = m.ret(h.func, false);
             let _ = writeln!(out, "    export function on({}): {ret};", params.join(", "));
@@ -546,18 +682,40 @@ fn schema_wrapper(kind: &str) -> &'static str {
 
 /// `@gen/<pkg>` (types, schema constants, exports, services) and `@plugin/<pkg>` (plugin services).
 fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(String, String)> {
-    let own: Vec<(&Interface, &TypeDef)> =
-        p.interfaces.iter().flat_map(|i| i.types.iter().map(move |t| (i, t))).collect();
+    let own: Vec<(&Interface, &TypeDef)> = p
+        .interfaces
+        .iter()
+        .flat_map(|i| i.types.iter().map(move |t| (i, t)))
+        .collect();
     let local = Names::new(own.iter().copied());
-    let local_names: BTreeSet<String> =
-        own.iter().map(|(i, t)| local.get(&TypeRef { iface: i.path.clone(), name: t.name.clone() })).collect();
+    let local_names: BTreeSet<String> = own
+        .iter()
+        .map(|(i, t)| {
+            local.get(&TypeRef {
+                iface: i.path.clone(),
+                name: t.name.clone(),
+            })
+        })
+        .collect();
     let ifaces: Vec<&Interface> = p.interfaces.iter().collect();
     let mut closure = type_closure(index, &ifaces);
-    let needs_call_opts = p.interfaces.iter().any(|i| i.tags.has("plugin-service") || i.tags.has("service"));
+    let needs_call_opts = p
+        .interfaces
+        .iter()
+        .any(|i| i.tags.has("plugin-service") || i.tags.has("service"));
     let opt_refs = [
-        TypeRef { iface: "vn:services/call".into(), name: "call-opts".into() },
-        TypeRef { iface: crate::lint::CORE.into(), name: "lease".into() },
-        TypeRef { iface: crate::lint::CORE.into(), name: "receipt".into() },
+        TypeRef {
+            iface: "vn:services/call".into(),
+            name: "call-opts".into(),
+        },
+        TypeRef {
+            iface: crate::lint::CORE.into(),
+            name: "lease".into(),
+        },
+        TypeRef {
+            iface: crate::lint::CORE.into(),
+            name: "receipt".into(),
+        },
     ];
     if needs_call_opts {
         for r in &opt_refs {
@@ -570,24 +728,41 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
     let mut map = BTreeMap::new();
     let mut fw_imports: BTreeMap<String, String> = BTreeMap::new();
     for (i, t) in &own {
-        let r = TypeRef { iface: i.path.clone(), name: t.name.clone() };
+        let r = TypeRef {
+            iface: i.path.clone(),
+            name: t.name.clone(),
+        };
         let n = local.get(&r);
         map.insert(r, n);
     }
     for (i, t) in &closure {
-        let r = TypeRef { iface: i.path.clone(), name: t.name.clone() };
+        let r = TypeRef {
+            iface: i.path.clone(),
+            name: t.name.clone(),
+        };
         if map.contains_key(&r) || fw.native(&r).is_some() {
             continue;
         }
         let n = fw.names.get(&r);
-        let alias = if local_names.contains(&n) { format!("Vn{n}") } else { n.clone() };
+        let alias = if local_names.contains(&n) {
+            format!("Vn{n}")
+        } else {
+            n.clone()
+        };
         fw_imports.insert(n, alias.clone());
         map.insert(r, alias);
     }
     let names_map = Names::from_map(map);
-    let m = TsMapper { index, names: &names_map };
+    let m = TsMapper {
+        index,
+        names: &names_map,
+    };
     let [r0, r1, r2] = &opt_refs;
-    let opt_names = OptNames { call_opts: names_map.get(r0), lease: names_map.get(r1), receipt: names_map.get(r2) };
+    let opt_names = OptNames {
+        call_opts: names_map.get(r0),
+        lease: names_map.get(r1),
+        receipt: names_map.get(r2),
+    };
     let id = names::package_module_id(&p.name);
     let has_plugin = p.interfaces.iter().any(|i| i.tags.has("plugin-service"));
     let has_gen = !has_plugin;
@@ -595,7 +770,13 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
         if !fw_imports.is_empty() {
             let list = fw_imports
                 .iter()
-                .map(|(n, a)| if n == a { n.clone() } else { format!("{n} as {a}") })
+                .map(|(n, a)| {
+                    if n == a {
+                        n.clone()
+                    } else {
+                        format!("{n} as {a}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(out, "    import type {{ {list} }} from \"@vn/types\";");
@@ -603,7 +784,10 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
     };
     let module = |kind: &str| -> String {
         let mut out = String::new();
-        header(&mut out, &format!("The `@{kind}/{id}` module ({}).", p.name));
+        header(
+            &mut out,
+            &format!("The `@{kind}/{id}` module ({}).", p.name),
+        );
         let _ = writeln!(out, "/// <reference path=\"../lib.vn.d.ts\" />");
         let _ = writeln!(out, "/// <reference path=\"../types.d.ts\" />\n");
         jsdoc(&mut out, "", &doc_lines(&p.docs));
@@ -614,7 +798,10 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
         for (i, t) in &own {
             emit_type(out, &m, i, t, "    ");
             if schemas && matches!(t.kind, TypeKind::Record { .. }) {
-                let n = m.names.get(&TypeRef { iface: i.path.clone(), name: t.name.clone() });
+                let n = m.names.get(&TypeRef {
+                    iface: i.path.clone(),
+                    name: t.name.clone(),
+                });
                 let wrapper = schema_wrapper(schema_kind(t).unwrap_or("event"));
                 let _ = writeln!(out, "    export const {n}: {wrapper}<{n}>;");
             }
@@ -625,18 +812,38 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
         let mut out = module("gen");
         imports_line(&mut out);
         emit_types(&mut out, true);
-        for i in p.interfaces.iter().filter(|i| !i.tags.has("plugin-service") && !i.functions.is_empty()) {
+        for i in p
+            .interfaces
+            .iter()
+            .filter(|i| !i.tags.has("plugin-service") && !i.functions.is_empty())
+        {
             let iname = names::pascal(&i.name);
             let _ = writeln!(out);
             if i.tags.has("service") {
                 jsdoc(
                     &mut out,
                     "    ",
-                    &[format!("Service `{}` proxy (at-least-once, one CallId, 20 s deadline).", i.path), "@noSelf".into()],
+                    &[
+                        format!(
+                            "Service `{}` proxy (at-least-once, one CallId, 20 s deadline).",
+                            i.path
+                        ),
+                        "@noSelf".into(),
+                    ],
                 );
                 let _ = writeln!(out, "    export interface {iname}Proxy {{");
                 for f in &i.functions {
-                    fn_member(&mut out, &m, Some(p), i, f, None, "        ", Some(call_opts(f, &opt_names)), "");
+                    fn_member(
+                        &mut out,
+                        &m,
+                        Some(p),
+                        i,
+                        f,
+                        None,
+                        "        ",
+                        Some(call_opts(f, &opt_names)),
+                        "",
+                    );
                 }
                 let _ = writeln!(out, "    }}");
                 let placement = i.tags.value("placement").unwrap_or("singleton");
@@ -651,7 +858,10 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
                                 .iter()
                                 .find(|u| u.name == k)
                                 .map(|u| u.target.clone())
-                                .unwrap_or(TypeRef { iface: i.path.clone(), name: k.to_string() });
+                                .unwrap_or(TypeRef {
+                                    iface: i.path.clone(),
+                                    name: k.to_string(),
+                                });
                             m.name(&r)
                         },
                     );
@@ -660,19 +870,30 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
                     let _ = writeln!(out, "        singleton(this: void): {iname}Proxy;");
                 }
                 let _ = writeln!(out, "    }}");
-                let _ = writeln!(out, "    export const {}: {iname}Service;", names::camel(&i.name));
+                let _ = writeln!(
+                    out,
+                    "    export const {}: {iname}Service;",
+                    names::camel(&i.name)
+                );
             } else {
                 jsdoc(
                     &mut out,
                     "    ",
-                    &[format!("Exports of `{}` (synchronous, one executor).", i.path), "@noSelf".into()],
+                    &[
+                        format!("Exports of `{}` (synchronous, one executor).", i.path),
+                        "@noSelf".into(),
+                    ],
                 );
                 let _ = writeln!(out, "    export interface {iname}Exports {{");
                 for f in &i.functions {
                     fn_member(&mut out, &m, Some(p), i, f, None, "        ", None, "");
                 }
                 let _ = writeln!(out, "    }}");
-                let _ = writeln!(out, "    export const {}: {iname}Exports;", names::camel(&i.name));
+                let _ = writeln!(
+                    out,
+                    "    export const {}: {iname}Exports;",
+                    names::camel(&i.name)
+                );
             }
         }
         let _ = writeln!(out, "}}");
@@ -689,16 +910,33 @@ fn resource_modules(fw: &TsMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
                 &mut out,
                 "    ",
                 &[
-                    format!("Plugin service `{}`; needs the grant `plugin:{id}/{}[#<method>]` (P8).", i.path, i.name),
+                    format!(
+                        "Plugin service `{}`; needs the grant `plugin:{id}/{}[#<method>]` (P8).",
+                        i.path, i.name
+                    ),
                     "@noSelf".into(),
                 ],
             );
             let _ = writeln!(out, "    export interface {iname}Plugin {{");
             for f in &i.functions {
-                fn_member(&mut out, &m, Some(p), i, f, None, "        ", Some(call_opts(f, &opt_names)), "");
+                fn_member(
+                    &mut out,
+                    &m,
+                    Some(p),
+                    i,
+                    f,
+                    None,
+                    "        ",
+                    Some(call_opts(f, &opt_names)),
+                    "",
+                );
             }
             let _ = writeln!(out, "    }}");
-            let _ = writeln!(out, "    export const {}: {iname}Plugin;", names::camel(&i.name));
+            let _ = writeln!(
+                out,
+                "    export const {}: {iname}Plugin;",
+                names::camel(&i.name)
+            );
         }
         let _ = writeln!(out, "}}");
         files.push((format!("ts/plugin/{id}.d.ts"), out));

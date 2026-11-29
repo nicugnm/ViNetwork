@@ -1,7 +1,7 @@
-#!/usr/bin/env node
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// vn-tsc command line (README "How vn build and vn verify call vn-tsc").
+// vn-tsc command line (README "How vn build and vn verify call vn-tsc"). Run as
+// `node <VN_TSC_HOME>/stage/build/vn-tsc/cli.js ...` (no shebang, no npm bin link).
 //
 //   vn-tsc compile [--request <file>|-] [--out <dir>] [--allow-unpinned]
 //       JSON request in (protocol.ts CompileRequest), JSON response out (CompileResponse).

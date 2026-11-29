@@ -19,7 +19,10 @@ use vn_types::{FenceEpoch, FencedLease, LeaseKey};
 async fn key_and_value_sizes() {
     let s = service();
     let a = p("shop");
-    let ok = s.svc.write(&a, set("shop", &[b'k'; 256], &vec![7u8; 16 * 1024], T0)).await;
+    let ok = s
+        .svc
+        .write(&a, set("shop", &[b'k'; 256], &vec![7u8; 16 * 1024], T0))
+        .await;
     assert!(matches!(ok, Ok(Outcome::Set { .. })), "{ok:?}");
     for w in [
         set("shop", &[b'k'; 257], b"v", T0),
@@ -28,8 +31,14 @@ async fn key_and_value_sizes() {
     ] {
         assert!(matches!(s.svc.write(&a, w).await, Err(KvError::Invalid(_))));
     }
-    assert!(matches!(s.svc.get(&a, &r("shop"), &[b'k'; 257]).await, Err(KvError::Invalid(_))));
-    assert!(matches!(s.svc.list(&a, &r("shop"), &[b'k'; 257], None, 10).await, Err(KvError::Invalid(_))));
+    assert!(matches!(
+        s.svc.get(&a, &r("shop"), &[b'k'; 257]).await,
+        Err(KvError::Invalid(_))
+    ));
+    assert!(matches!(
+        s.svc.list(&a, &r("shop"), &[b'k'; 257], None, 10).await,
+        Err(KvError::Invalid(_))
+    ));
 }
 
 #[tokio::test]
@@ -42,7 +51,10 @@ async fn key_and_byte_quotas() {
     let s = service_with(limits, Arc::new(NoLeaseAuthority));
     let a = p("shop");
     for i in 0..10u8 {
-        s.svc.write(&a, set("shop", &[b'k', i], &[0; 100], T0)).await.unwrap();
+        s.svc
+            .write(&a, set("shop", &[b'k', i], &[0; 100], T0))
+            .await
+            .unwrap();
     }
     let u = s.svc.usage(&r("shop"));
     assert_eq!((u.keys, u.bytes), (10, 10 * (64 + 2 + 100)));
@@ -52,15 +64,23 @@ async fn key_and_byte_quotas() {
     );
     // Overwrite with a larger value: bytes quota.
     assert_eq!(
-        s.svc.write(&a, set("shop", &[b'k', 0], &[0; 101], T0)).await,
+        s.svc
+            .write(&a, set("shop", &[b'k', 0], &[0; 101], T0))
+            .await,
         Err(KvError::QuotaExceeded(Quota::Bytes))
     );
     // Shrinking is always allowed; deleting frees a key.
-    s.svc.write(&a, set("shop", &[b'k', 0], &[0; 10], T0)).await.unwrap();
+    s.svc
+        .write(&a, set("shop", &[b'k', 0], &[0; 10], T0))
+        .await
+        .unwrap();
     s.svc.write(&a, del("shop", &[b'k', 1], T0)).await.unwrap();
     s.svc.write(&a, set("shop", b"kx", b"", T0)).await.unwrap();
     // Other resources are unaffected by one resource's quota.
-    s.svc.write(&p("bank"), set("bank", b"k", &[0; 100], T0)).await.unwrap();
+    s.svc
+        .write(&p("bank"), set("bank", b"k", &[0; 100], T0))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -70,8 +90,14 @@ async fn world_quota_is_shared() {
         ..test_limits()
     };
     let s = service_with(limits, Arc::new(NoLeaseAuthority));
-    s.svc.write(&p("a"), set("a", b"k", &[0; 1000], T0)).await.unwrap();
-    s.svc.write(&p("b"), set("b", b"k", &[0; 1000], T0)).await.unwrap();
+    s.svc
+        .write(&p("a"), set("a", b"k", &[0; 1000], T0))
+        .await
+        .unwrap();
+    s.svc
+        .write(&p("b"), set("b", b"k", &[0; 1000], T0))
+        .await
+        .unwrap();
     assert_eq!(
         s.svc.write(&p("c"), set("c", b"k", &[0; 1], T0)).await,
         Err(KvError::QuotaExceeded(Quota::World))
@@ -84,19 +110,35 @@ async fn write_read_and_list_rates() {
     let a = p("shop");
     // P9: 200 writes/s with a 2 s burst (400).
     for i in 0..400u32 {
-        s.svc.write(&a, set("shop", &i.to_le_bytes(), b"v", T0)).await.unwrap();
+        s.svc
+            .write(&a, set("shop", &i.to_le_bytes(), b"v", T0))
+            .await
+            .unwrap();
     }
-    let e = s.svc.write(&a, set("shop", b"x", b"v", T0)).await.unwrap_err();
+    let e = s
+        .svc
+        .write(&a, set("shop", b"x", b"v", T0))
+        .await
+        .unwrap_err();
     assert_eq!(e, KvError::RateLimited { retry_after_ms: 5 });
     // Another resource has its own bucket.
-    s.svc.write(&p("bank"), set("bank", b"x", b"v", T0)).await.unwrap();
+    s.svc
+        .write(&p("bank"), set("bank", b"x", b"v", T0))
+        .await
+        .unwrap();
     s.clock.advance_ms(5);
-    s.svc.write(&a, set("shop", b"x", b"v", T0 + 5)).await.unwrap();
+    s.svc
+        .write(&a, set("shop", b"x", b"v", T0 + 5))
+        .await
+        .unwrap();
     // Reads: burst 2,000.
     for _ in 0..2000 {
         s.svc.get(&a, &r("shop"), b"x").await.unwrap();
     }
-    assert!(matches!(s.svc.get(&a, &r("shop"), b"x").await, Err(KvError::RateLimited { .. })));
+    assert!(matches!(
+        s.svc.get(&a, &r("shop"), b"x").await,
+        Err(KvError::RateLimited { .. })
+    ));
     // Lists: burst 40.
     for _ in 0..40 {
         s.svc.list(&a, &r("shop"), b"", None, 100).await.unwrap();
@@ -112,7 +154,10 @@ async fn pending_cap_refuses_at_once() {
     let limits = KvLimits {
         max_pending: 4,
         commit_window: Duration::from_millis(300),
-        writes: RateSpec { per_s: 1000, burst: 1000 },
+        writes: RateSpec {
+            per_s: 1000,
+            burst: 1000,
+        },
         ..KvLimits::default()
     };
     let s = Arc::new(service_with(limits, Arc::new(NoLeaseAuthority)));
@@ -146,19 +191,42 @@ async fn owner_switch_keeps_data() {
         world_disabled: false,
         disabled: [r("shop")].into_iter().collect(),
     });
-    assert_eq!(s.svc.get(&a, &r("shop"), b"k").await, Err(KvError::KvDisabled));
-    assert_eq!(s.svc.write(&a, set("shop", b"k", b"w", T0)).await, Err(KvError::KvDisabled));
-    assert_eq!(s.svc.list(&a, &r("shop"), b"", None, 10).await, Err(KvError::KvDisabled));
-    s.svc.write(&p("bank"), set("bank", b"k", b"v", T0)).await.unwrap();
+    assert_eq!(
+        s.svc.get(&a, &r("shop"), b"k").await,
+        Err(KvError::KvDisabled)
+    );
+    assert_eq!(
+        s.svc.write(&a, set("shop", b"k", b"w", T0)).await,
+        Err(KvError::KvDisabled)
+    );
+    assert_eq!(
+        s.svc.list(&a, &r("shop"), b"", None, 10).await,
+        Err(KvError::KvDisabled)
+    );
+    s.svc
+        .write(&p("bank"), set("bank", b"k", b"v", T0))
+        .await
+        .unwrap();
     // Admin export still works: data is kept until purge.
     assert_eq!(s.svc.admin_export(&r("shop")).await.unwrap().len(), 1);
     s.svc.set_switch(KvSwitch {
         world_disabled: true,
         disabled: Default::default(),
     });
-    assert_eq!(s.svc.get(&p("bank"), &r("bank"), b"k").await, Err(KvError::KvDisabled));
+    assert_eq!(
+        s.svc.get(&p("bank"), &r("bank"), b"k").await,
+        Err(KvError::KvDisabled)
+    );
     s.svc.set_switch(KvSwitch::default());
-    assert_eq!(s.svc.get(&a, &r("shop"), b"k").await.unwrap().unwrap().value, b"v");
+    assert_eq!(
+        s.svc
+            .get(&a, &r("shop"), b"k")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"v"
+    );
     assert_eq!(s.svc.admin_purge(&r("shop")).await.unwrap(), 1);
     assert_eq!(s.svc.get(&a, &r("shop"), b"k").await.unwrap(), None);
     assert_eq!(s.svc.usage(&r("shop")).keys, 0);
@@ -170,7 +238,10 @@ async fn store_full_refuses_sets_not_deletes() {
     let a = p("shop");
     s.svc.write(&a, set("shop", b"k", b"v", T0)).await.unwrap();
     s.svc.set_store_full(true);
-    assert_eq!(s.svc.write(&a, set("shop", b"j", b"v", T0)).await, Err(KvError::StoreFull));
+    assert_eq!(
+        s.svc.write(&a, set("shop", b"j", b"v", T0)).await,
+        Err(KvError::StoreFull)
+    );
     assert!(s.svc.write(&a, del("shop", b"k", T0)).await.is_ok());
 }
 
@@ -178,30 +249,49 @@ async fn store_full_refuses_sets_not_deletes() {
 async fn compare_and_set() {
     let s = service();
     let a = p("shop");
-    let Outcome::Set { version: v1 } = s.svc.write(&a, cas(set("shop", b"k", b"1", T0), IfVersion::Absent)).await.unwrap()
+    let Outcome::Set { version: v1 } = s
+        .svc
+        .write(&a, cas(set("shop", b"k", b"1", T0), IfVersion::Absent))
+        .await
+        .unwrap()
     else {
         panic!()
     };
     assert_eq!(
-        s.svc.write(&a, cas(set("shop", b"k", b"2", T0), IfVersion::Absent)).await,
+        s.svc
+            .write(&a, cas(set("shop", b"k", b"2", T0), IfVersion::Absent))
+            .await,
         Err(KvError::CasMismatch { current: Some(v1) })
     );
-    let Outcome::Set { version: v2 } = s.svc.write(&a, cas(set("shop", b"k", b"2", T0), IfVersion::Is(v1))).await.unwrap()
+    let Outcome::Set { version: v2 } = s
+        .svc
+        .write(&a, cas(set("shop", b"k", b"2", T0), IfVersion::Is(v1)))
+        .await
+        .unwrap()
     else {
         panic!()
     };
     assert!(v2 > v1);
     assert_eq!(
-        s.svc.write(&a, cas(set("shop", b"k", b"3", T0), IfVersion::Is(v1))).await,
+        s.svc
+            .write(&a, cas(set("shop", b"k", b"3", T0), IfVersion::Is(v1)))
+            .await,
         Err(KvError::CasMismatch { current: Some(v2) })
     );
     assert_eq!(
-        s.svc.write(&a, cas(del("shop", b"k", T0), IfVersion::Is(v1))).await,
+        s.svc
+            .write(&a, cas(del("shop", b"k", T0), IfVersion::Is(v1)))
+            .await,
         Err(KvError::CasMismatch { current: Some(v2) })
     );
-    s.svc.write(&a, cas(del("shop", b"k", T0), IfVersion::Is(v2))).await.unwrap();
+    s.svc
+        .write(&a, cas(del("shop", b"k", T0), IfVersion::Is(v2)))
+        .await
+        .unwrap();
     assert_eq!(
-        s.svc.write(&a, cas(set("shop", b"k", b"4", T0), IfVersion::Is(v2))).await,
+        s.svc
+            .write(&a, cas(set("shop", b"k", b"4", T0), IfVersion::Is(v2)))
+            .await,
         Err(KvError::CasMismatch { current: None })
     );
     let e = s.svc.get(&a, &r("shop"), b"k").await.unwrap();
@@ -223,29 +313,63 @@ async fn fenced_writes_reject_stale_epochs_atomically() {
     let a = p("shop");
     // No lease authority wired: every fenced write is refused.
     assert_eq!(
-        s.svc.write(&a, fenced(set("shop", b"k", b"v", T0), "shop", 1)).await,
+        s.svc
+            .write(&a, fenced(set("shop", b"k", b"v", T0), "shop", 1))
+            .await,
         Err(KvError::StaleLease { floor: 0 })
     );
     let s = service_with(test_limits(), Arc::new(AdmitAll));
-    s.svc.write(&a, fenced(set("shop", b"k", b"5", T0), "shop", 5)).await.unwrap();
+    s.svc
+        .write(&a, fenced(set("shop", b"k", b"5", T0), "shop", 5))
+        .await
+        .unwrap();
     assert_eq!(
-        s.svc.write(&a, fenced(set("shop", b"k", b"4", T0), "shop", 4)).await,
+        s.svc
+            .write(&a, fenced(set("shop", b"k", b"4", T0), "shop", 4))
+            .await,
         Err(KvError::StaleLease { floor: 5 })
     );
-    assert_eq!(s.svc.get(&a, &r("shop"), b"k").await.unwrap().unwrap().value, b"5");
-    s.svc.write(&a, fenced(set("shop", b"k", b"5b", T0), "shop", 5)).await.unwrap();
-    s.svc.write(&a, fenced(set("shop", b"k", b"6", T0), "shop", 6)).await.unwrap();
     assert_eq!(
-        s.svc.write(&a, fenced(set("shop", b"k", b"5c", T0), "shop", 5)).await,
+        s.svc
+            .get(&a, &r("shop"), b"k")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"5"
+    );
+    s.svc
+        .write(&a, fenced(set("shop", b"k", b"5b", T0), "shop", 5))
+        .await
+        .unwrap();
+    s.svc
+        .write(&a, fenced(set("shop", b"k", b"6", T0), "shop", 6))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.svc
+            .write(&a, fenced(set("shop", b"k", b"5c", T0), "shop", 5))
+            .await,
         Err(KvError::StaleLease { floor: 6 })
     );
     // A CAS failure does not raise the floor.
-    let w = cas(fenced(set("shop", b"k", b"9", T0), "shop", 9), IfVersion::Absent);
-    assert!(matches!(s.svc.write(&a, w).await, Err(KvError::CasMismatch { .. })));
-    s.svc.write(&a, fenced(set("shop", b"k", b"7", T0), "shop", 7)).await.unwrap();
+    let w = cas(
+        fenced(set("shop", b"k", b"9", T0), "shop", 9),
+        IfVersion::Absent,
+    );
+    assert!(matches!(
+        s.svc.write(&a, w).await,
+        Err(KvError::CasMismatch { .. })
+    ));
+    s.svc
+        .write(&a, fenced(set("shop", b"k", b"7", T0), "shop", 7))
+        .await
+        .unwrap();
     // Another resource's lease is refused even by an admitting authority.
     assert_eq!(
-        s.svc.write(&a, fenced(set("shop", b"k", b"x", T0), "bank", 100)).await,
+        s.svc
+            .write(&a, fenced(set("shop", b"k", b"x", T0), "bank", 100))
+            .await,
         Err(KvError::StaleLease { floor: 0 })
     );
 }
@@ -261,16 +385,41 @@ async fn retries_are_deduplicated_and_never_applied_twice() {
     assert_eq!(first, again);
     assert_eq!(s.svc.usage(&r("shop")), usage);
     // An intervening write, then the retry: still the original outcome, the newer value stays.
-    s.svc.write(&a, set("shop", b"k", b"newer", T0)).await.unwrap();
+    s.svc
+        .write(&a, set("shop", b"k", b"newer", T0))
+        .await
+        .unwrap();
     assert_eq!(s.svc.write(&a, w.clone()).await.unwrap(), first);
-    assert_eq!(s.svc.get(&a, &r("shop"), b"k").await.unwrap().unwrap().value, b"newer");
+    assert_eq!(
+        s.svc
+            .get(&a, &r("shop"), b"k")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"newer"
+    );
     // The same CallId with a different request is refused.
     let mut other = w.clone();
-    other.write = vn_kv::KvWrite::Set { key: b"k".to_vec(), value: b"other".to_vec() };
-    assert!(matches!(s.svc.write(&a, other).await, Err(KvError::Invalid(_))));
+    other.write = vn_kv::KvWrite::Set {
+        key: b"k".to_vec(),
+        value: b"other".to_vec(),
+    };
+    assert!(matches!(
+        s.svc.write(&a, other).await,
+        Err(KvError::Invalid(_))
+    ));
     // CallIds older than 24 h or from the future are refused.
-    assert_eq!(s.svc.write(&a, set("shop", b"o", b"v", T0 - 86_400_001)).await, Err(KvError::Expired));
-    assert!(matches!(s.svc.write(&a, set("shop", b"f", b"v", T0 + 301_000)).await, Err(KvError::Invalid(_))));
+    assert_eq!(
+        s.svc
+            .write(&a, set("shop", b"o", b"v", T0 - 86_400_001))
+            .await,
+        Err(KvError::Expired)
+    );
+    assert!(matches!(
+        s.svc.write(&a, set("shop", b"f", b"v", T0 + 301_000)).await,
+        Err(KvError::Invalid(_))
+    ));
 }
 
 #[tokio::test]
@@ -281,12 +430,17 @@ async fn eviction_watermark_refuses_instead_of_reapplying() {
     };
     let s = service_with(limits, Arc::new(NoLeaseAuthority));
     let a = p("shop");
-    let calls: Vec<_> = (0..4).map(|i| set("shop", &[b'k', i], b"v", T0 - 1000 + u64::from(i))).collect();
+    let calls: Vec<_> = (0..4)
+        .map(|i| set("shop", &[b'k', i], b"v", T0 - 1000 + u64::from(i)))
+        .collect();
     for c in &calls {
         s.svc.write(&a, c.clone()).await.unwrap();
     }
     // The oldest was evicted: its retry is refused `Expired`, not applied again.
-    assert_eq!(s.svc.write(&a, calls[0].clone()).await, Err(KvError::Expired));
+    assert_eq!(
+        s.svc.write(&a, calls[0].clone()).await,
+        Err(KvError::Expired)
+    );
     // The newest is still deduplicated.
     assert!(s.svc.write(&a, calls[3].clone()).await.is_ok());
     assert_eq!(s.svc.usage(&r("shop")).keys, 4);
@@ -299,23 +453,40 @@ async fn durable_on_ack_across_a_crash() {
     let a = p("shop");
     let w = set("shop", b"k", b"v", T0);
     let out = s.svc.write(&a, w.clone()).await.unwrap();
-    s.svc.write(&a, fenced(set("shop", b"f", b"x", T0), "shop", 9)).await.unwrap();
+    s.svc
+        .write(&a, fenced(set("shop", b"f", b"x", T0), "shop", 9))
+        .await
+        .unwrap();
     let usage = s.svc.usage(&r("shop"));
     s.svc.shutdown();
     // Kill: only durable state survives.
     let crashed = Arc::new(engine.crash());
     let s2 = service_on(crashed, test_limits(), Arc::new(AdmitAll));
-    assert_eq!(s2.svc.get(&a, &r("shop"), b"k").await.unwrap().unwrap().value, b"v");
+    assert_eq!(
+        s2.svc
+            .get(&a, &r("shop"), b"k")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"v"
+    );
     assert_eq!(s2.svc.usage(&r("shop")), usage);
     // Dedupe and fence floors survive the restart.
     assert_eq!(s2.svc.write(&a, w).await.unwrap(), out);
     assert_eq!(
-        s2.svc.write(&a, fenced(set("shop", b"f", b"y", T0), "shop", 8)).await,
+        s2.svc
+            .write(&a, fenced(set("shop", b"f", b"y", T0), "shop", 8))
+            .await,
         Err(KvError::StaleLease { floor: 9 })
     );
     // Versions never go backwards after a restart.
-    let Outcome::Set { version: before } = out else { panic!() };
-    let Outcome::Set { version: after } = s2.svc.write(&a, set("shop", b"n", b"v", T0)).await.unwrap() else {
+    let Outcome::Set { version: before } = out else {
+        panic!()
+    };
+    let Outcome::Set { version: after } =
+        s2.svc.write(&a, set("shop", b"n", b"v", T0)).await.unwrap()
+    else {
         panic!()
     };
     assert!(after > before + 1);
@@ -328,10 +499,20 @@ async fn fsync_failure_fail_stops_kv() {
     let a = p("shop");
     s.svc.write(&a, set("shop", b"k", b"v", T0)).await.unwrap();
     engine.fail_next_sync();
-    assert!(matches!(s.svc.write(&a, set("shop", b"j", b"v", T0)).await, Err(KvError::Unavailable(_))));
-    assert!(matches!(s.svc.write(&a, set("shop", b"i", b"v", T0)).await, Err(KvError::Unavailable(_))));
+    assert!(matches!(
+        s.svc.write(&a, set("shop", b"j", b"v", T0)).await,
+        Err(KvError::Unavailable(_))
+    ));
+    assert!(matches!(
+        s.svc.write(&a, set("shop", b"i", b"v", T0)).await,
+        Err(KvError::Unavailable(_))
+    ));
     // The unacknowledged write is not visible after a restart either.
-    let s2 = service_on(Arc::new(engine.crash()), test_limits(), Arc::new(NoLeaseAuthority));
+    let s2 = service_on(
+        Arc::new(engine.crash()),
+        test_limits(),
+        Arc::new(NoLeaseAuthority),
+    );
     assert_eq!(s2.svc.get(&a, &r("shop"), b"j").await.unwrap(), None);
     assert!(s2.svc.get(&a, &r("shop"), b"k").await.unwrap().is_some());
 }
@@ -341,13 +522,23 @@ async fn bit_flips_are_detected_never_served() {
     let engine = Arc::new(MemEngine::new());
     let s = service_on(engine.clone(), test_limits(), Arc::new(NoLeaseAuthority));
     let a = p("shop");
-    s.svc.write(&a, set("shop", b"k", b"value", T0)).await.unwrap();
+    s.svc
+        .write(&a, set("shop", b"k", b"value", T0))
+        .await
+        .unwrap();
     let skey = vn_kv::layout::data_key(&r("shop"), b"k");
-    let len = engine.get(vn_kv::layout::DATA, &skey).unwrap().unwrap().len();
+    let len = engine
+        .get(vn_kv::layout::DATA, &skey)
+        .unwrap()
+        .unwrap()
+        .len();
     for byte in 0..len {
         assert!(engine.corrupt_value(vn_kv::layout::DATA, &skey, byte));
         assert!(
-            matches!(s.svc.get(&a, &r("shop"), b"k").await, Err(KvError::Unavailable(_))),
+            matches!(
+                s.svc.get(&a, &r("shop"), b"k").await,
+                Err(KvError::Unavailable(_))
+            ),
             "flip at {byte} undetected"
         );
         assert!(engine.corrupt_value(vn_kv::layout::DATA, &skey, byte)); // flip back
@@ -366,10 +557,19 @@ async fn bit_flips_are_detected_never_served() {
 async fn priority_writes_share_the_group_commit() {
     let s = service();
     let mut b = vn_storage::WriteBatch::new();
-    b.put(vn_storage::Table::new("checkpoints"), b"c1".to_vec(), b"batch".to_vec());
-    s.svc.submit_priority(vn_kv::Lane::Checkpoint, b).await.unwrap();
+    b.put(
+        vn_storage::Table::new("checkpoints"),
+        b"c1".to_vec(),
+        b"batch".to_vec(),
+    );
+    s.svc
+        .submit_priority(vn_kv::Lane::Checkpoint, b)
+        .await
+        .unwrap();
     assert_eq!(
-        s.engine.get(vn_storage::Table::new("checkpoints"), b"c1").unwrap(),
+        s.engine
+            .get(vn_storage::Table::new("checkpoints"), b"c1")
+            .unwrap(),
         Some(b"batch".to_vec())
     );
 }
@@ -379,17 +579,33 @@ async fn import_export_round_trip_respects_quota() {
     let s = service();
     let a = p("shop");
     for i in 0..5u8 {
-        s.svc.write(&a, set("shop", &[i], &[i; 3], T0)).await.unwrap();
+        s.svc
+            .write(&a, set("shop", &[i], &[i; 3], T0))
+            .await
+            .unwrap();
     }
     let exported = s.svc.admin_export(&r("shop")).await.unwrap();
     let text = vn_kv::jsonl::export(&exported);
     let pairs = vn_kv::jsonl::parse(&text, &KvLimits::default()).unwrap();
     assert_eq!(s.svc.admin_import(&r("copy"), pairs).await.unwrap(), 5);
     assert_eq!(s.svc.admin_export(&r("copy")).await.unwrap().len(), 5);
-    let small = service_with(KvLimits { quota_keys: 2, ..test_limits() }, Arc::new(NoLeaseAuthority));
+    let small = service_with(
+        KvLimits {
+            quota_keys: 2,
+            ..test_limits()
+        },
+        Arc::new(NoLeaseAuthority),
+    );
     let pairs = vn_kv::jsonl::parse(&text, &KvLimits::default()).unwrap();
-    assert_eq!(small.svc.admin_import(&r("copy"), pairs).await, Err(KvError::QuotaExceeded(Quota::Keys)));
-    assert_eq!(small.svc.admin_export(&r("copy")).await.unwrap().len(), 0, "a failed import applies nothing");
+    assert_eq!(
+        small.svc.admin_import(&r("copy"), pairs).await,
+        Err(KvError::QuotaExceeded(Quota::Keys))
+    );
+    assert_eq!(
+        small.svc.admin_export(&r("copy")).await.unwrap().len(),
+        0,
+        "a failed import applies nothing"
+    );
 }
 
 #[tokio::test]

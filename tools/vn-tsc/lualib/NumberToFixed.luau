@@ -2,7 +2,9 @@
 -- vn-tsc lualib: Number.prototype.toFixed (ECMA-262 21.1.3.3), TP9.
 -- C printf rounds exact halfway cases to even; JS picks the larger n, so halfway cases (x * 2^(f+1)
 -- is an odd integer, the only way a double can sit exactly between two f-digit decimals) are
--- rounded up here. -0 prints without a sign. Limit: Luau's string.format accepts at most 99
+-- rounded up here (this relies on the C library's %f being exact, which glibc, musl and the Windows
+-- UCRT are [ASSUMED: per their documentation, checked by the differential suite on each CI host]).
+-- -0 prints without a sign. Limit: Luau's string.format accepts at most 99
 -- fraction digits, so toFixed(100) throws (JS allows it).
 local __TS__NumberToFixed
 do
@@ -49,6 +51,9 @@ do
         end
         if x >= 1e21 or x <= -1e21 then
             return __TS__NumberToString(x)
+        end
+        if x == 0 then
+            x = 0 -- -0 is not < 0 in JS, so it prints without a sign; C printf would print "-0"
         end
         local sign = ""
         if x < 0 then

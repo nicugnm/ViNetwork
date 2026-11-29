@@ -35,7 +35,7 @@ pub struct Record {
     pub outcome: Outcome,
 }
 
-/// The UUIDv7 timestamp of a CallId (RFC 9562 §5.7: the first 48 bits, big-endian milliseconds) [CONFIRMED].
+/// The UUIDv7 timestamp of a CallId (RFC 9562 §5.7: the first 48 bits, big-endian milliseconds) `[CONFIRMED]`.
 pub fn call_time_ms(id: &CallId) -> u64 {
     let b = id.as_bytes();
     let mut eight = [0u8; 8];
@@ -168,11 +168,23 @@ mod tests {
         assert_eq!(ev, vec![id(1000, 0)]);
         assert_eq!(t.watermark_ms(), 1000);
         let day = 86_400_000;
-        assert_eq!(t.admit(&id(1000, 9), 5000, day, 300_000), Err(Refusal::Expired));
-        assert_eq!(t.admit(&id(999, 9), 5000, day, 300_000), Err(Refusal::Expired));
+        assert_eq!(
+            t.admit(&id(1000, 9), 5000, day, 300_000),
+            Err(Refusal::Expired)
+        );
+        assert_eq!(
+            t.admit(&id(999, 9), 5000, day, 300_000),
+            Err(Refusal::Expired)
+        );
         assert!(t.admit(&id(1001, 9), 5000, day, 300_000).is_ok());
-        assert_eq!(t.admit(&id(5000 + 300_001, 9), 5000, day, 300_000), Err(Refusal::Future));
-        assert_eq!(t.admit(&id(1001, 9), 1001 + day + 1, day, 300_000), Err(Refusal::Expired));
+        assert_eq!(
+            t.admit(&id(5000 + 300_001, 9), 5000, day, 300_000),
+            Err(Refusal::Future)
+        );
+        assert_eq!(
+            t.admit(&id(1001, 9), 1001 + day + 1, day, 300_000),
+            Err(Refusal::Expired)
+        );
     }
 
     #[test]

@@ -157,7 +157,9 @@ impl NativeTable {
                 CeilingTier::Grantable(cap) if caps.has(&cap) => {
                     t.allowed.insert(d.name.clone(), d.clone());
                 }
-                CeilingTier::Grantable(_) => t.dropped_ungranted = t.dropped_ungranted.saturating_add(1),
+                CeilingTier::Grantable(_) => {
+                    t.dropped_ungranted = t.dropped_ungranted.saturating_add(1)
+                }
                 CeilingTier::Never => t.dropped_never = t.dropped_never.saturating_add(1),
             }
         }
@@ -229,7 +231,8 @@ impl ConsentLedger {
     }
     /// Withdraws a consent.
     pub fn revoke(&mut self, world: WorldId, resource: &ResourceId, cap: &Capability) {
-        self.granted.remove(&(world, resource.clone(), cap.to_string()));
+        self.granted
+            .remove(&(world, resource.clone(), cap.to_string()));
     }
 }
 

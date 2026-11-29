@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative owner resource schema (ADR-0006 §3b, contracts F4): a test fixture for vn-idl.
+/// A shop resource: events, a component, a state record, exports and a keyed service.
+package acme:shop@1.0.0;
+
+/// Shop schemas.
+interface types {
+  use vn:types/core@0.1.0.{entity-id};
+
+  /// A purchase click; the gateway attests it for the bank plugin (P6).
+  /// @vn net-event dir=client->sim rate=1/s burst=2 max-bytes=8 attest audience=plugin:acme-bank/shop
+  record buy-request {
+    /// @vn range=1..500
+    item: u16,
+    /// @vn range=1..10
+    count: u8,
+  }
+
+  /// A shelf category.
+  enum shelf {
+    food,
+    tools,
+    other,
+  }
+
+  /// Open the counter the player stands at.
+  /// @vn net-event dir=client->sim rate=2/s burst=4 max-bytes=96
+  record open-counter {
+    /// @vn reach=interact
+    counter: entity-id,
+    /// @vn range=0.5..4
+    zoom: f32,
+    /// @vn max-len=32
+    note: string,
+    /// @vn max-len=4
+    shelves: list<shelf>,
+    /// @vn range=0..100
+    discount: option<u8>,
+  }
+
+  /// The menu the server sends back.
+  /// @vn net-event dir=sim->client max-bytes=512
+  record menu {
+    items: list<u16>,
+    title: string,
+  }
+
+  /// A shop's stock on its counter entity.
+  /// @vn component replicate=nearby persist=true max-bytes=256 space-change=keep
+  record stock {
+    /// @vn max-len=16
+    items: list<u16>,
+  }
+
+  /// Opening hours, world-wide.
+  /// @vn state scope=world max-bytes=64 view=true
+  record hours {
+    /// @vn range=0..23
+    open: u8,
+    /// @vn range=0..23
+    close: u8,
+  }
+}
+
+/// Synchronous exports for dependent resources.
+/// @vn export
+interface catalog {
+  /// A price hint for UI only; the bank plugin prices purchases itself.
+  /// @vn callers=dependents
+  /// @vn param=item range=1..500
+  price-hint: func(item: u16) -> option<u32>;
+}
+
+/// One activation per shop.
+/// @vn service placement=keyed key=shop-id
+interface shops {
+  /// @vn max-len=32
+  type shop-id = string;
+
+  /// @vn open
+  enum restock-error {
+    other,
+    full,
+  }
+
+  /// @vn mutating callers=self-sim
+  /// @vn param=count range=1..100
+  restock: async func(shop: shop-id, item: u16, count: u8) -> result<_, restock-error>;
+}

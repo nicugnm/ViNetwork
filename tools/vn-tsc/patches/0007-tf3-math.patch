@@ -1,0 +1,102 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TF3 (found by the differential suite): Math.max, Math.min, Math.round, Math.pow / ** and
+Math.log10 / log2 with JS results where Luau's math library differs.
+
+--- a/dist/LuaLib.js
++++ b/dist/LuaLib.js
+@@ -173,6 +173,11 @@
+     LuaLibFeature["UsingAsync"] = "UsingAsync";
+     // vn-tsc TP9: JS ToString for values whose static type is not number or string.
+     LuaLibFeature["VnToString"] = "VnToString";
++    // vn-tsc TF3: JS Math.max, Math.min, Math.round and ** where C/Luau differ.
++    LuaLibFeature["VnMathMax"] = "VnMathMax";
++    LuaLibFeature["VnMathMin"] = "VnMathMin";
++    LuaLibFeature["VnMathRound"] = "VnMathRound";
++    LuaLibFeature["VnPow"] = "VnPow";
+ })(LuaLibFeature || (exports.LuaLibFeature = LuaLibFeature = {}));
+ function resolveLuaLibDir(luaTarget) {
+     const luaLibDir = luaTarget === CompilerOptions_1.LuaTarget.Lua50 ? "5.0" : "universal";
+--- a/dist/transformation/builtins/math.js
++++ b/dist/transformation/builtins/math.js
+@@ -59,12 +59,64 @@
+             context.diagnostics.push((0, diagnostics_1.unsupportedProperty)(node.name, "Math", name));
+     }
+ }
++// vn-tsc TF3 (ADR-0004 b.1): where Luau's math library differs from JS on Luau.
++//   Math.max/min: math.max(NaN, 1) is NaN but math.max(1, NaN) is 1, -0 and +0 compare equal, and
++//   math.max() throws; JS returns NaN for any NaN argument, orders -0 < +0, and max() is -Infinity.
++//   Math.round: math.floor(x + 0.5) loses -0 and is wrong for 0.49999999999999994 and odd integers
++//   above 2^52 (x + 0.5 rounds up).
++//   Math.pow / **: C pow(1, NaN) and pow(+-1, +-Infinity) are 1, JS gives NaN; a finite literal
++//   exponent cannot hit those cases, so x ** 2 stays a plain ^.
++//   Math.log10/log2: math.log(x) / LN10 is inexact (log10(1000) = 2.9999999999999996); Luau's
++//   math.log(x, 10) and math.log(x, 2) call C log10 and log2.
++function vnIsFiniteNumericLiteral(expression) {
++    if (lua.isNumericLiteral(expression)) {
++        return Number.isFinite(expression.value);
++    }
++    return lua.isUnaryExpression(expression) &&
++        expression.operator === lua.SyntaxKind.NegationOperator &&
++        lua.isNumericLiteral(expression.operand) &&
++        Number.isFinite(expression.operand.value);
++}
++function vnTransformPow(context, node, base, exponent) {
++    if (vnIsFiniteNumericLiteral(exponent)) {
++        return lua.createBinaryExpression(base, exponent, lua.SyntaxKind.PowerOperator, node);
++    }
++    return (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.VnPow, node, base, exponent);
++}
++exports.vnTransformPow = vnTransformPow;
++function vnTransformLuauMathCall(context, node, name, params) {
++    var _a, _b;
++    switch (name) {
++        case "max":
++            return (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.VnMathMax, node, ...params);
++        case "min":
++            return (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.VnMathMin, node, ...params);
++        case "round":
++            return (0, lualib_1.transformLuaLibFunction)(context, lualib_1.LuaLibFeature.VnMathRound, node, ...params);
++        case "pow":
++            return vnTransformPow(context, node, (_a = params[0]) !== null && _a !== void 0 ? _a : lua.createNilLiteral(), (_b = params[1]) !== null && _b !== void 0 ? _b : lua.createNilLiteral());
++        case "log10":
++        case "log2": {
++            const log = lua.createTableIndexExpression(lua.createIdentifier("math"), lua.createStringLiteral("log"));
++            const arg = params.length > 0 ? params[0] : lua.createNilLiteral();
++            return lua.createCallExpression(log, [arg, lua.createNumericLiteral(name === "log10" ? 10 : 2)], node);
++        }
++        default:
++            return undefined;
++    }
++}
+ function transformMathCall(context, node, calledMethod) {
+     var _a, _b, _c, _d;
+     const signature = context.checker.getResolvedSignature(node);
+     const params = (0, call_1.transformArguments)(context, node.arguments, signature);
+     const math = lua.createIdentifier("math");
+     const expressionName = calledMethod.name.text;
++    if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++        const vnCall = vnTransformLuauMathCall(context, node, expressionName, params);
++        if (vnCall !== undefined) {
++            return vnCall;
++        }
++    }
+     switch (expressionName) {
+         // Lua 5.3+: math.atan(y, x)
+         // Otherwise: math.atan2(y, x)
+--- a/dist/transformation/visitors/binary-expression/index.js
++++ b/dist/transformation/visitors/binary-expression/index.js
+@@ -90,6 +90,10 @@
+         const mathFmod = lua.createTableIndexExpression(lua.createIdentifier("math"), lua.createStringLiteral("fmod"));
+         return lua.createCallExpression(mathFmod, [left, right], node);
+     }
++    if (operator === ts.SyntaxKind.AsteriskAsteriskToken && context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++        // vn-tsc TF3: see builtins/math.js vnTransformPow.
++        return require("../../builtins/math").vnTransformPow(context, node, left, right);
++    }
+     let luaOperator = simpleOperatorsToLua[operator];
+     // Check if we need to use string concat operator
+     if (operator === ts.SyntaxKind.PlusToken && ts.isBinaryExpression(node)) {

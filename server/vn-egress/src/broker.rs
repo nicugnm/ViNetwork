@@ -431,9 +431,12 @@ impl EgressBroker {
         connector: Arc<dyn Connector>,
         fence: Arc<dyn FenceAdmission>,
     ) -> Result<Self, BuildError> {
-        let roots = config.roots.clone().unwrap_or_else(|| rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        });
+        let roots = config
+            .roots
+            .clone()
+            .unwrap_or_else(|| rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            });
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
@@ -484,7 +487,11 @@ impl EgressBroker {
         )
     }
 
-    fn refuse<T>(principal: &Principal, origin: &dyn fmt::Display, e: EgressError) -> Result<T, EgressError> {
+    fn refuse<T>(
+        principal: &Principal,
+        origin: &dyn fmt::Display,
+        e: EgressError,
+    ) -> Result<T, EgressError> {
         if e.is_security_event() {
             security::egress_refused(principal, e.reason(), origin);
         } else {
@@ -503,7 +510,8 @@ impl EgressBroker {
             milli_tokens: cap,
             last: now,
         });
-        let elapsed = u64::try_from(now.saturating_duration_since(b.last).as_millis()).unwrap_or(u64::MAX);
+        let elapsed =
+            u64::try_from(now.saturating_duration_since(b.last).as_millis()).unwrap_or(u64::MAX);
         b.milli_tokens = b
             .milli_tokens
             .saturating_add(elapsed.saturating_mul(rate))
@@ -557,7 +565,11 @@ impl EgressBroker {
     }
 
     /// Performs one HTTP call for `caller` (P7).
-    pub async fn fetch(&self, caller: &Caller, req: HttpRequest) -> Result<HttpResponse, EgressError> {
+    pub async fn fetch(
+        &self,
+        caller: &Caller,
+        req: HttpRequest,
+    ) -> Result<HttpResponse, EgressError> {
         let principal = &caller.principal;
         let (policy, creds) = self.snapshot();
         let first = match url::parse(&req.url) {
@@ -585,9 +597,14 @@ impl EgressBroker {
             .unwrap_or(dest.timeout)
             .min(dest.timeout)
             .min(MAX_TIMEOUT);
-        let deadline = Instant::now().checked_add(budget).unwrap_or_else(Instant::now);
-        match tokio::time::timeout_at(deadline, self.run(caller, &policy, &creds, pp, &dest, first.clone(), req))
-            .await
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .unwrap_or_else(Instant::now);
+        match tokio::time::timeout_at(
+            deadline,
+            self.run(caller, &policy, &creds, pp, &dest, first.clone(), req),
+        )
+        .await
         {
             Ok(Ok(r)) => Ok(r),
             Ok(Err((origin, e))) => Self::refuse(principal, &origin, e),
@@ -605,7 +622,13 @@ impl EgressBroker {
     ) -> Result<(), EgressError> {
         if !matches!(
             req.method,
-            Method::GET | Method::HEAD | Method::POST | Method::PUT | Method::PATCH | Method::DELETE | Method::OPTIONS
+            Method::GET
+                | Method::HEAD
+                | Method::POST
+                | Method::PUT
+                | Method::PATCH
+                | Method::DELETE
+                | Method::OPTIONS
         ) {
             return Err(EgressError::BadMethod);
         }
@@ -618,17 +641,20 @@ impl EgressBroker {
         if req.headers.len() > self.config.max_request_headers {
             return Err(EgressError::BadHeader("too many headers"));
         }
-        let total = req
-            .headers
-            .iter()
-            .fold(0usize, |acc, (n, v)| acc.saturating_add(n.len()).saturating_add(v.len()));
+        let total = req.headers.iter().fold(0usize, |acc, (n, v)| {
+            acc.saturating_add(n.len()).saturating_add(v.len())
+        });
         if total > self.config.max_request_header_bytes {
             return Err(EgressError::BadHeader("headers too large"));
         }
         let cred_header = creds.get(principal, &first.origin).map(|c| c.header_name());
         for (name, value) in &req.headers {
-            let n = HeaderName::from_bytes(name.as_bytes()).map_err(|_| EgressError::BadHeader("name"))?;
-            if RESERVED.contains(&n.as_str()) || n.as_str().starts_with("proxy-") || cred_header.as_ref() == Some(&n) {
+            let n = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| EgressError::BadHeader("name"))?;
+            if RESERVED.contains(&n.as_str())
+                || n.as_str().starts_with("proxy-")
+                || cred_header.as_ref() == Some(&n)
+            {
                 return Err(EgressError::ReservedHeader(n.as_str().to_owned()));
             }
             HeaderValue::from_bytes(value).map_err(|_| EgressError::BadHeader("value"))?;
@@ -638,7 +664,11 @@ impl EgressBroker {
         {
             return Err(EgressError::BadHeader("idempotency key"));
         }
-        if req.receipt.as_ref().is_some_and(|r| r.len() > self.config.max_receipt_bytes) {
+        if req
+            .receipt
+            .as_ref()
+            .is_some_and(|r| r.len() > self.config.max_receipt_bytes)
+        {
             return Err(EgressError::BadHeader("receipt too large"));
         }
         Ok(())
@@ -664,9 +694,11 @@ impl EgressBroker {
         loop {
             let origin_str = target.origin.to_string();
             let fail = |e: EgressError| (origin_str.clone(), e);
-            let dest = pp
-                .destination(&target.origin)
-                .ok_or_else(|| fail(EgressError::NotAllowed { origin: origin_str.clone() }))?;
+            let dest = pp.destination(&target.origin).ok_or_else(|| {
+                fail(EgressError::NotAllowed {
+                    origin: origin_str.clone(),
+                })
+            })?;
             if target.origin.scheme == Scheme::Http && !policy.allow_plain_http {
                 return Err(fail(EgressError::PlainHttp));
             }
@@ -680,7 +712,15 @@ impl EgressBroker {
                 .await
                 .map_err(fail)?;
             let request = self
-                .build_request(caller, creds, &target, &method, &headers, body.clone(), &req)
+                .build_request(
+                    caller,
+                    creds,
+                    &target,
+                    &method,
+                    &headers,
+                    body.clone(),
+                    &req,
+                )
                 .map_err(fail)?;
             let retry = req.idempotent && req.idempotency_key.is_some();
             let (status, resp_headers, resp_body) = self
@@ -723,7 +763,9 @@ impl EgressBroker {
                 _ => {}
             }
             if next.origin != target.origin {
-                headers.retain(|(n, _)| !CROSS_ORIGIN_STRIP.contains(&n.to_ascii_lowercase().as_str()));
+                headers.retain(|(n, _)| {
+                    !CROSS_ORIGIN_STRIP.contains(&n.to_ascii_lowercase().as_str())
+                });
             }
             hops = hops.saturating_add(1);
             tracing::debug!(principal = %principal, from = %target.origin, to = %next.origin, hops, "following redirect");
@@ -742,7 +784,12 @@ impl EgressBroker {
         let answer = match host {
             Host::V4(_) | Host::V6(_) => host.ip().into_iter().collect::<Vec<_>>(),
             Host::Name(name) => {
-                match tokio::time::timeout(self.config.dns_timeout, self.resolver.resolve(name, port)).await {
+                match tokio::time::timeout(
+                    self.config.dns_timeout,
+                    self.resolver.resolve(name, port),
+                )
+                .await
+                {
                     Err(_) => return Err(EgressError::Dns("timeout".into())),
                     Ok(Err(e)) => return Err(EgressError::Dns(e.kind().to_string())),
                     Ok(Ok(a)) => a,
@@ -766,7 +813,9 @@ impl EgressBroker {
         let mut last = String::from("no address");
         for ip in addrs.iter().take(self.config.max_connect_attempts.max(1)) {
             let sa = SocketAddr::new(*ip, port);
-            match tokio::time::timeout(self.config.connect_timeout, self.connector.connect(sa)).await {
+            match tokio::time::timeout(self.config.connect_timeout, self.connector.connect(sa))
+                .await
+            {
                 Ok(Ok(s)) => return Ok(s),
                 Ok(Err(e)) => last = e.kind().to_string(),
                 Err(_) => last = "connect timeout".into(),
@@ -790,30 +839,38 @@ impl EgressBroker {
             .method(method.clone())
             .uri(target.path_and_query.as_str());
         let map = b.headers_mut().ok_or(EgressError::BadHeader("builder"))?;
-        let host = HeaderValue::from_str(&target.origin.host_header()).map_err(|_| EgressError::BadHeader("host"))?;
+        let host = HeaderValue::from_str(&target.origin.host_header())
+            .map_err(|_| EgressError::BadHeader("host"))?;
         map.insert(header::HOST, host);
         for (n, v) in headers {
-            let n = HeaderName::from_bytes(n.as_bytes()).map_err(|_| EgressError::BadHeader("name"))?;
+            let n =
+                HeaderName::from_bytes(n.as_bytes()).map_err(|_| EgressError::BadHeader("name"))?;
             let v = HeaderValue::from_bytes(v).map_err(|_| EgressError::BadHeader("value"))?;
             map.append(n, v);
         }
         if let Some(c) = creds.get(&caller.principal, &target.origin) {
-            let v = c.header_value().ok_or(EgressError::BadHeader("credential"))?;
+            let v = c
+                .header_value()
+                .ok_or(EgressError::BadHeader("credential"))?;
             map.insert(c.header_name(), v);
         }
         if let Some(k) = &req.idempotency_key {
-            let v = HeaderValue::from_str(k).map_err(|_| EgressError::BadHeader("idempotency key"))?;
+            let v =
+                HeaderValue::from_str(k).map_err(|_| EgressError::BadHeader("idempotency key"))?;
             map.insert(HeaderName::from_static("idempotency-key"), v);
         }
         if let Some(lease) = &req.fence {
-            let v = HeaderValue::from_str(&fence_header(lease)).map_err(|_| EgressError::BadHeader("fence"))?;
+            let v = HeaderValue::from_str(&fence_header(lease))
+                .map_err(|_| EgressError::BadHeader("fence"))?;
             map.insert(HeaderName::from_static("vn-fence"), v);
         }
         if let Some(r) = &req.receipt {
-            let v = HeaderValue::from_str(&base64(r, true)).map_err(|_| EgressError::BadHeader("receipt"))?;
+            let v = HeaderValue::from_str(&base64(r, true))
+                .map_err(|_| EgressError::BadHeader("receipt"))?;
             map.insert(HeaderName::from_static("vn-receipt"), v);
         }
-        b.body(Full::new(body)).map_err(|_| EgressError::BadHeader("request"))
+        b.body(Full::new(body))
+            .map_err(|_| EgressError::BadHeader("request"))
     }
 
     async fn exchange(
@@ -837,14 +894,16 @@ impl EgressBroker {
             Scheme::Http => self.send(stream, request, cap).await,
             Scheme::Https => {
                 let name = match &target.origin.host {
-                    Host::Name(n) => ServerName::try_from(n.clone()).map_err(|_| EgressError::Tls("server name".into()))?,
+                    Host::Name(n) => ServerName::try_from(n.clone())
+                        .map_err(|_| EgressError::Tls("server name".into()))?,
                     Host::V4(a) => ServerName::IpAddress(IpAddr::V4(*a).into()),
                     Host::V6(a) => ServerName::IpAddress(IpAddr::V6(*a).into()),
                 };
-                let tls = tokio::time::timeout(self.config.tls_timeout, self.tls.connect(name, stream))
-                    .await
-                    .map_err(|_| EgressError::Tls("handshake timeout".into()))?
-                    .map_err(|e| EgressError::Tls(e.to_string()))?;
+                let tls =
+                    tokio::time::timeout(self.config.tls_timeout, self.tls.connect(name, stream))
+                        .await
+                        .map_err(|_| EgressError::Tls("handshake timeout".into()))?
+                        .map_err(|e| EgressError::Tls(e.to_string()))?;
                 self.send(tls, request, cap).await
             }
         }
@@ -884,7 +943,9 @@ impl EgressBroker {
             return Err(EgressError::ResponseTooLarge);
         }
         let collected = Limited::new(body, cap).collect().await.map_err(|e| {
-            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+            if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
                 EgressError::ResponseTooLarge
             } else {
                 EgressError::Protocol(e.to_string())
@@ -895,26 +956,44 @@ impl EgressBroker {
 
     /// Opens a checked TCP connection for a plugin's declared `host:port` grant (ADR-0008 §D8 (a), F-6). Resources
     /// never get a descriptor (TD3): their only path is [`EgressBroker::fetch`].
-    pub async fn connect_raw(&self, caller: &Caller, host_port: &str) -> Result<TcpStream, EgressError> {
+    pub async fn connect_raw(
+        &self,
+        caller: &Caller,
+        host_port: &str,
+    ) -> Result<TcpStream, EgressError> {
         let principal = &caller.principal;
         if !principal.is_plugin() {
-            return Self::refuse(principal, &host_port.chars().take(80).collect::<String>(), EgressError::NotPermitted);
+            return Self::refuse(
+                principal,
+                &host_port.chars().take(80).collect::<String>(),
+                EgressError::NotPermitted,
+            );
         }
         let (policy, _) = self.snapshot();
         let parsed = match RawGrant::parse(host_port, Approval::default()) {
             Ok(g) => g,
-            Err(_) => return Self::refuse(principal, &"<unparsed>", EgressError::Url(UrlError::Host)),
+            Err(_) => {
+                return Self::refuse(principal, &"<unparsed>", EgressError::Url(UrlError::Host));
+            }
         };
         let shown = format!("{}:{}", parsed.host, parsed.port);
         let Some(pp) = policy.get(principal) else {
             return Self::refuse(principal, &shown, EgressError::NoCapability);
         };
         let Some(grant) = pp.raw_grant(&parsed.host, parsed.port) else {
-            return Self::refuse(principal, &shown, EgressError::NotAllowed { origin: shown.clone() });
+            return Self::refuse(
+                principal,
+                &shown,
+                EgressError::NotAllowed {
+                    origin: shown.clone(),
+                },
+            );
         };
         let _guard = self.admit(principal, pp, 0)?;
         let work = async {
-            let addrs = self.resolve_checked(&policy, &grant.host, grant.port, grant.approval).await?;
+            let addrs = self
+                .resolve_checked(&policy, &grant.host, grant.port, grant.approval)
+                .await?;
             self.connect_checked(&addrs, grant.port).await
         };
         match tokio::time::timeout(MAX_TIMEOUT, work).await {

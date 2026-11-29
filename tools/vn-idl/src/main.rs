@@ -4,8 +4,9 @@
 //! ```text
 //! vn-idl lint  [--deps DIR]... DIR...          ADR-0006 §2 lint gate
 //! vn-idl ir    [--deps DIR]... DIR... [-o FILE] api.json
-//! vn-idl gen   [--deps DIR]... DIR... --out DIR [--lock FILE] [--check]
-//! vn-idl diff  [--deps DIR]... DIR... --lock FILE    ADR-0006 §4 versioning gate
+//! vn-idl gen   [--deps DIR]... DIR... --out DIR [--lock FILE] [--check] [--grant CAP,...]
+//! vn-idl diff  [--deps DIR]... DIR... --lock FILE [--verbose] [--changelog FILE]
+//!                                               ADR-0006 §4 versioning gate
 //! vn-idl lock  [--deps DIR]... DIR... --lock FILE    write or update the lock (new ordinals)
 //! ```
 //! `vn idl ...` in vn-cli is expected to forward here (contracts §4.1).
@@ -19,7 +20,11 @@ use vn_idl::lint::{Severity, has_errors, lint};
 use vn_idl::{codegen, diff};
 
 #[derive(Parser)]
-#[command(name = "vn-idl", version, about = "ViNetwork IDL: WIT lint, IR, generators and API diff (ADR-0006)")]
+#[command(
+    name = "vn-idl",
+    version,
+    about = "ViNetwork IDL: WIT lint, IR, generators and API diff (ADR-0006)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -63,6 +68,10 @@ enum Cmd {
         lock: Option<PathBuf>,
         #[arg(long)]
         check: bool,
+        /// Per-resource typings: only TS and Luau, with only these grant-gated capabilities
+        /// (comma-separated; baseline interfaces are always present).
+        #[arg(long, value_delimiter = ',')]
+        grant: Option<Vec<String>>,
     },
     /// Compare against the lock file; exits non-zero on a forbidden change.
     Diff {
@@ -70,6 +79,12 @@ enum Cmd {
         inputs: Inputs,
         #[arg(long)]
         lock: PathBuf,
+        /// Also print allowed changes and warnings.
+        #[arg(long)]
+        verbose: bool,
+        /// Write a Markdown changelog of the allowed changes (ADR-0006 §5).
+        #[arg(long)]
+        changelog: Option<PathBuf>,
     },
     /// Write or update the lock file after a passing diff.
     Lock {
@@ -91,12 +106,15 @@ fn load(inputs: &Inputs) -> Result<Loaded, String> {
     for d in &inputs.dirs {
         dirs.push((d.as_path(), label(d), false));
     }
-    let refs: Vec<(&Path, &str, bool)> = dirs.iter().map(|(p, l, e)| (*p, l.as_str(), *e)).collect();
+    let refs: Vec<(&Path, &str, bool)> =
+        dirs.iter().map(|(p, l, e)| (*p, l.as_str(), *e)).collect();
     vn_idl::load_dirs(&refs).map_err(|e| e.to_string())
 }
 
 fn label(p: &Path) -> String {
-    p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+    p.file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 fn lint_or_fail(loaded: &Loaded, deny_warnings: bool) -> bool {
@@ -104,13 +122,19 @@ fn lint_or_fail(loaded: &Loaded, deny_warnings: bool) -> bool {
     for d in &diags {
         eprintln!("{d}");
     }
-    let warnings = diags.iter().filter(|d| d.severity == Severity::Warning).count();
+    let warnings = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Warning)
+        .count();
     has_errors(&diags) || (deny_warnings && warnings > 0)
 }
 
 fn run(cli: Cli) -> Result<bool, String> {
     match cli.cmd {
-        Cmd::Lint { inputs, deny_warnings } => {
+        Cmd::Lint {
+            inputs,
+            deny_warnings,
+        } => {
             let loaded = load(&inputs)?;
             let failed = lint_or_fail(&loaded, deny_warnings);
             if !failed {
@@ -130,7 +154,13 @@ fn run(cli: Cli) -> Result<bool, String> {
             }
             Ok(true)
         }
-        Cmd::Gen { inputs, out, lock, check } => {
+        Cmd::Gen {
+            inputs,
+            out,
+            lock,
+            check,
+            grant,
+        } => {
             let loaded = load(&inputs)?;
             if lint_or_fail(&loaded, false) {
                 return Ok(false);
@@ -139,31 +169,63 @@ fn run(cli: Cli) -> Result<bool, String> {
                 Some(p) if p.exists() => Some(diff::Lock::read(&p).map_err(|e| e.to_string())?),
                 _ => None,
             };
-            let files = codegen::generate_all(&loaded.api, lock.as_ref()).map_err(|e| e.to_string())?;
+            let files = match grant {
+                Some(caps) => {
+                    codegen::generate_typings(&loaded.api, &codegen::model::Grants::only(caps))
+                }
+                None => codegen::generate_all(&loaded.api, lock.as_ref()),
+            }
+            .map_err(|e| e.to_string())?;
             let changed = codegen::write_files(&out, &files, check).map_err(|e| e.to_string())?;
             for c in &changed {
                 eprintln!("{} {}", if check { "stale:" } else { "wrote:" }, c);
             }
             Ok(!(check && !changed.is_empty()))
         }
-        Cmd::Diff { inputs, lock } => {
+        Cmd::Diff {
+            inputs,
+            lock,
+            verbose,
+            changelog,
+        } => {
             let loaded = load(&inputs)?;
             if lint_or_fail(&loaded, false) {
                 return Ok(false);
             }
             let old = diff::Lock::read(&lock).map_err(|e| e.to_string())?;
             let report = diff::diff(&old, &loaded.api);
-            for f in &report.findings {
+            for f in report
+                .findings
+                .iter()
+                .filter(|f| verbose || f.level != diff::Level::Allowed)
+            {
                 eprintln!("{f}");
             }
-            Ok(!report.has_forbidden())
+            if let Some(path) = changelog {
+                std::fs::write(&path, report.changelog())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            let forbidden = report.forbidden().count();
+            eprintln!(
+                "vn-idl diff: {} change(s), {forbidden} forbidden",
+                report.findings.len()
+            );
+            Ok(forbidden == 0)
         }
-        Cmd::Lock { inputs, lock, force } => {
+        Cmd::Lock {
+            inputs,
+            lock,
+            force,
+        } => {
             let loaded = load(&inputs)?;
             if lint_or_fail(&loaded, false) {
                 return Ok(false);
             }
-            let old = if lock.exists() { Some(diff::Lock::read(&lock).map_err(|e| e.to_string())?) } else { None };
+            let old = if lock.exists() {
+                Some(diff::Lock::read(&lock).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
             if let Some(old) = &old {
                 let report = diff::diff(old, &loaded.api);
                 for f in &report.findings {

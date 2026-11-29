@@ -90,7 +90,8 @@ impl IdemKey {
     pub const MAX_LEN: usize = 64;
     /// Validates a key.
     pub fn new(s: &str) -> Option<Self> {
-        (!s.is_empty() && s.len() <= Self::MAX_LEN && s.bytes().all(|c| c.is_ascii_graphic())).then(|| Self(s.to_owned()))
+        (!s.is_empty() && s.len() <= Self::MAX_LEN && s.bytes().all(|c| c.is_ascii_graphic()))
+            .then(|| Self(s.to_owned()))
     }
     /// The CallId as a key (the default `idem`).
     pub fn from_call(id: CallId) -> Self {
@@ -226,7 +227,8 @@ impl TokenBucket {
     }
     /// Takes `n` tokens at `now`, or refuses without taking any.
     pub fn try_take(&mut self, n: u32, now: Duration) -> bool {
-        let elapsed_ms = u64::try_from(now.saturating_sub(self.last).as_millis()).unwrap_or(u64::MAX);
+        let elapsed_ms =
+            u64::try_from(now.saturating_sub(self.last).as_millis()).unwrap_or(u64::MAX);
         if elapsed_ms > 0 {
             self.tokens_milli = self
                 .tokens_milli
@@ -257,7 +259,10 @@ mod tests {
         let s = x.to_string();
         assert_eq!(s.len(), 36);
         assert_eq!(s.as_bytes()[14], b'7', "version nibble");
-        assert!(matches!(s.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "variant");
+        assert!(
+            matches!(s.as_bytes()[19], b'8' | b'9' | b'a' | b'b'),
+            "variant"
+        );
         assert_eq!(x.unix_ms(), 1_764_000_000_000);
         assert_eq!(CallId::parse(&s), Some(x));
         assert_ne!(a.next(1), b.next(2));
@@ -293,7 +298,10 @@ mod tests {
         t.record(c.clone(), 3, s(3)); // evicts a, watermark = 1 s
         assert_eq!(t.check(&a, s(1), s(4)), Dedupe::BehindWatermark);
         // A genuinely new call (first attempt after the watermark) is fine.
-        assert_eq!(t.check(&IdemKey::new("d").unwrap(), s(4), s(4)), Dedupe::New);
+        assert_eq!(
+            t.check(&IdemKey::new("d").unwrap(), s(4), s(4)),
+            Dedupe::New
+        );
         // Retention expiry also raises the watermark.
         assert_eq!(t.check(&b, s(2), s(200)), Dedupe::BehindWatermark);
         assert!(t.is_empty());

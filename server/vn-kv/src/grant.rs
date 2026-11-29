@@ -75,7 +75,11 @@ impl KvGrants {
         self.by_grantee.entry(grantee).or_default().push(grant);
     }
 
-    fn grants<'a>(&'a self, grantee: &ResourceId, ns: &'a ResourceId) -> impl Iterator<Item = &'a KvGrant> + 'a {
+    fn grants<'a>(
+        &'a self,
+        grantee: &ResourceId,
+        ns: &'a ResourceId,
+    ) -> impl Iterator<Item = &'a KvGrant> + 'a {
         self.by_grantee
             .get(grantee)
             .into_iter()
@@ -84,7 +88,13 @@ impl KvGrants {
     }
 
     /// May `principal` access `key` in `ns` with `mode`?
-    pub fn allows_key(&self, principal: &ResourceId, ns: &ResourceId, key: &[u8], mode: Mode) -> bool {
+    pub fn allows_key(
+        &self,
+        principal: &ResourceId,
+        ns: &ResourceId,
+        key: &[u8],
+        mode: Mode,
+    ) -> bool {
         principal == ns
             || self
                 .grants(principal, ns)
@@ -114,7 +124,14 @@ mod tests {
         let g = KvGrant::parse("kv:shop/a:b:rw", 256).unwrap();
         assert_eq!(g.prefix, b"a:b");
         assert_eq!(KvGrant::parse("kv:shop/:rw", 256).unwrap().prefix, b"");
-        for bad in ["kv:shop:r", "shop/x:r", "kv:Shop/x:r", "kv:shop/x:w", "kv:/x:r", "kv:shop/x"] {
+        for bad in [
+            "kv:shop:r",
+            "shop/x:r",
+            "kv:Shop/x:r",
+            "kv:shop/x:w",
+            "kv:/x:r",
+            "kv:shop/x",
+        ] {
             assert!(KvGrant::parse(bad, 256).is_err(), "{bad}");
         }
     }

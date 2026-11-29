@@ -49,7 +49,9 @@ impl Gate {
     }
     pub fn deprecated(&self) -> Option<&str> {
         match self {
-            Gate::Stable { deprecated, .. } | Gate::Unstable { deprecated, .. } => deprecated.as_deref(),
+            Gate::Stable { deprecated, .. } | Gate::Unstable { deprecated, .. } => {
+                deprecated.as_deref()
+            }
             Gate::None => None,
         }
     }
@@ -128,7 +130,9 @@ impl Interface {
         if self.tags.has("root") {
             None
         } else {
-            Some(crate::names::camel(self.tags.value("namespace").unwrap_or(&self.name)))
+            Some(crate::names::camel(
+                self.tags.value("namespace").unwrap_or(&self.name),
+            ))
         }
     }
     pub fn is_server_only(&self) -> bool {
@@ -248,28 +252,50 @@ pub enum Ty {
     F64,
     Char,
     String,
-    List { elem: Box<Ty> },
-    Option { inner: Box<Ty> },
+    List {
+        elem: Box<Ty>,
+    },
+    Option {
+        inner: Box<Ty>,
+    },
     Result {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ok: Option<Box<Ty>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         err: Option<Box<Ty>>,
     },
-    Tuple { items: Vec<Ty> },
-    Named { r#ref: TypeRef },
-    Own { r#ref: TypeRef },
-    Borrow { r#ref: TypeRef },
+    Tuple {
+        items: Vec<Ty>,
+    },
+    Named {
+        r#ref: TypeRef,
+    },
+    Own {
+        r#ref: TypeRef,
+    },
+    Borrow {
+        r#ref: TypeRef,
+    },
     /// A WIT construct outside the profile (map, future, stream, fixed-length list, error-context).
-    Unsupported { what: String },
+    Unsupported {
+        what: String,
+    },
 }
 
 impl Ty {
     pub fn named(iface: &str, name: &str) -> Ty {
-        Ty::Named { r#ref: TypeRef { iface: iface.to_string(), name: name.to_string() } }
+        Ty::Named {
+            r#ref: TypeRef {
+                iface: iface.to_string(),
+                name: name.to_string(),
+            },
+        }
     }
     pub fn is_int(&self) -> bool {
-        matches!(self, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::S8 | Ty::S16 | Ty::S32 | Ty::S64)
+        matches!(
+            self,
+            Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::S8 | Ty::S16 | Ty::S32 | Ty::S64
+        )
     }
     pub fn is_float(&self) -> bool {
         matches!(self, Ty::F32 | Ty::F64)
@@ -304,7 +330,14 @@ impl Ty {
                 format!("result<{o}, {e}>")
             }
             Ty::Tuple { items } => {
-                format!("tuple<{}>", items.iter().map(Ty::canonical).collect::<Vec<_>>().join(", "))
+                format!(
+                    "tuple<{}>",
+                    items
+                        .iter()
+                        .map(Ty::canonical)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
             Ty::Named { r#ref } => r#ref.path(),
             Ty::Own { r#ref } => format!("own<{}>", r#ref.path()),
@@ -470,14 +503,20 @@ impl<'a> Index<'a> {
         for _ in 0..32 {
             let Ty::Named { r#ref } = cur else { break };
             let Some(def) = self.ty(r#ref) else { break };
-            let TypeKind::Alias { target } = &def.kind else { break };
+            let TypeKind::Alias { target } = &def.kind else {
+                break;
+            };
             seen.push(def);
             cur = target;
         }
         (cur, seen)
     }
     pub fn world(&self, path: &str) -> Option<&'a World> {
-        self.api.packages.iter().flat_map(|p| p.worlds.iter()).find(|w| w.path == path)
+        self.api
+            .packages
+            .iter()
+            .flat_map(|p| p.worlds.iter())
+            .find(|w| w.path == path)
     }
     pub fn interfaces(&self) -> impl Iterator<Item = (&'a Package, &'a Interface)> + '_ {
         self.ifaces.values().copied()

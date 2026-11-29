@@ -34,41 +34,93 @@ pub struct SideModel<'a> {
     pub hooks: Vec<Hook<'a>>,
 }
 
+/// The capabilities granted to one resource (`vn-idl gen --grant`, `vn build`): per-resource
+/// typings hold only these, so other use is a type error (ADR-0006 §1, G2). `None` keeps every
+/// interface (the published `@vinetwork/types`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grants(pub Option<BTreeSet<String>>);
+
+impl Grants {
+    /// Every capability.
+    pub fn all() -> Grants {
+        Grants(None)
+    }
+    /// Only `caps` (baseline interfaces are always present).
+    pub fn only<I: IntoIterator<Item = S>, S: Into<String>>(caps: I) -> Grants {
+        Grants(Some(caps.into_iter().map(Into::into).collect()))
+    }
+    /// Baseline interfaces always; grant-gated ones (explicit `@vn capability=`) if granted.
+    pub fn allows_iface(&self, i: &Interface) -> bool {
+        match &self.0 {
+            None => true,
+            Some(g) => !i.tags.has("capability") || g.contains(i.capability()),
+        }
+    }
+    /// Functions with a function-level `@vn capability=` need that extra grant.
+    pub fn allows_fn(&self, f: &Function) -> bool {
+        match (&self.0, f.tags.value("capability")) {
+            (Some(g), Some(c)) => g.contains(c),
+            _ => true,
+        }
+    }
+}
+
 impl<'a> SideModel<'a> {
     pub fn build(index: &Index<'a>, world: &'a World) -> SideModel<'a> {
+        SideModel::build_with(index, world, &Grants::all())
+    }
+
+    /// The side as a resource with `grants` sees it.
+    pub fn build_with(index: &Index<'a>, world: &'a World, grants: &Grants) -> SideModel<'a> {
         let mut seen = BTreeSet::new();
         let mut imports = Vec::new();
         let mut exports = Vec::new();
         for item in &world.imports {
-            if let Some(i) = index.iface(&item.iface) {
-                if seen.insert(i.path.clone()) {
-                    imports.push(i);
-                }
+            if let Some(i) = index.iface(&item.iface)
+                && grants.allows_iface(i)
+                && seen.insert(i.path.clone())
+            {
+                imports.push(i);
             }
         }
         for item in &world.exports {
-            if let Some(i) = index.iface(&item.iface) {
-                if seen.insert(i.path.clone()) {
-                    exports.push(i);
-                }
+            if let Some(i) = index.iface(&item.iface)
+                && seen.insert(i.path.clone())
+            {
+                exports.push(i);
             }
         }
         let mut namespaces: Vec<Namespace<'a>> = Vec::new();
         let mut hooks = Vec::new();
         for i in &imports {
-            for f in &i.functions {
+            for f in i.functions.iter().filter(|f| grants.allows_fn(f)) {
                 if let Some(h) = f.tags.value("hook") {
-                    hooks.push(Hook { name: h.to_string(), iface: i, func: f, target: handler_target(index, i, f) });
+                    hooks.push(Hook {
+                        name: h.to_string(),
+                        iface: i,
+                        func: f,
+                        target: handler_target(index, i, f),
+                    });
                     continue;
                 }
                 let ns = i.namespace().unwrap_or_default();
                 match namespaces.iter_mut().find(|n| n.name == ns) {
                     Some(n) => n.members.push((i, f)),
-                    None => namespaces.push(Namespace { name: ns, members: vec![(i, f)] }),
+                    None => namespaces.push(Namespace {
+                        name: ns,
+                        members: vec![(i, f)],
+                    }),
                 }
             }
         }
-        SideModel { side: world.name.clone(), world, imports, exports, namespaces, hooks }
+        SideModel {
+            side: world.name.clone(),
+            world,
+            imports,
+            exports,
+            namespaces,
+            hooks,
+        }
     }
 
     /// Every interface of the side, imports first.
@@ -94,10 +146,11 @@ pub fn side_worlds(api: &Api) -> Vec<&World> {
     let mut out = Vec::new();
     for side in crate::SIDES {
         for p in &api.packages {
-            if p.framework && !p.external {
-                if let Some(w) = p.worlds.iter().find(|w| w.name == *side) {
-                    out.push(w);
-                }
+            if p.framework
+                && !p.external
+                && let Some(w) = p.worlds.iter().find(|w| w.name == *side)
+            {
+                out.push(w);
             }
         }
     }
@@ -125,7 +178,13 @@ impl Names {
             } else {
                 base
             };
-            map.insert(TypeRef { iface: i.path.clone(), name: t.name.clone() }, name);
+            map.insert(
+                TypeRef {
+                    iface: i.path.clone(),
+                    name: t.name.clone(),
+                },
+                name,
+            );
         }
         Names { map }
     }
@@ -133,7 +192,10 @@ impl Names {
         Names { map }
     }
     pub fn get(&self, r: &TypeRef) -> String {
-        self.map.get(r).cloned().unwrap_or_else(|| names::pascal(&r.name))
+        self.map
+            .get(r)
+            .cloned()
+            .unwrap_or_else(|| names::pascal(&r.name))
     }
     pub fn contains(&self, r: &TypeRef) -> bool {
         self.map.contains_key(r)
@@ -141,13 +203,19 @@ impl Names {
 }
 
 /// Every type of `ifaces` plus the transitive closure of named types they reference.
-pub fn type_closure<'a>(index: &Index<'a>, ifaces: &[&'a Interface]) -> Vec<(&'a Interface, &'a TypeDef)> {
+pub fn type_closure<'a>(
+    index: &Index<'a>,
+    ifaces: &[&'a Interface],
+) -> Vec<(&'a Interface, &'a TypeDef)> {
     let mut out: Vec<(&'a Interface, &'a TypeDef)> = Vec::new();
     let mut seen: BTreeSet<TypeRef> = BTreeSet::new();
     let mut queue: Vec<TypeRef> = Vec::new();
     for i in ifaces {
         for t in &i.types {
-            queue.push(TypeRef { iface: i.path.clone(), name: t.name.clone() });
+            queue.push(TypeRef {
+                iface: i.path.clone(),
+                name: t.name.clone(),
+            });
         }
         for f in &i.functions {
             collect_fn_refs(f, &mut queue);
@@ -162,8 +230,12 @@ pub fn type_closure<'a>(index: &Index<'a>, ifaces: &[&'a Interface]) -> Vec<(&'a
         if !seen.insert(r.clone()) {
             continue;
         }
-        let Some(i) = index.iface(&r.iface) else { continue };
-        let Some(t) = i.find_type(&r.name) else { continue };
+        let Some(i) = index.iface(&r.iface) else {
+            continue;
+        };
+        let Some(t) = i.find_type(&r.name) else {
+            continue;
+        };
         collect_type_refs(t, &mut queue);
         out.push((i, t));
     }
@@ -173,11 +245,20 @@ pub fn type_closure<'a>(index: &Index<'a>, ifaces: &[&'a Interface]) -> Vec<(&'a
         .packages
         .iter()
         .flat_map(|p| p.interfaces.iter())
-        .flat_map(|i| i.types.iter().map(move |t| (i.path.clone(), t.name.clone())))
+        .flat_map(|i| {
+            i.types
+                .iter()
+                .map(move |t| (i.path.clone(), t.name.clone()))
+        })
         .enumerate()
         .map(|(n, k)| (k, n))
         .collect();
-    out.sort_by_key(|(i, t)| order.get(&(i.path.clone(), t.name.clone())).copied().unwrap_or(usize::MAX));
+    out.sort_by_key(|(i, t)| {
+        order
+            .get(&(i.path.clone(), t.name.clone()))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
     out
 }
 
@@ -201,7 +282,10 @@ fn collect_type_refs(t: &TypeDef, out: &mut Vec<TypeRef>) {
     match &t.kind {
         TypeKind::Alias { target } => collect_ty_refs(target, out),
         TypeKind::Record { fields } => fields.iter().for_each(|f| collect_ty_refs(&f.ty, out)),
-        TypeKind::Variant { cases } => cases.iter().filter_map(|c| c.ty.as_ref()).for_each(|t| collect_ty_refs(t, out)),
+        TypeKind::Variant { cases } => cases
+            .iter()
+            .filter_map(|c| c.ty.as_ref())
+            .for_each(|t| collect_ty_refs(t, out)),
         TypeKind::Resource { methods } => methods.iter().for_each(|m| collect_fn_refs(m, out)),
         TypeKind::Enum { .. } | TypeKind::Flags { .. } => {}
     }
@@ -220,11 +304,17 @@ pub fn delivery(pkg: &Package, i: &Interface, f: &Function) -> &'static str {
         ("vn:http", _) => "at-most-once unless `idempotent`",
         ("vn:events", "cluster") => "at-most-once, rate-limited",
         ("vn:events", "events") => "synchronous in one executor",
-        ("vn:net", "client") if f.name == "emit" => "client -> server: at-most-once, reliable within a session",
-        ("vn:net", "server") if f.name.starts_with("emit") => "server -> client: reliable within a session",
+        ("vn:net", "client") if f.name == "emit" => {
+            "client -> server: at-most-once, reliable within a session"
+        }
+        ("vn:net", "server") if f.name.starts_with("emit") => {
+            "server -> client: reliable within a session"
+        }
         ("vn:state", _) => "last committed value; may lose <= C",
         ("vn:entities", "components") => "migrates with the entity; last checkpoint on a crash",
-        ("vn:services", "services") | ("vn:services", "plugins") => "at-least-once, one CallId, 20 s deadline",
+        ("vn:services", "services") | ("vn:services", "plugins") => {
+            "at-least-once, one CallId, 20 s deadline"
+        }
         ("vn:services", "exports") => "synchronous in one executor",
         _ if f.tags.has("mutating") => "at-least-once, one CallId (P3)",
         _ => "",
@@ -254,7 +344,9 @@ pub fn schema_kind(t: &TypeDef) -> Option<&'static str> {
     if !matches!(t.kind, TypeKind::Record { .. }) {
         return None;
     }
-    ["net-event", "component", "state", "ui-message"].into_iter().find(|k| t.tags.has(k))
+    ["net-event", "component", "state", "ui-message"]
+        .into_iter()
+        .find(|k| t.tags.has(k))
 }
 
 /// Value constraints at one position: the position's own tags plus every alias on the way.
@@ -288,12 +380,19 @@ impl Constraints {
     pub fn range(&self) -> Option<Range> {
         let mut it = self.ranges.iter();
         let first = *it.next()?;
-        Some(it.fold(first, |a, b| Range { min: a.min.max(b.min), max: a.max.min(b.max) }))
+        Some(it.fold(first, |a, b| Range {
+            min: a.min.max(b.min),
+            max: a.max.min(b.max),
+        }))
     }
 }
 
 /// Unalias `ty` and gather constraints from `own` tags plus the aliases passed through.
-pub fn effective<'a>(index: &Index<'a>, ty: &'a Ty, own: &'a Tags) -> (&'a Ty, Constraints, Vec<&'a TypeDef>) {
+pub fn effective<'a>(
+    index: &Index<'a>,
+    ty: &'a Ty,
+    own: &'a Tags,
+) -> (&'a Ty, Constraints, Vec<&'a TypeDef>) {
     let (base, aliases) = index.unalias(ty);
     let mut tags: Vec<&Tags> = vec![own];
     tags.extend(aliases.iter().map(|a| &a.tags));
@@ -304,7 +403,10 @@ pub fn effective<'a>(index: &Index<'a>, ty: &'a Ty, own: &'a Tags) -> (&'a Ty, C
 pub fn header_lines(what: &str) -> Vec<String> {
     vec![
         "SPDX-License-Identifier: MIT OR Apache-2.0".to_string(),
-        format!("@generated by vn-idl {} from sdk/api (ADR-0006); do not edit. {what}", crate::VERSION),
+        format!(
+            "@generated by vn-idl {} from WIT (ADR-0006); do not edit. {what}",
+            crate::VERSION
+        ),
     ]
 }
 
@@ -316,8 +418,23 @@ pub fn doc_lines(docs: &str) -> Vec<String> {
 /// Badge facts of a function for comments and docs.
 pub fn fn_facts(pkg: &Package, i: &Interface, f: &Function) -> Vec<String> {
     let mut v = Vec::new();
-    let cap = f.tags.value("capability").map(str::to_string).unwrap_or_else(|| i.capability().to_string());
-    v.push(format!("capability `{cap}`"));
+    if i.tags.has("plugin-service") {
+        let id = names::package_module_id(&pkg.name);
+        v.push(format!("grant `plugin:{id}/{}[#{}]`", i.name, f.name));
+    } else if i.tags.has("service") || i.tags.has("export") {
+        v.push("callers ACL".to_string());
+    } else {
+        match f.tags.value("capability") {
+            Some(extra) => v.push(format!(
+                "capability `{}` + `{extra}` (grants)",
+                i.capability()
+            )),
+            None if i.tags.has("capability") => {
+                v.push(format!("capability `{}` (grant)", i.capability()))
+            }
+            None => v.push(format!("baseline (`{}`)", i.capability())),
+        }
+    }
     let d = delivery(pkg, i, f);
     if !d.is_empty() {
         v.push(format!("delivery: {d}"));

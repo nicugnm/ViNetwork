@@ -188,7 +188,11 @@ impl<K: Clone + Eq + Hash, T: Cost> FairQueue<K, T> {
                 batch.priority.push((lane, item));
             }
         }
-        let share = if others_waiting { max_bytes / 2 } else { max_bytes };
+        let share = if others_waiting {
+            max_bytes / 2
+        } else {
+            max_bytes
+        };
         let kv_budget = share.min(max_bytes.saturating_sub(batch.priority_bytes));
         self.take_kv(&mut batch, kv_budget);
         batch
@@ -316,7 +320,10 @@ mod tests {
         }
         q.push_kv(2, Item(64, 0)).unwrap();
         let b = q.pop_batch(64 * 1024);
-        assert!(b.kv.iter().any(|(k, _)| *k == 2), "polite flow served in the first batch");
+        assert!(
+            b.kv.iter().any(|(k, _)| *k == 2),
+            "polite flow served in the first batch"
+        );
     }
 
     proptest! {

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-assets"
-description = "ViNetwork content-addressed asset store and HTTPS serving for resource client files (contracts §3.1 `assets`; ADR-0002 §D9 assets): SHA-256 blobs, signed manifests, rustls"
+description = "ViNetwork content-addressed asset store and HTTPS serving for resource client files (contracts §3.1 `assets`; ADR-0002 §D9 assets): SHA-256 blobs, DSSE-signed manifests, rustls"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,8 @@ tracing = { workspace = true }
 bytes = { workspace = true }
 sha2 = { workspace = true }
 ed25519-dalek = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros", "io-util", "fs"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros", "io-util"] }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -32,7 +33,7 @@ criterion = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 hyper = { workspace = true, features = ["client", "server", "http1"] }
-tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "fs"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "macros", "io-util"] }
 
 [[bench]]
 name = "assets"

@@ -12,7 +12,6 @@ publish.workspace = true
 [dependencies]
 vn-types = { workspace = true }
 vn-runtime-core = { workspace = true }
-thiserror = { workspace = true }
 # D8 / ADR-0004: Luau is the only dialect; deny.toml bans every other mlua dialect feature.
 mlua = { workspace = true }
 

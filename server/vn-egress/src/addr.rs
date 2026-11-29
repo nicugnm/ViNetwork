@@ -149,22 +149,22 @@ pub fn classify_v4(ip: Ipv4Addr) -> AddrClass {
     let n = u32::from(ip);
     // Order matters only where blocks nest (none of these overlap except via the metadata list above).
     const TABLE: &[(u32, u32, AddrClass)] = &[
-        (0x0000_0000, 8, AddrClass::Unspecified),         // 0.0.0.0/8
-        (0x0A00_0000, 8, AddrClass::Private),             // 10.0.0.0/8
-        (0x6440_0000, 10, AddrClass::SharedCgnat),        // 100.64.0.0/10
-        (0x7F00_0000, 8, AddrClass::Loopback),            // 127.0.0.0/8
-        (0xA9FE_0000, 16, AddrClass::LinkLocal),          // 169.254.0.0/16
-        (0xAC10_0000, 12, AddrClass::Private),            // 172.16.0.0/12
+        (0x0000_0000, 8, AddrClass::Unspecified),  // 0.0.0.0/8
+        (0x0A00_0000, 8, AddrClass::Private),      // 10.0.0.0/8
+        (0x6440_0000, 10, AddrClass::SharedCgnat), // 100.64.0.0/10
+        (0x7F00_0000, 8, AddrClass::Loopback),     // 127.0.0.0/8
+        (0xA9FE_0000, 16, AddrClass::LinkLocal),   // 169.254.0.0/16
+        (0xAC10_0000, 12, AddrClass::Private),     // 172.16.0.0/12
         (0xC000_0000, 24, AddrClass::ProtocolAssignment), // 192.0.0.0/24
-        (0xC000_0200, 24, AddrClass::Documentation),      // 192.0.2.0/24
-        (0xC058_6300, 24, AddrClass::Reserved),           // 192.88.99.0/24 (6to4 relay anycast)
-        (0xC0A8_0000, 16, AddrClass::Private),            // 192.168.0.0/16
-        (0xC612_0000, 15, AddrClass::Benchmark),          // 198.18.0.0/15
-        (0xC633_6400, 24, AddrClass::Documentation),      // 198.51.100.0/24
-        (0xCB00_7100, 24, AddrClass::Documentation),      // 203.0.113.0/24
-        (0xE000_0000, 4, AddrClass::Multicast),           // 224.0.0.0/4
-        (0xFFFF_FFFF, 32, AddrClass::Broadcast),          // 255.255.255.255/32
-        (0xF000_0000, 4, AddrClass::Reserved),            // 240.0.0.0/4
+        (0xC000_0200, 24, AddrClass::Documentation), // 192.0.2.0/24
+        (0xC058_6300, 24, AddrClass::Reserved),    // 192.88.99.0/24 (6to4 relay anycast)
+        (0xC0A8_0000, 16, AddrClass::Private),     // 192.168.0.0/16
+        (0xC612_0000, 15, AddrClass::Benchmark),   // 198.18.0.0/15
+        (0xC633_6400, 24, AddrClass::Documentation), // 198.51.100.0/24
+        (0xCB00_7100, 24, AddrClass::Documentation), // 203.0.113.0/24
+        (0xE000_0000, 4, AddrClass::Multicast),    // 224.0.0.0/4
+        (0xFFFF_FFFF, 32, AddrClass::Broadcast),   // 255.255.255.255/32
+        (0xF000_0000, 4, AddrClass::Reserved),     // 240.0.0.0/4
     ];
     for &(net, prefix, class) in TABLE {
         if v4_in(n, net, prefix) {
@@ -187,21 +187,81 @@ pub fn classify_v6(ip: Ipv6Addr) -> AddrClass {
         return AddrClass::Loopback;
     }
     const TABLE: &[(u128, u32, AddrClass)] = &[
-        (0x0000_0000_0000_0000_0000_ffff_0000_0000, 96, AddrClass::Ipv4Mapped), // ::ffff:0:0/96
-        (0x0000_0000_0000_0000_ffff_0000_0000_0000, 96, AddrClass::Ipv4Mapped), // ::ffff:0:0:0/96 (translated)
-        (0x0000_0000_0000_0000_0000_0000_0000_0000, 96, AddrClass::Ipv4Compatible), // ::/96
-        (0x0064_ff9b_0000_0000_0000_0000_0000_0000, 96, AddrClass::Nat64),      // 64:ff9b::/96
-        (0x0064_ff9b_0001_0000_0000_0000_0000_0000, 48, AddrClass::Nat64),      // 64:ff9b:1::/48
-        (0x0100_0000_0000_0000_0000_0000_0000_0000, 64, AddrClass::Discard),    // 100::/64
-        (0x2001_0000_0000_0000_0000_0000_0000_0000, 32, AddrClass::Teredo),     // 2001::/32
-        (0x2001_0db8_0000_0000_0000_0000_0000_0000, 32, AddrClass::Documentation), // 2001:db8::/32
-        (0x2001_0000_0000_0000_0000_0000_0000_0000, 23, AddrClass::ProtocolAssignment), // 2001::/23
-        (0x2002_0000_0000_0000_0000_0000_0000_0000, 16, AddrClass::SixToFour),  // 2002::/16
-        (0x3fff_0000_0000_0000_0000_0000_0000_0000, 20, AddrClass::Documentation), // 3fff::/20
-        (0xfc00_0000_0000_0000_0000_0000_0000_0000, 7, AddrClass::UniqueLocal), // fc00::/7
-        (0xfe80_0000_0000_0000_0000_0000_0000_0000, 10, AddrClass::LinkLocal),  // fe80::/10
-        (0xfec0_0000_0000_0000_0000_0000_0000_0000, 10, AddrClass::SiteLocal),  // fec0::/10
-        (0xff00_0000_0000_0000_0000_0000_0000_0000, 8, AddrClass::Multicast),   // ff00::/8
+        (
+            0x0000_0000_0000_0000_0000_ffff_0000_0000,
+            96,
+            AddrClass::Ipv4Mapped,
+        ), // ::ffff:0:0/96
+        (
+            0x0000_0000_0000_0000_ffff_0000_0000_0000,
+            96,
+            AddrClass::Ipv4Mapped,
+        ), // ::ffff:0:0:0/96 (translated)
+        (
+            0x0000_0000_0000_0000_0000_0000_0000_0000,
+            96,
+            AddrClass::Ipv4Compatible,
+        ), // ::/96
+        (
+            0x0064_ff9b_0000_0000_0000_0000_0000_0000,
+            96,
+            AddrClass::Nat64,
+        ), // 64:ff9b::/96
+        (
+            0x0064_ff9b_0001_0000_0000_0000_0000_0000,
+            48,
+            AddrClass::Nat64,
+        ), // 64:ff9b:1::/48
+        (
+            0x0100_0000_0000_0000_0000_0000_0000_0000,
+            64,
+            AddrClass::Discard,
+        ), // 100::/64
+        (
+            0x2001_0000_0000_0000_0000_0000_0000_0000,
+            32,
+            AddrClass::Teredo,
+        ), // 2001::/32
+        (
+            0x2001_0db8_0000_0000_0000_0000_0000_0000,
+            32,
+            AddrClass::Documentation,
+        ), // 2001:db8::/32
+        (
+            0x2001_0000_0000_0000_0000_0000_0000_0000,
+            23,
+            AddrClass::ProtocolAssignment,
+        ), // 2001::/23
+        (
+            0x2002_0000_0000_0000_0000_0000_0000_0000,
+            16,
+            AddrClass::SixToFour,
+        ), // 2002::/16
+        (
+            0x3fff_0000_0000_0000_0000_0000_0000_0000,
+            20,
+            AddrClass::Documentation,
+        ), // 3fff::/20
+        (
+            0xfc00_0000_0000_0000_0000_0000_0000_0000,
+            7,
+            AddrClass::UniqueLocal,
+        ), // fc00::/7
+        (
+            0xfe80_0000_0000_0000_0000_0000_0000_0000,
+            10,
+            AddrClass::LinkLocal,
+        ), // fe80::/10
+        (
+            0xfec0_0000_0000_0000_0000_0000_0000_0000,
+            10,
+            AddrClass::SiteLocal,
+        ), // fec0::/10
+        (
+            0xff00_0000_0000_0000_0000_0000_0000_0000,
+            8,
+            AddrClass::Multicast,
+        ), // ff00::/8
     ];
     for &(net, prefix, class) in TABLE {
         if v6_in(n, net, prefix) {
@@ -437,7 +497,10 @@ mod tests {
     #[test]
     fn extra_denied_beats_approvals_and_public() {
         let rule = AddressRule {
-            extra_denied: vec!["93.184.0.0/16".parse().unwrap(), "10.9.0.0/16".parse().unwrap()],
+            extra_denied: vec![
+                "93.184.0.0/16".parse().unwrap(),
+                "10.9.0.0/16".parse().unwrap(),
+            ],
         };
         let all = Approval {
             private: true,

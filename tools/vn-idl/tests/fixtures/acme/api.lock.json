@@ -1,0 +1,367 @@
+{
+  "format": 1,
+  "packages": {
+    "acme:bank": {
+      "version": "1.0.0",
+      "framework": false,
+      "schema_hash": "sha256:482d273fbc31576a87dee71f4f7fef56ad4ffa9ff840739f17b029285210ffb0",
+      "items": {
+        "acme:bank/bank": {
+          "kind": "interface",
+          "tags": {
+            "plugin-service": "plugin-service"
+          }
+        },
+        "acme:bank/bank#credit": {
+          "kind": "function",
+          "tags": {
+            "errors": "errors=value",
+            "fenced": "fenced",
+            "mutating": "mutating",
+            "receipt": "receipt=acme:heist/types.collect-share"
+          },
+          "result": "result<_, acme:bank/types.bank-error>",
+          "is_async": true
+        },
+        "acme:bank/shop": {
+          "kind": "interface",
+          "tags": {
+            "plugin-service": "plugin-service"
+          }
+        },
+        "acme:bank/shop#buy": {
+          "kind": "function",
+          "tags": {
+            "errors": "errors=value",
+            "mutating": "mutating",
+            "receipt": "receipt=acme:shop/types.buy-request",
+            "receipt-bind": "receipt-bind(p.item = item, p.count = count)"
+          },
+          "members": [
+            {
+              "name": "p",
+              "ty": "acme:bank/types.purchase"
+            }
+          ],
+          "result": "result<_, acme:bank/types.bank-error>",
+          "is_async": true
+        },
+        "acme:bank/types": {
+          "kind": "interface"
+        },
+        "acme:bank/types.bank-error": {
+          "kind": "enum",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "insufficient"
+            },
+            {
+              "name": "stale-fence"
+            },
+            {
+              "name": "nothing-due"
+            }
+          ]
+        },
+        "acme:bank/types.purchase": {
+          "kind": "record",
+          "members": [
+            {
+              "name": "item",
+              "ty": "u16"
+            },
+            {
+              "name": "count",
+              "ty": "u8"
+            }
+          ]
+        }
+      }
+    },
+    "acme:heist": {
+      "version": "1.0.0",
+      "framework": false,
+      "schema_hash": "sha256:da3db1928f964bfe105d5dc03236164a2c875b0d155cf9b03b148c8c6a5f5ce0",
+      "items": {
+        "acme:heist/types": {
+          "kind": "interface"
+        },
+        "acme:heist/types.collect-share": {
+          "kind": "record",
+          "tags": {
+            "attest": "attest",
+            "audience": "audience=plugin:acme-bank/bank",
+            "burst": "burst=1",
+            "dir": "dir=client->sim",
+            "max-bytes": "max-bytes=8",
+            "net-event": "net-event",
+            "rate": "rate=1/s"
+          },
+          "members": [
+            {
+              "name": "slot",
+              "ty": "u8",
+              "tags": {
+                "range": "range=1..8"
+              }
+            }
+          ]
+        }
+      },
+      "ordinals": {
+        "acme:heist/types.collect-share": 1
+      }
+    },
+    "acme:shop": {
+      "version": "1.0.0",
+      "framework": false,
+      "schema_hash": "sha256:0ef66273f5f3df3b4c7bc6cae47b134050ebc4d52b246797035c173d8653c5bb",
+      "items": {
+        "acme:shop/catalog": {
+          "kind": "interface",
+          "tags": {
+            "export": "export"
+          }
+        },
+        "acme:shop/catalog#price-hint": {
+          "kind": "function",
+          "tags": {
+            "callers": "callers=dependents"
+          },
+          "members": [
+            {
+              "name": "item",
+              "ty": "u16",
+              "tags": {
+                "range": "range=1..500"
+              }
+            }
+          ],
+          "result": "option<u32>"
+        },
+        "acme:shop/shops": {
+          "kind": "interface",
+          "tags": {
+            "key": "key=shop-id",
+            "placement": "placement=keyed",
+            "service": "service"
+          }
+        },
+        "acme:shop/shops#restock": {
+          "kind": "function",
+          "tags": {
+            "callers": "callers=self-sim",
+            "mutating": "mutating"
+          },
+          "members": [
+            {
+              "name": "shop",
+              "ty": "acme:shop/shops.shop-id"
+            },
+            {
+              "name": "item",
+              "ty": "u16"
+            },
+            {
+              "name": "count",
+              "ty": "u8",
+              "tags": {
+                "range": "range=1..100"
+              }
+            }
+          ],
+          "result": "result<_, acme:shop/shops.restock-error>",
+          "is_async": true
+        },
+        "acme:shop/shops.restock-error": {
+          "kind": "enum",
+          "tags": {
+            "open": "open"
+          },
+          "members": [
+            {
+              "name": "other"
+            },
+            {
+              "name": "full"
+            }
+          ]
+        },
+        "acme:shop/shops.shop-id": {
+          "kind": "type",
+          "tags": {
+            "max-len": "max-len=32"
+          },
+          "target": "string"
+        },
+        "acme:shop/types": {
+          "kind": "interface"
+        },
+        "acme:shop/types.buy-request": {
+          "kind": "record",
+          "tags": {
+            "attest": "attest",
+            "audience": "audience=plugin:acme-bank/shop",
+            "burst": "burst=2",
+            "dir": "dir=client->sim",
+            "max-bytes": "max-bytes=8",
+            "net-event": "net-event",
+            "rate": "rate=1/s"
+          },
+          "members": [
+            {
+              "name": "item",
+              "ty": "u16",
+              "tags": {
+                "range": "range=1..500"
+              }
+            },
+            {
+              "name": "count",
+              "ty": "u8",
+              "tags": {
+                "range": "range=1..10"
+              }
+            }
+          ]
+        },
+        "acme:shop/types.hours": {
+          "kind": "record",
+          "tags": {
+            "max-bytes": "max-bytes=64",
+            "scope": "scope=world",
+            "state": "state",
+            "view": "view=true"
+          },
+          "members": [
+            {
+              "name": "open",
+              "ty": "u8",
+              "tags": {
+                "range": "range=0..23"
+              }
+            },
+            {
+              "name": "close",
+              "ty": "u8",
+              "tags": {
+                "range": "range=0..23"
+              }
+            }
+          ]
+        },
+        "acme:shop/types.menu": {
+          "kind": "record",
+          "tags": {
+            "dir": "dir=sim->client",
+            "max-bytes": "max-bytes=512",
+            "net-event": "net-event"
+          },
+          "members": [
+            {
+              "name": "items",
+              "ty": "list<u16>"
+            },
+            {
+              "name": "title",
+              "ty": "string"
+            }
+          ]
+        },
+        "acme:shop/types.open-counter": {
+          "kind": "record",
+          "tags": {
+            "burst": "burst=4",
+            "dir": "dir=client->sim",
+            "max-bytes": "max-bytes=96",
+            "net-event": "net-event",
+            "rate": "rate=2/s"
+          },
+          "members": [
+            {
+              "name": "counter",
+              "ty": "vn:types/core.entity-id",
+              "tags": {
+                "reach": "reach=interact"
+              }
+            },
+            {
+              "name": "zoom",
+              "ty": "f32",
+              "tags": {
+                "range": "range=0.5..4"
+              }
+            },
+            {
+              "name": "note",
+              "ty": "string",
+              "tags": {
+                "max-len": "max-len=32"
+              }
+            },
+            {
+              "name": "shelves",
+              "ty": "list<acme:shop/types.shelf>",
+              "tags": {
+                "max-len": "max-len=4"
+              }
+            },
+            {
+              "name": "discount",
+              "ty": "option<u8>",
+              "tags": {
+                "range": "range=0..100"
+              }
+            }
+          ]
+        },
+        "acme:shop/types.shelf": {
+          "kind": "enum",
+          "members": [
+            {
+              "name": "food"
+            },
+            {
+              "name": "tools"
+            },
+            {
+              "name": "other"
+            }
+          ]
+        },
+        "acme:shop/types.stock": {
+          "kind": "record",
+          "tags": {
+            "component": "component",
+            "max-bytes": "max-bytes=256",
+            "persist": "persist=true",
+            "replicate": "replicate=nearby",
+            "space-change": "space-change=keep"
+          },
+          "members": [
+            {
+              "name": "items",
+              "ty": "list<u16>",
+              "tags": {
+                "max-len": "max-len=16"
+              }
+            }
+          ]
+        }
+      },
+      "ordinals": {
+        "acme:shop/types.buy-request": 1,
+        "acme:shop/types.hours": 5,
+        "acme:shop/types.menu": 3,
+        "acme:shop/types.open-counter": 2,
+        "acme:shop/types.stock": 4
+      }
+    }
+  }
+}

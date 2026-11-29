@@ -8,9 +8,6 @@
     "engines": {
         "node": ">=22.0.0"
     },
-    "bin": {
-        "vn-tsc": "build/vn-tsc/cli.js"
-    },
     "scripts": {
         "build": "node scripts/build.mjs",
         "test": "node scripts/build.mjs && node scripts/test.mjs",

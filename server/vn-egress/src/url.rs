@@ -243,7 +243,9 @@ pub fn parse_dns_name(raw: &str) -> Result<String, UrlError> {
     let all_digits = lb.iter().all(u8::is_ascii_digit);
     let hexish = lb.len() > 2
         && lb.get(..2) == Some(b"0x".as_slice())
-        && lb.get(2..).is_some_and(|r| r.iter().all(u8::is_ascii_hexdigit));
+        && lb
+            .get(2..)
+            .is_some_and(|r| r.iter().all(u8::is_ascii_hexdigit));
     if all_digits || hexish || last == "0x" {
         return Err(UrlError::NumericHost);
     }
@@ -273,7 +275,8 @@ pub fn parse_host(raw: &str) -> Result<Host, UrlError> {
 
 fn parse_port(raw: &str) -> Result<u16, UrlError> {
     let b = raw.as_bytes();
-    if b.is_empty() || b.len() > 5 || !b.iter().all(u8::is_ascii_digit) || b.first() == Some(&b'0') {
+    if b.is_empty() || b.len() > 5 || !b.iter().all(u8::is_ascii_digit) || b.first() == Some(&b'0')
+    {
         return Err(UrlError::Port);
     }
     match raw.parse::<u32>() {
@@ -382,9 +385,9 @@ pub fn resolve_location(base: &Target, location: &str) -> Result<Target, UrlErro
             .path_and_query
             .split_once('?')
             .map_or(base.path_and_query.as_str(), |(p, _)| p);
-        let dir = base_path.rfind('/').map_or("/", |i| {
-            base_path.get(..=i).unwrap_or("/")
-        });
+        let dir = base_path
+            .rfind('/')
+            .map_or("/", |i| base_path.get(..=i).unwrap_or("/"));
         format!("{dir}{location}")
     };
     parse(&format!("{}{path}", base.origin))
@@ -408,7 +411,10 @@ mod tests {
             Host::Name("a.example".into())
         );
         assert_eq!(
-            parse("https://[2606:4700::1111]:8443/").unwrap().origin.host,
+            parse("https://[2606:4700::1111]:8443/")
+                .unwrap()
+                .origin
+                .host,
             Host::V6("2606:4700::1111".parse().unwrap())
         );
         assert_eq!(
@@ -473,7 +479,9 @@ mod tests {
             "https://a.example/dir/page?z=2"
         );
         assert_eq!(
-            resolve_location(&base, "//b.example/x").unwrap().to_string(),
+            resolve_location(&base, "//b.example/x")
+                .unwrap()
+                .to_string(),
             "https://b.example/x"
         );
         assert_eq!(
@@ -496,7 +504,9 @@ mod tests {
             parse_origin("https://A.EXAMPLE.").unwrap()
         );
         assert_eq!(
-            parse_origin("https://a.example:8443").unwrap().host_header(),
+            parse_origin("https://a.example:8443")
+                .unwrap()
+                .host_header(),
             "a.example:8443"
         );
     }

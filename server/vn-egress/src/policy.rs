@@ -249,7 +249,11 @@ impl EgressPolicy {
     }
 
     /// Adds or replaces one principal's policy after validating it.
-    pub fn set(&mut self, principal: Principal, policy: PrincipalPolicy) -> Result<(), PolicyError> {
+    pub fn set(
+        &mut self,
+        principal: Principal,
+        policy: PrincipalPolicy,
+    ) -> Result<(), PolicyError> {
         let name = principal.to_string();
         if policy.rate_per_s == 0 || policy.burst == 0 || policy.max_in_flight == 0 {
             return Err(PolicyError::ZeroCap { principal: name });

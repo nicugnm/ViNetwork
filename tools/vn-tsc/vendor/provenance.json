@@ -28,5 +28,5 @@
     },
     "retrieved": "2026-11-29",
     "retrieved_by": "scripting-engineer (wave 2, M2c)",
-    "modifications": "none to the tarball; the fork is this tarball plus patches/series applied by scripts/build.mjs (ADR-0004 TP1-TP10)"
+    "modifications": "none to the tarball; the fork is this tarball plus patches/series applied by scripts/build.mjs (ADR-0004 TP1, TP2, TP7, TP8, TP9, TP10 and the upstream Luau-target fixes TF1-TF5) and the audited lualib (lualib/features.json: upstream features byte for byte, ViNetwork replacements, dropped features)"
 }

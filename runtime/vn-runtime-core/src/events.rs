@@ -95,8 +95,8 @@ impl HookName {
     pub fn fires_on(self, side: Side) -> bool {
         use HookName::*;
         match self {
-            EntitySpawned | EntityDespawned | EntityLeaving | EntityArrived | EntitySpaceChanging
-            | EntitySpaceChanged | AreaEnter | AreaLeave => side == Side::Sim,
+            EntitySpawned | EntityDespawned | EntityLeaving | EntityArrived
+            | EntitySpaceChanging | EntitySpaceChanged | AreaEnter | AreaLeave => side == Side::Sim,
             SpaceClosing | PlayerJoined | PlayerLeft => matches!(side, Side::Sim | Side::Service),
             ResourceStart | ResourceStop | ResourceBeforeReload => side != Side::Shared,
             ConnectionRequest | ConnectionWaitlist => side == Side::Service,
@@ -105,7 +105,9 @@ impl HookName {
     /// A tighter deadline than the entry budget, where contracts §5.5 sets one (2 ms).
     pub fn deadline(self) -> Option<Duration> {
         match self {
-            HookName::EntityLeaving | HookName::EntitySpaceChanging => Some(Duration::from_millis(2)),
+            HookName::EntityLeaving | HookName::EntitySpaceChanging => {
+                Some(Duration::from_millis(2))
+            }
             _ => None,
         }
     }
@@ -140,7 +142,10 @@ impl ArrivedReason {
 pub fn arrived_payload(entity: EntityId, reason: ArrivedReason) -> Value {
     #[allow(clippy::cast_precision_loss)]
     let id = entity.get() as f64;
-    Value::record([("entity", Value::Number(id)), ("reason", Value::str(reason.as_str()))])
+    Value::record([
+        ("entity", Value::Number(id)),
+        ("reason", Value::str(reason.as_str())),
+    ])
 }
 
 /// Where a server → client event goes. There is deliberately no "all players" target.
@@ -217,7 +222,8 @@ impl EventBus {
     }
     /// Declares an event of `owner` (from its schema). Redeclaring replaces (reload).
     pub fn declare(&mut self, owner: &ResourceId, schema: EventSchema) {
-        self.schemas.insert((owner.clone(), schema.name.clone()), schema);
+        self.schemas
+            .insert((owner.clone(), schema.name.clone()), schema);
     }
     /// Removes every schema, listener and rate bucket of a resource (unload).
     pub fn forget_resource(&mut self, id: &ResourceId) {
@@ -227,7 +233,8 @@ impl EventBus {
             l.remove(id);
         }
         self.client_rates.retain(|(_, o, _), _| o != id);
-        self.resource_rates.retain(|(s, o, _), _| s != id && o != id);
+        self.resource_rates
+            .retain(|(s, o, _), _| s != id && o != id);
     }
     /// Removes listeners registered by a VM generation that is gone (reload, taint).
     pub fn forget_listener(&mut self, listener: &ResourceId) {
@@ -256,10 +263,14 @@ impl EventBus {
             .schema(owner, name)
             .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("no event {owner}:{name}")))?;
         if schema.dir != Direction::Local {
-            return Err(VnError::denied(format!("{owner}:{name} is not a local event")));
+            return Err(VnError::denied(format!(
+                "{owner}:{name} is not a local event"
+            )));
         }
         if !may_use(listener, listener_deps, owner) {
-            return Err(VnError::denied(format!("{listener} does not depend on {owner}")));
+            return Err(VnError::denied(format!(
+                "{listener} does not depend on {owner}"
+            )));
         }
         self.local_listeners
             .entry((owner.clone(), name.to_owned()))
@@ -298,10 +309,14 @@ impl EventBus {
             .schema(owner, name)
             .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("no event {owner}:{name}")))?;
         if schema.dir != Direction::Local {
-            return Err(VnError::denied(format!("{owner}:{name} is not a local event")));
+            return Err(VnError::denied(format!(
+                "{owner}:{name} is not a local event"
+            )));
         }
         if !may_use(emitter, emitter_deps, owner) {
-            return Err(VnError::denied(format!("{emitter} does not depend on {owner}")));
+            return Err(VnError::denied(format!(
+                "{emitter} does not depend on {owner}"
+            )));
         }
         schema
             .validate(payload)
@@ -313,7 +328,10 @@ impl EventBus {
                 .entry((emitter.clone(), owner.clone(), name.to_owned()))
                 .or_insert_with(|| TokenBucket::new(rate, burst, now));
             if !bucket.try_take(1, now) {
-                return Err(VnError::new(ErrorKind::RateLimited, format!("{owner}:{name}")));
+                return Err(VnError::new(
+                    ErrorKind::RateLimited,
+                    format!("{owner}:{name}"),
+                ));
             }
         }
         Ok(self
@@ -395,13 +413,17 @@ impl EventBus {
         let schema = self
             .schemas
             .get(&(sender.clone(), name.to_owned()))
-            .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("no event {sender}:{name}")))?;
+            .ok_or_else(|| {
+                VnError::new(ErrorKind::NotFound, format!("no event {sender}:{name}"))
+            })?;
         let ok_dir = matches!(
             (schema.dir, side),
             (Direction::SimToClient, Side::Sim) | (Direction::ServiceToClient, Side::Service)
         );
         if !ok_dir {
-            return Err(VnError::denied(format!("{name} cannot be sent from {side}")));
+            return Err(VnError::denied(format!(
+                "{name} cannot be sent from {side}"
+            )));
         }
         match target {
             NetTarget::Space(s) if s.kind() == SpaceKind::Base => {
@@ -409,7 +431,9 @@ impl EventBus {
                     "emitSpace on the base Space is refused; use emitArea or emitNear",
                 ));
             }
-            NetTarget::Near { radius, .. } if !radius.is_finite() || *radius <= 0.0 || *radius > 1000.0 => {
+            NetTarget::Near { radius, .. }
+                if !radius.is_finite() || *radius <= 0.0 || *radius > 1000.0 =>
+            {
                 return Err(VnError::validation("radius must be in (0, 1000] m"));
             }
             NetTarget::Area { set, .. } if set.is_empty() || set.len() > 128 => {
@@ -426,7 +450,7 @@ impl EventBus {
             .entry((sender.clone(), sender.clone(), name.to_owned()))
             .or_insert_with(|| TokenBucket::new(rate, burst, now));
         if !bucket.try_take(1, now) {
-            return Err(VnError::new(ErrorKind::RateLimited, format!("{name}")));
+            return Err(VnError::new(ErrorKind::RateLimited, name.to_owned()));
         }
         Ok(())
     }
@@ -447,7 +471,10 @@ mod tests {
         ResourceId::new(s).unwrap()
     }
     fn ping() -> RecordSchema {
-        RecordSchema::new("Ping", vec![Field::new("n", FieldType::Int { min: 0, max: 9 })])
+        RecordSchema::new(
+            "Ping",
+            vec![Field::new("n", FieldType::Int { min: 0, max: 9 })],
+        )
     }
     fn p(n: f64) -> Value {
         Value::record([("n", Value::Number(n))])
@@ -464,14 +491,20 @@ mod tests {
         assert!(!HookName::EntityArrived.fires_on(Side::Service));
         assert!(HookName::ResourceStart.fires_on(Side::Client));
         assert!(!HookName::ConnectionRequest.fires_on(Side::Sim));
-        assert_eq!(HookName::EntityLeaving.deadline(), Some(Duration::from_millis(2)));
+        assert_eq!(
+            HookName::EntityLeaving.deadline(),
+            Some(Duration::from_millis(2))
+        );
     }
 
     #[test]
     fn client_events_validate_and_rate_limit() {
         let mut bus = EventBus::new();
         let shop = rid("shop");
-        bus.declare(&shop, EventSchema::new("ping", Direction::ClientToSim, 1, 2, 64, ping()).unwrap());
+        bus.declare(
+            &shop,
+            EventSchema::new("ping", Direction::ClientToSim, 1, 2, 64, ping()).unwrap(),
+        );
         let pl = PlayerId::new(5).unwrap();
         let t = Duration::ZERO;
         let route = bus.ingest_client(pl, &shop, "ping", &p(1.0), t).unwrap();
@@ -479,51 +512,106 @@ mod tests {
         assert!(bus.ingest_client(pl, &shop, "ping", &p(10.0), t).is_err());
         assert!(bus.ingest_client(pl, &shop, "ping", &p(2.0), t).is_ok());
         assert_eq!(
-            bus.ingest_client(pl, &shop, "ping", &p(3.0), t).unwrap_err().kind(),
+            bus.ingest_client(pl, &shop, "ping", &p(3.0), t)
+                .unwrap_err()
+                .kind(),
             ErrorKind::RateLimited
         );
         // Another player has their own bucket.
-        assert!(bus.ingest_client(PlayerId::new(6).unwrap(), &shop, "ping", &p(3.0), t).is_ok());
+        assert!(
+            bus.ingest_client(PlayerId::new(6).unwrap(), &shop, "ping", &p(3.0), t)
+                .is_ok()
+        );
         assert!(bus.ingest_client(pl, &shop, "nope", &p(1.0), t).is_err());
         let c = bus.counters();
-        assert_eq!((c.client_accepted, c.client_invalid, c.client_rate_limited, c.client_unknown), (3, 1, 1, 1));
+        assert_eq!(
+            (
+                c.client_accepted,
+                c.client_invalid,
+                c.client_rate_limited,
+                c.client_unknown
+            ),
+            (3, 1, 1, 1)
+        );
     }
 
     #[test]
     fn server_emits_follow_direction_and_base_space_rule() {
         let mut bus = EventBus::new();
         let r = rid("hud");
-        bus.declare(&r, EventSchema::new("toast", Direction::SimToClient, 100, 100, 64, ping()).unwrap());
+        bus.declare(
+            &r,
+            EventSchema::new("toast", Direction::SimToClient, 100, 100, 64, ping()).unwrap(),
+        );
         let now = Duration::ZERO;
         let pl = NetTarget::Player(PlayerId::new(1).unwrap());
-        assert!(bus.check_emit(&r, Side::Sim, "toast", &pl, &p(1.0), now).is_ok());
-        assert!(bus.check_emit(&r, Side::Service, "toast", &pl, &p(1.0), now).is_err());
         assert!(
-            bus.check_emit(&r, Side::Sim, "toast", &NetTarget::Space(SpaceRef::BASE), &p(1.0), now)
+            bus.check_emit(&r, Side::Sim, "toast", &pl, &p(1.0), now)
+                .is_ok()
+        );
+        assert!(
+            bus.check_emit(&r, Side::Service, "toast", &pl, &p(1.0), now)
                 .is_err()
         );
+        assert!(
+            bus.check_emit(
+                &r,
+                Side::Sim,
+                "toast",
+                &NetTarget::Space(SpaceRef::BASE),
+                &p(1.0),
+                now
+            )
+            .is_err()
+        );
         let layer = SpaceRef::new(SpaceId::new(9).unwrap(), SpaceKind::Layer).unwrap();
-        assert!(bus.check_emit(&r, Side::Sim, "toast", &NetTarget::Space(layer), &p(1.0), now).is_ok());
+        assert!(
+            bus.check_emit(
+                &r,
+                Side::Sim,
+                "toast",
+                &NetTarget::Space(layer),
+                &p(1.0),
+                now
+            )
+            .is_ok()
+        );
         // Another resource cannot send this resource's event.
-        assert!(bus.check_emit(&rid("other"), Side::Sim, "toast", &pl, &p(1.0), now).is_err());
+        assert!(
+            bus.check_emit(&rid("other"), Side::Sim, "toast", &pl, &p(1.0), now)
+                .is_err()
+        );
     }
 
     #[test]
     fn local_events_need_a_dependency() {
         let mut bus = EventBus::new();
         let (map, user, stranger) = (rid("map"), rid("user"), rid("stranger"));
-        bus.declare(&map, EventSchema::new("changed", Direction::Local, 0, 0, 64, ping()).unwrap());
+        bus.declare(
+            &map,
+            EventSchema::new("changed", Direction::Local, 0, 0, 64, ping()).unwrap(),
+        );
         let deps: BTreeSet<_> = [map.clone()].into_iter().collect();
         let none = BTreeSet::new();
         bus.listen_local(&user, &deps, &map, "changed").unwrap();
         bus.listen_local(&map, &none, &map, "changed").unwrap();
         assert!(bus.listen_local(&stranger, &none, &map, "changed").is_err());
-        let got = bus.emit_local(&user, &deps, &map, "changed", &p(1.0), Duration::ZERO).unwrap();
+        let got = bus
+            .emit_local(&user, &deps, &map, "changed", &p(1.0), Duration::ZERO)
+            .unwrap();
         assert_eq!(got, vec![map.clone(), user.clone()]);
-        assert!(bus.emit_local(&stranger, &none, &map, "changed", &p(1.0), Duration::ZERO).is_err());
-        assert!(bus.emit_local(&user, &deps, &map, "changed", &p(99.0), Duration::ZERO).is_err());
+        assert!(
+            bus.emit_local(&stranger, &none, &map, "changed", &p(1.0), Duration::ZERO)
+                .is_err()
+        );
+        assert!(
+            bus.emit_local(&user, &deps, &map, "changed", &p(99.0), Duration::ZERO)
+                .is_err()
+        );
         bus.forget_listener(&user);
-        let got = bus.emit_local(&map, &none, &map, "changed", &p(1.0), Duration::ZERO).unwrap();
+        let got = bus
+            .emit_local(&map, &none, &map, "changed", &p(1.0), Duration::ZERO)
+            .unwrap();
         assert_eq!(got, vec![map]);
     }
 }

@@ -19,9 +19,9 @@ import { spawnSync } from "node:child_process";
 import {
     copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { vnTscHome } from "./home.mjs";
 import { applyPatch } from "./patch.mjs";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,10 +29,6 @@ const args = new Set(process.argv.slice(2));
 const updateLock = args.has("--update-lock");
 const quiet = args.has("--quiet");
 const log = (...m) => { if (!quiet) console.log(...m); };
-
-export function vnTscHome() {
-    return process.env.VN_TSC_HOME ? resolve(process.env.VN_TSC_HOME) : join(homedir(), ".cache", "vinetwork", "vn-tsc");
-}
 
 function sha256(data) {
     return createHash("sha256").update(data).digest("hex");
@@ -223,6 +219,8 @@ if (updateLock) {
         digests: toolchain.digests,
     };
     writeFileSync(lockPath, JSON.stringify(next, null, 4) + "\n");
+    // the staged copy is what the running toolchain compares itself with (toolchain.ts LOCK_FILE)
+    writeFileSync(join(stage, "digests.lock.json"), JSON.stringify(next, null, 4) + "\n");
     log(`vn-tsc build: wrote ${relative(process.cwd(), lockPath)}`);
 } else if (pinnedView !== builtView) {
     fail(`toolchain digests differ from digests.lock.json\n  built:  ${builtView}\n  pinned: ${pinnedView}\n` +

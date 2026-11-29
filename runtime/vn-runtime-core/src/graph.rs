@@ -170,14 +170,21 @@ pub fn dependents(manifests: &[&Manifest], id: &ResourceId) -> Vec<ResourceId> {
             }
         }
     }
-    let subset: Vec<&Manifest> = manifests.iter().copied().filter(|m| found.contains(&m.name)).collect();
+    let subset: Vec<&Manifest> = manifests
+        .iter()
+        .copied()
+        .filter(|m| found.contains(&m.name))
+        .collect();
     // Order the subset among itself; dependencies outside it are already satisfied.
     let mut remaining: BTreeMap<&ResourceId, BTreeSet<&ResourceId>> = subset
         .iter()
         .map(|m| {
             (
                 &m.name,
-                m.dependencies.keys().filter(|d| found.contains(*d)).collect(),
+                m.dependencies
+                    .keys()
+                    .filter(|d| found.contains(*d))
+                    .collect(),
             )
         })
         .collect();
@@ -257,7 +264,8 @@ mod tests {
             resolve(&[&p], &BTreeMap::new()),
             Err(GraphError::Plugin { .. })
         ));
-        let plugins: BTreeMap<_, _> = [("acme-bank".to_owned(), semver::Version::new(1, 2, 0))].into();
+        let plugins: BTreeMap<_, _> =
+            [("acme-bank".to_owned(), semver::Version::new(1, 2, 0))].into();
         assert!(resolve(&[&p], &plugins).is_ok());
     }
 }

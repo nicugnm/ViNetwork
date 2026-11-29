@@ -32,13 +32,14 @@ use vn_types::{EntityId, NodeId, PlayerId, ResourceId, SessionId, SpaceRef};
 use crate::budget::{Admission, BudgetLedger, StrikeVerdict, memory_victim};
 use crate::bundle::{Bundle, ModulePath};
 use crate::capability::{Approval, Capability, EffectiveCaps, PolicyEntry, check_world_policy};
+use crate::ceiling::{NativeDecl, NativeTable};
 use crate::error::{ErrorKind, VnError, truncate_utf8};
 use crate::events::{ArrivedReason, EventBus, HookName, NetTarget, arrived_payload};
 use crate::exports::{Caller, ExportDecl, ExportRegistry};
 use crate::graph;
 use crate::host::{
-    Attested, CallerContext, Clock, CompletionQueue, CompletionSink, EntityDirectory, Hosts, PendingIds, Receipt,
-    TraceId,
+    Attested, CallerContext, Clock, CompletionQueue, CompletionSink, EntityDirectory, Hosts,
+    PendingIds, Receipt, TraceId,
 };
 use crate::idem::{CallId, CallIdGen, TokenBucket};
 use crate::limits::LOG_LINE_MAX_BYTES;
@@ -46,7 +47,9 @@ use crate::manifest::{ApiVersion, ConfigValue, Manifest};
 use crate::monitor::{MonitorRow, ResourceMonitor};
 use crate::provenance::{EvalPolicy, ProvenanceRecord, PublisherId, check_eval, classify};
 use crate::reload::{EventHold, check_before_reload, check_escalation};
-use crate::scheduler::{EntityTimers, Scheduler, SchedulerCounters, TaskId, TimerId, VmKey, WaitFor, Wake};
+use crate::scheduler::{
+    EntityTimers, Scheduler, SchedulerCounters, TaskId, TimerId, VmKey, WaitFor, Wake,
+};
 use crate::schema::EventSchema;
 use crate::side::{Profile, Side, VmUnit};
 use crate::value::Value;
@@ -221,6 +224,8 @@ pub struct VmSpec {
     pub profile: Profile,
     /// The resource's declared dependencies.
     pub dependencies: BTreeSet<ResourceId>,
+    /// Natives this VM may invoke (client side; filtered by the client ceiling and its capabilities).
+    pub natives: NativeTable,
 }
 
 /// Creates VMs.
@@ -274,7 +279,8 @@ pub trait ExecutorServices {
     /// Cancels an entity timer.
     fn cancel_entity_timer(&self, resource: &ResourceId, entity: EntityId, name: &str) -> bool;
     /// Registers a local-event listener.
-    fn listen_local(&self, listener: &VmKey, owner: &ResourceId, name: &str) -> Result<(), VnError>;
+    fn listen_local(&self, listener: &VmKey, owner: &ResourceId, name: &str)
+    -> Result<(), VnError>;
     /// Emits a local event: delivers to other listening resources now and returns whether the emitter listens
     /// itself (the VM then runs its own handlers inline).
     fn emit_local(
@@ -299,7 +305,13 @@ pub trait ExecutorServices {
     /// The exports `owner` declares.
     fn export_names(&self, owner: &ResourceId) -> Vec<String>;
     /// Server → client emit (validated, rate-limited, then handed to the net host).
-    fn emit_net(&self, ctx: &CallerContext, target: NetTarget, event: &str, payload: Value) -> Result<(), VnError>;
+    fn emit_net(
+        &self,
+        ctx: &CallerContext,
+        target: NetTarget,
+        event: &str,
+        payload: Value,
+    ) -> Result<(), VnError>;
     /// A script log line (rate-limited, truncated).
     fn log(&self, resource: &ResourceId, level: LogLevel, message: &str);
     /// Counts one host call.
@@ -327,6 +339,9 @@ pub struct ExecutorConfig {
     pub call_id_seed: u64,
     /// Deterministic fuel per entry (test mode), if any.
     pub fuel: Option<u64>,
+    /// The adapter build's natives with their safety classes (client executors; empty elsewhere). Each client VM
+    /// gets the subset its capabilities allow under the client ceiling (contracts §5.12).
+    pub natives: Vec<NativeDecl>,
 }
 
 /// One resource to load.
@@ -482,6 +497,10 @@ pub struct Executor {
 /// Maximum nesting of synchronous cross-VM calls (exports, local events) (`[INVENTED]`).
 pub const MAX_CALL_DEPTH: u32 = 16;
 
+/// CPU deadline of lifecycle entries (start, stop, beforeReload), which run module top-level code
+/// (`[INVENTED]`: the service-executor entry budget of contracts §5.10).
+pub const LIFECYCLE_DEADLINE: Duration = Duration::from_millis(250);
+
 impl Executor {
     /// A new executor.
     pub fn new(
@@ -536,8 +555,10 @@ impl Executor {
         let manifests: Vec<&Manifest> = requests.iter().map(|r| &r.manifest).collect();
         let plan = graph::resolve(&manifests, &BTreeMap::new())?;
         self.check_policy(&requests.iter().collect::<Vec<_>>())?;
-        let mut by_name: BTreeMap<ResourceId, LoadRequest> =
-            requests.into_iter().map(|r| (r.manifest.name.clone(), r)).collect();
+        let mut by_name: BTreeMap<ResourceId, LoadRequest> = requests
+            .into_iter()
+            .map(|r| (r.manifest.name.clone(), r))
+            .collect();
         let mut loaded = Vec::new();
         for id in plan.start {
             if let Some(req) = by_name.remove(&id) {
@@ -623,7 +644,11 @@ impl Executor {
             config.insert(k.clone(), v);
         }
         if let Some(k) = req.config.keys().find(|k| !m.config.contains_key(*k)) {
-            return Err(LoadError::Config(id.clone(), k.clone(), "unknown entry".into()));
+            return Err(LoadError::Config(
+                id.clone(),
+                k.clone(),
+                "unknown entry".into(),
+            ));
         }
         core.state
             .borrow_mut()
@@ -648,7 +673,8 @@ impl Executor {
             for e in &req.events {
                 st.bus.declare(&id, e.clone());
             }
-            st.monitor.set_capabilities(&id, caps.iter().cloned().collect());
+            st.monitor
+                .set_capabilities(&id, caps.iter().cloned().collect());
         }
         core.resources.borrow_mut().insert(id.clone(), loaded);
         let mut created = Vec::new();
@@ -682,7 +708,12 @@ impl Executor {
         if !core.resources.borrow().contains_key(id) {
             return Err(LoadError::Unknown(id.clone()));
         }
-        let manifests: Vec<Rc<Manifest>> = core.resources.borrow().values().map(|l| l.manifest.clone()).collect();
+        let manifests: Vec<Rc<Manifest>> = core
+            .resources
+            .borrow()
+            .values()
+            .map(|l| l.manifest.clone())
+            .collect();
         let refs: Vec<&Manifest> = manifests.iter().map(|m| m.as_ref()).collect();
         let mut order = graph::dependents(&refs, id);
         order.push(id.clone());
@@ -726,7 +757,10 @@ impl Executor {
             .bus
             .ingest_client(player, owner, name, &payload, now)?;
         if route.side != core.cfg.side {
-            return Err(VnError::denied(format!("{name} is handled on {}", route.side)));
+            return Err(VnError::denied(format!(
+                "{name} is handled on {}",
+                route.side
+            )));
         }
         let held = HeldEvent::Net {
             name: name.to_owned(),
@@ -736,9 +770,9 @@ impl Executor {
         };
         {
             let mut res = core.resources.borrow_mut();
-            let l = res
-                .get_mut(owner)
-                .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("{owner} is not loaded")))?;
+            let l = res.get_mut(owner).ok_or_else(|| {
+                VnError::new(ErrorKind::NotFound, format!("{owner} is not loaded"))
+            })?;
             if let Some(hold) = l.hold.as_mut() {
                 hold.push(now, held);
                 return Ok(());
@@ -901,7 +935,11 @@ impl Executor {
     /// Removes an entity's timers for a handoff (they migrate with it).
     pub fn take_entity_timers(&self, entity: EntityId) -> Vec<crate::scheduler::EntityTimer> {
         let now = self.core.clock.mono();
-        self.core.state.borrow_mut().entity_timers.take_entity(entity, now)
+        self.core
+            .state
+            .borrow_mut()
+            .entity_timers
+            .take_entity(entity, now)
     }
 
     /// Installs migrated entity timers.
@@ -914,7 +952,9 @@ impl Executor {
     pub fn resume(&self, id: &ResourceId) -> Result<(), LoadError> {
         let units: Vec<VmUnit> = {
             let mut res = self.core.resources.borrow_mut();
-            let l = res.get_mut(id).ok_or_else(|| LoadError::Unknown(id.clone()))?;
+            let l = res
+                .get_mut(id)
+                .ok_or_else(|| LoadError::Unknown(id.clone()))?;
             l.suspended = false;
             units_for(self.core.cfg.side, &l.manifest)
         };
@@ -924,6 +964,13 @@ impl Executor {
         }
         Ok(())
     }
+}
+
+fn is_lifecycle(entry: &Entry) -> bool {
+    matches!(
+        entry,
+        Entry::Start { .. } | Entry::Stop | Entry::BeforeReload
+    )
 }
 
 fn units_for(side: Side, m: &Manifest) -> Vec<VmUnit> {
@@ -942,11 +989,15 @@ impl Core {
     }
 
     fn slot(&self, id: &ResourceId, unit: &VmUnit) -> Option<Rc<Slot>> {
-        self.resources.borrow().get(id).and_then(|l| l.units.get(unit).cloned())
+        self.resources
+            .borrow()
+            .get(id)
+            .and_then(|l| l.units.get(unit).cloned())
     }
 
     fn slot_by_key(&self, key: &VmKey) -> Option<Rc<Slot>> {
-        self.slot(&key.resource, &key.unit).filter(|s| s.key == *key)
+        self.slot(&key.resource, &key.unit)
+            .filter(|s| s.key == *key)
     }
 
     fn slots_in_order(&self) -> Vec<Rc<Slot>> {
@@ -1000,6 +1051,11 @@ impl Core {
                 node: self.cfg.node,
                 profile: self.cfg.profile,
                 dependencies: l.manifest.dependencies.keys().cloned().collect(),
+                natives: if unit.side() == Side::Client {
+                    NativeTable::filter(&self.cfg.natives, &l.caps)
+                } else {
+                    NativeTable::default()
+                },
             }
         };
         let key = spec.key.clone();
@@ -1014,7 +1070,8 @@ impl Core {
     /// Only granted capabilities get a host (ungranted APIs do not resolve).
     fn hosts_for(&self, caps: &EffectiveCaps) -> Hosts {
         let any_plugin = caps.iter().any(|c| matches!(c, Capability::Plugin { .. }));
-        let kv = caps.has(&Capability::Kv) || caps.iter().any(|c| matches!(c, Capability::KvOther { .. }));
+        let kv = caps.has(&Capability::Kv)
+            || caps.iter().any(|c| matches!(c, Capability::KvOther { .. }));
         Hosts {
             kv: if kv { self.hosts.kv.clone() } else { None },
             leases: if caps.has(&Capability::Leases) {
@@ -1032,10 +1089,29 @@ impl Core {
             } else {
                 None
             },
-            plugins: if any_plugin { self.hosts.plugins.clone() } else { None },
+            plugins: if any_plugin {
+                self.hosts.plugins.clone()
+            } else {
+                None
+            },
             services: self.hosts.services.clone(),
             net: self.hosts.net.clone(),
             cluster: self.hosts.cluster.clone(),
+            natives: if self.cfg.side == Side::Client {
+                self.hosts.natives.clone()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Limits of lifecycle entries (`resource.start`, `resource.stop`, `resource.beforeReload`): module top-level
+    /// code runs here, so they get [`LIFECYCLE_DEADLINE`] instead of the per-tick entry deadline.
+    fn lifecycle_limits(&self, id: &ResourceId) -> EntryLimits {
+        let base = self.limits_for(id, None);
+        EntryLimits {
+            deadline: base.deadline.max(LIFECYCLE_DEADLINE),
+            fuel: base.fuel,
         }
     }
 
@@ -1056,7 +1132,9 @@ impl Core {
     /// Runs one entry on a VM: containment, accounting, kill strikes. Used for top-level and nested entries.
     fn run_on(&self, slot: &Rc<Slot>, entry: Entry, limits: EntryLimits) -> EntryOutcome {
         let id = slot.key.resource.clone();
-        self.touched.borrow_mut().insert((id.clone(), slot.key.unit.clone()));
+        self.touched
+            .borrow_mut()
+            .insert((id.clone(), slot.key.unit.clone()));
         if let Some(scope) = self.scope.borrow_mut().as_mut() {
             scope.insert((id.clone(), slot.key.unit.clone()));
         }
@@ -1144,7 +1222,12 @@ impl Core {
 
     /// A top-level entry: runs it, then applies the A6 rule to every VM it touched.
     fn top_level(&self, slot: &Rc<Slot>, entry: Entry, deadline: Option<Duration>) -> EntryOutcome {
-        if self.resources.borrow().get(&slot.key.resource).is_some_and(|l| l.suspended) {
+        if self
+            .resources
+            .borrow()
+            .get(&slot.key.resource)
+            .is_some_and(|l| l.suspended)
+        {
             return EntryOutcome {
                 status: EntryStatus::ScriptError("suspended".into()),
                 value: None,
@@ -1152,7 +1235,11 @@ impl Core {
             };
         }
         self.touched.borrow_mut().clear();
-        let limits = self.limits_for(&slot.key.resource, deadline);
+        let limits = if is_lifecycle(&entry) {
+            self.lifecycle_limits(&slot.key.resource)
+        } else {
+            self.limits_for(&slot.key.resource, deadline)
+        };
         let out = self.run_on(slot, entry, limits);
         self.after_top_level();
         self.check_memory();
@@ -1160,7 +1247,8 @@ impl Core {
     }
 
     fn after_top_level(&self) {
-        let touched: Vec<(ResourceId, VmUnit)> = self.touched.borrow_mut().iter().cloned().collect();
+        let touched: Vec<(ResourceId, VmUnit)> =
+            self.touched.borrow_mut().iter().cloned().collect();
         self.touched.borrow_mut().clear();
         let any_fault = touched
             .iter()
@@ -1187,7 +1275,11 @@ impl Core {
         };
         let cap = self.state.borrow().ledger.executor().heap;
         if let Some(victim) = memory_victim(&usage, cap) {
-            self.log(&victim, LogLevel::Error, "stopped: executor heap above 90 %");
+            self.log(
+                &victim,
+                LogLevel::Error,
+                "stopped: executor heap above 90 %",
+            );
             self.suspend(&victim);
         }
     }
@@ -1335,7 +1427,11 @@ impl Core {
     /// loop: they count as strikes, and the next fault restarts again (repeats suspend).
     fn run_nested_top(&self, slot: &Rc<Slot>, entry: Entry) {
         let saved = self.touched.replace(BTreeSet::new());
-        let limits = self.limits_for(&slot.key.resource, None);
+        let limits = if is_lifecycle(&entry) {
+            self.lifecycle_limits(&slot.key.resource)
+        } else {
+            self.limits_for(&slot.key.resource, None)
+        };
         let out = self.run_on(slot, entry, limits);
         if let EntryStatus::ScriptError(e) | EntryStatus::HostFault(e) = &out.status {
             self.log(&slot.key.resource, LogLevel::Error, e);
@@ -1351,7 +1447,7 @@ impl Core {
             .map(|l| l.units.values().cloned().collect())
             .unwrap_or_default();
         for slot in slots {
-            let limits = self.limits_for(id, None);
+            let limits = self.lifecycle_limits(id);
             let _ = self.run_on(&slot, Entry::Stop, limits);
             self.teardown(&slot.key);
         }
@@ -1379,21 +1475,40 @@ impl Core {
         let (approval, units) = {
             let res = self.resources.borrow();
             let l = res.get(id).ok_or_else(|| LoadError::Unknown(id.clone()))?;
-            (l.approval.clone(), l.units.keys().cloned().collect::<Vec<_>>())
+            (
+                l.approval.clone(),
+                l.units.keys().cloned().collect::<Vec<_>>(),
+            )
         };
         if manifest.name != *id {
-            return Err(LoadError::Reload(id.clone(), "the manifest names another resource".into()));
+            return Err(LoadError::Reload(
+                id.clone(),
+                "the manifest names another resource".into(),
+            ));
         }
         if self.cfg.profile == Profile::Production {
-            check_escalation(&approval, &manifest.request).map_err(|e| LoadError::Reload(id.clone(), e.to_string()))?;
+            check_escalation(&approval, &manifest.request)
+                .map_err(|e| LoadError::Reload(id.clone(), e.to_string()))?;
         }
-        let caps = EffectiveCaps::bind(self.cfg.side, &manifest.request, &approval, self.cfg.profile)
-            .map_err(|e| LoadError::Capabilities(id.clone(), e.to_string()))?;
+        let caps = EffectiveCaps::bind(
+            self.cfg.side,
+            &manifest.request,
+            &approval,
+            self.cfg.profile,
+        )
+        .map_err(|e| LoadError::Capabilities(id.clone(), e.to_string()))?;
         // Swap the definition in, compile every unit; on failure restore the old definition untouched.
         let old_def = {
             let mut res = self.resources.borrow_mut();
-            let l = res.get_mut(id).ok_or_else(|| LoadError::Unknown(id.clone()))?;
-            let old = (l.manifest.clone(), l.bundle.clone(), l.caps.clone(), l.events.clone());
+            let l = res
+                .get_mut(id)
+                .ok_or_else(|| LoadError::Unknown(id.clone()))?;
+            let old = (
+                l.manifest.clone(),
+                l.bundle.clone(),
+                l.caps.clone(),
+                l.events.clone(),
+            );
             l.manifest = Rc::new(manifest);
             l.bundle = bundle;
             l.caps = caps;
@@ -1420,7 +1535,7 @@ impl Core {
         let mut saved: BTreeMap<VmUnit, Value> = BTreeMap::new();
         for u in &units {
             if let Some(old) = self.slot(id, u) {
-                let limits = self.limits_for(id, None);
+                let limits = self.lifecycle_limits(id);
                 let out = self.run_on(&old, Entry::BeforeReload, limits);
                 if let Some(state) = out.value.and_then(check_before_reload) {
                     saved.insert(u.clone(), state);
@@ -1492,10 +1607,12 @@ impl Core {
     }
 
     fn caller_info(&self, key: &VmKey) -> Option<(BTreeSet<ResourceId>, EffectiveCaps)> {
-        self.resources
-            .borrow()
-            .get(&key.resource)
-            .map(|l| (l.manifest.dependencies.keys().cloned().collect(), l.caps.clone()))
+        self.resources.borrow().get(&key.resource).map(|l| {
+            (
+                l.manifest.dependencies.keys().cloned().collect(),
+                l.caps.clone(),
+            )
+        })
     }
 }
 
@@ -1525,13 +1642,16 @@ impl ExecutorServices for Core {
         Arc::new(self.completions.clone())
     }
     fn wait(&self, vm: &VmKey, task: TaskId, wait: WaitFor) {
-        self.state.borrow_mut().scheduler.wait(vm.clone(), task, wait);
+        let now = self.clock.mono();
+        let mut st = self.state.borrow_mut();
+        st.scheduler.set_now(now);
+        st.scheduler.wait(vm.clone(), task, wait);
     }
     fn arm_timer(&self, vm: &VmKey, timer: TimerId, after: Duration, period: Option<Duration>) {
-        self.state
-            .borrow_mut()
-            .scheduler
-            .arm_timer(vm.clone(), timer, after, period);
+        let now = self.clock.mono();
+        let mut st = self.state.borrow_mut();
+        st.scheduler.set_now(now);
+        st.scheduler.arm_timer(vm.clone(), timer, after, period);
     }
     fn cancel_timer(&self, vm: &VmKey, timer: TimerId) {
         self.state.borrow_mut().scheduler.cancel_timer(vm, timer);
@@ -1551,9 +1671,17 @@ impl ExecutorServices for Core {
             .every(entity, resource, name, period, payload, now)
     }
     fn cancel_entity_timer(&self, resource: &ResourceId, entity: EntityId, name: &str) -> bool {
-        self.state.borrow_mut().entity_timers.cancel(entity, resource, name)
+        self.state
+            .borrow_mut()
+            .entity_timers
+            .cancel(entity, resource, name)
     }
-    fn listen_local(&self, listener: &VmKey, owner: &ResourceId, name: &str) -> Result<(), VnError> {
+    fn listen_local(
+        &self,
+        listener: &VmKey,
+        owner: &ResourceId,
+        name: &str,
+    ) -> Result<(), VnError> {
         let (deps, _) = self
             .caller_info(listener)
             .ok_or_else(|| VnError::new(ErrorKind::NotFound, "listener not loaded"))?;
@@ -1574,11 +1702,14 @@ impl ExecutorServices for Core {
             .caller_info(emitter)
             .ok_or_else(|| VnError::new(ErrorKind::NotFound, "emitter not loaded"))?;
         let now = self.clock.mono();
-        let listeners = self
-            .state
-            .borrow_mut()
-            .bus
-            .emit_local(&emitter.resource, &deps, owner, name, &payload, now)?;
+        let listeners = self.state.borrow_mut().bus.emit_local(
+            &emitter.resource,
+            &deps,
+            owner,
+            name,
+            &payload,
+            now,
+        )?;
         let depth = self.depth.get();
         if depth >= MAX_CALL_DEPTH {
             return Err(VnError::denied("cross-VM call depth exceeded"));
@@ -1589,7 +1720,9 @@ impl ExecutorServices for Core {
                 self_listens = true;
                 continue;
             }
-            let Some(slot) = self.slot(&l, &emitter.unit) else { continue };
+            let Some(slot) = self.slot(&l, &emitter.unit) else {
+                continue;
+            };
             self.depth.set(depth.saturating_add(1));
             let limits = EntryLimits {
                 deadline: self.limits_for(&l, None).deadline.min(remaining),
@@ -1609,7 +1742,10 @@ impl ExecutorServices for Core {
         Ok(self_listens)
     }
     fn declare_export(&self, owner: &VmKey, decl: ExportDecl) -> Result<(), VnError> {
-        self.state.borrow_mut().exports.declare(&owner.resource, decl)
+        self.state
+            .borrow_mut()
+            .exports
+            .declare(&owner.resource, decl)
     }
     fn call_export(
         &self,
@@ -1620,7 +1756,9 @@ impl ExecutorServices for Core {
         remaining: Duration,
     ) -> Result<Value, VnError> {
         if &caller.resource == owner {
-            return Err(VnError::denied("call your own functions directly, not through your exports"));
+            return Err(VnError::denied(
+                "call your own functions directly, not through your exports",
+            ));
         }
         let (deps, caps) = self
             .caller_info(caller)
@@ -1640,10 +1778,25 @@ impl ExecutorServices for Core {
         }
         let slot = self
             .slot(owner, &caller.unit)
-            .or_else(|| self.resources.borrow().get(owner).and_then(|l| l.units.values().next().cloned()))
-            .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("{owner} is not running here")))?;
-        if self.resources.borrow().get(owner).is_some_and(|l| l.suspended) {
-            return Err(VnError::new(ErrorKind::Unavailable, format!("{owner} is suspended")));
+            .or_else(|| {
+                self.resources
+                    .borrow()
+                    .get(owner)
+                    .and_then(|l| l.units.values().next().cloned())
+            })
+            .ok_or_else(|| {
+                VnError::new(ErrorKind::NotFound, format!("{owner} is not running here"))
+            })?;
+        if self
+            .resources
+            .borrow()
+            .get(owner)
+            .is_some_and(|l| l.suspended)
+        {
+            return Err(VnError::new(
+                ErrorKind::Unavailable,
+                format!("{owner} is suspended"),
+            ));
         }
         let depth = self.depth.get();
         if depth >= MAX_CALL_DEPTH {
@@ -1665,22 +1818,40 @@ impl ExecutorServices for Core {
         );
         self.depth.set(depth);
         match out.status {
-            EntryStatus::Ok => out.value.ok_or_else(|| VnError::new(ErrorKind::Script, "export returned nothing")),
+            EntryStatus::Ok => out
+                .value
+                .ok_or_else(|| VnError::new(ErrorKind::Script, "export returned nothing")),
             EntryStatus::ScriptError(e) => Err(VnError::new(ErrorKind::Script, e)),
-            EntryStatus::Killed => Err(VnError::new(ErrorKind::Budget, format!("{owner}.{name} ran out of time"))),
-            EntryStatus::OutOfMemory => Err(VnError::new(ErrorKind::Budget, format!("{owner}.{name} ran out of memory"))),
+            EntryStatus::Killed => Err(VnError::new(
+                ErrorKind::Budget,
+                format!("{owner}.{name} ran out of time"),
+            )),
+            EntryStatus::OutOfMemory => Err(VnError::new(
+                ErrorKind::Budget,
+                format!("{owner}.{name} ran out of memory"),
+            )),
             EntryStatus::HostFault(e) => Err(VnError::new(ErrorKind::HostFault, e)),
         }
     }
     fn export_names(&self, owner: &ResourceId) -> Vec<String> {
         self.state.borrow().exports.names(owner)
     }
-    fn emit_net(&self, ctx: &CallerContext, target: NetTarget, event: &str, payload: Value) -> Result<(), VnError> {
+    fn emit_net(
+        &self,
+        ctx: &CallerContext,
+        target: NetTarget,
+        event: &str,
+        payload: Value,
+    ) -> Result<(), VnError> {
         let now = self.clock.mono();
-        self.state
-            .borrow_mut()
-            .bus
-            .check_emit(ctx.resource(), ctx.side(), event, &target, &payload, now)?;
+        self.state.borrow_mut().bus.check_emit(
+            ctx.resource(),
+            ctx.side(),
+            event,
+            &target,
+            &payload,
+            now,
+        )?;
         match &self.hosts.net {
             Some(net) => net.emit(ctx, &target, event, &payload),
             None => Err(crate::host::unavailable("net")),

@@ -23,14 +23,23 @@ name = "vn-idl"
 path = "src/main.rs"
 
 [dependencies]
-# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (crates.io 2026-11-29; ADR-0006 W10, D10).
+# Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (crates.io 2026-11-29; ADR-0006 W10, D10);
+# deny.toml allows both arms, so no exception is needed.
 wit-parser = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 semver = { workspace = true }
+# api.lock.json schema hashes and digests.json (MIT OR Apache-2.0).
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Property tests (MIT OR Apache-2.0).
+proptest = { workspace = true }
+# Luau only (MIT; ADR-0004 F01 single dialect): the tests compile every generated .luau/.d.luau file
+# and run the glue against a mock host table.
+mlua = { workspace = true }

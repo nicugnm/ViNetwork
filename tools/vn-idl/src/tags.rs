@@ -43,6 +43,9 @@ impl Tag {
     }
 }
 
+/// An empty tag list with a `'static` lifetime.
+pub static EMPTY_TAGS: Tags = Tags(Vec::new());
+
 /// The ordered tag list of one item.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -118,7 +121,10 @@ pub fn parse_number(s: &str) -> Result<f64, String> {
     if t.is_empty() || t.len() > 40 {
         return Err(format!("`{s}` is not a number"));
     }
-    if !t.chars().all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')) {
+    if !t
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
+    {
         return Err(format!("`{s}` is not a number"));
     }
     match t.parse::<f64>() {
@@ -130,7 +136,8 @@ pub fn parse_number(s: &str) -> Result<f64, String> {
 /// A non-negative integer with optional `_` separators.
 pub fn parse_u64(s: &str) -> Result<u64, String> {
     let t: String = s.trim().chars().filter(|c| *c != '_').collect();
-    t.parse::<u64>().map_err(|_| format!("`{s}` is not a non-negative integer"))
+    t.parse::<u64>()
+        .map_err(|_| format!("`{s}` is not a non-negative integer"))
 }
 
 /// Parsed `rate=<n>/s`.
@@ -160,12 +167,12 @@ pub fn split_docs(docs: Option<&str>) -> SplitDocs {
     let mut seen_tag = false;
     for line in docs.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("@vn") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                out.tag_lines.push(rest.trim().to_string());
-                seen_tag = true;
-                continue;
-            }
+        if let Some(rest) = trimmed.strip_prefix("@vn")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            out.tag_lines.push(rest.trim().to_string());
+            seen_tag = true;
+            continue;
         }
         if seen_tag && !trimmed.is_empty() {
             out.misplaced = true;
@@ -188,18 +195,29 @@ pub fn parse_tag_line(line: &str) -> Result<Vec<Tag>, String> {
     let mut chars = line.char_indices().peekable();
     loop {
         while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
-        let Some(&(start, _)) = chars.peek() else { break };
+        let Some(&(start, _)) = chars.peek() else {
+            break;
+        };
         if tags.len() >= MAX_TOKENS_PER_LINE {
-            return Err(format!("more than {MAX_TOKENS_PER_LINE} tags on one `@vn` line"));
+            return Err(format!(
+                "more than {MAX_TOKENS_PER_LINE} tags on one `@vn` line"
+            ));
         }
         // key
         let mut key_end = start;
-        while let Some((i, c)) = chars.next_if(|(_, c)| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-') {
+        while let Some((i, c)) =
+            chars.next_if(|(_, c)| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        {
             key_end = i.saturating_add(c.len_utf8());
         }
         let key = line.get(start..key_end).unwrap_or_default().to_string();
         if key.is_empty() || key.starts_with('-') || key.ends_with('-') {
-            let bad: String = line.get(start..).unwrap_or_default().chars().take(24).collect();
+            let bad: String = line
+                .get(start..)
+                .unwrap_or_default()
+                .chars()
+                .take(24)
+                .collect();
             return Err(format!("expected a kebab-case tag name at `{bad}`"));
         }
         // args
@@ -214,7 +232,9 @@ pub fn parse_tag_line(line: &str) -> Result<Vec<Tag>, String> {
                 if c == '(' {
                     depth = depth.saturating_add(1);
                     if depth > MAX_PAREN_DEPTH {
-                        return Err(format!("tag `{key}` nests parentheses deeper than {MAX_PAREN_DEPTH}"));
+                        return Err(format!(
+                            "tag `{key}` nests parentheses deeper than {MAX_PAREN_DEPTH}"
+                        ));
                     }
                 } else if c == ')' {
                     depth = depth.saturating_sub(1);
@@ -239,10 +259,10 @@ pub fn parse_tag_line(line: &str) -> Result<Vec<Tag>, String> {
             value = Some(buf);
         }
         // the token must end here
-        if let Some(&(_, c)) = chars.peek() {
-            if !c.is_whitespace() {
-                return Err(format!("unexpected `{c}` after tag `{key}`"));
-            }
+        if let Some(&(_, c)) = chars.peek()
+            && !c.is_whitespace()
+        {
+            return Err(format!("unexpected `{c}` after tag `{key}`"));
         }
         tags.push(Tag { key, value, args });
     }
@@ -305,71 +325,368 @@ pub struct TagSpec {
 }
 
 use Pos::*;
-const ANY_GATED: &[Pos] = &[Interface, Record, Alias, Variant, Enum, Flags, Resource, Function];
+const ANY_GATED: &[Pos] = &[
+    Interface, Record, Alias, Variant, Enum, Flags, Resource, Function,
+];
 const TYPES: &[Pos] = &[Record, Alias, Variant, Enum, Flags];
 
 /// The tag table: ADR-0006 rev 4.1 §2 plus the profile additions marked `profile` (see sdk/api/README.md).
 pub const TAGS: &[TagSpec] = &[
-    TagSpec { key: "safe-int", positions: &[Alias], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "entity-id", positions: &[Alias], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "opaque-int", positions: &[Alias], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "receiver", positions: &[Interface], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "native-type", positions: &[Record], arity: Arity::Args, source: "adr" },
-    TagSpec { key: "cost", positions: &[Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "max-results", positions: &[Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "range", positions: &[Field, Param, Alias], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "max-len", positions: &[Field, Param, Alias], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "allow-nonfinite", positions: &[Field, Param, Alias], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "finite", positions: &[Field, Param, Alias], arity: Arity::Flag, source: "task" },
-    TagSpec { key: "component", positions: &[Record], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "replicate", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "persist", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "max-bytes", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "space-change", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "state", positions: &[Record], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "scope", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "view", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "net-event", positions: &[Record], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "dir", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "rate", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "burst", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "attest", positions: &[Record], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "audience", positions: &[Record], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "reach", positions: &[Field], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "ui-message", positions: &[Record], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "export", positions: &[Interface], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "service", positions: &[Interface], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "placement", positions: &[Interface], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "key", positions: &[Interface], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "plugin-service", positions: &[Interface], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "callers", positions: &[Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "mutating", positions: &[Function], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "fenced", positions: &[Function], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "receipt", positions: &[Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "receipt-bind", positions: &[Function], arity: Arity::Args, source: "adr" },
-    TagSpec { key: "unbound", positions: &[Field], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "server-only", positions: &[Interface], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "exclusive-with", positions: &[Interface], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "provenance", positions: &[Interface], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "spatial", positions: &[Function], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "errors", positions: &[Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "yields", positions: &[Function], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "capability", positions: &[Interface, Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "consent", positions: &[Interface], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "class", positions: &[Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "thread", positions: &[Function], arity: Arity::Value, source: "adr" },
-    TagSpec { key: "options", positions: &[Record], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "open", positions: &[Variant, Enum, Flags], arity: Arity::Flag, source: "adr" },
-    TagSpec { key: "replaced-by", positions: ANY_GATED, arity: Arity::Value, source: "adr" },
+    TagSpec {
+        key: "safe-int",
+        positions: &[Alias],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "entity-id",
+        positions: &[Alias],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "opaque-int",
+        positions: &[Alias],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "receiver",
+        positions: &[Interface],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "native-type",
+        positions: &[Record],
+        arity: Arity::Args,
+        source: "adr",
+    },
+    TagSpec {
+        key: "cost",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "max-results",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "range",
+        positions: &[Field, Param, Alias],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "max-len",
+        positions: &[Field, Param, Alias],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "allow-nonfinite",
+        positions: &[Field, Param, Alias],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "finite",
+        positions: &[Field, Param, Alias],
+        arity: Arity::Flag,
+        source: "task",
+    },
+    TagSpec {
+        key: "component",
+        positions: &[Record],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "replicate",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "persist",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "max-bytes",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "space-change",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "state",
+        positions: &[Record],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "scope",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "view",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "net-event",
+        positions: &[Record],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "dir",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "rate",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "burst",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "attest",
+        positions: &[Record],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "audience",
+        positions: &[Record],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "reach",
+        positions: &[Field],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "ui-message",
+        positions: &[Record],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "export",
+        positions: &[Interface],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "service",
+        positions: &[Interface],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "placement",
+        positions: &[Interface],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "key",
+        positions: &[Interface],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "plugin-service",
+        positions: &[Interface],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "callers",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "mutating",
+        positions: &[Function],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "fenced",
+        positions: &[Function],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "receipt",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "receipt-bind",
+        positions: &[Function],
+        arity: Arity::Args,
+        source: "adr",
+    },
+    TagSpec {
+        key: "unbound",
+        positions: &[Field],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "server-only",
+        positions: &[Interface],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "exclusive-with",
+        positions: &[Interface],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "provenance",
+        positions: &[Interface],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "spatial",
+        positions: &[Function],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "errors",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "yields",
+        positions: &[Function],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "capability",
+        positions: &[Interface, Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "consent",
+        positions: &[Interface],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "class",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "thread",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "adr",
+    },
+    TagSpec {
+        key: "options",
+        positions: &[Record],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "open",
+        positions: &[Variant, Enum, Flags],
+        arity: Arity::Flag,
+        source: "adr",
+    },
+    TagSpec {
+        key: "replaced-by",
+        positions: ANY_GATED,
+        arity: Arity::Value,
+        source: "adr",
+    },
     // ---- profile additions (M2 spike findings; need runtime-architect ratification in ADR-0006 §2)
-    TagSpec { key: "namespace", positions: &[Interface], arity: Arity::Value, source: "profile" },
-    TagSpec { key: "root", positions: &[Interface], arity: Arity::Flag, source: "profile" },
-    TagSpec { key: "brand", positions: &[Alias, Record], arity: Arity::Flag, source: "profile" },
-    TagSpec { key: "typed", positions: &[Function], arity: Arity::Value, source: "profile" },
-    TagSpec { key: "payload", positions: &[Function], arity: Arity::Value, source: "profile" },
-    TagSpec { key: "handler", positions: &[Function], arity: Arity::Value, source: "profile" },
-    TagSpec { key: "hook", positions: &[Function], arity: Arity::Value, source: "profile" },
-    TagSpec { key: "param", positions: &[Function], arity: Arity::Value, source: "profile" },
+    TagSpec {
+        key: "namespace",
+        positions: &[Interface],
+        arity: Arity::Value,
+        source: "profile",
+    },
+    TagSpec {
+        key: "root",
+        positions: &[Interface],
+        arity: Arity::Flag,
+        source: "profile",
+    },
+    TagSpec {
+        key: "brand",
+        positions: &[Alias, Record],
+        arity: Arity::Flag,
+        source: "profile",
+    },
+    TagSpec {
+        key: "typed",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "profile",
+    },
+    TagSpec {
+        key: "payload",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "profile",
+    },
+    TagSpec {
+        key: "handler",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "profile",
+    },
+    TagSpec {
+        key: "hook",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "profile",
+    },
+    TagSpec {
+        key: "param",
+        positions: &[Function],
+        arity: Arity::Value,
+        source: "profile",
+    },
 ];
 
 /// Look up a tag in the table.
