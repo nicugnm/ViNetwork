@@ -602,7 +602,9 @@ impl Writer {
             }
             *slot = low | 0x80;
         }
-        let bytes = tmp.get(..n).ok_or(EncodeError::InvalidValue { what: "varint" })?;
+        let bytes = tmp
+            .get(..n)
+            .ok_or(EncodeError::InvalidValue { what: "varint" })?;
         self.write_raw(bytes)
     }
 
@@ -611,7 +613,9 @@ impl Writer {
         if len > max {
             return Err(EncodeError::LengthExceeded { len, max });
         }
-        self.write_varint_u64(u64::try_from(len).map_err(|_| EncodeError::LengthExceeded { len, max })?)
+        self.write_varint_u64(
+            u64::try_from(len).map_err(|_| EncodeError::LengthExceeded { len, max })?,
+        )
     }
 
     /// Writes a sequence element count, refusing counts above `max_items`.
@@ -687,7 +691,10 @@ pub fn encode_versioned<T: Versioned>(msg: &T) -> Result<Vec<u8>, EncodeError> {
 }
 
 /// Decodes a versioned message body: size cap, B1 version window, body, no trailing bytes.
-pub fn decode_versioned<T: Versioned>(version: SchemaVersion, body: &[u8]) -> Result<T, DecodeError> {
+pub fn decode_versioned<T: Versioned>(
+    version: SchemaVersion,
+    body: &[u8],
+) -> Result<T, DecodeError> {
     if body.len() > T::MAX_ENCODED_LEN {
         return Err(DecodeError::MessageTooLarge {
             len: body.len(),
@@ -897,14 +904,20 @@ impl<const MAX: usize> BoundedString<MAX> {
     /// Wraps `s` if it is at most `MAX` bytes long.
     pub fn new(s: String) -> Result<Self, LengthError> {
         if s.len() > MAX {
-            return Err(LengthError { len: s.len(), max: MAX });
+            return Err(LengthError {
+                len: s.len(),
+                max: MAX,
+            });
         }
         Ok(Self(s))
     }
     /// Copies `s` if it is at most `MAX` bytes long.
     pub fn from_str_bounded(s: &str) -> Result<Self, LengthError> {
         if s.len() > MAX {
-            return Err(LengthError { len: s.len(), max: MAX });
+            return Err(LengthError {
+                len: s.len(),
+                max: MAX,
+            });
         }
         Ok(Self(s.to_owned()))
     }
@@ -1146,7 +1159,10 @@ mod tests {
 
     #[test]
     fn strict_bool_and_option() {
-        assert_eq!(Reader::new(&[2]).read_bool(), Err(DecodeError::InvalidBool(2)));
+        assert_eq!(
+            Reader::new(&[2]).read_bool(),
+            Err(DecodeError::InvalidBool(2))
+        );
         assert_eq!(
             decode_exact::<Option<u8>>(&[7]),
             Err(DecodeError::InvalidOptionTag(7))
@@ -1264,17 +1280,26 @@ mod tests {
             note: BoundedString::try_from("hi").unwrap(),
         };
         let body = encode_versioned(&msg).unwrap();
-        assert_eq!(decode_versioned::<Ping>(SchemaVersion::new(2), &body), Ok(msg));
+        assert_eq!(
+            decode_versioned::<Ping>(SchemaVersion::new(2), &body),
+            Ok(msg)
+        );
         // N−1 body.
         let v1 = 9u32.to_le_bytes();
         assert_eq!(
-            decode_versioned::<Ping>(SchemaVersion::new(1), &v1).unwrap().seq,
+            decode_versioned::<Ping>(SchemaVersion::new(1), &v1)
+                .unwrap()
+                .seq,
             9
         );
         // N+1 and N−2 refused.
         assert!(matches!(
             decode_versioned::<Ping>(SchemaVersion::new(3), &body),
-            Err(DecodeError::UnsupportedVersion { got: 3, current: 2, .. })
+            Err(DecodeError::UnsupportedVersion {
+                got: 3,
+                current: 2,
+                ..
+            })
         ));
         assert!(matches!(
             decode_versioned::<Ping>(SchemaVersion::new(0), &body),

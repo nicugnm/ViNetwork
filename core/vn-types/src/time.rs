@@ -53,7 +53,11 @@ impl Tick {
         let hz = u128::from(TICK_HZ);
         let whole = nanos.checked_div(hz).unwrap_or(0);
         let rem = nanos.checked_rem(hz).unwrap_or(0);
-        let ceil = if rem == 0 { whole } else { whole.saturating_add(1) };
+        let ceil = if rem == 0 {
+            whole
+        } else {
+            whole.saturating_add(1)
+        };
         let secs = u64::try_from(ceil.checked_div(NANOS_PER_SEC).unwrap_or(0)).unwrap_or(u64::MAX);
         let sub = u32::try_from(ceil.checked_rem(NANOS_PER_SEC).unwrap_or(0)).unwrap_or(0);
         Duration::new(secs, sub)
@@ -136,7 +140,11 @@ impl TickSpan {
         let scaled = d.as_nanos().saturating_mul(u128::from(TICK_HZ));
         let whole = scaled.checked_div(NANOS_PER_SEC).unwrap_or(0);
         let rem = scaled.checked_rem(NANOS_PER_SEC).unwrap_or(0);
-        let ticks = if rem == 0 { whole } else { whole.saturating_add(1) };
+        let ticks = if rem == 0 {
+            whole
+        } else {
+            whole.saturating_add(1)
+        };
         Self(u64::try_from(ticks).unwrap_or(u64::MAX))
     }
     /// The number of ticks.
@@ -242,7 +250,10 @@ impl UnixMillis {
     }
     /// `self + d`, saturating.
     pub fn saturating_add(self, d: Duration) -> Self {
-        Self(self.0.saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)))
+        Self(
+            self.0
+                .saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        )
     }
     /// Time from `earlier` to `self`; zero if `earlier` is later.
     pub const fn saturating_since(self, earlier: UnixMillis) -> Duration {
@@ -313,7 +324,18 @@ mod tests {
 
     #[test]
     fn start_offset_inverts_from_elapsed() {
-        for raw in [0u64, 1, 2, 29, 30, 31, 299, 300, 1_000_003, u64::from(u32::MAX)] {
+        for raw in [
+            0u64,
+            1,
+            2,
+            29,
+            30,
+            31,
+            299,
+            300,
+            1_000_003,
+            u64::from(u32::MAX),
+        ] {
             let t = Tick::new(raw);
             assert_eq!(Tick::from_elapsed(t.start_offset()), t, "tick {raw}");
             if raw > 0 {
@@ -326,8 +348,14 @@ mod tests {
     #[test]
     fn spans() {
         assert_eq!(TickSpan::from_secs(10).get(), 300);
-        assert_eq!(TickSpan::from_duration_ceil(Duration::from_millis(1)).get(), 1);
-        assert_eq!(TickSpan::from_duration_ceil(Duration::from_secs(2)).get(), 60);
+        assert_eq!(
+            TickSpan::from_duration_ceil(Duration::from_millis(1)).get(),
+            1
+        );
+        assert_eq!(
+            TickSpan::from_duration_ceil(Duration::from_secs(2)).get(),
+            60
+        );
         assert_eq!(TickSpan::from_secs(1).as_duration(), Duration::from_secs(1));
         assert_eq!(
             Tick::new(10).checked_since(Tick::new(4)),

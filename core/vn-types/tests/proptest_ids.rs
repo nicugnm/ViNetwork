@@ -5,9 +5,9 @@ use core::time::Duration;
 
 use proptest::prelude::*;
 use vn_types::{
-    AuthorityEpoch, ClientSlot, EntityId, EntityIdAllocator, EntityIdBlock, EntityIdBlockIndex, EpochFloor,
-    EpochRelation, FenceEpoch, NodeId, OwnershipEpoch, PlayerId, SessionId, SpaceId, Tick, TickSpan, WireTick,
-    ENTITY_ID_BLOCK_COUNT, ID53_LIMIT,
+    AuthorityEpoch, ClientSlot, ENTITY_ID_BLOCK_COUNT, EntityId, EntityIdAllocator, EntityIdBlock,
+    EntityIdBlockIndex, EpochFloor, EpochRelation, FenceEpoch, ID53_LIMIT, NodeId, OwnershipEpoch,
+    PlayerId, SessionId, SpaceId, Tick, TickSpan, WireTick,
 };
 
 proptest! {
@@ -15,7 +15,7 @@ proptest! {
 
     #[test]
     fn id53_constructors_accept_exactly_the_valid_range(v in any::<u64>()) {
-        let valid = v >= 1 && v < ID53_LIMIT;
+        let valid = (1..ID53_LIMIT).contains(&v);
         prop_assert_eq!(EntityId::new(v).is_ok(), valid);
         prop_assert_eq!(PlayerId::new(v).is_ok(), valid);
         prop_assert_eq!(SessionId::new(v).is_ok(), valid);

@@ -2,10 +2,11 @@
 //! Property tests for the bounded codec (threat model FZ-1 oracle: no panic on any input; decode∘encode round-trips).
 
 use proptest::prelude::*;
-use vn_types::codec::{decode_exact, encode_to_vec, Reader, Writer, MAX_DEPTH};
+use vn_types::codec::{MAX_DEPTH, Reader, Writer, decode_exact, encode_to_vec};
 use vn_types::{
-    AuthorityEpoch, BoundedBytes, BoundedString, BoundedVec, CellLeaseToken, CheckpointStamp, ClientSlot, Decode,
-    DecodeError, Encode, EntityId, EntityIdBlock, FencedLease, LeaseEpoch, RoleSet, SpaceRef, Tick, Vec3,
+    AuthorityEpoch, BoundedBytes, BoundedString, BoundedVec, CellLeaseToken, CheckpointStamp,
+    ClientSlot, Decode, DecodeError, Encode, EntityId, EntityIdBlock, FencedLease, LeaseEpoch,
+    RoleSet, SpaceRef, Tick, Vec3,
 };
 
 /// A composite type exercising nesting, options, bounded containers and validated ids.
@@ -68,16 +69,23 @@ fn sample() -> impl Strategy<Value = Sample> {
         prop::option::of(entity_id()),
         any::<bool>(),
     )
-        .prop_map(|(entity, epoch, tick, (x, y, z), tags, blob, parent, flag)| Sample {
-            entity,
-            epoch: AuthorityEpoch::new(epoch),
-            tick: Tick::new(tick),
-            pos: Vec3::new(x, y, z),
-            tags: BoundedVec::new(tags.into_iter().map(|t| BoundedString::new(t).unwrap()).collect()).unwrap(),
-            blob: BoundedBytes::new(blob).unwrap(),
-            parent,
-            flag,
-        })
+        .prop_map(
+            |(entity, epoch, tick, (x, y, z), tags, blob, parent, flag)| Sample {
+                entity,
+                epoch: AuthorityEpoch::new(epoch),
+                tick: Tick::new(tick),
+                pos: Vec3::new(x, y, z),
+                tags: BoundedVec::new(
+                    tags.into_iter()
+                        .map(|t| BoundedString::new(t).unwrap())
+                        .collect(),
+                )
+                .unwrap(),
+                blob: BoundedBytes::new(blob).unwrap(),
+                parent,
+                flag,
+            },
+        )
 }
 
 proptest! {

@@ -6,8 +6,8 @@ use core::hint::black_box;
 use criterion::{Criterion, criterion_group, criterion_main};
 use vn_types::codec::{Reader, Writer, decode_exact, encode_to_vec};
 use vn_types::{
-    AuthorityEpoch, BoundedBytes, BoundedVec, CellId, CellLeaseToken, Decode, DecodeError, Encode, EncodeError,
-    EntityId, LeaseEpoch, Tick, Vec3,
+    AuthorityEpoch, BoundedBytes, BoundedVec, CellId, CellLeaseToken, Decode, DecodeError, Encode,
+    EncodeError, EntityId, LeaseEpoch, Tick, Vec3,
 };
 
 /// Roughly the shape of a Ghost/Offer record header plus a small state blob.
@@ -63,7 +63,9 @@ fn sample() -> Record {
 }
 
 fn bench_varint(c: &mut Criterion) {
-    let values: Vec<u64> = (0..1024u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (i % 64)).collect();
+    let values: Vec<u64> = (0..1024u64)
+        .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (i % 64))
+        .collect();
     let mut encoded = Writer::new(16 * 1024);
     for v in &values {
         encoded.write_varint_u64(*v).unwrap();
@@ -100,7 +102,9 @@ fn bench_record(c: &mut Criterion) {
     c.bench_function("record_decode_256B_state", |b| {
         b.iter(|| black_box(decode_exact::<Record>(black_box(&bytes)).unwrap().entity))
     });
-    let garbage: Vec<u8> = (0..bytes.len()).map(|i| (i as u8).wrapping_mul(31)).collect();
+    let garbage: Vec<u8> = (0..bytes.len())
+        .map(|i| (i as u8).wrapping_mul(31))
+        .collect();
     c.bench_function("record_decode_garbage_reject", |b| {
         b.iter(|| black_box(decode_exact::<Record>(black_box(&garbage)).is_err()))
     });

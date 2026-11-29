@@ -108,11 +108,16 @@ impl Role {
     /// The role's trust domain (contracts §3.1). Classification is by role, never by signer (TD2).
     pub const fn domain(self) -> TrustDomain {
         match self {
-            Role::Relay | Role::Gateway | Role::Front | Role::Egress | Role::Assets | Role::Voice => {
-                TrustDomain::Edge
-            }
+            Role::Relay
+            | Role::Gateway
+            | Role::Front
+            | Role::Egress
+            | Role::Assets
+            | Role::Voice => TrustDomain::Edge,
             Role::CellWorker | Role::Services | Role::PluginHost => TrustDomain::Script,
-            Role::CellManager | Role::Ca | Role::Auth | Role::Store | Role::Mgmt => TrustDomain::Core,
+            Role::CellManager | Role::Ca | Role::Auth | Role::Store | Role::Mgmt => {
+                TrustDomain::Core
+            }
         }
     }
 
@@ -351,7 +356,10 @@ mod tests {
             assert_eq!(r.as_str().parse::<Role>(), Ok(r));
             assert_eq!(decode_exact::<Role>(&encode_to_vec(&r, 1).unwrap()), Ok(r));
         }
-        assert!("zone".parse::<Role>().is_err(), "retired name (contracts §4.4)");
+        assert!(
+            "zone".parse::<Role>().is_err(),
+            "retired name (contracts §4.4)"
+        );
         assert!(decode_exact::<Role>(&[14]).is_err());
     }
 

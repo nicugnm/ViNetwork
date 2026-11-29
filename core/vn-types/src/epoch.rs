@@ -128,18 +128,30 @@ macro_rules! ordered_epoch {
 ordered_epoch!(
     /// Cell or partition lease epoch (u32, contracts §2.6): incremented by the cell manager at every grant; a
     /// re-grant after a cell-manager restart is `lease_epoch + 1` (A4).
-    LeaseEpoch, u32, "LeaseEpoch", write_u32, read_u32
+    LeaseEpoch,
+    u32,
+    "LeaseEpoch",
+    write_u32,
+    read_u32
 );
 ordered_epoch!(
     /// Per-entity authority epoch (u32, contracts §2.6, A3). Pair continuity: an Offer carries *k*, the accepting
     /// Cell issues exactly *k* + 1 ([`AuthorityEpoch::pair_successor`]); a `Resolve` jumps to `max seen + 2`
     /// ([`AuthorityEpoch::resolve_after`]).
-    AuthorityEpoch, u32, "AuthorityEpoch", write_u32, read_u32
+    AuthorityEpoch,
+    u32,
+    "AuthorityEpoch",
+    write_u32,
+    read_u32
 );
 ordered_epoch!(
     /// Fenced-lease epoch (u64 per key, contracts §2.6, P4): incremented at every grant of the key. Targets reject
     /// epochs below the highest seen per key ([`EpochFloor`]).
-    FenceEpoch, u64, "FenceEpoch", write_u64, read_u64
+    FenceEpoch,
+    u64,
+    "FenceEpoch",
+    write_u64,
+    read_u64
 );
 
 impl AuthorityEpoch {
@@ -390,8 +402,14 @@ mod tests {
     fn relation_classification() {
         let k = AuthorityEpoch::new(10);
         assert_eq!(AuthorityEpoch::new(9).relation_to(k), EpochRelation::Older);
-        assert_eq!(AuthorityEpoch::new(10).relation_to(k), EpochRelation::Duplicate);
-        assert_eq!(AuthorityEpoch::new(11).relation_to(k), EpochRelation::Successor);
+        assert_eq!(
+            AuthorityEpoch::new(10).relation_to(k),
+            EpochRelation::Duplicate
+        );
+        assert_eq!(
+            AuthorityEpoch::new(11).relation_to(k),
+            EpochRelation::Successor
+        );
         assert_eq!(
             AuthorityEpoch::new(14).relation_to(k),
             EpochRelation::Ahead { by: 4 }
@@ -413,7 +431,10 @@ mod tests {
         assert_eq!(AuthorityEpoch::resolve_after(k).unwrap().get(), 43);
         assert!(AuthorityEpoch::resolve_after(AuthorityEpoch::new(u32::MAX - 1)).is_err());
         assert!(AuthorityEpoch::new(u32::MAX).checked_next().is_err());
-        assert_eq!(LeaseEpoch::new(4).checked_next().unwrap(), LeaseEpoch::new(5));
+        assert_eq!(
+            LeaseEpoch::new(4).checked_next().unwrap(),
+            LeaseEpoch::new(5)
+        );
     }
 
     #[test]
@@ -432,7 +453,10 @@ mod tests {
     fn floors() {
         let mut f: EpochFloor<FenceEpoch> = EpochFloor::new();
         assert!(f.admit(FenceEpoch::new(5)).is_ok());
-        assert!(f.admit(FenceEpoch::new(5)).is_ok(), "equal epochs are admitted (≥ floor)");
+        assert!(
+            f.admit(FenceEpoch::new(5)).is_ok(),
+            "equal epochs are admitted (≥ floor)"
+        );
         assert_eq!(
             f.admit(FenceEpoch::new(4)),
             Err(StaleEpoch {
@@ -463,7 +487,10 @@ mod tests {
             ..a
         };
         assert!(c > a);
-        assert_eq!(decode_exact::<CheckpointStamp>(&encode_to_vec(&b, 16).unwrap()), Ok(b));
+        assert_eq!(
+            decode_exact::<CheckpointStamp>(&encode_to_vec(&b, 16).unwrap()),
+            Ok(b)
+        );
     }
 
     #[test]
@@ -491,6 +518,9 @@ mod tests {
             cell: CellId::new(12),
             lease_epoch: LeaseEpoch::new(3),
         };
-        assert_eq!(decode_exact::<CellLeaseToken>(&encode_to_vec(&t, 8).unwrap()), Ok(t));
+        assert_eq!(
+            decode_exact::<CellLeaseToken>(&encode_to_vec(&t, 8).unwrap()),
+            Ok(t)
+        );
     }
 }

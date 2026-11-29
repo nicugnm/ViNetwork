@@ -252,37 +252,69 @@ impl SpaceId {
 
 id_plain!(
     /// One persistent world (contracts §0, §2.5): random u64 chosen by `vn world init`.
-    WorldId, u64, "WorldId", write_u64, read_u64
+    WorldId,
+    u64,
+    "WorldId",
+    write_u64,
+    read_u64
 );
 id_plain!(
     /// An authority space (contracts §2.1, §2.5): internal unit of cell leases, partition keys and checkpoints
     /// (a Region-layer, shared-interior copy or Instance). Never reused; never sent to clients (L10).
-    AuthSpaceId, u64, "AuthSpaceId", write_u64, read_u64
+    AuthSpaceId,
+    u64,
+    "AuthSpaceId",
+    write_u64,
+    read_u64
 );
 id_plain!(
     /// A Cell (contracts §2.1, §2.5): load-driven leaf of one authority space; never reused; never sent to clients.
-    CellId, u32, "CellId", write_u32, read_u32
+    CellId,
+    u32,
+    "CellId",
+    write_u32,
+    read_u32
 );
 id_plain!(
     /// A node (one `vn-server` process with a certificate; contracts §2.1, §2.5), assigned at enrollment.
-    NodeId, u32, "NodeId", write_u32, read_u32
+    NodeId,
+    u32,
+    "NodeId",
+    write_u32,
+    read_u32
 );
 id_plain!(
     /// A Region (contracts §2.1, §2.5): static map polygon in one County; stable (R1, G6).
-    RegionId, u16, "RegionId", write_u16, read_u16
+    RegionId,
+    u16,
+    "RegionId",
+    write_u16,
+    read_u16
 );
 id_plain!(
     /// A layer group (contracts §2.1 G1-G7): Regions that open and drain layers together.
-    LayerGroupId, u16, "LayerGroupId", write_u16, read_u16
+    LayerGroupId,
+    u16,
+    "LayerGroupId",
+    write_u16,
+    read_u16
 );
 id_plain!(
     /// A static interior (contracts §2.1, §2.5), from map data or the adapter.
-    InteriorId, u32, "InteriorId", write_u32, read_u32
+    InteriorId,
+    u32,
+    "InteriorId",
+    write_u32,
+    read_u32
 );
 id_plain!(
     /// Layer index *i* within a layer group (contracts §2.1, §2.5): u8, `0` = base layer, reused after drain.
     /// Internal only: never sent to clients or scripts (L10).
-    LayerIndex, u8, "LayerIndex", write_u8, read_u8
+    LayerIndex,
+    u8,
+    "LayerIndex",
+    write_u8,
+    read_u8
 );
 
 impl LayerIndex {
@@ -393,7 +425,8 @@ impl Encode for SpaceRef {
 impl<'de> Decode<'de> for SpaceRef {
     fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
         let id = SpaceId::decode(r)?;
-        let kind = SpaceKind::from_u8(r.read_u8()?).ok_or(DecodeError::InvalidValue { what: "SpaceKind" })?;
+        let kind = SpaceKind::from_u8(r.read_u8()?)
+            .ok_or(DecodeError::InvalidValue { what: "SpaceKind" })?;
         Ok(Self::new(id, kind)?)
     }
 }
@@ -606,7 +639,9 @@ impl EntityIdBlock {
     /// block granted to the sender's node, and the message must arrive within the issue window plus 2 s.
     /// The position-inside-bounds half of the rule is checked by the receiver against the partition map.
     pub fn admits_unseen(&self, id: EntityId, sender: NodeId, now: Tick) -> bool {
-        let deadline = self.issue_deadline().saturating_add(ENTITY_ID_BLOCK_ACCEPT_GRACE);
+        let deadline = self
+            .issue_deadline()
+            .saturating_add(ENTITY_ID_BLOCK_ACCEPT_GRACE);
         self.node == sender && self.contains(id) && now < deadline
     }
 }
@@ -664,10 +699,10 @@ impl EntityIdAllocator {
     /// Ids left in the block.
     pub const fn remaining(&self) -> u64 {
         let last = self.block.index.last_raw();
-        if self.next > last {
-            0
-        } else {
-            (last - self.next).saturating_add(1)
+        // `checked_sub` is `None` exactly when `next > last` (block exhausted).
+        match last.checked_sub(self.next) {
+            Some(gap) => gap.saturating_add(1),
+            None => 0,
         }
     }
     /// Issues the next id at tick `now`.
@@ -734,7 +769,10 @@ mod tests {
         assert!(SpaceRef::new(SpaceId::BASE, SpaceKind::Layer).is_err());
         assert!(SpaceRef::new(SpaceId::new(2).unwrap(), SpaceKind::Base).is_err());
         let r = SpaceRef::new(SpaceId::new(9).unwrap(), SpaceKind::Instance).unwrap();
-        assert_eq!(decode_exact::<SpaceRef>(&encode_to_vec(&r, 16).unwrap()), Ok(r));
+        assert_eq!(
+            decode_exact::<SpaceRef>(&encode_to_vec(&r, 16).unwrap()),
+            Ok(r)
+        );
         // Invalid kind byte and inconsistent pair are refused on decode.
         let mut bad = encode_to_vec(&r, 16).unwrap();
         *bad.last_mut().unwrap() = 9;
