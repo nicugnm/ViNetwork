@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "fixture-app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+fixture-from-git = { path = "../fixture-from-git" }
+fixture-from-alt-registry = { path = "../fixture-from-alt-registry" }

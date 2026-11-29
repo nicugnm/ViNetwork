@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Clippy configuration. The lint *levels* live in [workspace.lints] in Cargo.toml
+# (clippy -D warnings, undocumented_unsafe_blocks, and the I0 deny list
+# unwrap_used/expect_used/indexing_slicing/panic/arithmetic_side_effects in ingress
+# crates, ADR-0001 rev 4 §4 I0, §6). This file only tunes how those lints behave.
+#
+# Test code may unwrap/expect/index/panic: tests are not an ingress path, and a
+# panicking assertion is how a test fails. Applies to #[test] functions and
+# #[cfg(test)] modules only; production code stays under the I0 deny list.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true

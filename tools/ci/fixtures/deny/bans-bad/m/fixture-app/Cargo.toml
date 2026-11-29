@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "fixture-app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+cxx = { path = "../cxx" }
+autocxx = { path = "../autocxx" }
+v8 = { path = "../v8" }
+# luau is the allowed dialect; lua54 must be refused by [[bans.features]].
+mlua = { path = "../mlua", features = ["luau", "lua54"] }

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Aliases only. Deliberately no `target-dir` and no `[build]` settings: where build
+# output goes is the developer's or CI's choice via CARGO_TARGET_DIR (agents use
+# $HOME/.cache/vinetwork/target/<label>). The full tier-0 gate is tools/ci/run-all.sh.
+[alias]
+lint = "clippy --workspace --all-targets -- -D warnings"
+fmt-check = "fmt --all -- --check"
+test-all = "test --workspace"
+deny-check = "deny check"

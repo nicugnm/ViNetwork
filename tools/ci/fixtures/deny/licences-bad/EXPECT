@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# 'FAIL <crate>' per crate cargo-deny must reject, or PASS.
-FAIL fixture-gpl
-FAIL fixture-gpl-or-later
-FAIL fixture-agpl
-FAIL fixture-lgpl
-FAIL fixture-conjunctive-gpl
-FAIL fixture-cdla-not-data
-FAIL fixture-ofl-not-font
-FAIL fixture-mpl-unlisted
-FAIL fixture-sspl
-FAIL fixture-busl
-FAIL fixture-no-licence
+# Grammar: see tools/ci/deny-selftest.py. deny.toml [licenses], ADR-0001 rev 4 §11 / D10.
+CHECK licenses
+FAIL fixture-gpl rejected
+FAIL fixture-gpl-or-later rejected
+FAIL fixture-agpl rejected
+FAIL fixture-lgpl rejected
+FAIL fixture-conjunctive-gpl rejected
+FAIL fixture-cdla-not-data rejected
+FAIL fixture-ofl-not-font rejected
+FAIL fixture-mpl-unlisted rejected
+FAIL fixture-sspl rejected
+FAIL fixture-busl rejected
+FAIL fixture-no-licence unlicensed

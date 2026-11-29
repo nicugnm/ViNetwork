@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# deny.toml [bans]: ADR-0001 rev 4 §3 (C ABI only, no cxx/autocxx), D8 (no V8, Luau only).
+CHECK bans
+FAIL cxx banned
+FAIL autocxx banned
+FAIL v8 banned
+FAIL mlua feature-banned

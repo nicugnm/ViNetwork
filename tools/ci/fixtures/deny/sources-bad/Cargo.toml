@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Fixture workspace for tools/ci/deny-selftest.py: deny.toml [sources] (crates.io only) and
+# [bans] wildcards. A git or alternative-registry source cannot be resolved offline, so the
+# self-test rewrites these path crates' sources in the cargo metadata (SOURCE/REQ lines in
+# EXPECT) before cargo-deny reads it.
+[workspace]
+resolver = "3"
+members = ["m/fixture-app"]
+exclude = ["m/fixture-from-git", "m/fixture-from-alt-registry"]

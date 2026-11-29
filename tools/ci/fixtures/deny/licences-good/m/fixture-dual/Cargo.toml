@@ -5,3 +5,7 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
+
+[dependencies]
+# D8 / ADR-0004: Luau is the allowed mlua dialect; deny.toml must not refuse it.
+mlua = { path = "../mlua", features = ["luau"] }

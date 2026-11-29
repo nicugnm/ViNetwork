@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Pinned Rust toolchain (ADR-0001 rev 4 §6): stable 1.100.1, released 2026-11-25
+# [CONFIRMED V1]; edition 2024 [CONFIRMED V2]; MSRV = this pin. Nightly is used only
+# for Miri, fuzzing and sanitizers, never for the normal build.
+# Verified installable with `rustup toolchain install 1.100.1` on 2026-11-29.
+# Bump only together with `rust-version` in Cargo.toml and a green tier-0 run.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

@@ -1,0 +1,78 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Tier-0 CI (ADR-0001 rev 4 §6 "T0 | every PR from M0"; contracts rev 3 §6 M0).
+# The whole gate is tools/ci/run-all.sh so it runs identically on a laptop and here.
+# Actions are pinned by commit SHA (ADR-0001 rev 4 §5 "digest-pinned actions"); tool
+# binaries are SHA-256-pinned in tools/ci/install-tools.sh. No secrets, no signing, no
+# publishing in this workflow (ADR-0001 rev 4 §5: no signing material in PR CI).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  tier0-linux:
+    name: tier-0 (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # Build exactly the committed Cargo.lock (run-all.sh adds --locked).
+      VN_CI_LOCKED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo registry, advisory database and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/advisory-dbs/
+            target/
+          key: tier0-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            tier0-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Install pinned toolchain and CI tools
+        run: sh tools/ci/install-tools.sh toolchain cargo-deny cargo-nextest
+
+      - name: Tier-0 gate
+        run: sh tools/ci/run-all.sh
+
+  windows-client:
+    # TODO(M1): Windows x86_64 job for the client FFI spike (ADR-0001 rev 4 follow-up 4):
+    # MSVC 14.52 /std:c++23 build of client/host via CMake presets, vn-client-core staticlib +
+    # vn-adapter-mock, the ABI layout tests, and the PE-import variant of tools/ci/dyn-deps.py.
+    # Off until client/host and the CMake presets exist; a maintainer enables it by setting
+    # the repository variable VN_WINDOWS_CI=true.
+    name: windows client (TODO M1)
+    if: ${{ vars.VN_WINDOWS_CI == 'true' }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Placeholder
+        run: echo "TODO(M1) Windows client job"

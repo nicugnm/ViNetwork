@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Stand-in for mlua 0.12.3 with the same dialect feature names (crates.io, 2026-11-29),
+# so deny.toml's [[bans.features]] list is matched exactly; no real code.
+[package]
+name = "mlua"
+version = "0.12.3"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[features]
+luau = []
+lua51 = []
+lua52 = []
+lua53 = []
+lua54 = []
+lua55 = []
+luajit = []
+luajit52 = []

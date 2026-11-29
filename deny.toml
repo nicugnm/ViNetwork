@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# cargo-deny policy (cargo-deny 0.22.2 [CONFIRMED V32]). Normative source: ADR-0001 rev 4
+# §11 and contracts rev 3 §5.16 (decision D10). Run: `cargo deny check` (alias `cargo deny-check`).
+# Any change to [licenses] or [bans] needs tooling-engineer + chief-architect review; an
+# exception for LGPL or a modified MPL dependency additionally needs an ADR and the human.
+
+[graph]
+# Every platform we ship or develop on (ADR-0001 rev 4 §6, D3), so target-specific
+# dependencies (e.g. Windows-only crates) are checked too.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+]
+# Check optional dependencies as well: anything a feature can pull in can ship.
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+# RustSec advisory database (default URL). Vulnerabilities always fail.
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+# Each ignore needs { id = "RUSTSEC-…", reason = "…" } and a tracking issue.
+ignore = []
+
+[licenses]
+# Allow-list, ADR-0001 rev 4 §11 "Allowed". Expressions are evaluated per SPDX:
+# `A AND B` passes only if every part is allowed, `A OR B` if one part is.
+# Everything not listed is denied, in particular GPL-* and AGPL-* in any form, SSPL,
+# BUSL, Commons Clause, non-commercial and unknown terms. LGPL-* is not listed: it is
+# allowed only as an unmodified, dynamically linked *system* library with an ADR and the
+# human's approval (never as a Cargo dependency without such an exception below).
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+# The two scope-restricted licences of the §11 list are granted per crate instead of
+# globally, so their scope is enforced: CDLA-Permissive-2.0 for *data* only and OFL-1.1
+# for *fonts* only. Add a crate here only after checking that it is a data or font crate.
+exceptions = [
+    # Mozilla's CA root data set (V31: webpki-roots is CDLA-Permissive-2.0).
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # OFL-1.1 (fonts only), template:
+    # { crate = "<font-crate>", allow = ["OFL-1.1"] },
+    # MPL-2.0: only an UNMODIFIED registry dependency, listed by name with a
+    # justification, recorded in the SBOM and its source linked in the release notes
+    # (§11). A modified MPL dependency needs a chief-architect ADR. Template:
+    # { crate = "<name>", allow = ["MPL-2.0"] },  # justification: …
+]
+# Licence-text detection threshold for crates without an SPDX expression.
+confidence-threshold = 0.93
+# The allow-list is policy, not a usage report.
+unused-allowed-license = "allow"
+unused-license-exception = "warn"
+# "Denied in any form" (§11): dev- and build-dependencies are checked as well.
+include-dev = true
+include-build = true
+
+[licenses.private]
+# Our own (unpublished) crates are checked too: every package must declare
+# license = "MIT OR Apache-2.0" (ADR-0001 rev 4 §7).
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+# Registry dependencies need real version requirements; workspace path dependencies of
+# unpublished crates are fine.
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = [
+    # ADR-0001 rev 4 §3: the FFI boundary is a plain C ABI, "not cxx (it couples builds
+    # and its types are not stable across binaries) or autocxx" [CONFIRMED V16].
+    { crate = "cxx", reason = "ADR-0001 §3: C ABI headers only, not cxx" },
+    { crate = "autocxx", reason = "ADR-0001 §3: C ABI headers only; autocxx is unmaintained" },
+    # D8: TypeScript is compiled to Luau; no V8 at first (vn-runtime-v8 is reserved, not built).
+    { crate = "v8", reason = "D8: no V8 runtime (vn-runtime-v8 is reserved, not built)" },
+]
+skip = []
+skip-tree = []
+
+# D8 / ADR-0004: Luau is the only script VM, and mlua builds exactly one Lua dialect per
+# binary [CONFIRMED V11]. Any other mlua dialect feature is refused.
+[[bans.features]]
+crate = "mlua"
+deny = ["lua51", "lua52", "lua53", "lua54", "lua55", "luajit", "luajit52"]
+
+[sources]
+# crates.io only. A git or alternative-registry source needs a chief-architect ADR.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

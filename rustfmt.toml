@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# rustfmt, 2024 style (ADR-0001 rev 4 §6). Stable options only: the pinned stable
+# toolchain must be able to run `cargo fmt --all -- --check` without nightly.
+edition = "2024"
+style_edition = "2024"
+newline_style = "Unix"
+use_field_init_shorthand = true
+use_try_shorthand = true

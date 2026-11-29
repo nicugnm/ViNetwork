@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# Fixture workspace for tools/ci/deny-selftest.py.
+# Fixture workspace for tools/ci/deny-selftest.py: everything here must pass
+# `cargo deny check licenses bans sources`. m/mlua is a non-member path dependency
+# (stand-in for mlua 0.12.3) used with the allowed `luau` dialect only.
 [workspace]
 resolver = "3"
 members = [
@@ -10,3 +12,4 @@ members = [
     "m/fixture-misc",
     "m/webpki-roots",
 ]
+exclude = ["m/mlua"]

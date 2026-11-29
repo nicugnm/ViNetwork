@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # Tier-0 gate (ADR-0001 rev 4 §6 table "T0", contracts rev 3 §6 M0). Runs, in order:
-#   lint self-tests (each lint must fail on its seeded fixtures), SPDX headers, the D3DX9
-#   include rule, cargo fmt --check, clippy -D warnings, tests (nextest when installed, plus
-#   doctests), cargo-deny, the architecture lint, a release build and the release
-#   dynamic-dependency check.
+#   the toolchain pin (rustc = rust-toolchain.toml = workspace rust-version), CI script
+#   hygiene (sh -n, Python compile, shellcheck when installed), lint self-tests (each lint
+#   must fail on its seeded fixtures), SPDX headers, the D3DX9 include rule, cargo fmt
+#   --check, clippy -D warnings, tests (nextest when installed, plus doctests), cargo-deny,
+#   the architecture lint, a release build and the release dynamic-dependency check.
 #
 # Usage: sh tools/ci/run-all.sh [--quick] [--offline]
 #   --quick    skip the release build and the dynamic-dependency check
@@ -18,6 +19,9 @@
 # (only while the workspace skeleton is being created).
 # VN_CI_LOCKED=1 (set by .github/workflows/ci.yml) adds --locked to cargo so CI builds exactly
 # the committed Cargo.lock (ADR-0001 rev 4 §5 reproducible builds). Local runs leave it unset.
+
+# Functions below run through step(); shellcheck cannot see that.
+# shellcheck disable=SC2329
 set -u
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -54,7 +58,7 @@ group_end() {
     if in_actions; then echo "::endgroup::"; fi
 }
 
-# step NAME COMMAND [ARGS...]
+# step NAME COMMAND [ARGS...]; returns the command's success so a later step can depend on it.
 step() {
     name=$1
     shift
@@ -62,12 +66,13 @@ step() {
     if "$@"; then
         passed="$passed $name"
         group_end
-    else
-        failed="$failed $name"
-        group_end
-        echo "<== FAILED: $name" >&2
-        if in_actions; then echo "::error title=tier-0::step '$name' failed"; fi
+        return 0
     fi
+    failed="$failed $name"
+    group_end
+    echo "<== FAILED: $name" >&2
+    if in_actions; then echo "::error title=tier-0::step '$name' failed"; fi
+    return 1
 }
 
 skip() {
@@ -88,6 +93,70 @@ env_report() {
     cargo nextest --version 2>/dev/null | head -n 1 || true
 }
 
+# The gate runs on exactly the pinned toolchain (ADR-0001 rev 4 §6: MSRV = the pin), and
+# the pin, the workspace rust-version and the active rustc agree.
+check_toolchain_pin() {
+    "$PY" - "$root" <<'EOF'
+import re, subprocess, sys, tomllib
+from pathlib import Path
+
+root = Path(sys.argv[1])
+ok = True
+pin = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+if not re.fullmatch(r"\d+\.\d+\.\d+", pin):
+    print(f"rust-toolchain.toml: channel '{pin}' is not an exact stable version")
+    ok = False
+manifest = root / "Cargo.toml"
+if manifest.is_file():
+    ws = tomllib.loads(manifest.read_text(encoding="utf-8")).get("workspace", {})
+    msrv = ws.get("package", {}).get("rust-version")
+    if msrv != pin:
+        print(f"Cargo.toml [workspace.package] rust-version = {msrv!r}, expected the pin {pin!r}")
+        ok = False
+out = subprocess.run(["rustc", "--version"], cwd=root, capture_output=True, text=True).stdout
+active = (re.match(r"rustc (\S+)", out) or [None, None])[1]
+if active != pin:
+    print(f"active rustc is {active!r}, expected the pin {pin!r} (RUSTUP_TOOLCHAIN or an override set?)")
+    ok = False
+print(f"toolchain pin {pin}: {'ok' if ok else 'MISMATCH'}")
+sys.exit(0 if ok else 1)
+EOF
+}
+
+# The CI scripts themselves: POSIX sh syntax, LF line endings, Python syntax (without writing
+# __pycache__), and shellcheck when it is installed (it is on GitHub's Ubuntu images [ASSUMED]).
+check_ci_scripts() {
+    rc=0
+    cr=$(printf '\r')
+    for f in "$here"/*.sh; do
+        sh -n "$f" || { echo "sh -n failed: $f" >&2; rc=1; }
+    done
+    # A CRLF checkout (core.autocrlf on Windows) breaks sh and shebangs; .editorconfig says LF.
+    for f in "$here"/*.sh "$here"/*.py "$here"/*.toml; do
+        if grep -q "$cr" "$f"; then echo "CRLF line endings: $f" >&2; rc=1; fi
+    done
+    "$PY" - "$here" <<'EOF' || rc=1
+import sys
+from pathlib import Path
+
+bad = 0
+for p in sorted(Path(sys.argv[1]).glob("*.py")):
+    try:
+        compile(p.read_text(encoding="utf-8"), str(p), "exec")
+    except SyntaxError as err:
+        print(f"{p}: {err}")
+        bad = 1
+sys.exit(bad)
+EOF
+    if command -v shellcheck >/dev/null 2>&1; then
+        shellcheck --shell=sh "$here"/*.sh || rc=1
+    else
+        echo "shellcheck not installed: syntax checks only"
+    fi
+    [ "$rc" -eq 0 ] && echo "ci scripts: ok"
+    return "$rc"
+}
+
 run_tests() {
     if cargo nextest --version >/dev/null 2>&1; then
         # shellcheck disable=SC2086  # $net is empty or one flag
@@ -102,17 +171,32 @@ run_tests() {
     fi
 }
 
+# cargo-deny can log "[ERROR] failed to fetch crates" (e.g. a manifest cargo cannot build)
+# and still exit 0 on the metadata it did get; the gate counts a logged error as a failure.
+# Colour is off so the log level is matched reliably.
 run_deny() {
-    # shellcheck disable=SC2086
+    deny_log=$(mktemp) || return 1
     if [ "$offline" -eq 1 ]; then
         echo "offline: advisories SKIPPED (needs the RustSec database)"
-        cargo deny $net check licenses bans sources
+        # shellcheck disable=SC2086  # $net is empty or a list of flags
+        cargo deny --color never $net check licenses bans sources 2>"$deny_log"
     else
-        cargo deny $net check
+        # shellcheck disable=SC2086
+        cargo deny --color never $net check 2>"$deny_log"
     fi
+    deny_rc=$?
+    cat "$deny_log" >&2
+    if [ "$deny_rc" -eq 0 ] && grep -q '\[ERROR\]' "$deny_log"; then
+        echo "cargo-deny exited 0 but logged an [ERROR]; counted as a failure" >&2
+        deny_rc=1
+    fi
+    rm -f "$deny_log"
+    return "$deny_rc"
 }
 
 step environment env_report
+step toolchain-pin check_toolchain_pin
+step ci-scripts check_ci_scripts
 step lint-selftests sh "$here/selftest.sh"
 step spdx "$PY" "$here/spdx-check.py"
 step d3dx9-include "$PY" "$here/d3dx9-include.py"
@@ -132,9 +216,14 @@ if [ -f "$root/Cargo.toml" ]; then
         skip release-build "--quick"
         skip dyn-deps "--quick"
     else
+        # dyn-deps only judges artefacts of THIS build: after a failed build, stale binaries
+        # in the (possibly cached) target directory would pass it falsely.
         # shellcheck disable=SC2086
-        step release-build cargo build --release --workspace $net
-        step dyn-deps "$PY" "$here/dyn-deps.py" --cargo-release --closure
+        if step release-build cargo build --release --workspace $net; then
+            step dyn-deps "$PY" "$here/dyn-deps.py" --cargo-release --closure
+        else
+            skip dyn-deps "release build failed"
+        fi
     fi
 elif [ "${VN_CI_ALLOW_NO_WORKSPACE:-0}" = 1 ]; then
     for s in fmt clippy tests cargo-deny arch-lint release-build dyn-deps; do

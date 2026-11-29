@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# deny.toml [sources]: crates.io only (unknown-git and unknown-registry = deny);
+# [bans] wildcards = "deny" for registry dependencies.
+CHECK sources bans
+SOURCE fixture-from-git git+https://github.com/vn-fixture/untrusted?rev=0123456789abcdef0123456789abcdef01234567#0123456789abcdef0123456789abcdef01234567
+SOURCE fixture-from-alt-registry registry+https://example.invalid/index
+REQ fixture-from-alt-registry *
+FAIL fixture-from-git source-not-allowed
+FAIL fixture-from-alt-registry source-not-allowed
+FAIL fixture-app wildcard

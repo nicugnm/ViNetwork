@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Fixture workspace for tools/ci/deny-selftest.py: crates banned by deny.toml [bans].
+# The banned crates are local stand-ins (path crates with the banned names); they are
+# excluded from the workspace so [graph] all-features does not switch on every feature.
+[workspace]
+resolver = "3"
+members = ["m/fixture-app"]
+exclude = ["m/cxx", "m/autocxx", "m/v8", "m/mlua"]

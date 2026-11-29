@@ -1,3 +1,4 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# 'FAIL <crate>' per crate cargo-deny must reject, or PASS.
+# Grammar: see tools/ci/deny-selftest.py. This workspace must pass every check.
+CHECK licenses bans sources
 PASS
