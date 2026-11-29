@@ -1,0 +1,587 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Store partitions and the checkpoint service (ADR-0008 §D1, §D4, §D5).
+//!
+//! P_s partitions (default 16, a power of two from 4 to 256 `[INVENTED]`, fixed at `vn world init`), each one
+//! openraft group with one redb state-machine file; every hosted group shares one log DB. A cluster of one runs all
+//! groups with **one voter each** — the distributed code path (D2). A Cell's checkpoints live in partition
+//! `stable_hash(CellId) mod P_s`.
+//!
+//! The leader validates each batch (C6, [`crate::checkpoint::validate`]) against the lease table and id-block
+//! grants it follows ([`ControlView`], fed from the cell manager's partition map and grant stream; B4), then proposes
+//! it; the apply step re-checks the fence floor and stamp order deterministically.
+//! TODO(M3): `add_learner` → `change_membership` per partition, 3 voters on distinct hosts, `NotLeader{hint}`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
+use vn_types::{
+    BoundedBytes, CellId, CheckpointStamp, ENTITY_ID_BLOCK_ACCEPT_GRACE, EntityIdBlock, LeaseEpoch,
+    NodeId, Tick,
+};
+
+use crate::checkpoint::{
+    CHECKPOINT_INTERVAL, CheckpointBatch, CheckpointCore, LeaseView, LinkVerifier, Rejection,
+    StoreCommand, StoreResponse, StoredBatch, ValidationInput, validate_batch,
+};
+use crate::security;
+use crate::storage::network::SingleVoterNetwork;
+use crate::storage::{
+    DataLayout, DurablePolicy, Engine, EngineOptions, EngineReleaseGuard, LogStore, RedbEngine,
+    SmStore, StorageError, TagKey,
+};
+
+openraft::declare_raft_types!(
+    /// Raft types of a store partition group.
+    pub StoreConfig: D = StoreCommand, R = StoreResponse, Node = BasicNode
+);
+
+/// Raft group ids of store partitions in the shared log DB: `0x5354_0000 + p` ("ST").
+pub const PARTITION_GROUP_BASE: u64 = 0x5354_0000;
+/// Default partition count (ADR-0008 §D5 `[INVENTED]`).
+pub const DEFAULT_PARTITIONS: u16 = 16;
+/// Retries when the stored batch changed between validation and apply.
+const CONFLICT_RETRIES: usize = 3;
+/// Most id-block grants the view keeps `[INVENTED]`: 50 blocks/s cap × ≈17 s relevance, with headroom.
+const MAX_FOLLOWED_BLOCKS: usize = 4096;
+
+/// Errors of the store service.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// Storage failed (the child fail-stops and restarts, ADR-0008 §D2).
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// The Raft group failed or is shutting down.
+    #[error("raft: {0}")]
+    Raft(String),
+    /// The option set is invalid.
+    #[error("invalid store option: {0}")]
+    Options(&'static str),
+}
+
+/// Why a checkpoint write was not acknowledged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CheckpointError {
+    /// Write-time validation refused the batch (a `repl` security event was raised).
+    #[error("batch refused: {0}")]
+    Rejected(Rejection),
+    /// The batch does not decode (a `repl` security event was raised).
+    #[error("batch does not decode")]
+    Undecodable,
+    /// The lease epoch is below the Cell's fence floor.
+    #[error("fenced at floor {floor:?}")]
+    Fenced {
+        /// The floor.
+        floor: LeaseEpoch,
+    },
+    /// The stamp does not exceed the stored one.
+    #[error("stale stamp; stored {stored:?}")]
+    Stale {
+        /// The stored stamp.
+        stored: CheckpointStamp,
+    },
+    /// Concurrent writes kept changing the stored batch.
+    #[error("conflicting concurrent writes")]
+    Conflict,
+    /// The store is unavailable (Raft or storage failure); the writer keeps its Offer copies and retries (C3).
+    #[error("store unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// A durable checkpoint acknowledgement (what C3 waits for before releasing Offer copies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointAck {
+    /// The stored stamp.
+    pub stamp: CheckpointStamp,
+    /// The partition's Raft log index of the write.
+    pub index: u64,
+}
+
+/// The result of `CheckpointRecover`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recovered {
+    /// The Cell's fence floor after the recover.
+    pub floor: LeaseEpoch,
+    /// The last batch, if any.
+    pub batch: Option<CheckpointBatch>,
+}
+
+/// One Cell's latest committed batch (cold-start input, ADR-0008 §D4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommittedBatch {
+    /// The partition.
+    pub partition: u16,
+    /// The Cell's fence floor.
+    pub floor: Option<LeaseEpoch>,
+    /// The batch and its commit position.
+    pub stored: StoredBatch,
+}
+
+/// The lease table and id-block grants as the store follows them (B4). Not replicated: the leader validates.
+#[derive(Debug, Default)]
+pub struct ControlView {
+    leases: RwLock<BTreeMap<CellId, LeaseView>>,
+    blocks: RwLock<BTreeMap<u64, EntityIdBlock>>,
+}
+
+impl ControlView {
+    /// Sets (or clears) the followed lease of `cell`.
+    pub fn set_lease(&self, cell: CellId, lease: Option<LeaseView>) {
+        let mut m = self.leases.write().unwrap_or_else(PoisonError::into_inner);
+        match lease {
+            Some(l) => m.insert(cell, l),
+            None => m.remove(&cell),
+        };
+    }
+    /// The followed lease of `cell`.
+    pub fn lease(&self, cell: CellId) -> Option<LeaseView> {
+        self.leases
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cell)
+            .copied()
+    }
+    /// Records an id-block grant; keeps at most a bounded number, dropping the oldest grants.
+    pub fn add_id_block(&self, block: EntityIdBlock) {
+        let mut m = self.blocks.write().unwrap_or_else(PoisonError::into_inner);
+        m.insert(block.index.get(), block);
+        while m.len() > MAX_FOLLOWED_BLOCKS {
+            let oldest = m.iter().min_by_key(|(_, b)| b.grant_tick).map(|(k, _)| *k);
+            match oldest {
+                Some(k) => m.remove(&k),
+                None => break,
+            };
+        }
+    }
+    /// Drops grants whose fresh-id window closed before `now`.
+    pub fn prune_id_blocks(&self, now: Tick) {
+        let mut m = self.blocks.write().unwrap_or_else(PoisonError::into_inner);
+        m.retain(|_, b| {
+            now < b
+                .issue_deadline()
+                .saturating_add(CHECKPOINT_INTERVAL)
+                .saturating_add(ENTITY_ID_BLOCK_ACCEPT_GRACE)
+        });
+    }
+}
+
+impl crate::checkpoint::IdBlocks for ControlView {
+    fn block_for(&self, entity: vn_types::EntityId) -> Option<EntityIdBlock> {
+        let m = self.blocks.read().unwrap_or_else(PoisonError::into_inner);
+        crate::checkpoint::IdBlocks::block_for(&*m, entity)
+    }
+}
+
+/// One store partition: a one-voter openraft group over the checkpoint state.
+pub struct Partition {
+    id: u16,
+    raft: Raft<StoreConfig, SmStore<StoreConfig, CheckpointCore>>,
+    sm: SmStore<StoreConfig, CheckpointCore>,
+}
+
+impl std::fmt::Debug for Partition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Partition")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// openraft configuration for one-voter groups `[INVENTED]` timings: fast self-election after a restart (store
+/// RTO ≤5 s), snapshots every 512 entries so a log of ≤8 MiB batches stays small.
+pub fn raft_config(cluster: &'static str) -> Result<Arc<Config>, StoreError> {
+    let cfg = Config {
+        cluster_name: cluster.to_owned(),
+        heartbeat_interval: 100,
+        election_timeout_min: 300,
+        election_timeout_max: 600,
+        snapshot_policy: SnapshotPolicy::LogsSinceLast(512),
+        max_in_snapshot_log_to_keep: 64,
+        ..Config::default()
+    };
+    cfg.validate()
+        .map(Arc::new)
+        .map_err(|e| StoreError::Raft(e.to_string()))
+}
+
+fn raft_err(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Raft(e.to_string())
+}
+
+impl Partition {
+    /// Opens partition `id` as the only voter `node`, initializing the group on first start.
+    pub async fn open(
+        id: u16,
+        node: NodeId,
+        log_engine: Arc<dyn Engine>,
+        sm_engine: Arc<dyn Engine>,
+        tag_key: TagKey,
+        config: Arc<Config>,
+    ) -> Result<Self, StoreError> {
+        let group = PARTITION_GROUP_BASE.saturating_add(u64::from(id));
+        let log = LogStore::<StoreConfig>::new(log_engine, group, tag_key.clone());
+        let sm = SmStore::open(
+            sm_engine,
+            group,
+            tag_key,
+            CheckpointCore::new(),
+            DurablePolicy::default(),
+        )?;
+        let raft_id = u64::from(node.get());
+        let raft = Raft::new(raft_id, config, SingleVoterNetwork, log, sm.clone())
+            .await
+            .map_err(raft_err)?;
+        if !raft.is_initialized().await.map_err(raft_err)? {
+            let mut members = BTreeMap::new();
+            members.insert(raft_id, BasicNode::new("local"));
+            raft.initialize(members).await.map_err(raft_err)?;
+            tracing::info!(
+                partition = id,
+                node = raft_id,
+                "store partition initialized (one voter)"
+            );
+        }
+        raft.wait(Some(Duration::from_secs(10)))
+            .current_leader(raft_id, "store partition leader")
+            .await
+            .map_err(raft_err)?;
+        Ok(Self { id, raft, sm })
+    }
+
+    /// The partition id.
+    pub fn id(&self) -> u16 {
+        self.id
+    }
+
+    /// Proposes `cmd` and returns its applied response.
+    pub async fn propose(&self, cmd: StoreCommand) -> Result<StoreResponse, StoreError> {
+        let resp = self.raft.client_write(cmd).await.map_err(raft_err)?;
+        Ok(resp.data)
+    }
+
+    /// Reads the applied state.
+    pub fn read<R>(&self, f: impl FnOnce(&CheckpointCore) -> R) -> R {
+        self.sm.read(f)
+    }
+
+    /// Takes a durable point now (planned stop).
+    pub async fn persist_now(&self) -> Result<(), StoreError> {
+        self.sm
+            .persist_now()
+            .await
+            .map_err(|e| StoreError::Storage(StorageError::Io(e)))
+    }
+
+    /// Stops the Raft group.
+    pub async fn shutdown(&self) -> Result<(), StoreError> {
+        self.raft.shutdown().await.map_err(raft_err)
+    }
+}
+
+/// Store options.
+#[derive(Debug, Clone, Copy)]
+pub struct StoreOptions {
+    /// This store node (the Raft voter id of every hosted partition).
+    pub node: NodeId,
+    /// Partition count P_s (power of two, 4..=256).
+    pub partitions: u16,
+    /// Engine options.
+    pub engine: EngineOptions,
+}
+
+impl StoreOptions {
+    /// Defaults for `node`: 16 partitions, default engine options.
+    pub fn new(node: NodeId) -> Self {
+        Self {
+            node,
+            partitions: DEFAULT_PARTITIONS,
+            engine: EngineOptions::default(),
+        }
+    }
+    fn validate(&self) -> Result<(), StoreError> {
+        if !(4..=256).contains(&self.partitions) || !self.partitions.is_power_of_two() {
+            return Err(StoreError::Options(
+                "partitions must be a power of two in 4..=256",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// splitmix64 finalizer: the stable hash for `key → partition` (changing it is a data migration).
+pub const fn stable_hash(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The framework store's checkpoint service over P_s one-voter partitions.
+#[derive(Debug)]
+pub struct Store {
+    node: NodeId,
+    partitions: Vec<Partition>,
+    view: ControlView,
+    /// Waits for our engine handles to close at shutdown.
+    engines: EngineReleaseGuard,
+}
+
+impl Store {
+    /// Opens the store in `layout` (creating `data/store/`), one redb file per partition plus the shared log.
+    pub async fn open(
+        layout: &DataLayout,
+        tag_key: TagKey,
+        options: StoreOptions,
+    ) -> Result<Self, StoreError> {
+        options.validate()?;
+        layout
+            .create_dirs()
+            .map_err(|e| StoreError::Storage(StorageError::Io(e)))?;
+        let log: Arc<dyn Engine> = Arc::new(RedbEngine::open(&layout.store_log(), options.engine)?);
+        let mut sms: Vec<Arc<dyn Engine>> = Vec::with_capacity(usize::from(options.partitions));
+        for p in 0..options.partitions {
+            sms.push(Arc::new(RedbEngine::open(
+                &layout.store_partition(p),
+                options.engine,
+            )?));
+        }
+        Self::open_engines(log, sms, tag_key, options).await
+    }
+
+    /// Opens the store over given engines (tests, fault injection): one log engine, one engine per partition.
+    pub async fn open_engines(
+        log_engine: Arc<dyn Engine>,
+        sm_engines: Vec<Arc<dyn Engine>>,
+        tag_key: TagKey,
+        options: StoreOptions,
+    ) -> Result<Self, StoreError> {
+        options.validate()?;
+        if sm_engines.len() != usize::from(options.partitions) {
+            return Err(StoreError::Options(
+                "one state-machine engine per partition",
+            ));
+        }
+        let config = raft_config("vn-store")?;
+        let mut engines = EngineReleaseGuard::default();
+        engines.track(&log_engine);
+        for sm in &sm_engines {
+            engines.track(sm);
+        }
+        let mut partitions = Vec::with_capacity(sm_engines.len());
+        for (p, sm) in (0u16..).zip(sm_engines) {
+            partitions.push(
+                Partition::open(
+                    p,
+                    options.node,
+                    Arc::clone(&log_engine),
+                    sm,
+                    tag_key.clone(),
+                    Arc::clone(&config),
+                )
+                .await?,
+            );
+        }
+        tracing::info!(
+            node = options.node.get(),
+            partitions = partitions.len(),
+            "framework store open"
+        );
+        Ok(Self {
+            node: options.node,
+            partitions,
+            view: ControlView::default(),
+            engines,
+        })
+    }
+
+    /// This store node.
+    pub fn node(&self) -> NodeId {
+        self.node
+    }
+
+    /// The followed lease table and id-block grants.
+    pub fn view(&self) -> &ControlView {
+        &self.view
+    }
+
+    /// The partition holding `cell`'s checkpoints.
+    pub fn partition_of(&self, cell: CellId) -> Option<&Partition> {
+        let n = u64::try_from(self.partitions.len()).ok()?;
+        let idx = stable_hash(u64::from(cell.get())).checked_rem(n)?;
+        self.partitions.get(usize::try_from(idx).ok()?)
+    }
+
+    /// `CheckpointWrite` (ADR-0008 §D4): validates `bytes` from the authenticated `writer` and makes the batch
+    /// durable. `now` is this leader's tick.
+    pub async fn write_checkpoint(
+        &self,
+        writer: NodeId,
+        bytes: &[u8],
+        links: &dyn LinkVerifier,
+        now: Tick,
+    ) -> Result<CheckpointAck, CheckpointError> {
+        let Ok(batch) = CheckpointBatch::from_bytes(bytes) else {
+            security::repl(
+                "pair_violation",
+                CellId::new(0),
+                writer,
+                &"undecodable checkpoint batch",
+            );
+            return Err(CheckpointError::Undecodable);
+        };
+        let Ok(payload) = BoundedBytes::from_slice(bytes) else {
+            return Err(CheckpointError::Undecodable);
+        };
+        let partition = self
+            .partition_of(batch.cell)
+            .ok_or_else(|| CheckpointError::Unavailable("no partitions".into()))?;
+        let lease = self.view.lease(batch.cell);
+        for _ in 0..CONFLICT_RETRIES {
+            let (floor, prev) = partition.read(|core| {
+                let slot = core.cell(batch.cell);
+                (
+                    slot.and_then(|s| s.floor),
+                    slot.and_then(|s| s.latest.as_ref().map(|l| Arc::clone(&l.batch))),
+                )
+            });
+            let input = ValidationInput {
+                writer,
+                lease: lease.as_ref(),
+                floor,
+                prev: prev.as_deref(),
+                ids: &self.view,
+                links,
+                now,
+            };
+            if let Err(rejection) = validate_batch(&batch, &input) {
+                security::repl(rejection.event(), batch.cell, writer, &rejection);
+                return Err(CheckpointError::Rejected(rejection));
+            }
+            let cmd = StoreCommand::Write {
+                writer,
+                prev: prev.as_ref().map(|b| b.stamp()),
+                batch: payload.clone(),
+            };
+            match partition.propose(cmd).await {
+                Ok(StoreResponse::Ack { stamp, index }) => {
+                    tracing::debug!(
+                        cell = batch.cell.get(),
+                        ?stamp,
+                        index,
+                        bytes = bytes.len(),
+                        "checkpoint durable"
+                    );
+                    return Ok(CheckpointAck { stamp, index });
+                }
+                Ok(StoreResponse::Conflict) => continue,
+                Ok(StoreResponse::Fenced { floor }) => {
+                    return Err(CheckpointError::Fenced { floor });
+                }
+                Ok(StoreResponse::Stale { stored }) => {
+                    return Err(CheckpointError::Stale { stored });
+                }
+                Ok(other) => {
+                    return Err(CheckpointError::Unavailable(format!(
+                        "unexpected response {other:?}"
+                    )));
+                }
+                Err(e) => return Err(CheckpointError::Unavailable(e.to_string())),
+            }
+        }
+        Err(CheckpointError::Conflict)
+    }
+
+    /// `CheckpointRecover{cell, lease_epoch}`: raises the floor and returns the last batch, in one apply.
+    pub async fn recover(
+        &self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<Recovered, StoreError> {
+        let partition = self
+            .partition_of(cell)
+            .ok_or(StoreError::Options("no partitions"))?;
+        match partition
+            .propose(StoreCommand::Recover { cell, lease_epoch })
+            .await?
+        {
+            StoreResponse::Recovered { floor, batch } => {
+                let batch = match batch {
+                    Some(b) => Some(CheckpointBatch::from_bytes(b.as_slice()).map_err(|_| {
+                        StoreError::Storage(StorageError::Decode(
+                            "stored checkpoint does not decode".into(),
+                        ))
+                    })?),
+                    None => None,
+                };
+                Ok(Recovered { floor, batch })
+            }
+            other => Err(StoreError::Raft(format!("unexpected response {other:?}"))),
+        }
+    }
+
+    /// Drops a retired Cell's checkpoint state.
+    pub async fn retire(&self, cell: CellId) -> Result<(), StoreError> {
+        let partition = self
+            .partition_of(cell)
+            .ok_or(StoreError::Options("no partitions"))?;
+        partition
+            .propose(StoreCommand::Retire { cell })
+            .await
+            .map(|_| ())
+    }
+
+    /// Every Cell's latest committed batch, for cold start (ADR-0008 §D4), in (partition, Cell) order.
+    pub fn latest_batches(&self) -> Vec<CommittedBatch> {
+        let mut out = Vec::new();
+        for p in &self.partitions {
+            p.read(|core| {
+                for (_, slot) in core.cells() {
+                    if let Some(stored) = &slot.latest {
+                        out.push(CommittedBatch {
+                            partition: p.id(),
+                            floor: slot.floor,
+                            stored: stored.clone(),
+                        });
+                    }
+                }
+            });
+        }
+        out
+    }
+
+    /// Cells with checkpoint state.
+    pub fn cells(&self) -> BTreeSet<CellId> {
+        let mut out = BTreeSet::new();
+        for p in &self.partitions {
+            p.read(|core| out.extend(core.cells().map(|(c, _)| *c)));
+        }
+        out
+    }
+
+    /// Takes a durable point on every partition (planned stop, ADR-0008 §D4).
+    pub async fn persist_all(&self) -> Result<(), StoreError> {
+        for p in &self.partitions {
+            p.persist_now().await?;
+        }
+        Ok(())
+    }
+
+    /// Stops every partition and waits (≤5 s) until openraft's tasks released the engines, so the files can be
+    /// reopened (redb holds an exclusive file lock while open).
+    pub async fn shutdown(self) -> Result<(), StoreError> {
+        for p in &self.partitions {
+            p.shutdown().await?;
+        }
+        let Store {
+            partitions,
+            engines,
+            ..
+        } = self;
+        drop(partitions);
+        engines.wait(Duration::from_secs(5)).await;
+        Ok(())
+    }
+}

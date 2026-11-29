@@ -1,2 +1,50 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Placeholder (being scaffolded).
+//! # vn-cell-manager: the cell manager (`cell-manager` role, core domain)
+//!
+//! The single authority for cell, partition and fenced leases, node sessions, EntityId block grants, the partition
+//! map and `Resolve` decisions (contracts §3.1, §3.4 A4/A5, §5.4; ADR-0003 §D3, §D7), on an openraft ConsensusLog
+//! with **one voter from M1** (contracts §3.2; growth by `add_learner` then `change_membership`, exercised in M3).
+//!
+//! | Module | What | Governing text |
+//! |---|---|---|
+//! | [`state`] | the ConsensusLog state machine: leases, nodes, id blocks, decisions, partition map | ADR-0003 §D3; §5.4 |
+//! | [`session`] | node sessions and heartbeats (in memory, never logged), clocks | §5.4; ADR-0003 §D3 |
+//! | [`partition_map`] | the published partition map | ADR-0003 §D3 |
+//! | [`resolve`] | signed `Resolve` / `AuthorityRecord`, the A3 acceptance tuple, A4 arbitration | §3.4 A3/A4 |
+//! | [`cold_start`] | cold-start recovery from the lease table and validated batches; never highest epoch | C6; ADR-0008 §D4 |
+//! | [`manager`] | the runtime: one-voter openraft group and the cell-manager API | §3.2; ADR-0003 §D3, §D13 |
+//! | [`storage`] | the shared storage layer (same source as `vn_store::storage`; future `core/vn-storage`) | ADR-0008 §D1 |
+//!
+//! ## Safety rules
+//!
+//! Heartbeats, lease requests, checkpoint candidates and replayed log entries are inter-process data: bounded,
+//! validated, never a panic (ADR-0001 rev 4 §4 I0 deny list below). "Highest epoch wins" is never a rule (A3).
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::arithmetic_side_effects
+    )
+)]
+
+// The storage layer, compiled from `server/vn-store/src/storage/` (one implementation, no Cargo edge between the
+// two roles; contracts §3.3 B2). Deviation until `core/vn-storage` exists (ADR-0008 §D1 hand-off 1).
+#[path = "../../vn-store/src/storage/mod.rs"]
+pub mod storage;
+
+pub mod cold_start;
+pub mod manager;
+pub mod partition_map;
+pub mod resolve;
+pub mod security;
+pub mod session;
+pub mod state;
+
+pub use manager::{CellManager, CellManagerOptions, CmConfig, CmError, HeartbeatAck};
+pub use partition_map::PartitionMap;
+pub use resolve::{ResolveVerifier, SignedResolve};
+pub use session::{Clock, ManualClock, SystemClock};
+pub use state::{CellDef, CellKey, CmCommand, CmResponse, ConsensusState};

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1d9988f474c10748403e13ede39fb831d8eca7343ab764dd578fb3a607164003 # shrinks to first = HighWaterMarks { values: {CellId: 2059231296} }, second = HighWaterMarks { values: {} }, t1 = 1600000000000, gap = 685867001
+cc 6778f8b591eebf89698eb88ca7f19eac2bba777c397036583a932cafd600f5b5 # shrinks to manifest = HighWaterMarks { values: {} }, live = [], snapshot_ms = 1600000000000, age_ms = 2061083001, issued_fraction = 0.0

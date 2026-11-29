@@ -1,12 +1,39 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-store"
+description = "ViNetwork framework store: embedded engine, checkpoints with fence floors, openraft storage adapters, backup/restore primitives (contracts §3.5, §3.6; ADR-0008)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+vn-types = { workspace = true, features = ["serde"] }
+openraft = { workspace = true }
+redb = { workspace = true }
+blake3 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+# New in wave 1 (not yet in [workspace.dependencies]; the integrator hoists them). Licences checked on crates.io
+# 2026-11-29: postcard 1.2.0 (2026-11-21) MIT OR Apache-2.0, pulls cobs 0.3 (MIT OR Apache-2.0) with default
+# features off; futures-util 0.3.34 MIT OR Apache-2.0 (already in Cargo.lock through openraft).
+postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+# tempfile 3.27.0 (MIT OR Apache-2.0), already in Cargo.lock through proptest.
+tempfile = "3.27.0"
+
+[[bench]]
+name = "store"
+harness = false
 
 [lints]
 workspace = true

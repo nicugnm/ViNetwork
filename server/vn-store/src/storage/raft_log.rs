@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! openraft log storage over an [`Engine`] (ADR-0008 §D1, §D2; K9).
+//!
+//! One log database per process hosts many Raft groups (`data/store/log.redb` holds every store partition's log;
+//! `data/raft/log.redb` the ConsensusLog). Keys are fixed-width big-endian so ranges are contiguous per group:
+//!
+//! | Table | Key | Value (enveloped) |
+//! |---|---|---|
+//! | `raft_log` | group u64 ‖ index u64 | postcard(`C::Entry`) |
+//! | `raft_meta` | group u64 ‖ tag u8 (1 vote, 2 committed, 3 last purged) | postcard(value) |
+//!
+//! **Durability.** `append`, `save_vote` and `truncate_after` commit `Immediate` (fsync, 2PC, quick-repair) and only
+//! then call openraft's flush callback, so "the Raft log is the durability point" (§D2). `save_committed` and
+//! `purge` are deferred: losing them in a crash only makes the restarted node re-apply or keep a few more entries.
+//! The blocking commit runs on tokio's blocking pool.
+//! TODO(M1): one log-writer task per process batching every group's appends (2 ms / 4 MiB group commit, §D2)
+//! with loom coverage (§D10); today each append is its own durable commit.
+
+use std::fmt::Debug;
+use std::io;
+use std::marker::PhantomData;
+use std::ops::{Bound, RangeBounds};
+use std::sync::Arc;
+
+use openraft::entry::RaftEntry;
+use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
+use openraft::type_config::alias::{LogIdOf, VoteOf};
+use openraft::{OptionalSend, RaftTypeConfig};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use super::codec::{from_postcard, to_postcard};
+use super::engine::{Durability, Engine, Order, Table, WriteBatch};
+use super::envelope::{self, RecordKind, Scope, TagKey};
+use super::error::StorageError;
+
+/// The log table.
+pub const LOG_TABLE: Table = Table::new("raft_log");
+/// The Raft metadata table.
+pub const META_TABLE: Table = Table::new("raft_meta");
+/// Largest encoded log entry `[INVENTED]`: one checkpoint batch (≤8 MiB, ADR-0008 §D4) plus framing.
+pub const MAX_ENTRY_BYTES: usize = 9 << 20;
+/// Largest encoded metadata value `[INVENTED]`.
+pub const MAX_META_BYTES: usize = 64 << 10;
+
+const META_VOTE: u8 = 1;
+const META_COMMITTED: u8 = 2;
+const META_PURGED: u8 = 3;
+
+/// The key of entry `index` of `group`.
+pub fn entry_key(group: u64, index: u64) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    let (g, i) = k.split_at_mut(8);
+    g.copy_from_slice(&group.to_be_bytes());
+    i.copy_from_slice(&index.to_be_bytes());
+    k
+}
+
+fn meta_key(group: u64, tag: u8) -> [u8; 9] {
+    let mut k = [0u8; 9];
+    let (g, t) = k.split_at_mut(8);
+    g.copy_from_slice(&group.to_be_bytes());
+    t.copy_from_slice(&[tag]);
+    k
+}
+
+/// Log storage of one Raft group. Cheap to clone; clones share the engine.
+pub struct LogStore<C> {
+    engine: Arc<dyn Engine>,
+    group: u64,
+    tag_key: TagKey,
+    _c: PhantomData<fn() -> C>,
+}
+
+impl<C> Clone for LogStore<C> {
+    fn clone(&self) -> Self {
+        Self {
+            engine: Arc::clone(&self.engine),
+            group: self.group,
+            tag_key: self.tag_key.clone(),
+            _c: PhantomData,
+        }
+    }
+}
+
+impl<C> Debug for LogStore<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogStore")
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Runs a durable engine commit on the blocking pool (fsync must not stall a tokio worker).
+async fn commit_blocking(
+    engine: Arc<dyn Engine>,
+    batch: WriteBatch,
+    durability: Durability,
+) -> Result<(), io::Error> {
+    match tokio::task::spawn_blocking(move || engine.commit(batch, durability)).await {
+        Ok(r) => r.map_err(io::Error::from),
+        Err(join) => Err(io::Error::other(format!(
+            "storage commit task failed: {join}"
+        ))),
+    }
+}
+
+fn bounds(range: &impl RangeBounds<u64>) -> Option<(u64, u64)> {
+    let start = match range.start_bound() {
+        Bound::Included(s) => *s,
+        Bound::Excluded(s) => s.checked_add(1)?,
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(e) => *e,
+        Bound::Excluded(e) => e.checked_sub(1)?,
+        Bound::Unbounded => u64::MAX,
+    };
+    (start <= end).then_some((start, end))
+}
+
+impl<C> LogStore<C>
+where
+    C: RaftTypeConfig,
+    C::Entry: Serialize + DeserializeOwned,
+    VoteOf<C>: Serialize + DeserializeOwned,
+    LogIdOf<C>: Serialize + DeserializeOwned,
+{
+    /// The log of `group` in `engine`, with records tagged under `tag_key`.
+    pub fn new(engine: Arc<dyn Engine>, group: u64, tag_key: TagKey) -> Self {
+        Self {
+            engine,
+            group,
+            tag_key,
+            _c: PhantomData,
+        }
+    }
+
+    /// The group id.
+    pub fn group(&self) -> u64 {
+        self.group
+    }
+
+    fn seal_entry(&self, entry: &C::Entry) -> Result<([u8; 16], Vec<u8>), StorageError> {
+        let key = entry_key(self.group, entry.index());
+        let payload = to_postcard(entry, MAX_ENTRY_BYTES)?;
+        let scope = Scope {
+            domain: self.group,
+            table: LOG_TABLE.name(),
+            key: &key,
+        };
+        Ok((
+            key,
+            envelope::seal(&self.tag_key, scope, RecordKind::LogEntry, &payload)?,
+        ))
+    }
+
+    fn open_entry(&self, key: &[u8], value: &[u8]) -> Result<C::Entry, StorageError> {
+        let scope = Scope {
+            domain: self.group,
+            table: LOG_TABLE.name(),
+            key,
+        };
+        let payload = envelope::open(&self.tag_key, scope, RecordKind::LogEntry, value)?;
+        let entry: C::Entry = from_postcard(payload, MAX_ENTRY_BYTES)
+            .map_err(|_| StorageError::corrupted(LOG_TABLE.name(), key, "undecodable log entry"))?;
+        // The entry must sit at its own index: a misplaced entry is corruption, not data.
+        if key != entry_key(self.group, entry.index()).as_slice() {
+            return Err(StorageError::corrupted(
+                LOG_TABLE.name(),
+                key,
+                "log entry under a foreign key",
+            ));
+        }
+        Ok(entry)
+    }
+
+    fn read_meta<T: DeserializeOwned>(&self, tag: u8) -> Result<Option<T>, StorageError> {
+        let key = meta_key(self.group, tag);
+        let Some(raw) = self.engine.get(META_TABLE, &key)? else {
+            return Ok(None);
+        };
+        let scope = Scope {
+            domain: self.group,
+            table: META_TABLE.name(),
+            key: &key,
+        };
+        let payload = envelope::open(&self.tag_key, scope, RecordKind::RaftMeta, &raw)?;
+        from_postcard(payload, MAX_META_BYTES)
+            .map(Some)
+            .map_err(|_| {
+                StorageError::corrupted(META_TABLE.name(), &key, "undecodable raft metadata")
+            })
+    }
+
+    fn meta_put<T: Serialize>(
+        &self,
+        batch: &mut WriteBatch,
+        tag: u8,
+        value: &T,
+    ) -> Result<(), StorageError> {
+        let key = meta_key(self.group, tag);
+        let payload = to_postcard(value, MAX_META_BYTES)?;
+        let scope = Scope {
+            domain: self.group,
+            table: META_TABLE.name(),
+            key: &key,
+        };
+        batch.put(
+            META_TABLE,
+            key.to_vec(),
+            envelope::seal(&self.tag_key, scope, RecordKind::RaftMeta, &payload)?,
+        );
+        Ok(())
+    }
+
+    /// Reads entries with index in `start..=end` (synchronous; used by the reader and tools).
+    pub fn read_range(&self, start: u64, end: u64) -> Result<Vec<C::Entry>, StorageError> {
+        let rows = self.engine.scan(
+            LOG_TABLE,
+            &entry_key(self.group, start),
+            &entry_key(self.group, end),
+            Order::Ascending,
+            usize::MAX,
+        )?;
+        rows.iter().map(|(k, v)| self.open_entry(k, v)).collect()
+    }
+
+    /// The last entry's log id, if any entry is stored.
+    pub fn last_entry_id(&self) -> Result<Option<LogIdOf<C>>, StorageError> {
+        let rows = self.engine.scan(
+            LOG_TABLE,
+            &entry_key(self.group, 0),
+            &entry_key(self.group, u64::MAX),
+            Order::Descending,
+            1,
+        )?;
+        match rows.first() {
+            Some((k, v)) => Ok(Some(self.open_entry(k, v)?.log_id())),
+            None => Ok(None),
+        }
+    }
+}
+
+impl<C> RaftLogReader<C> for LogStore<C>
+where
+    C: RaftTypeConfig,
+    C::Entry: Serialize + DeserializeOwned,
+    VoteOf<C>: Serialize + DeserializeOwned,
+    LogIdOf<C>: Serialize + DeserializeOwned,
+{
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
+        &mut self,
+        range: RB,
+    ) -> Result<Vec<C::Entry>, io::Error> {
+        match bounds(&range) {
+            Some((start, end)) => self.read_range(start, end).map_err(io::Error::from),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<VoteOf<C>>, io::Error> {
+        self.read_meta(META_VOTE).map_err(io::Error::from)
+    }
+}
+
+impl<C> RaftLogStorage<C> for LogStore<C>
+where
+    C: RaftTypeConfig,
+    C::Entry: Serialize + DeserializeOwned,
+    VoteOf<C>: Serialize + DeserializeOwned,
+    LogIdOf<C>: Serialize + DeserializeOwned,
+{
+    type LogReader = Self;
+
+    async fn get_log_state(&mut self) -> Result<LogState<C>, io::Error> {
+        let last_purged_log_id: Option<LogIdOf<C>> =
+            self.read_meta(META_PURGED).map_err(io::Error::from)?;
+        let last = self.last_entry_id().map_err(io::Error::from)?;
+        let last_log_id = match last {
+            Some(id) => Some(id),
+            None => last_purged_log_id.clone(),
+        };
+        Ok(LogState {
+            last_purged_log_id,
+            last_log_id,
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &VoteOf<C>) -> Result<(), io::Error> {
+        let mut batch = WriteBatch::new();
+        self.meta_put(&mut batch, META_VOTE, vote)
+            .map_err(io::Error::from)?;
+        commit_blocking(Arc::clone(&self.engine), batch, Durability::Immediate).await
+    }
+
+    async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
+        let mut batch = WriteBatch::new();
+        self.meta_put(&mut batch, META_COMMITTED, &committed)
+            .map_err(io::Error::from)?;
+        // Deferred: a lost `committed` only means re-applying fewer entries before the election re-commits them.
+        self.engine
+            .commit(batch, Durability::Deferred)
+            .map_err(io::Error::from)
+    }
+
+    async fn read_committed(&mut self) -> Result<Option<LogIdOf<C>>, io::Error> {
+        let v: Option<Option<LogIdOf<C>>> =
+            self.read_meta(META_COMMITTED).map_err(io::Error::from)?;
+        Ok(v.flatten())
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<C>) -> Result<(), io::Error>
+    where
+        I: IntoIterator<Item = C::Entry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let mut batch = WriteBatch::new();
+        let mut count = 0usize;
+        for entry in entries {
+            let (key, value) = self.seal_entry(&entry).map_err(io::Error::from)?;
+            batch.put(LOG_TABLE, key.to_vec(), value);
+            count = count.saturating_add(1);
+        }
+        let bytes = batch.bytes();
+        let result = commit_blocking(Arc::clone(&self.engine), batch, Durability::Immediate).await;
+        match &result {
+            Ok(()) => tracing::trace!(group = self.group, count, bytes, "raft log append durable"),
+            Err(e) => {
+                tracing::error!(group = self.group, count, error = %e, "raft log append failed")
+            }
+        }
+        let flushed = match &result {
+            Ok(()) => Ok(()),
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        };
+        callback.io_completed(flushed);
+        result
+    }
+
+    async fn truncate_after(&mut self, last_log_id: Option<LogIdOf<C>>) -> Result<(), io::Error> {
+        let start = match &last_log_id {
+            Some(id) => match id.index.checked_add(1) {
+                Some(s) => s,
+                None => return Ok(()),
+            },
+            None => 0,
+        };
+        let mut batch = WriteBatch::new();
+        batch.delete_range(
+            LOG_TABLE,
+            entry_key(self.group, start).to_vec(),
+            entry_key(self.group, u64::MAX).to_vec(),
+        );
+        commit_blocking(Arc::clone(&self.engine), batch, Durability::Immediate).await
+    }
+
+    async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {
+        let mut batch = WriteBatch::new();
+        self.meta_put(&mut batch, META_PURGED, &log_id)
+            .map_err(io::Error::from)?;
+        batch.delete_range(
+            LOG_TABLE,
+            entry_key(self.group, 0).to_vec(),
+            entry_key(self.group, log_id.index).to_vec(),
+        );
+        // Deferred: the purge pointer and the deletion are one atomic batch; losing both in a crash is harmless.
+        self.engine
+            .commit(batch, Durability::Deferred)
+            .map_err(io::Error::from)
+    }
+}
