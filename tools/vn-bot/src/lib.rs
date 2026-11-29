@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | `sim` (default) | in-process deterministic network emulator ([`simnet`]) + reference server ([`refserver`]) | implemented; reproducible from the seed; loss/jitter/reorder/duplicate injection |
 //! | `udp-probe` | real UDP sockets to `vn-bot serve-echo` speaking the provisional probe format ([`proto`]) | implemented; loopback/lab only, unauthenticated |
-//! | `vn-net` | the real client: one `vn-client-core` `ClientCore` per bot over vn-net ([`vnnet`]) | implemented: in-process against the dev-server double (deterministic), or UDP against any vn-net server (`vn-bot serve-dev`, or tokens from a server's `/join`) |
+//! | `vn-net` | the real client: one `vn-client-core` `ClientCore` per bot over vn-net ([`vnnet`]) | implemented: in-process against the real gateway (`--gateway`: `vn_gateway::Edge` over `vn_net::Server` with a stand-in Cell and cell manager, [`gwsim`]) or the dev-server double (both deterministic), or UDP against any vn-net server (`vn-bot serve-dev`, or tokens from a server's `/join`) |
 //!
 //! The reference server and the dev-server double are test doubles. Their numbers characterise this harness, not
 //! `vn-server`.
@@ -27,6 +27,7 @@
 #![warn(missing_docs)]
 
 pub mod fleet;
+pub mod gwsim;
 pub mod metrics;
 pub mod proto;
 pub mod refserver;

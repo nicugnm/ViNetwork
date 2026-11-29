@@ -114,6 +114,7 @@ fn benches(c: &mut Criterion) {
             flags: cand.flags,
             controller: None,
             owner: None,
+            ownership_epoch: vn_types::OwnershipEpoch::ZERO,
         };
         let _ = mirror.spawn(&p, tok, Tick::new(1), &s, None, t0);
     }

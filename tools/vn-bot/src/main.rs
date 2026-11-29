@@ -7,6 +7,7 @@
 //! vn-bot serve-echo --bind 127.0.0.1:47000                              # UDP reference server
 //! vn-bot run --transport udp-probe --server 127.0.0.1:47000 -n 500      # real sockets, loopback
 //! vn-bot run --transport vn-net -n 200 -s walk -d 60s                   # real client, in-process double
+//! vn-bot run --transport vn-net --gateway -n 200 -s drive -d 60s         # real client, in-process real gateway
 //! vn-bot serve-dev --bind 127.0.0.1:47100 --key-out dev.key             # dev-server double over UDP
 //! vn-bot run --transport vn-net --server 127.0.0.1:47100 --token-key-file dev.key -n 2000
 //! vn-bot run --transport vn-net --server <addr> --tokens-file tokens.txt -n 200   # tokens from /join
@@ -140,6 +141,10 @@ struct RunArgs {
     /// vn-net over UDP: do not bind each bot to its own 127.x.y.z source address.
     #[arg(long)]
     no_spread_sources: bool,
+    /// vn-net in-process: target the real gateway (vn_gateway::Edge over vn_net::Server, stand-in Cell and cell
+    /// manager) instead of the dev-server double.
+    #[arg(long)]
+    gateway: bool,
     /// Seed for the world and the emulator.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -296,7 +301,8 @@ fn cmd_run(a: &RunArgs) -> Result<(), (u8, String)> {
             let report = if a.transport == Transport::Sim {
                 run_sim(&cfg)
             } else {
-                let addr = resolve(a.server.as_deref().unwrap_or("127.0.0.1:47000")).map_err(usage)?;
+                let addr =
+                    resolve(a.server.as_deref().unwrap_or("127.0.0.1:47000")).map_err(usage)?;
                 run_udp(&cfg, addr, a.sockets)
             }
             .map_err(|e| (1u8, format!("vn-bot: {e}")))?;
@@ -325,7 +331,7 @@ fn cmd_run(a: &RunArgs) -> Result<(), (u8, String)> {
 
 fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err("odd number of hex digits".to_owned());
     }
     (0..s.len())
@@ -340,17 +346,23 @@ fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 fn read_key(path: &PathBuf) -> Result<[u8; 32], String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let bytes = parse_hex(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    <[u8; 32]>::try_from(bytes.as_slice())
-        .map_err(|_| format!("{}: a connect-token key is 32 bytes (64 hex digits)", path.display()))
+    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+        format!(
+            "{}: a connect-token key is 32 bytes (64 hex digits)",
+            path.display()
+        )
+    })
 }
 
 fn read_tokens(path: &PathBuf) -> Result<Vec<(u64, Vec<u8>)>, String> {
@@ -363,14 +375,22 @@ fn read_tokens(path: &PathBuf) -> Result<Vec<(u64, Vec<u8>)>, String> {
         }
         let mut parts = line.split_whitespace();
         let (Some(session), Some(tok), None) = (parts.next(), parts.next(), parts.next()) else {
-            return Err(format!("{}:{}: expected `<session id> <hex token>`", path.display(), n + 1));
+            return Err(format!(
+                "{}:{}: expected `<session id> <hex token>`",
+                path.display(),
+                n + 1
+            ));
         };
         let session: u64 = session
             .parse()
             .map_err(|_| format!("{}:{}: bad session id", path.display(), n + 1))?;
         let tok = parse_hex(tok).map_err(|e| format!("{}:{}: {e}", path.display(), n + 1))?;
         if tok.len() != vn_proto::netcode::CONNECT_TOKEN_BYTES {
-            return Err(format!("{}:{}: a token is 2048 bytes", path.display(), n + 1));
+            return Err(format!(
+                "{}:{}: a token is 2048 bytes",
+                path.display(),
+                n + 1
+            ));
         }
         out.push((session, tok));
     }
@@ -388,10 +408,19 @@ fn vn_net_config(a: &RunArgs, fleet: FleetConfig) -> Result<VnNetConfig, String>
             if a.token_key_file.is_some() || a.tokens_file.is_some() {
                 return Err("--token-key-file / --tokens-file need --server".to_owned());
             }
-            Target::InProcess {
-                npcs: a.npcs.min(256),
-                max_visible: a.max_visible,
+            if a.gateway {
+                Target::Gateway {
+                    npcs: a.npcs.min(4096),
+                }
+            } else {
+                Target::InProcess {
+                    npcs: a.npcs.min(256),
+                    max_visible: a.max_visible,
+                }
             }
+        }
+        Some(_) if a.gateway => {
+            return Err("--gateway is the in-process real gateway: drop --server".to_owned());
         }
         Some(server) => {
             let server = resolve(server)?;
@@ -433,7 +462,9 @@ fn write_key(path: &PathBuf, key: &[u8; 32]) -> Result<(), String> {
         use std::os::unix::fs::OpenOptionsExt as _;
         o.mode(0o600);
     }
-    let mut f = o.open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut f = o
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -456,7 +487,8 @@ fn cmd_serve_dev(a: &ServeDevArgs) -> Result<(), (u8, String)> {
         Some(n) if n > 0 => {
             let scenario: Scenario = a.scenario.parse().map_err(|e| (2u8, format!("{e}")))?;
             let map = Arc::new(load_map(a.map.as_ref()).map_err(|e| (2u8, e))?);
-            let world = MockWorld::new(map, scenario, n.min(MAX_BOTS), a.seed).map_err(|e| (2u8, e.to_string()))?;
+            let world = MockWorld::new(map, scenario, n.min(MAX_BOTS), a.seed)
+                .map_err(|e| (2u8, e.to_string()))?;
             world.agents().iter().map(|ag| ag.pos().to_vec3()).collect()
         }
         _ => Vec::new(),
@@ -466,7 +498,8 @@ fn cmd_serve_dev(a: &ServeDevArgs) -> Result<(), (u8, String)> {
     let mut route = [0u8; 32];
     rand::Rng::fill_bytes(&mut rand::make_rng::<rand::rngs::StdRng>(), &mut route);
     write_key(&a.key_out, &key).map_err(|e| (1u8, e))?;
-    let (sock, rcvbuf) = bind_udp(addr, DEFAULT_RCVBUF).map_err(|e| (1u8, format!("bind {addr}: {e}")))?;
+    let (sock, rcvbuf) =
+        bind_udp(addr, DEFAULT_RCVBUF).map_err(|e| (1u8, format!("bind {addr}: {e}")))?;
     let server = UdpDevServer::spawn_on(
         sock,
         DevServerConfig {
@@ -488,14 +521,16 @@ fn cmd_serve_dev(a: &ServeDevArgs) -> Result<(), (u8, String)> {
         server.addr(),
         a.key_out.display()
     );
-    let until = a.duration.map(|d| std::time::Instant::now() + Duration::from_secs_f64(d));
+    let until = a
+        .duration
+        .map(|d| std::time::Instant::now() + Duration::from_secs_f64(d));
     while until.is_none_or(|u| std::time::Instant::now() < u) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let (s, n) = server.stop();
     outln!(
-        "serve-dev: sessions {} (closed {}), owner accepted {} rejected {}, snapshots {} records {}, refused sends {}; \
-         vn-net: datagrams in {} out {}, dropped auth {} replay {} rate {} token_auth {}",
+        "serve-dev: sessions {} (closed {}), owner accepted {} rejected {}, snapshots {} records {}, refused sends {}, \
+         udp send drops {} (retried {}), rx queue drops {}; vn-net: datagrams in {} out {}, dropped auth {} replay {} rate {} token_auth {}",
         s.sessions_opened,
         s.sessions_closed,
         s.owner_accepted,
@@ -503,6 +538,9 @@ fn cmd_serve_dev(a: &ServeDevArgs) -> Result<(), (u8, String)> {
         s.snapshots,
         s.records,
         s.send_refused,
+        s.udp_send_dropped,
+        s.udp_send_retries,
+        s.udp_rx_queue_dropped,
         n.datagrams_in,
         n.datagrams_out,
         n.dropped_auth,

@@ -21,9 +21,10 @@ use vn_repl::checkpoint::{Lineage, extend_lineage};
 use vn_repl::kinematics::length;
 use vn_repl::{
     AuthorityChanged, AuthorityLink, AuthorityView, CellDelta, CheckpointBatch, CheckpointEntity,
-    EntityRecord, EntityUpdate, InboundLink, Keyframe, KeyframeEntry, LadderAction, LiveReport,
-    LiveState, MovementValidator, OfferCopy, OfferHeader, OfferRefusal, OfferSigner, Outcome,
-    Outgoing, QuantKin, ReplEvent, SignedOffer, StreamOutbox, Tombstone, Verdict, VerifiedRecord,
+    ComponentValue, EntityRecord, EntityUpdate, InboundLink, Keyframe, KeyframeEntry, LadderAction,
+    LiveReport, LiveState, MovementValidator, OfferCopy, OfferHeader, OfferRefusal, OfferSigner,
+    Outcome, Outgoing, QuantKin, ReplEvent, SignedOffer, StreamOutbox, Tombstone, Verdict,
+    VerifiedRecord,
 };
 use vn_spatial::{Vec2, ghost_targets, handoff_target};
 use vn_types::{
@@ -35,6 +36,7 @@ use crate::config::WorkerConfig;
 use crate::ctx::ClusterView;
 use crate::events::{SecurityEvent, emit};
 use crate::hook::SimHook;
+use crate::meta::{EntityMeta, META_COMPONENT};
 use crate::msg::{
     Endpoint, Envelope, GhostMsg, Message, OfferMsg, OwnerUpdate, StoreRefusal, SweepAction,
 };
@@ -109,6 +111,8 @@ pub struct Hosted {
     mover: MovementValidator,
     ladder: vn_repl::FailureLadder,
     published: Option<QuantKin>,
+    /// The metadata last published on the stream and its change version (`crate::meta`).
+    published_meta: Option<(EntityMeta, u32)>,
     ghost_told: BTreeMap<CellId, AuthorityEpoch>,
     ghosted_to: BTreeSet<CellId>,
     retry_after: Option<Tick>,
@@ -130,6 +134,7 @@ impl Hosted {
             mover,
             ladder: vn_repl::FailureLadder::default(),
             published: None,
+            published_meta: None,
             ghost_told: BTreeMap::new(),
             ghosted_to: BTreeSet::new(),
             retry_after: None,
@@ -1453,15 +1458,25 @@ impl Cell {
                 continue;
             };
             let mask = h.published.map_or(u8::MAX, |p| q.diff_mask(&p));
-            if mask == 0 {
+            // The metadata rides along whenever the entity is new to the stream or a field changed (crate::meta).
+            let meta = EntityMeta::of(&h.record);
+            let meta_changed = mask == u8::MAX || h.published_meta.is_none_or(|(m, _)| m != meta);
+            if mask == 0 && !meta_changed {
                 continue;
             }
             h.published = Some(q);
+            let components = if meta_changed {
+                let version = h.published_meta.map_or(1, |(_, v)| v.wrapping_add(1));
+                h.published_meta = Some((meta, version));
+                bounded(vec![meta.to_component(version)])
+            } else {
+                BoundedVec::empty()
+            };
             upserts.push(EntityUpdate {
                 entity: *id,
                 mask,
                 kin: q,
-                components: BoundedVec::empty(),
+                components,
             });
         }
         let delta = Arc::new(CellDelta {
@@ -1621,13 +1636,22 @@ impl Cell {
                     InboundLink::Decision(d) => (None, Some(AuthorityLink::Decision(*d))),
                     InboundLink::Resolve(r) => (None, Some(AuthorityLink::Resolve(*r))),
                 };
+                let mut components: Vec<ComponentValue> = h
+                    .record
+                    .components
+                    .iter()
+                    .filter(|c| c.id != META_COMPONENT)
+                    .cloned()
+                    .collect();
+                let version = h.published_meta.map_or(1, |(_, v)| v);
+                components.push(EntityMeta::of(&h.record).to_component(version));
                 Some(KeyframeEntry {
                     entity: *id,
                     epoch: h.record.authority_epoch,
                     previous,
                     link,
                     kin,
-                    components: h.record.components.clone(),
+                    components: bounded(components),
                 })
             })
             .collect();

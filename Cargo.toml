@@ -48,6 +48,9 @@ members = [
     "tools/vn-cli",
     "tools/vn-bot",
     "tools/vn-idl",
+    "tools/vn-tsc/runner",
+    # tests (qa-engineer): M1 exit criteria, integration, chaos, soak
+    "tests/vn-it",
 ]
 
 [workspace.package]
@@ -175,6 +178,27 @@ semver = "1.0.28"                                                               
 # "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT" (W10); default features off (no wasm decoding, no serde
 # derive); it pulls wasmparser 0.263.0 (same licence), id-arena, indexmap, hashbrown, log, semver, unicode-ident.
 wit-parser = { version = "0.263.0", default-features = false, features = ["std"] }
+
+# hoisted in wave 2 (S2 cluster seam) from the vn-ca manifest; versions and licences checked on crates.io 2026-11-29
+# by the wave-1 author (B5 NEEDS): x509-parser 0.18.1 MIT OR Apache-2.0 (verify: ring signatures), time 0.3.55
+# MIT OR Apache-2.0, rustix 1.1.6 Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (unix only, geteuid).
+x509-parser = { version = "0.18.1", default-features = false, features = ["verify"] } # MIT OR Apache-2.0
+time = { version = "0.3.55", default-features = false, features = ["std"] }          # MIT OR Apache-2.0
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] } # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+
+# hoisted in wave 2 (S3 client seam) from the vn-bot and vn-mock-client manifests (B7, B8 NEEDS); versions and licences
+# checked on crates.io 2026-11-29 by the wave-1 authors: socket2 0.6.5 MIT OR Apache-2.0 (already in Cargo.lock through
+# tokio; SO_RCVBUF/SO_SNDBUF of the bot harness servers), libloading 0.9.1 ISC (MSRV 1.88; vn-mock-client loads the
+# adapter shared library at run time).
+socket2 = "0.6.5"                                                               # MIT OR Apache-2.0
+libloading = "0.9.1"                                                            # ISC
+
+# added in wave 2 (S4 vn-server) for the ADR-0001 rev 4 §4 I5 Linux sandbox of children; versions and licences checked
+# on crates.io 2026-11-29: landlock 0.4.8 MIT OR Apache-2.0 (MSRV 1.77; pulls enumflags2 MIT OR Apache-2.0, libc,
+# thiserror), seccompiler 0.5.0 Apache-2.0 OR BSD-3-Clause (rust-vmm; pulls libc). Both are Linux-only dependencies.
+landlock = "0.4.8"                                                              # MIT OR Apache-2.0
+seccompiler = "0.5.0"                                                           # Apache-2.0 OR BSD-3-Clause
+libc = "0.2.191"                                                                # MIT OR Apache-2.0 (already in Cargo.lock; raw sandbox self-test probes)
 
 [profile.dev]
 # ADR-0001 §4: servers and vn-client-core build with panic = "unwind" (catch_unwind containment units).

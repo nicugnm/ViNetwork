@@ -15,9 +15,11 @@
 //! Safety net `[INVENTED]`: every entity gets a keyframe at least every [`DEFAULT_KEYFRAME_TICKS`] ticks, so a client
 //! that lost a baseline it had acknowledged (a decode failure on its side) recovers within ~2 s.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use vn_net::SendToken;
+
+use crate::idhash::EntityMap;
 use vn_proto::control::seal_envelope;
 use vn_repl::bits::{BitError, BitReader, BitWriter};
 use vn_repl::delta::{BaselineRing, RecordHeader, decode_kin_delta, encode_kin_delta};
@@ -100,7 +102,8 @@ struct InFlight {
 pub struct SnapshotEncoder {
     quant: KinematicQuant,
     keyframe_ticks: u64,
-    entities: HashMap<EntityId, Baseline>,
+    /// Keyed by framework-allocated ids: the fast hasher (`idhash`), not SipHash.
+    entities: EntityMap<Baseline>,
     in_flight: VecDeque<InFlight>,
     next_id: u32,
     acked: u64,
@@ -112,7 +115,7 @@ impl SnapshotEncoder {
         Self {
             quant,
             keyframe_ticks: keyframe_ticks.max(1),
-            entities: HashMap::new(),
+            entities: EntityMap::default(),
             in_flight: VecDeque::new(),
             next_id: 0,
             acked: 0,
@@ -426,6 +429,7 @@ pub fn canonical_record(quant: &KinematicQuant, state: &QuantKin) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::HashMap;
     use vn_proto::snapshot::{OwnerRecordHeader, SnapshotRecordHeader};
     use vn_repl::delta::ReceivedHistory;
 

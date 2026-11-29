@@ -12,9 +12,11 @@
 //! **Durability.** `append`, `save_vote` and `truncate_after` commit `Immediate` (fsync, 2PC, quick-repair) and only
 //! then call openraft's flush callback, so "the Raft log is the durability point" (§D2). `save_committed` and
 //! `purge` are deferred: losing them in a crash only makes the restarted node re-apply or keep a few more entries.
-//! The blocking commit runs on tokio's blocking pool.
-//! TODO(M1): one log-writer task per process batching every group's appends (2 ms / 4 MiB group commit, §D2)
-//! with loom coverage (§D10); today each append is its own durable commit.
+//!
+//! **Group commit (§D2).** A log built with [`LogStore::with_writer`] sends its durable commits through the
+//! process's [`LogWriter`], which merges every hosted group's appends into one fsync per 2 ms / 4 MiB batch. A log
+//! built with [`LogStore::new`] commits each write on its own (tests, tools). Either way the blocking commit runs
+//! on tokio's blocking pool.
 
 use std::fmt::Debug;
 use std::io;
@@ -33,6 +35,7 @@ use super::codec::{from_postcard, to_postcard};
 use super::engine::{Durability, Engine, Order, Table, WriteBatch};
 use super::envelope::{self, RecordKind, Scope, TagKey};
 use super::error::StorageError;
+use super::group_commit::LogWriter;
 
 /// The log table.
 pub const LOG_TABLE: Table = Table::new("raft_log");
@@ -67,6 +70,7 @@ fn meta_key(group: u64, tag: u8) -> [u8; 9] {
 /// Log storage of one Raft group. Cheap to clone; clones share the engine.
 pub struct LogStore<C> {
     engine: Arc<dyn Engine>,
+    writer: Option<LogWriter>,
     group: u64,
     tag_key: TagKey,
     _c: PhantomData<fn() -> C>,
@@ -76,6 +80,7 @@ impl<C> Clone for LogStore<C> {
     fn clone(&self) -> Self {
         Self {
             engine: Arc::clone(&self.engine),
+            writer: self.writer.clone(),
             group: self.group,
             tag_key: self.tag_key.clone(),
             _c: PhantomData,
@@ -126,13 +131,33 @@ where
     VoteOf<C>: Serialize + DeserializeOwned,
     LogIdOf<C>: Serialize + DeserializeOwned,
 {
-    /// The log of `group` in `engine`, with records tagged under `tag_key`.
+    /// The log of `group` in `engine`, with records tagged under `tag_key`; each durable write commits alone.
     pub fn new(engine: Arc<dyn Engine>, group: u64, tag_key: TagKey) -> Self {
         Self {
             engine,
+            writer: None,
             group,
             tag_key,
             _c: PhantomData,
+        }
+    }
+
+    /// The log of `group` on the process's group-commit `writer` (its engine is the log database).
+    pub fn with_writer(writer: LogWriter, group: u64, tag_key: TagKey) -> Self {
+        Self {
+            engine: Arc::clone(writer.engine()),
+            writer: Some(writer),
+            group,
+            tag_key,
+            _c: PhantomData,
+        }
+    }
+
+    /// Commits a durable batch: through the group-commit writer if there is one, else on its own.
+    async fn commit_durable(&self, batch: WriteBatch) -> Result<(), io::Error> {
+        match &self.writer {
+            Some(w) => w.commit(batch).await,
+            None => commit_blocking(Arc::clone(&self.engine), batch, Durability::Immediate).await,
         }
     }
 
@@ -295,7 +320,7 @@ where
         let mut batch = WriteBatch::new();
         self.meta_put(&mut batch, META_VOTE, vote)
             .map_err(io::Error::from)?;
-        commit_blocking(Arc::clone(&self.engine), batch, Durability::Immediate).await
+        self.commit_durable(batch).await
     }
 
     async fn save_committed(&mut self, committed: Option<LogIdOf<C>>) -> Result<(), io::Error> {
@@ -327,7 +352,7 @@ where
             count = count.saturating_add(1);
         }
         let bytes = batch.bytes();
-        let result = commit_blocking(Arc::clone(&self.engine), batch, Durability::Immediate).await;
+        let result = self.commit_durable(batch).await;
         match &result {
             Ok(()) => tracing::trace!(group = self.group, count, bytes, "raft log append durable"),
             Err(e) => {
@@ -356,7 +381,7 @@ where
             entry_key(self.group, start).to_vec(),
             entry_key(self.group, u64::MAX).to_vec(),
         );
-        commit_blocking(Arc::clone(&self.engine), batch, Durability::Immediate).await
+        self.commit_durable(batch).await
     }
 
     async fn purge(&mut self, log_id: LogIdOf<C>) -> Result<(), io::Error> {

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! # vn-server: the single binary
+//!
+//! One binary (contracts §3.2); roles are libraries; it re-executes itself for its children (ADR-0001 rev 4 §4 I5).
+//!
+//! | Module | What | Governing sections |
+//! |---|---|---|
+//! | [`config`] | the world directory, `world.toml`, profiles and overrides | contracts §3.2, §5.7 *Secrets*; ADR-0008 §D1 |
+//! | [`world`] | the shared static map, worker quantisation, default avatar placement | ADR-0003 §D3 |
+//! | [`roles`] | `cm`, `store`, `auth`, `cell-worker`, `mgmt` runners | contracts §3.1 |
+//! | [`edge`] | the gateway over `vn-net` UDP, bridged to the bus (stream decoder, A3 verifier bridge) | ADR-0002 §D2.7, §D9 |
+//! | [`dev`] | the dev profile in one process over the in-process bus (serialize always, B5) | contracts §3.2 |
+//! | [`stats`] | tick-duration histograms (M1 gate: tick p99 < 15 ms) | contracts §5.18 |
+//!
+//! Dependency rule (B2): only this crate depends on every role crate.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic,)
+)]
+#![warn(missing_docs)]
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub mod child;
+pub mod cli;
+pub mod config;
+#[cfg(unix)]
+pub mod control;
+pub mod dev;
+pub mod edge;
+pub mod plan;
+pub mod roles;
+#[allow(unsafe_code)]
+pub mod sandbox;
+pub mod stats;
+pub mod summary;
+pub mod supervisor;
+pub mod world;

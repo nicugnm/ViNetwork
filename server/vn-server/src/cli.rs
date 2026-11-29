@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The command line.
+//!
+//! ```text
+//! vn-server run [--profile dev|production] [--data-dir DIR] [--lan] [--bind ADDR] [--workers N]
+//!               [--dev-tokens] [--children] [--duration SECS] [--stats-out FILE]
+//! vn-server self-test [--json]          # the I5 sandbox probe (Linux), fail closed
+//! vn-server child ...                   # internal: a child of the supervisor (never run by hand)
+//! ```
+//!
+//! `vn dev` runs `vn-server run --profile dev [--lan] [--data-dir <dir>]`. Exit codes: 0 ok, 1 runtime failure,
+//! 2 usage or configuration error.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+
+use crate::config::{self, Overrides, Profile, RunConfig};
+
+/// vn-server: the ViNetwork world server (one binary; roles as libraries).
+#[derive(Debug, Parser)]
+#[command(name = "vn-server", version, about)]
+pub struct Cli {
+    /// Log filter (tracing `EnvFilter` syntax; default `info`, or $VN_LOG).
+    #[arg(long, global = true)]
+    pub log: Option<String>,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run a world.
+    Run(RunArgs),
+    /// Run the I5 sandbox self-test in a sandboxed child and report it (Linux).
+    SelfTest {
+        /// JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Internal: a supervised child (started by the supervisor only).
+    #[command(hide = true)]
+    Child(crate::child::ChildArgs),
+}
+
+/// `run` options.
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Profile (default: the world's, else production).
+    #[arg(long)]
+    profile: Option<String>,
+    /// World directory (default: $VN_DATA_DIR, else ./vn-data).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Dev profile: allow a non-loopback bind.
+    #[arg(long)]
+    lan: bool,
+    /// Edge UDP bind (overrides `[edge] bind`).
+    #[arg(long)]
+    bind: Option<SocketAddr>,
+    /// Cell workers (default `max(2, cores − 2)`).
+    #[arg(long)]
+    workers: Option<u32>,
+    /// Production with a loopback bind: accept dev tokens (`run/dev/token.key`) for local testing; never public.
+    #[arg(long)]
+    dev_tokens: bool,
+    /// Dev profile: run the production child layout (supervisor + children) instead of one process.
+    #[arg(long)]
+    children: bool,
+    /// Stop after this many seconds (tests, benchmarks).
+    #[arg(long)]
+    duration: Option<f64>,
+    /// Write a JSON summary (tick statistics, counters) here at exit.
+    #[arg(long)]
+    stats_out: Option<PathBuf>,
+}
+
+fn init_tracing(filter: Option<&str>) {
+    let f = filter
+        .map(str::to_owned)
+        .or_else(|| std::env::var("VN_LOG").ok())
+        .unwrap_or_else(|| "info".to_owned());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(f))
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
+/// Entry point.
+pub fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Child(a) => crate::child::main(a, cli.log.as_deref()),
+        Command::SelfTest { json } => {
+            init_tracing(cli.log.as_deref());
+            crate::supervisor::self_test_command(json)
+        }
+        Command::Run(a) => {
+            init_tracing(cli.log.as_deref());
+            match run(a) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(RunError::Usage(m)) => {
+                    eprintln!("vn-server: {m}");
+                    ExitCode::from(2)
+                }
+                Err(RunError::Failed(e)) => {
+                    eprintln!("vn-server: {e:#}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+    }
+}
+
+enum RunError {
+    Usage(String),
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for RunError {
+    fn from(e: anyhow::Error) -> Self {
+        RunError::Failed(e)
+    }
+}
+
+fn resolve(a: &RunArgs) -> Result<RunConfig, RunError> {
+    let profile = match a.profile.as_deref() {
+        None => None,
+        Some(p) => Some(Profile::parse(p).ok_or_else(|| {
+            RunError::Usage(format!("--profile must be dev or production, got {p:?}"))
+        })?),
+    };
+    let dir = a
+        .data_dir
+        .clone()
+        .or_else(|| std::env::var_os("VN_DATA_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("vn-data"));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| RunError::Usage(format!("{}: {e}", dir.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let o = Overrides {
+        profile,
+        bind: a.bind,
+        lan: a.lan,
+        workers: a.workers,
+        dev_tokens: a.dev_tokens,
+        single_process: a.children.then_some(false),
+    };
+    config::resolve(&dir, &o).map_err(|e| RunError::Usage(e.to_string()))
+}
+
+fn run(a: RunArgs) -> Result<(), RunError> {
+    let cfg = resolve(&a)?;
+    let duration = match a.duration {
+        Some(d) if d.is_finite() && d > 0.0 && d <= 30.0 * 86_400.0 => {
+            Some(Duration::from_secs_f64(d))
+        }
+        Some(d) => return Err(RunError::Usage(format!("--duration {d} is out of range"))),
+        None => None,
+    };
+    if cfg.single_process {
+        run_single(&cfg, duration, a.stats_out.as_deref())
+    } else {
+        crate::supervisor::run(&cfg, duration, a.stats_out.as_deref()).map_err(RunError::Failed)
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, RunError> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_name("vn-server")
+        .build()
+        .map_err(|e| RunError::Failed(e.into()))
+}
+
+/// Waits for Ctrl-C, SIGTERM or `duration`.
+pub async fn wait_for_stop(duration: Option<Duration>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    let timer = async {
+        match duration {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = term => {}
+        _ = timer => {}
+    }
+}
+
+fn run_single(
+    cfg: &RunConfig,
+    duration: Option<Duration>,
+    stats_out: Option<&std::path::Path>,
+) -> Result<(), RunError> {
+    let rt = runtime()?;
+    rt.block_on(async {
+        let c = crate::dev::start(cfg).await?;
+        eprintln!(
+            "vn-server {}: world {:016x} (--world-id {}) on udp://{} | {} cell workers, {} Cells | profile {} (one process, in-process bus, serialize always)",
+            env!("CARGO_PKG_VERSION"),
+            c.world.get(),
+            c.world.get(),
+            c.addr,
+            c.workers.len(),
+            c.world_map.cell_count(),
+            cfg.profile.as_str(),
+        );
+        eprintln!(
+            "  dev connect-token key: {}\n  bots: vn-bot run --transport vn-net --server {} --token-key-file {} --world-id {} -n 200",
+            c.token_key_path.display(),
+            c.addr,
+            c.token_key_path.display(),
+            c.world.get()
+        );
+        let mut report = tokio::time::interval(Duration::from_secs(10));
+        report.tick().await;
+        let stop = wait_for_stop(duration);
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                _ = &mut stop => break,
+                _ = report.tick() => {}
+            }
+        }
+        let summary = crate::summary::Summary::of_dev(&c);
+        eprintln!("vn-server: stopping; {}", summary.line());
+        if let Some(p) = stats_out {
+            std::fs::write(p, summary.to_json()).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+        }
+        tokio::task::spawn_blocking(move || c.shutdown())
+            .await
+            .map_err(|e| anyhow::anyhow!("shutdown: {e}"))?;
+        Ok::<(), anyhow::Error>(())
+    })?;
+    Ok(())
+}

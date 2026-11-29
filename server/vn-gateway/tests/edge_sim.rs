@@ -2,8 +2,8 @@
 //! Network seam over the deterministic link simulator: a real `vn-net` client and the gateway over a real `vn-net`
 //! server (`vn_gateway::Edge`), no shims on the wire. Covers: netcode handshake with a dev connect token, `Hello` →
 //! `SessionBind` → `Welcome` (with the server's route ticket), Spawn/Despawn on CONTROL, SNAPSHOT deltas against
-//! acknowledged baselines decoded by a client model, OWNER chunks upstream, `client->service` events, and the
-//! shutdown Kick.
+//! acknowledged baselines decoded by a client model, the OwnershipGrant of the client's own entity, OWNER chunks
+//! upstream, `client->service` events, and the shutdown Kick.
 #![allow(
     missing_docs,
     clippy::unwrap_used,
@@ -181,6 +181,11 @@ fn handshake_bind_spawn_and_snapshot_deltas_over_vn_net() {
     assert_ne!(
         w.model.spawns[&own].flags & vn_proto::replctl::SPAWN_FLAG_OWNED,
         0
+    );
+    // ... and its OwnershipGrant (the client simulates only granted entities); the NPCs get none.
+    assert_eq!(
+        w.model.grants.keys().copied().collect::<Vec<_>>(),
+        vec![own]
     );
     // Snapshots: every record decoded against the client's own history; most are deltas once acked.
     assert_eq!(w.model.decode_errors, 0);

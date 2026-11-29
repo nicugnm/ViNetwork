@@ -123,6 +123,13 @@ impl WriteBatch {
         self.ops.push(WriteOp::DeleteRange { table, start, end });
         self
     }
+    /// Moves every operation of `other` after this batch's, in order (group commit merges the batches of many
+    /// Raft groups into one durable commit; their keys are group-prefixed, so they never conflict).
+    pub fn append(&mut self, other: WriteBatch) -> &mut Self {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.ops.extend(other.ops);
+        self
+    }
     /// Number of operations.
     pub fn len(&self) -> usize {
         self.ops.len()

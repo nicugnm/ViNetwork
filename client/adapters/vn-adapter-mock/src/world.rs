@@ -132,6 +132,9 @@ impl Kind {
     }
 }
 
+/// Largest acceleration of the scripted or driven local player (m/s²) [INVENTED; the bot harness uses the same].
+pub const LOCAL_ACCEL: f32 = 15.0;
+
 /// How the local player moves each step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scenario {
@@ -451,12 +454,16 @@ impl MockWorld {
         Ok(self.get(handle)?.transform)
     }
 
-    /// Place an entity.
+    /// Place an entity. Placing the local player (the server's placement of the client's avatar) re-anchors its
+    /// scripted path there, as a game's local controller continues from wherever the server put the player.
     pub fn set_transform(&mut self, handle: u64, t: Transform) -> Result<(), WorldError> {
         if !t.is_valid() {
             return Err(WorldError::Invalid);
         }
         self.get_mut(handle)?.transform = t;
+        if handle == self.local_player {
+            self.cfg.spawn = t.position;
+        }
         Ok(())
     }
 
@@ -544,6 +551,26 @@ impl MockWorld {
                 None => self.scripted_velocity(pos),
             };
             if let Ok(e) = self.get_mut(lp) {
+                // A game controller accelerates (≤ LOCAL_ACCEL); a jump from rest to cruise speed between two
+                // owner updates is what the server's movement check (V8) rightly rejects.
+                let prev = e.transform.velocity;
+                let max = LOCAL_ACCEL * dt;
+                let dv = Vec3 {
+                    x: v.x - prev.x,
+                    y: v.y - prev.y,
+                    z: v.z - prev.z,
+                };
+                let len = (dv.x * dv.x + dv.y * dv.y + dv.z * dv.z).sqrt();
+                let k = if len > max && len > 0.0 {
+                    max / len
+                } else {
+                    1.0
+                };
+                let v = Vec3 {
+                    x: prev.x + dv.x * k,
+                    y: prev.y + dv.y * k,
+                    z: prev.z + dv.z * k,
+                };
                 e.transform.velocity = v;
                 if v.x != 0.0 || v.y != 0.0 {
                     e.transform.rotation = Quat::from_yaw(v.y.atan2(v.x));

@@ -14,21 +14,45 @@ use crate::worker::CellWorker;
 /// Maps local monotonic time to world ticks.
 #[derive(Debug, Clone, Copy)]
 pub struct TickClock {
-    t0: Instant,
+    /// A local instant.
+    anchor: Instant,
+    /// World time (since t0) at `anchor`.
+    base: Duration,
 }
 
 impl TickClock {
     /// A clock whose tick 0 starts at `t0`.
     pub fn new(t0: Instant) -> Self {
-        Self { t0 }
+        Self {
+            anchor: t0,
+            base: Duration::ZERO,
+        }
+    }
+    /// A clock that reads `elapsed` world time (since t0) at the local instant `anchor`. Use it when t0 lies
+    /// before anything an `Instant` can represent (a persistent world restarted after the host rebooted).
+    pub fn anchored(anchor: Instant, elapsed: Duration) -> Self {
+        Self {
+            anchor,
+            base: elapsed,
+        }
     }
     /// The current tick.
     pub fn now(&self) -> Tick {
-        Tick::from_elapsed(Instant::now().saturating_duration_since(self.t0))
+        Tick::from_elapsed(
+            self.base
+                .saturating_add(Instant::now().saturating_duration_since(self.anchor)),
+        )
     }
     /// The instant tick `t` starts.
     pub fn start_of(&self, t: Tick) -> Instant {
-        self.t0.checked_add(t.start_offset()).unwrap_or(self.t0)
+        let off = t.start_offset();
+        match off.checked_sub(self.base) {
+            Some(after) => self.anchor.checked_add(after).unwrap_or(self.anchor),
+            None => self
+                .anchor
+                .checked_sub(self.base.saturating_sub(off))
+                .unwrap_or(self.anchor),
+        }
     }
 }
 

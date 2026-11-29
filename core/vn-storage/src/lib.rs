@@ -11,6 +11,7 @@
 //! | [`faulty`] | fault-injecting redb `StorageBackend`: kill mid-write, torn 4 KiB pages, fsync failure | ADR-0008 §D10, K5 |
 //! | [`envelope`] | record envelope with a keyed BLAKE3 tag, verified on every read | ADR-0008 §D2, K3, K11 |
 //! | [`codec`] | bounded postcard framing for openraft types; `serde` through the `vn-types` codec | ADR-0008 §D2 |
+//! | [`group_commit`] | the per-process log writer: one fsync per 2 ms / 4 MiB batch across every hosted group | ADR-0008 §D2, K9 |
 //! | [`raft_log`] | openraft `RaftLogStorage` / `RaftLogReader` over an engine, many groups per log DB | ADR-0008 §D1, §D2, K9 |
 //! | [`raft_sm`] | openraft `RaftStateMachine` over a deterministic in-memory core with durable snapshots | ADR-0008 §D2, §D5 |
 //! | [`layout`] | the data directory layout (`data/raft/`, `data/store/`) | ADR-0008 §D1 |
@@ -42,6 +43,7 @@ pub mod engine;
 pub mod envelope;
 pub mod error;
 pub mod faulty;
+pub mod group_commit;
 pub mod layout;
 pub mod mem;
 pub mod network;
@@ -52,6 +54,7 @@ pub mod redb_engine;
 pub use engine::{Durability, Engine, EngineReleaseGuard, Order, Rows, Table, WriteBatch, WriteOp};
 pub use envelope::{RecordKind, Scope, TagKey};
 pub use error::StorageError;
+pub use group_commit::{GroupCommitConfig, LogWriter, WriterStats};
 pub use layout::DataLayout;
 pub use mem::MemEngine;
 pub use raft_log::LogStore;

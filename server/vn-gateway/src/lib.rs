@@ -28,10 +28,15 @@
 //! | [`idhash`] | fast hasher for framework-allocated ids |
 //!
 //! Network seam (wave 2): the transport handle is `vn_net::ClientId`, channels are `vn_proto::ChannelId`, CONTROL,
-//! EVENTS, OWNER/INPUT and SNAPSHOT use the `vn-proto` layouts with `vn-repl` record bodies, and REBIND path validation
-//! lives in `vn-net` alone. Remaining shims are on the **bus** side (cluster seam): the decoded Cell stream
-//! ([`mirror::CellDeltaIn`]), the A3 view ([`authority`]), the priority accumulator ([`priority`]), the partition map
-//! and the `ClientBatch`/`ServiceEvent`/`FetchRequest` shapes are local types until `vn-bus`/`vn-repl` wiring lands.
+//! EVENTS, OWNER/INPUT, TIMESYNC/BUDGET and SNAPSHOT use the `vn-proto` layouts (typed decoders, no byte offsets)
+//! with `vn-repl` record bodies, REBIND path validation lives in `vn-net` alone, and ownership reaches the client as
+//! `OwnershipGrant`/`OwnershipRevoke` (after the owned entity's Spawn, and on every owner or epoch change; OWNER
+//! records must echo the granted epoch).
+//!
+//! Remaining shims are on the **bus** side (cluster seam): the decoded Cell stream ([`mirror::CellDeltaIn`]), the
+//! A3 view ([`authority`]), the priority accumulator ([`priority`]), the partition map and the
+//! `ClientBatch`/`ServiceEvent`/`FetchRequest` shapes are local types until the gateway is wired to `vn-bus`/`vn-repl`
+//! (`vn_repl::{AuthorityView, PriorityAccumulator, StreamMirror}` now exist).
 //! TODO(M2): IDL validators, receipts (P6), `entity-id` translation of event fields, resource-switch control
 //! messages. TODO(M4): layers, attachments, portals, L12 projections.
 #![cfg_attr(

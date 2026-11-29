@@ -5,7 +5,8 @@
 //! ones to send from [`crate::CellWorker::tick`]. The in-process bus moves these values (B5); the network bus
 //! serialises them with `vn-proto` schemas. Bodies that cross trust boundaries already have bounded codecs in
 //! `vn-repl` (Offer digests, `AuthorityChanged`, deltas, keyframes, checkpoint batches).
-//! `// TODO(M1-integration): vn-proto type ids and codecs for the remaining bodies (contracts B1; ADR-0002 §D9).`
+//! On the real bus [`crate::bus_binding`] maps every cluster message onto its `vn-bus` catalogue type (one
+//! definition, `vn-repl`'s bodies); gateway-bound session messages are the edge integration's (`TODO(M1-edge)`).
 //!
 //! Names follow ADR-0003 §D7 (`Offer`, `Accept`, `Have`, `Refused`, `Query`, `AuthorityChanged`, `Resolve`,
 //! `AuthorityRecord`, `AuthorityFetch`, `CellFenced`) and ADR-0008 §D4 (`CheckpointWrite`, `CheckpointRecover`).

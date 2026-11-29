@@ -11,6 +11,7 @@
 //! | [`identity`] | certificate identity `(world, node, roles, domain)`, deny list (B6, B9, B11, TD1) |
 //! | [`security`] | security events (threat model §9) |
 //! | [`views`] | the partition-map mirror every non-cm role keeps (its [`LeaseView`]) | ADR-0003 §D3; B4 |
+//! | [`receiver`] | everything an A3 third-party receiver (gateway) needs from the cluster seam, in one place | A3; ADR-0002 §D9 |
 //!
 //! ## Rules this crate enforces
 //!
@@ -48,6 +49,24 @@ mod transport;
 #[cfg(unix)]
 pub mod uds;
 pub mod views;
+
+/// What a third-party receiver of Cell streams (a gateway, contracts A3) needs from the cluster seam, in one place:
+/// the decoded Cell stream frames and authority messages (one definition, `vn-repl`'s), the partition-map messages
+/// and mirror, and `vn-repl`'s receiver-side A3 view, stream mirror and priority accumulator (one implementation
+/// shared with Cells, FZ-7).
+pub mod receiver {
+    pub use crate::msg::{
+        AuthorityChanged, AuthorityFetch, AuthorityLink, AuthorityRecord, AuthorityRecordBody,
+        CellDelta, CellFenced, CellLeaseGrant, CellSubscribe, CellUnsubscribe, ClientBatch,
+        ClientDelivery, ClientItem, EntityIdBlockNotice, EntityUpdate, FetchId, Keyframe,
+        KeyframeEntry, MapChange, PartitionMapDelta, Resolve, ResolveBody, Resync, SignedOffer,
+    };
+    pub use crate::views::{MapGap, MapMirror, MirrorCell};
+    pub use vn_repl::{
+        AuthorityContext, AuthorityView, Outcome, PriorityAccumulator, PriorityFactors,
+        StreamMirror, Verdict, VerifiedRecord, ViewConfig, tier_weight,
+    };
+}
 
 pub use authz::{
     AssignmentView, AuthzViews, Delivery, Denial, Kind, LeaseHolder, LeaseRule, LeaseView, Plane,

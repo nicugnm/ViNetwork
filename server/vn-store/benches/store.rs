@@ -176,5 +176,67 @@ fn bench_engine(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_envelope, bench_checkpoint, bench_engine);
+fn bench_group_commit(c: &mut Criterion) {
+    // The group-commit log writer (ADR-0008 §D2 "batcher"): 16 groups (the store's partitions) each append one
+    // 1 KiB entry concurrently; the writer merges them into one Immediate commit. MemEngine: the batching, channel
+    // and wake-up cost without fsync (fsync latency is N0's measurement).
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let engine: std::sync::Arc<dyn Engine> = std::sync::Arc::new(MemEngine::new());
+    let writer = rt.block_on(async {
+        vn_store::storage::LogWriter::spawn(
+            engine,
+            vn_store::storage::GroupCommitConfig {
+                max_delay: std::time::Duration::from_micros(200),
+                ..vn_store::storage::GroupCommitConfig::default()
+            },
+        )
+    });
+    let t = Table::new("bench_log");
+    let mut g = c.benchmark_group("group_commit");
+    g.throughput(Throughput::Elements(16));
+    let mut i = 0u64;
+    g.bench_function("16_groups_x_1KB", |b| {
+        b.iter(|| {
+            i = i.wrapping_add(1);
+            rt.block_on(async {
+                let mut tasks = Vec::with_capacity(16);
+                for grp in 0..16u64 {
+                    let w = writer.clone();
+                    let mut wb = WriteBatch::new();
+                    // One key per group, overwritten: MemEngine's durable commit copies its whole map, so a
+                    // growing table would measure the copy, not the writer.
+                    let mut value = vec![0u8; 1024];
+                    value[..8].copy_from_slice(&i.to_be_bytes());
+                    wb.put(t, grp.to_be_bytes().to_vec(), value);
+                    tasks.push(tokio::spawn(async move { w.commit(wb).await }));
+                }
+                for task in tasks {
+                    task.await.unwrap().unwrap();
+                }
+            })
+        })
+    });
+    g.finish();
+    let s = writer.stats();
+    let commits = s.commits.load(std::sync::atomic::Ordering::Relaxed).max(1);
+    eprintln!(
+        "group_commit: {} requests in {} commits (avg {:.1}/commit, max {})",
+        s.requests.load(std::sync::atomic::Ordering::Relaxed),
+        commits,
+        s.requests.load(std::sync::atomic::Ordering::Relaxed) as f64 / commits as f64,
+        s.max_batch.load(std::sync::atomic::Ordering::Relaxed)
+    );
+}
+
+criterion_group!(
+    benches,
+    bench_envelope,
+    bench_checkpoint,
+    bench_engine,
+    bench_group_commit
+);
 criterion_main!(benches);

@@ -285,6 +285,25 @@ impl TimeSync {
             TimeSync::ServerToClient { .. } => None,
         }
     }
+
+    /// Decodes a TIMESYNC body sent by `sender` (the body a `vn-net` `Chunk` event carries), exactly as the packet
+    /// walk does: the size must match the direction.
+    pub fn decode(sender: Direction, body: &[u8]) -> Result<Self, ProtoError> {
+        match parse_chunk_body(chunk_type::TIMESYNC, body, sender)? {
+            Chunk::TimeSync(t) => Ok(t),
+            _ => Err(ProtoError::Invalid("TIMESYNC")),
+        }
+    }
+}
+
+impl Budget {
+    /// Decodes a BUDGET body sent by `sender`; the size must match the direction.
+    pub fn decode(sender: Direction, body: &[u8]) -> Result<Self, ProtoError> {
+        match parse_chunk_body(chunk_type::BUDGET, body, sender)? {
+            Chunk::Budget(b) => Ok(b),
+            _ => Err(ProtoError::Invalid("BUDGET")),
+        }
+    }
 }
 
 /// `0x08 BUDGET`: S→C `down_Bps u16 (×16), up_hz u8`; C→S capacity hint `K u16` [INVENTED width].
@@ -560,6 +579,24 @@ fn check_channel(
         });
     }
     Ok(())
+}
+
+/// Parses one chunk body of type `ty` sent by `sender`, with the validation the packet walk applies (sizes,
+/// direction, channel rules). This is how consumers read the bodies `vn-net` hands up in `Chunk` events
+/// (OWNER, INPUT, TIMESYNC, BUDGET) instead of reading byte offsets; a body above [`MAX_PAYLOAD_BYTES`] is refused
+/// before any parsing.
+pub fn parse_chunk_body<'a>(
+    ty: u8,
+    body: &'a [u8],
+    sender: Direction,
+) -> Result<Chunk<'a>, ProtoError> {
+    if body.len() > MAX_PAYLOAD_BYTES {
+        return Err(ProtoError::BadSize {
+            what: "chunk body",
+            len: body.len(),
+        });
+    }
+    parse_body(ty, body, sender)
 }
 
 fn parse_body<'a>(ty: u8, body: &'a [u8], sender: Direction) -> Result<Chunk<'a>, ProtoError> {
@@ -1100,6 +1137,66 @@ mod tests {
             echo: 0,
         };
         assert_eq!(t.clamped_interp_delay_ms(), Some(200));
+    }
+
+    #[test]
+    fn typed_body_decoders_match_the_packet_walk() {
+        // C→S TIMESYNC: client_time u32, server_tick u32, tick_phase u16, interp_delay u8, echo u32.
+        let mut c2s = Vec::new();
+        c2s.extend_from_slice(&7u32.to_le_bytes());
+        c2s.extend_from_slice(&9u32.to_le_bytes());
+        c2s.extend_from_slice(&3u16.to_le_bytes());
+        c2s.push(50);
+        c2s.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        let t = TimeSync::decode(Direction::ClientToServer, &c2s).unwrap();
+        assert_eq!(
+            t,
+            TimeSync::ClientToServer {
+                client_time_us: 7,
+                server_tick: 9,
+                tick_phase: 3,
+                interp_delay: 50,
+                echo: 0xDEAD_BEEF,
+            }
+        );
+        assert_eq!(t.clamped_interp_delay_ms(), Some(100));
+        // Wrong direction or size: refused, never read by offset.
+        assert!(TimeSync::decode(Direction::ServerToClient, &c2s).is_err());
+        assert!(TimeSync::decode(Direction::ClientToServer, &c2s[..14]).is_err());
+        let mut long = c2s.clone();
+        long.push(0);
+        assert!(TimeSync::decode(Direction::ClientToServer, &long).is_err());
+        // S→C TIMESYNC carries the path token instead.
+        let s2c = [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 4, 0, 0, 0];
+        assert_eq!(
+            TimeSync::decode(Direction::ServerToClient, &s2c),
+            Ok(TimeSync::ServerToClient {
+                client_time_us: 1,
+                server_tick: 2,
+                tick_phase: 3,
+                path_token: 4,
+            })
+        );
+        // BUDGET both ways.
+        assert_eq!(
+            Budget::decode(Direction::ClientToServer, &[64, 0]),
+            Ok(Budget::ClientToServer { capacity_k: 64 })
+        );
+        assert!(Budget::decode(Direction::ClientToServer, &[64, 0, 0]).is_err());
+        assert_eq!(
+            Budget::decode(Direction::ServerToClient, &[1, 2, 20]),
+            Ok(Budget::ServerToClient {
+                down_bps_div16: 0x0201,
+                up_hz: 20,
+            })
+        );
+        // The generic entry point refuses oversized bodies before parsing.
+        let huge = vec![0u8; MAX_PAYLOAD_BYTES + 1];
+        assert!(parse_chunk_body(chunk_type::OWNER, &huge, Direction::ClientToServer).is_err());
+        assert!(matches!(
+            parse_chunk_body(chunk_type::OWNER, &[0], Direction::ClientToServer),
+            Ok(Chunk::Owner(_))
+        ));
     }
 
     fn arb_chunk_c2s() -> impl Strategy<Value = (u8, Vec<u8>, u16, u8)> {

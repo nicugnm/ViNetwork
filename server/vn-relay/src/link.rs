@@ -24,7 +24,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use chacha20poly1305::aead::{AeadInOut, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use thiserror::Error;
-use vn_types::{NodeId, SessionId, WorldId};
+use vn_proto::vnr::{self, ROUTE_TICKET_PLAINTEXT_BYTES};
+use vn_types::NodeId;
 
 use crate::classify::{REBIND_LEN, ROUTE_TICKET_LEN};
 use crate::flow::ListenerSlot;
@@ -533,18 +534,14 @@ pub struct RebindInner<'a> {
 }
 
 /// Length of the fixed part of a rebind inner payload.
-pub const REBIND_INNER_FIXED: usize = 8 + 4 + 8 + 8 + 2 + 4 + 8 + 8;
+pub const REBIND_INNER_FIXED: usize = ROUTE_TICKET_PLAINTEXT_BYTES + 8 + 8;
 
 impl<'a> RebindInner<'a> {
     /// Encodes into `out` (cleared first).
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.clear();
-        out.extend_from_slice(&self.ticket.world_id.get().to_le_bytes());
-        out.extend_from_slice(&self.ticket.gateway_id.get().to_le_bytes());
-        out.extend_from_slice(&self.ticket.session_id.get().to_le_bytes());
-        out.extend_from_slice(&self.ticket.conn_tag.to_le_bytes());
-        out.extend_from_slice(&self.ticket.generation.to_le_bytes());
-        out.extend_from_slice(&self.ticket.expiry_unix_s.to_le_bytes());
+        // The route-ticket plaintext layout is `vn-proto`'s (`vnr::RouteTicket`, 34 B).
+        out.extend_from_slice(&self.ticket.to_wire().encode());
         out.extend_from_slice(&self.keepalive_seq.to_le_bytes());
         out.extend_from_slice(&self.rebind_id.to_le_bytes());
         out.extend_from_slice(self.datagram);
@@ -554,15 +551,14 @@ impl<'a> RebindInner<'a> {
     pub fn decode(inner: &'a [u8]) -> Result<Self, LinkError> {
         let mut r = vn_types::Reader::new(inner);
         let m = |_| LinkError::Malformed;
-        let ticket = RouteTicket {
-            world_id: WorldId::new(r.read_u64().map_err(m)?),
-            gateway_id: NodeId::new(r.read_u32().map_err(m)?),
-            session_id: SessionId::new(r.read_u64().map_err(m)?)
-                .map_err(|_| LinkError::Malformed)?,
-            conn_tag: r.read_u64().map_err(m)?,
-            generation: r.read_u16().map_err(m)?,
-            expiry_unix_s: r.read_u32().map_err(m)?,
-        };
+        let plain: &[u8; ROUTE_TICKET_PLAINTEXT_BYTES] = r
+            .read_slice(ROUTE_TICKET_PLAINTEXT_BYTES)
+            .map_err(m)?
+            .try_into()
+            .map_err(|_| LinkError::Malformed)?;
+        // A zero SessionId is refused here exactly as when the relay opens the ticket.
+        let ticket = RouteTicket::from_wire(&vnr::RouteTicket::decode(plain))
+            .map_err(|_| LinkError::Malformed)?;
         let keepalive_seq = r.read_u64().map_err(m)?;
         let rebind_id = r.read_u64().map_err(m)?;
         let datagram = r.read_slice(REBIND_LEN).map_err(m)?;
@@ -583,6 +579,7 @@ const _: () = assert!(ROUTE_TICKET_LEN == 74);
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use vn_types::{SessionId, WorldId};
 
     fn pair() -> (LinkSealer, LinkOpener) {
         let key = LinkKey::from_bytes([3u8; 32]);
@@ -723,6 +720,15 @@ mod tests {
             RebindInner::decode(&buf[..buf.len() - 1]),
             Err(LinkError::Malformed)
         );
+        // The ticket part is byte-identical to the `vn-proto` plaintext the gateway's `vn-net` seals.
+        assert_eq!(
+            buf.get(..ROUTE_TICKET_PLAINTEXT_BYTES),
+            Some(&t.to_wire().encode()[..])
+        );
+        // A zero SessionId never decodes, even inside an authenticated link frame.
+        let mut zero = buf.clone();
+        zero[12..20].fill(0);
+        assert_eq!(RebindInner::decode(&zero), Err(LinkError::Malformed));
     }
 
     proptest! {

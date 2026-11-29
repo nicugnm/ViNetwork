@@ -1,0 +1,603 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The supervisor ↔ child control channel (ADR-0001 rev 4 §4 I5 "control-pipe messages are fixed-format").
+//!
+//! One `SOCK_SEQPACKET` Unix socket pair per child (message boundaries kept; descriptors ride `SCM_RIGHTS` on the
+//! message they belong to). The child inherits its end as the only extra descriptor; the number is passed in argv
+//! (not a secret). Every bus link descriptor, certificate and command arrives over it.
+//!
+//! Encoding (`[INVENTED]` v1): `type u8` then fixed fields, little-endian; byte strings are `u32 len ‖ bytes`;
+//! at most [`MAX_MESSAGE`] bytes and [`MAX_FDS`] descriptors per message. [`Msg::decode`] is total (never panics,
+//! never allocates more than its input) because the supervisor parses child messages and children are not trusted.
+//! `Start` carries the child's specification as JSON; only children parse it (the supervisor is trusted by them).
+
+use std::io::{IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+
+use rustix::net::{
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, SocketFlags, SocketType,
+};
+
+/// Largest control message (bytes).
+pub const MAX_MESSAGE: usize = 256 * 1024;
+/// Most descriptors per message.
+pub const MAX_FDS: usize = 4;
+/// Largest byte string in a message.
+const MAX_BYTES: usize = 128 * 1024;
+/// Most certificates in a chain.
+const MAX_CHAIN: usize = 4;
+
+/// One control message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Msg {
+    // --- supervisor → child -------------------------------------------------------------------------------
+    /// The child's specification (JSON, [`crate::child::ChildSpec`]).
+    Start(Vec<u8>),
+    /// The child's certificate chain (leaf first) and the world root.
+    Credentials {
+        /// Leaf, then intermediates.
+        chain: Vec<Vec<u8>>,
+        /// Root certificate.
+        root: Vec<u8>,
+    },
+    /// A bus link to `peer` (one descriptor attached).
+    Link {
+        /// Peer node.
+        peer: u32,
+        /// Peer child kind ([`crate::plan::ChildKind`] code).
+        peer_kind: u8,
+        /// This end runs the TLS client.
+        client: bool,
+    },
+    /// Stop gracefully.
+    Stop,
+    /// (to `cm`) allocate a NodeId for a new child of `kind`.
+    AllocNode {
+        /// Child kind code.
+        kind: u8,
+    },
+    /// (to `ca`) issue a per-spawn child certificate for `node` of `kind` answering `csr`.
+    Issue {
+        /// Node.
+        node: u32,
+        /// Child kind code.
+        kind: u8,
+        /// The child's CSR (DER).
+        csr: Vec<u8>,
+    },
+    /// (to `cm`, `ca`) a child exited: deny-list its NodeId everywhere (contracts B11).
+    ChildExited {
+        /// Node.
+        node: u32,
+    },
+    /// (to `edge`) every self-test passed: public listeners may open (contracts TD4).
+    GoPublic,
+    // --- child → supervisor -------------------------------------------------------------------------------
+    /// The child's CSR for `node`.
+    Csr {
+        /// Node.
+        node: u32,
+        /// CSR DER.
+        der: Vec<u8>,
+    },
+    /// The child is ready; its self-test result.
+    Ready {
+        /// Node (0 for `ca`).
+        node: u32,
+        /// World t0 (`cm` only; else 0).
+        t0_ms: u64,
+        /// Self-test failures (bit set = check failed; [`crate::sandbox::Check`]).
+        selftest_failed: u32,
+        /// Sandbox barriers in force ([`crate::sandbox::Barriers`] bits).
+        barriers: u32,
+    },
+    /// (from `cm`) the allocated node.
+    NodeAllocated {
+        /// Node.
+        node: u32,
+    },
+    /// (from `ca`) the issued chain.
+    Issued {
+        /// Leaf, then intermediates.
+        chain: Vec<Vec<u8>>,
+        /// Root.
+        root: Vec<u8>,
+    },
+    /// (from `sim-N`) tick statistics (fixed-format; the supervisor's run summary).
+    TickStats {
+        /// Ticks run.
+        ticks: u64,
+        /// p50 (µs).
+        p50_us: u32,
+        /// p99 (µs).
+        p99_us: u32,
+        /// p99.9 (µs).
+        p999_us: u32,
+        /// Longest (µs).
+        max_us: u32,
+        /// Hosted entities.
+        entities: u32,
+        /// Avatars spawned.
+        avatars: u64,
+        /// Cell changes seen.
+        cell_changes: u64,
+        /// Overrunning ticks.
+        overruns: u64,
+    },
+    /// A request failed.
+    Failed {
+        /// Code.
+        code: u16,
+        /// Message (UTF-8, ≤ 1 KiB, control characters stripped by the reader).
+        message: Vec<u8>,
+    },
+}
+
+/// A malformed message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("malformed control message: {0}")]
+pub struct Malformed(pub &'static str);
+
+struct R<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Malformed> {
+        if self.b.len() < n {
+            return Err(Malformed("truncated"));
+        }
+        let (h, t) = self.b.split_at(n);
+        self.b = t;
+        Ok(h)
+    }
+    fn u8(&mut self) -> Result<u8, Malformed> {
+        self.take(1)?.first().copied().ok_or(Malformed("truncated"))
+    }
+    fn u16(&mut self) -> Result<u16, Malformed> {
+        let s = self.take(2)?;
+        Ok(u16::from_le_bytes(
+            s.try_into().map_err(|_| Malformed("u16"))?,
+        ))
+    }
+    fn u32(&mut self) -> Result<u32, Malformed> {
+        let s = self.take(4)?;
+        Ok(u32::from_le_bytes(
+            s.try_into().map_err(|_| Malformed("u32"))?,
+        ))
+    }
+    fn u64(&mut self) -> Result<u64, Malformed> {
+        let s = self.take(8)?;
+        Ok(u64::from_le_bytes(
+            s.try_into().map_err(|_| Malformed("u64"))?,
+        ))
+    }
+    fn bytes(&mut self, max: usize) -> Result<Vec<u8>, Malformed> {
+        let n = usize::try_from(self.u32()?).map_err(|_| Malformed("length"))?;
+        if n > max {
+            return Err(Malformed("byte string too long"));
+        }
+        Ok(self.take(n)?.to_vec())
+    }
+    fn chain(&mut self) -> Result<Vec<Vec<u8>>, Malformed> {
+        let n = usize::from(self.u8()?);
+        if n == 0 || n > MAX_CHAIN {
+            return Err(Malformed("chain length"));
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(self.bytes(MAX_BYTES)?);
+        }
+        Ok(v)
+    }
+    fn end(&self) -> Result<(), Malformed> {
+        if self.b.is_empty() {
+            Ok(())
+        } else {
+            Err(Malformed("trailing bytes"))
+        }
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    let n = u32::try_from(b.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn put_chain(out: &mut Vec<u8>, chain: &[Vec<u8>]) {
+    out.push(u8::try_from(chain.len()).unwrap_or(u8::MAX));
+    for c in chain {
+        put_bytes(out, c);
+    }
+}
+
+impl Msg {
+    /// Encodes the message.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut o = Vec::new();
+        match self {
+            Msg::Start(spec) => {
+                o.push(1);
+                put_bytes(&mut o, spec);
+            }
+            Msg::Credentials { chain, root } => {
+                o.push(2);
+                put_chain(&mut o, chain);
+                put_bytes(&mut o, root);
+            }
+            Msg::Link {
+                peer,
+                peer_kind,
+                client,
+            } => {
+                o.push(3);
+                o.extend_from_slice(&peer.to_le_bytes());
+                o.push(*peer_kind);
+                o.push(u8::from(*client));
+            }
+            Msg::Stop => o.push(4),
+            Msg::AllocNode { kind } => {
+                o.push(5);
+                o.push(*kind);
+            }
+            Msg::Issue { node, kind, csr } => {
+                o.push(6);
+                o.extend_from_slice(&node.to_le_bytes());
+                o.push(*kind);
+                put_bytes(&mut o, csr);
+            }
+            Msg::ChildExited { node } => {
+                o.push(7);
+                o.extend_from_slice(&node.to_le_bytes());
+            }
+            Msg::GoPublic => o.push(8),
+            Msg::Csr { node, der } => {
+                o.push(16);
+                o.extend_from_slice(&node.to_le_bytes());
+                put_bytes(&mut o, der);
+            }
+            Msg::Ready {
+                node,
+                t0_ms,
+                selftest_failed,
+                barriers,
+            } => {
+                o.push(17);
+                o.extend_from_slice(&node.to_le_bytes());
+                o.extend_from_slice(&t0_ms.to_le_bytes());
+                o.extend_from_slice(&selftest_failed.to_le_bytes());
+                o.extend_from_slice(&barriers.to_le_bytes());
+            }
+            Msg::NodeAllocated { node } => {
+                o.push(18);
+                o.extend_from_slice(&node.to_le_bytes());
+            }
+            Msg::Issued { chain, root } => {
+                o.push(19);
+                put_chain(&mut o, chain);
+                put_bytes(&mut o, root);
+            }
+            Msg::TickStats {
+                ticks,
+                p50_us,
+                p99_us,
+                p999_us,
+                max_us,
+                entities,
+                avatars,
+                cell_changes,
+                overruns,
+            } => {
+                o.push(21);
+                o.extend_from_slice(&ticks.to_le_bytes());
+                for v in [p50_us, p99_us, p999_us, max_us, entities] {
+                    o.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in [avatars, cell_changes, overruns] {
+                    o.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Msg::Failed { code, message } => {
+                o.push(20);
+                o.extend_from_slice(&code.to_le_bytes());
+                put_bytes(
+                    &mut o,
+                    message.get(..message.len().min(1024)).unwrap_or_default(),
+                );
+            }
+        }
+        o
+    }
+
+    /// Decodes one message (total: every input either decodes exactly or is refused).
+    pub fn decode(b: &[u8]) -> Result<Msg, Malformed> {
+        if b.len() > MAX_MESSAGE {
+            return Err(Malformed("too long"));
+        }
+        let mut r = R { b };
+        let m = match r.u8()? {
+            1 => Msg::Start(r.bytes(MAX_BYTES)?),
+            2 => Msg::Credentials {
+                chain: r.chain()?,
+                root: r.bytes(MAX_BYTES)?,
+            },
+            3 => Msg::Link {
+                peer: r.u32()?,
+                peer_kind: r.u8()?,
+                client: match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Malformed("bool")),
+                },
+            },
+            4 => Msg::Stop,
+            5 => Msg::AllocNode { kind: r.u8()? },
+            6 => Msg::Issue {
+                node: r.u32()?,
+                kind: r.u8()?,
+                csr: r.bytes(MAX_BYTES)?,
+            },
+            7 => Msg::ChildExited { node: r.u32()? },
+            8 => Msg::GoPublic,
+            16 => Msg::Csr {
+                node: r.u32()?,
+                der: r.bytes(MAX_BYTES)?,
+            },
+            17 => Msg::Ready {
+                node: r.u32()?,
+                t0_ms: r.u64()?,
+                selftest_failed: r.u32()?,
+                barriers: r.u32()?,
+            },
+            18 => Msg::NodeAllocated { node: r.u32()? },
+            19 => Msg::Issued {
+                chain: r.chain()?,
+                root: r.bytes(MAX_BYTES)?,
+            },
+            21 => Msg::TickStats {
+                ticks: r.u64()?,
+                p50_us: r.u32()?,
+                p99_us: r.u32()?,
+                p999_us: r.u32()?,
+                max_us: r.u32()?,
+                entities: r.u32()?,
+                avatars: r.u64()?,
+                cell_changes: r.u64()?,
+                overruns: r.u64()?,
+            },
+            20 => Msg::Failed {
+                code: r.u16()?,
+                message: r.bytes(1024)?,
+            },
+            _ => return Err(Malformed("unknown type")),
+        };
+        r.end()?;
+        Ok(m)
+    }
+}
+
+/// A control-channel failure.
+#[derive(Debug, thiserror::Error)]
+pub enum CtlError {
+    /// I/O.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// The peer closed the channel.
+    #[error("control channel closed")]
+    Closed,
+    /// A malformed message.
+    #[error(transparent)]
+    Malformed(#[from] Malformed),
+}
+
+/// A connected `SOCK_SEQPACKET` pair (close-on-exec; the spawner clears it on the child's end only while spawning).
+pub fn pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(std::io::Error::from)
+}
+
+/// A connected `SOCK_STREAM` pair for one bus link (close-on-exec).
+pub fn stream_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(std::io::Error::from)
+}
+
+/// Sends `msg` with `fds` attached.
+pub fn send(sock: BorrowedFd<'_>, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
+    let bytes = msg.encode();
+    if bytes.len() > MAX_MESSAGE || fds.len() > MAX_FDS {
+        return Err(CtlError::Malformed(Malformed("too large to send")));
+    }
+    let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+    let mut anc = SendAncillaryBuffer::new(&mut space);
+    if !fds.is_empty() && !anc.push(SendAncillaryMessage::ScmRights(fds)) {
+        return Err(CtlError::Malformed(Malformed("ancillary space")));
+    }
+    let n = rustix::net::sendmsg(sock, &[IoSlice::new(&bytes)], &mut anc, SendFlags::NOSIGNAL)
+        .map_err(std::io::Error::from)?;
+    if n != bytes.len() {
+        return Err(CtlError::Malformed(Malformed("short send")));
+    }
+    Ok(())
+}
+
+/// Receives one message and its descriptors (blocking). Extra descriptors beyond [`MAX_FDS`] are closed.
+pub fn recv(sock: BorrowedFd<'_>) -> Result<(Msg, Vec<OwnedFd>), CtlError> {
+    let mut buf = vec![0u8; MAX_MESSAGE];
+    let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+    let mut anc = RecvAncillaryBuffer::new(&mut space);
+    let r = rustix::net::recvmsg(
+        sock,
+        &mut [IoSliceMut::new(&mut buf)],
+        &mut anc,
+        RecvFlags::CMSG_CLOEXEC,
+    )
+    .map_err(std::io::Error::from)?;
+    let mut fds = Vec::new();
+    for m in anc.drain() {
+        if let RecvAncillaryMessage::ScmRights(it) = m {
+            for fd in it {
+                if fds.len() < MAX_FDS {
+                    fds.push(fd);
+                }
+            }
+        }
+    }
+    if r.bytes == 0 {
+        return Err(CtlError::Closed);
+    }
+    if r.flags.contains(rustix::net::ReturnFlags::TRUNC) {
+        return Err(CtlError::Malformed(Malformed("truncated datagram")));
+    }
+    let msg = Msg::decode(buf.get(..r.bytes).unwrap_or_default())?;
+    Ok((msg, fds))
+}
+
+/// A clonable sending half (the receiving half is read by one thread).
+#[derive(Debug, Clone)]
+pub struct Sender(std::sync::Arc<OwnedFd>);
+
+impl Sender {
+    /// Wraps a channel end.
+    pub fn new(fd: std::sync::Arc<OwnedFd>) -> Self {
+        Self(fd)
+    }
+    /// Sends `msg` with `fds`.
+    pub fn send(&self, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
+        send(self.0.as_fd(), msg, fds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all() -> Vec<Msg> {
+        vec![
+            Msg::Start(b"{}".to_vec()),
+            Msg::Credentials {
+                chain: vec![vec![1, 2], vec![3]],
+                root: vec![4],
+            },
+            Msg::Link {
+                peer: 7,
+                peer_kind: 3,
+                client: true,
+            },
+            Msg::Stop,
+            Msg::AllocNode { kind: 2 },
+            Msg::Issue {
+                node: 9,
+                kind: 1,
+                csr: vec![5; 10],
+            },
+            Msg::ChildExited { node: 4 },
+            Msg::GoPublic,
+            Msg::Csr {
+                node: 3,
+                der: vec![1],
+            },
+            Msg::Ready {
+                node: 2,
+                t0_ms: 77,
+                selftest_failed: 0,
+                barriers: 3,
+            },
+            Msg::NodeAllocated { node: 11 },
+            Msg::Issued {
+                chain: vec![vec![9]],
+                root: vec![8],
+            },
+            Msg::Failed {
+                code: 3,
+                message: b"no".to_vec(),
+            },
+            Msg::TickStats {
+                ticks: 1,
+                p50_us: 2,
+                p99_us: 3,
+                p999_us: 4,
+                max_us: 5,
+                entities: 6,
+                avatars: 7,
+                cell_changes: 8,
+                overruns: 9,
+            },
+        ]
+    }
+
+    #[test]
+    fn round_trip_every_message() {
+        for m in all() {
+            assert_eq!(Msg::decode(&m.encode()).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn decoder_is_total_on_prefixes_and_flips() {
+        for m in all() {
+            let b = m.encode();
+            for n in 0..b.len() {
+                let _ = Msg::decode(&b[..n]); // must not panic
+                assert!(Msg::decode(&b[..n]).is_err() || n == b.len());
+            }
+            for i in 0..b.len() {
+                for bit in 0..8 {
+                    let mut c = b.clone();
+                    c[i] ^= 1 << bit;
+                    let _ = Msg::decode(&c);
+                }
+            }
+            let mut long = b.clone();
+            long.push(0);
+            assert!(Msg::decode(&long).is_err(), "trailing bytes refused");
+        }
+        assert!(Msg::decode(&[2, 0]).is_err(), "empty chain refused");
+        assert!(Msg::decode(&[2, 9]).is_err(), "long chain refused");
+        let mut huge = vec![1u8];
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Msg::decode(&huge).is_err());
+    }
+
+    #[test]
+    fn descriptors_cross_the_channel() {
+        let (a, b) = pair().unwrap();
+        let (x, y) = stream_pair().unwrap();
+        send(
+            a.as_fd(),
+            &Msg::Link {
+                peer: 5,
+                peer_kind: 1,
+                client: false,
+            },
+            &[x.as_fd()],
+        )
+        .unwrap();
+        let (m, fds) = recv(b.as_fd()).unwrap();
+        assert!(matches!(m, Msg::Link { peer: 5, .. }));
+        assert_eq!(fds.len(), 1);
+        // The received descriptor is the same socket: bytes written on y arrive on it.
+        use std::io::{Read, Write};
+        let mut got = std::os::unix::net::UnixStream::from(fds.into_iter().next().unwrap());
+        let mut other = std::os::unix::net::UnixStream::from(y);
+        other.write_all(b"hi").unwrap();
+        let mut buf = [0u8; 2];
+        got.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hi");
+        drop(x);
+        drop(a);
+        assert!(matches!(recv(b.as_fd()), Err(CtlError::Closed)));
+    }
+}

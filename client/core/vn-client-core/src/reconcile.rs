@@ -296,7 +296,9 @@ mod tests {
 
     proptest! {
         #[test]
-        fn blend_applies_exactly_the_error(err in -3.9f32..3.9, dts in proptest::collection::vec(1u32..60_000, 1..50)) {
+        // Frame times are >= 1 ms so that 1,000 frames always cover BLEND_US (150 ms); with 1 µs frames the loop
+        // below would stop after 1 ms and the property would fail for a test-harness reason, not a code defect.
+        fn blend_applies_exactly_the_error(err in -3.9f32..3.9, dts in proptest::collection::vec(1_000u32..60_000, 1..50)) {
             prop_assume!(err.abs() > IGNORE_DISTANCE_M);
             let mut o = OwnedState::new(1);
             let s = o.record_sent(at(50.0));

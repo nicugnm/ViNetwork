@@ -197,7 +197,9 @@ async fn client_relay_gateway_handshake_data_and_rebind_over_loopback_udp() {
     assert_eq!(rig.client.state(), ClientState::Connected);
     assert_eq!(rig.model.decode_errors, 0);
     assert_eq!(rig.model.spawns.len(), 5, "player + 4 NPCs");
-    assert!(rig.model.own_slot().is_some());
+    let own = rig.model.own_slot().expect("own entity");
+    assert_eq!(rig.model.grants.get(&own), Some(&0), "own entity granted");
+    assert_eq!(rig.model.grants.len(), 1);
     let deltas = rig.model.records.iter().filter(|r| r.2 > 0).count();
     assert!(deltas > 0, "acked baselines turn records into deltas");
     // The relay validated the client's flow once the gateway vouched for it (keep-alive after CONNECTED).

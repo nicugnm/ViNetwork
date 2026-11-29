@@ -42,6 +42,12 @@ fn benches(c: &mut Criterion) {
     c.bench_function("classify/request", |b| {
         b.iter(|| classify(black_box(&request), UNIX_MS / 1000, 45))
     });
+    // T7 gateway choice per connection request (vn_net::select: one HMAC per live gateway, then a sort).
+    let sel = GatewaySelectKey::new([2; 32]);
+    let live: Vec<NodeId> = (1..=10).map(NodeId::new).collect();
+    c.bench_function("select/gateway_of_10", |b| {
+        b.iter(|| sel.select(black_box(&[7; 24]), 1, black_box(&live)))
+    });
 
     // Established flow: the per-packet forwarding decision.
     let now = Instant::now();

@@ -24,7 +24,7 @@ use vn_gateway::{Edge, EdgeConfig, Gateway, GatewayConfig};
 use vn_net::crypto::Key;
 use vn_net::{ClientEvent, RouteConfig, Server, ServerConfig};
 use vn_proto::control::{Kick, RouteTicketMsg, Welcome, decode_message, open_envelope, types};
-use vn_proto::replctl::{self, Despawn, Spawn};
+use vn_proto::replctl::{self, Despawn, OwnershipGrant, OwnershipRevoke, Spawn};
 use vn_proto::vnp::chunk_type;
 use vn_repl::bits::BitReader;
 use vn_repl::delta::{ReceivedHistory, RecordHeader, decode_kin_delta};
@@ -172,6 +172,7 @@ impl CellStream {
                     velocity: Vec3::new(1.0, 0.5, 0.0),
                     heading: 64,
                     owner: None,
+                    ownership_epoch: None,
                 });
             } else {
                 spawns.push(SpawnIn {
@@ -187,6 +188,7 @@ impl CellStream {
                     },
                     controller: ctl,
                     owner: ctl,
+                    ownership_epoch: vn_types::OwnershipEpoch::ZERO,
                 });
             }
         }
@@ -224,6 +226,8 @@ pub struct ClientModel {
     pub kicks: Vec<Kick>,
     pub spawns: HashMap<ClientSlot, Spawn>,
     pub despawns: usize,
+    /// Slots this client was granted (`OwnershipGrant`, not revoked) → ownership epoch.
+    pub grants: HashMap<ClientSlot, u16>,
     pub history: HashMap<ClientSlot, ReceivedHistory>,
     /// `(slot, tick, baseline_age, position)` for every decoded record.
     pub records: Vec<(ClientSlot, u64, u8, Vec3)>,
@@ -272,7 +276,24 @@ impl ClientModel {
             t if t == replctl::types::DESPAWN => {
                 if let Ok(d) = decode_message::<Despawn>(&env) {
                     self.spawns.remove(&d.slot);
+                    self.grants.remove(&d.slot);
                     self.despawns += 1;
+                }
+            }
+            t if t == replctl::types::OWNERSHIP_GRANT => {
+                match decode_message::<OwnershipGrant>(&env) {
+                    // A grant always follows its Spawn on the ordered CONTROL channel.
+                    Ok(g) if self.spawns.contains_key(&g.slot) => {
+                        self.grants.insert(g.slot, g.ownership_epoch);
+                    }
+                    _ => self.decode_errors += 1,
+                }
+            }
+            t if t == replctl::types::OWNERSHIP_REVOKE => {
+                if let Ok(r) = decode_message::<OwnershipRevoke>(&env)
+                    && self.grants.get(&r.slot) == Some(&r.ownership_epoch)
+                {
+                    self.grants.remove(&r.slot);
                 }
             }
             _ => self.control_unknown += 1,

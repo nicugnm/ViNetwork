@@ -103,7 +103,7 @@ fn every_field_of_the_tuple_is_checked() {
 }
 
 #[test]
-fn signatures_bind_every_field_the_world_and_the_key() {
+fn signatures_bind_every_field_and_the_key() {
     let good = signer().sign_resolve(resolve(7)).unwrap();
     let k = LeaseEpoch::new(3);
     // An epoch inflated after signing (a Byzantine carrier editing the Resolve).
@@ -127,17 +127,12 @@ fn signatures_bind_every_field_the_world_and_the_key() {
         verifier().accept(&flipped, E, WINNER, k, None),
         Err(ResolveRejection::BadSignature)
     );
-    // Another world's cell manager, or the same key pinned for another world.
-    let foreign = DecisionSigner::from_secret(&[8; 32], WORLD)
+    // Another world's cell manager: worlds are separated by key (each world has its own CA and cm key, B9).
+    let foreign = DecisionSigner::from_secret(&[8; 32], WorldId::new(1))
         .sign_resolve(resolve(7))
         .unwrap();
     assert_eq!(
         verifier().accept(&foreign, E, WINNER, k, None),
-        Err(ResolveRejection::BadSignature)
-    );
-    let mut other_world = ResolveVerifier::new(signer().verifying_key(), WorldId::new(1));
-    assert_eq!(
-        other_world.accept(&good, E, WINNER, k, None),
         Err(ResolveRejection::BadSignature)
     );
     // A failed Resolve does not burn the decision id: the genuine one is still accepted afterwards.
@@ -227,6 +222,42 @@ async fn cell_manager_records_and_signs_resolves() {
     }];
     let r3 = cm.arbitrate(E, &claims).await.unwrap();
     assert_eq!(r3.resolve.epoch, AuthorityEpoch::new(32));
+}
+
+#[test]
+fn one_definition_with_vn_repl() {
+    // The cm's typed view and the wire Resolve are the same bytes and the same signature (wave-2 reconciliation).
+    let s = signer().sign_resolve(resolve(7)).unwrap();
+    let wire = s.to_repl();
+    assert_eq!(
+        encode_to_vec(&s, 256).unwrap(),
+        encode_to_vec(&wire, 256).unwrap()
+    );
+    let public = signer().public_key();
+    assert!(vn_repl::authority::ed25519::verify(
+        &public,
+        &wire.body.digest(),
+        &wire.signature
+    ));
+    assert_eq!(vn_cell_manager::SignedResolve::from_repl(&wire), s);
+    // Records are signed the same way, over the vn-repl digest.
+    let body = vn_repl::AuthorityRecordBody {
+        entity: E,
+        epoch: AuthorityEpoch::new(12),
+        holder: vn_types::CellLeaseToken {
+            cell: WINNER,
+            lease_epoch: LeaseEpoch::new(3),
+        },
+        decision: vn_repl::DecisionId(1 << 63),
+        request: vn_repl::FetchId(4),
+    };
+    let rec = signer().sign_record(body);
+    assert!(vn_repl::authority::ed25519::verify(
+        &public,
+        &body.digest(),
+        &rec.signature
+    ));
+    assert!(verifier().record_signature_ok(&rec));
 }
 
 proptest! {

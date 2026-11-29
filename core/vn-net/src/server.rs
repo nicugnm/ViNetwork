@@ -1223,13 +1223,11 @@ impl Server {
                             }
                         }
                     }
-                    if ty == chunk_type::TIMESYNC {
-                        // C→S layout: client_time u32, server_tick u32, tick_phase u16, interp_delay u8, echo u32.
-                        if let Some(echo) =
-                            body.get(11..15).and_then(|b| <[u8; 4]>::try_from(b).ok())
-                        {
-                            s.path.on_echo(now, u32::from_le_bytes(echo));
-                        }
+                    if ty == chunk_type::TIMESYNC
+                        && let Ok(TimeSync::ClientToServer { echo, .. }) =
+                            TimeSync::decode(Direction::ClientToServer, &body)
+                    {
+                        s.path.on_echo(now, echo);
                     }
                     Some(ServerEvent::Chunk {
                         client: id,

@@ -16,6 +16,10 @@ thiserror = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
+# tests/registry_vn_repl.rs: the registry against the codecs' Versioned constants and digests (vn-repl depends
+# only on vn-types, so this is not a cycle)
+vn-repl = { workspace = true }
+sha2 = { workspace = true }
 
 [[bench]]
 name = "proto"

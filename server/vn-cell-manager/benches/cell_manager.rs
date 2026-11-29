@@ -146,5 +146,38 @@ fn bench_cold_start(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_resolve, bench_consensus, bench_cold_start);
+fn bench_report_verify(c: &mut Criterion) {
+    // A4 "never a bare report": the cost the cell manager pays per signed Offer a C4 report relies on (lease
+    // history lookup + Ed25519 verification), the dominant sweep cost.
+    use vn_repl::OfferSigner;
+    use vn_repl::authority::ed25519::{Ed25519Signer, verify};
+    let signer = Ed25519Signer::from_secret(NodeId::new(4), [5; 32]);
+    let public = signer.public();
+    let header = vn_repl::OfferHeader {
+        entity: EntityId::new(42).unwrap(),
+        epoch: AuthorityEpoch::new(3),
+        source: vn_types::CellLeaseToken {
+            cell: CellId::new(1),
+            lease_epoch: LeaseEpoch::new(2),
+        },
+        target: CellId::new(2),
+        decision: None,
+    };
+    let offer = header.sign(&signer);
+    c.bench_function("report_offer_verify", |b| {
+        b.iter(|| {
+            let o = black_box(&offer);
+            verify(&public, &o.header.digest(), &o.signature)
+        })
+    });
+    let _ = signer.node();
+}
+
+criterion_group!(
+    benches,
+    bench_resolve,
+    bench_consensus,
+    bench_cold_start,
+    bench_report_verify
+);
 criterion_main!(benches);

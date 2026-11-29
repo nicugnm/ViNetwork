@@ -35,7 +35,7 @@ use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tracing::Instrument as _;
-use vn_types::{BoundedString, CellId, MessageType, NodeId, Tick};
+use vn_types::{BoundedString, CellId, CellLeaseToken, MessageType, NodeId, Tick};
 
 use crate::authz::{
     AuthzViews, Denial, LeaseRule, LeaseStatus, Plane, Rule, StreamClass, check_kind, check_lease,
@@ -725,7 +725,8 @@ struct LinkState {
 
 struct Pending {
     expect: MessageType,
-    tx: oneshot::Sender<Result<BusMessage, RpcError>>,
+    /// The response and the `(cell, lease_epoch)` of its frame header (checked by the receive pipeline).
+    tx: oneshot::Sender<Result<(BusMessage, Option<CellLeaseToken>), RpcError>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -914,6 +915,20 @@ impl Link {
         meta: SendMeta,
         timeout: Duration,
     ) -> Result<R::Response, RpcError> {
+        self.request_leased(req, meta, timeout)
+            .await
+            .map(|(r, _)| r)
+    }
+
+    /// Like [`Link::request`], also returning the `(cell, lease_epoch)` the response frame carried. For responses
+    /// whose rule requires a lease (e.g. `AuthorityAnswer`), the receive pipeline has checked it is the responder's
+    /// current lease (B4), so the caller learns **which** Cell answered.
+    pub async fn request_leased<R: Request>(
+        &self,
+        req: &R,
+        meta: SendMeta,
+        timeout: Duration,
+    ) -> Result<(R::Response, Option<CellLeaseToken>), RpcError> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(RpcError::DeadlineExceeded)?;
@@ -949,7 +964,7 @@ impl Link {
             self.inner.enqueue_wait(frame, plane, tag).await?;
             rx.await.map_err(|_| RpcError::LinkClosed)?
         };
-        let msg = match tokio::time::timeout_at(deadline, exchange).await {
+        let (msg, lease) = match tokio::time::timeout_at(deadline, exchange).await {
             Err(_) => return Err(RpcError::DeadlineExceeded),
             Ok(r) => r?,
         };
@@ -958,9 +973,9 @@ impl Link {
                 code: e.code,
                 detail: e.detail.as_str().to_owned(),
             }),
-            other => {
-                R::Response::try_from(other).map_err(|m| RpcError::BadResponse(m.message_type()))
-            }
+            other => R::Response::try_from(other)
+                .map(|r| (r, lease))
+                .map_err(|m| RpcError::BadResponse(m.message_type())),
         }
     }
 
@@ -1149,7 +1164,7 @@ impl LinkInner {
         tracing::debug!(link = self.id.0, peer = %self.peer, ?reason, dropped, "bus link closed");
     }
 
-    fn complete(&self, bus: &BusInner, corr: u64, msg: BusMessage) {
+    fn complete(&self, bus: &BusInner, corr: u64, msg: BusMessage, lease: Option<CellLeaseToken>) {
         let pending = lock(&self.state).pending.remove(&corr);
         let Some(p) = pending else {
             self.bus_stats(|s| &s.late_responses, 1);
@@ -1159,7 +1174,7 @@ impl LinkInner {
         let ty = msg.message_type();
         if ty == p.expect || matches!(msg, BusMessage::BusError(_)) {
             self.bus_stats(|s| &s.responses, 1);
-            let _ = p.tx.send(Ok(msg));
+            let _ = p.tx.send(Ok((msg, lease)));
         } else {
             bus.emit(SecurityEvent::new(
                 SecurityEventKind::BadResponse,
@@ -1467,7 +1482,7 @@ async fn process(
     }
     let reply = match header.rpc {
         RpcMeta::Response { corr } => {
-            link.complete(bus, corr, message);
+            link.complete(bus, corr, message, header.lease);
             return Step::Done;
         }
         RpcMeta::Request { corr, deadline_ms } => {

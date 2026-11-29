@@ -48,6 +48,16 @@ struct Args {
     /// Start the in-process dev-server double on 127.0.0.1 and connect to it.
     #[arg(long)]
     dev_server: bool,
+    /// A running server's loopback address (e.g. `vn-server run --profile dev`); with --token-key-file the client
+    /// mints its own loopback dev token (dev worlds only: `vn_net::DevTokenMint`).
+    #[arg(long, conflicts_with_all = ["dev_server", "token_file"], requires = "token_key_file")]
+    server: Option<std::net::SocketAddr>,
+    /// The server's dev connect-token key file (64 hex digits; `vn-server` writes `<world>/run/dev/token.key`).
+    #[arg(long, requires = "server")]
+    token_key_file: Option<PathBuf>,
+    /// World id for the dev token's user data (`vn-server` prints it as `--world-id`).
+    #[arg(long, default_value_t = 0)]
+    world_id: u64,
     /// Dev-server NPC count.
     #[arg(long, default_value_t = 4)]
     npcs: u32,
@@ -189,6 +199,54 @@ fn event_name(kind: u32) -> &'static str {
 }
 
 /// A connect token from a file: raw 2,048 bytes, or 4,096 hex digits (whitespace ignored).
+/// A loopback dev token for `session` at `addr`, sealed with the server's dev key (dev worlds only).
+fn mint_dev_token(
+    addr: std::net::SocketAddr,
+    key_file: &std::path::Path,
+    world: u64,
+    session: u64,
+) -> Result<(Vec<u8>, u64, String)> {
+    if !addr.ip().is_loopback() {
+        bail!("dev tokens are loopback-only (vn_net::DevTokenMint)");
+    }
+    if world == 0 {
+        bail!("--world-id is required with --token-key-file (vn-server prints it)");
+    }
+    let text = std::fs::read_to_string(key_file)
+        .with_context(|| format!("reading {}", key_file.display()))?;
+    let text = text.trim();
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "{}: a connect-token key is 64 hex digits",
+            key_file.display()
+        );
+    }
+    let mut key = [0u8; 32];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).context("hex")?;
+    }
+    let session = if session == 0 {
+        // A session id from the clock (dev only; two clients in the same millisecond would collide).
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| u64::try_from(d.as_millis()).unwrap_or(1))
+    } else {
+        session
+    };
+    let id = vn_types::SessionId::new(session).map_err(|e| anyhow::anyhow!("session id: {e}"))?;
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mint = vn_net::DevTokenMint::new(
+        vn_net::crypto::Key::from_bytes(key),
+        vn_types::WorldId::new(world),
+    );
+    let token = mint
+        .mint(id, &[addr], unix, &mut rand::rng())
+        .map_err(|e| anyhow::anyhow!("minting: {e}"))?;
+    Ok((token.to_vec(), session, addr.to_string()))
+}
+
 fn read_token(path: &std::path::Path) -> Result<Vec<u8>> {
     let raw = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if raw.len() == VN_CORE_CONNECT_TOKEN_BYTES {
@@ -241,7 +299,20 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let minted = match (&args.server, &args.token_key_file) {
+        (Some(addr), Some(key_file)) => Some(mint_dev_token(
+            *addr,
+            key_file,
+            args.world_id,
+            args.session,
+        )?),
+        _ => None,
+    };
     let (token, session, address) = match (&args.token_file, &server) {
+        _ if minted.is_some() => {
+            let (t, session, addr) = minted.context("dev token")?;
+            (t, session, addr)
+        }
         (Some(path), _) => {
             let token = read_token(path)?;
             let t = vn_proto::netcode::ConnectToken::decode(&token)
@@ -257,7 +328,9 @@ fn main() -> Result<()> {
             let (t, session) = s.mint_token().context("minting a dev token")?;
             (t.to_vec(), session, s.addr().to_string())
         }
-        (None, None) => bail!("pass --token-file <file> or --dev-server"),
+        (None, None) => bail!(
+            "pass --token-file <file>, --server <addr> --token-key-file <file>, or --dev-server"
+        ),
     };
 
     // SAFETY: loading a shared library runs its initialisers; the adapter is a trusted, locally built artefact here

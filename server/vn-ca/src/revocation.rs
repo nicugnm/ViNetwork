@@ -8,7 +8,8 @@
 //! issued for that NodeId has expired (its `horizon`): after that the certificates fail on expiry alone.
 //!
 //! Snapshots use the bounded `vn-types` codec (B1) so they can travel over the bus; signing them is the cell
-//! manager's job (TODO(M1-integration): cm-signed distribution, contracts B11).
+//! manager's job (`TODO(M3)`: cm-signed distribution to every host, contracts B11; in a cluster of one the bus
+//! `CertDenyList` message and [`crate::bus::CaPeerVerifier::merge`] carry it).
 
 use std::collections::BTreeMap;
 

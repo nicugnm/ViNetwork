@@ -30,7 +30,13 @@ vn-proto = { workspace = true }
 rand = { workspace = true }
 # socket2 0.6.5, MIT OR Apache-2.0 (crates.io, checked 2026-11-29; already in Cargo.lock through tokio): sizes the
 # UDP receive buffer of the serve-echo / serve-dev servers (SO_RCVBUF), the wave-1 2,000-bot drop fix.
-socket2 = "0.6.5"
+socket2 = { workspace = true }
+
+# `--gateway`: the real gateway (vn_gateway::Edge over vn_net::Server) as the bots' in-process target (src/gwsim.rs);
+# its stand-in cell manager signs the AuthorityRecords answering the gateway's authority fetches (ed25519-dalek,
+# BSD-3-Clause, already a workspace dependency).
+vn-gateway = { workspace = true }
+ed25519-dalek = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -1,0 +1,1541 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The cell manager's bus endpoint (contracts §3.3 B4/B8/B11, §3.4 A3-A5, §3.5 C4, §5.4; ADR-0003 §D3, §D7;
+//! ADR-0002 §D9).
+//!
+//! | Inbound | Handling |
+//! |---|---|
+//! | `NodeHeartbeat` (request) | renews the node's leases (§5.4), B8 clock sample ([`crate::clocks`]), `HeartbeatAck` |
+//! | `EntityIdBlockRequest` (request) | grants a block (high-water mark durable first), answers it and broadcasts an `EntityIdBlockNotice` to every worker, gateway, store and services link (receivers need other nodes' grants for unseen-id checks, A3/C6) |
+//! | `AuthorityFetch` (request) | the A3 gap answer: a chain walk with `AuthorityQuery` over `Holder`/`Moved` answers from the receiver's anchor (or the entity's creator), ≤8 hops, each `Moved` link's signature checked against the lease history; answered with a cm-signed `AuthorityRecord` |
+//! | `RtjReturn` | C4 reports of a pending sweep; every signed Offer and Resolve a report relies on is verified first (A4: never a bare report) |
+//! | `CellLeaseRelease` | a FAULTED Cell surrendered its lease: released at once and swept |
+//! | `AuthorityEscalate` | counted and traced; the target's fate is settled by the sweep if it is fenced (`TODO(M2)`: live-target arbitration) |
+//!
+//! | Outbound | When |
+//! |---|---|
+//! | `PartitionMapDelta` (full map, `base_version = 0`) | on every published map change and to every new link |
+//! | `CellLeaseGrant` | to the holder after each grant (placement: least-loaded live worker) |
+//! | `CellFenced{X, lease_epoch, named}` | when X's holder expired (nodes expiring together are fenced in **one** sweep, rule (d)) or X surrendered its lease; `named` = X's last committed batch (from the store) |
+//! | `SweepResult` | the A4 sweep's Drop, ReleaseCopy and Activate (with a freshly logged and signed Resolve) per Cell; a fenced Cell's actions wait for its replacement's grant, and every replacement gets one (possibly empty), so it leaves RECOVERING |
+//!
+//! The service never trusts a body for identity: the sender is the link's certificate identity (B4), and the bus
+//! already checked role, domain and (where the rule requires it) the sender's current lease against
+//! [`CmLeaseView`], the committed lease table.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Semaphore, watch};
+use vn_bus::msg::{
+    Aabb, AnswerKind, AuthorityEscalate, AuthorityQuery, BusErrorCode, CELL_FENCED_NAMED_MAX,
+    CellFenced, CellLeaseGrant, CellLeaseRelease, CheckpointBatch, CheckpointLatest,
+    EntityIdBlockGrant, EntityIdBlockNotice, GrantMode, HeartbeatAck, MapChange, PartitionMapDelta,
+    SWEEP_RESULT_MAX_ACTIONS, SweepResult,
+};
+use vn_bus::{
+    AssignmentView, Bus, BusMessage, Inbound, Inbox, LeaseHolder, LeaseView, Link, LinkId,
+    Message as BusMsg,
+};
+use vn_repl::authority::ed25519;
+use vn_repl::{
+    AuthorityFetch, AuthorityRecordBody, DecisionId, EntityRecord, LiveReport, LiveState,
+    SignedOffer, SweepAction, Winner,
+};
+use vn_storage::SmStore;
+use vn_types::{
+    AuthorityEpoch, BoundedVec, CellId, CellLeaseToken, EntityId, LeaseEpoch, NodeId, ResourceId,
+    Role, Tick, UnixMillis,
+};
+
+use crate::manager::{CellManager, CmConfig, CmError};
+use crate::partition_map::PartitionMap;
+use crate::security;
+use crate::state::{ConsensusState, LeaseState};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Views
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The cell manager's receive-side lease view (B4): the committed lease table, held leases only (`GRANTED` or
+/// `REVOKING`), so a fenced or released Cell's frames find no current lease.
+#[derive(Clone)]
+pub struct CmLeaseView {
+    sm: SmStore<CmConfig, ConsensusState>,
+}
+
+impl core::fmt::Debug for CmLeaseView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CmLeaseView").finish_non_exhaustive()
+    }
+}
+
+impl CmLeaseView {
+    pub(crate) fn new(sm: SmStore<CmConfig, ConsensusState>) -> Self {
+        Self { sm }
+    }
+}
+
+impl LeaseView for CmLeaseView {
+    fn cell_lease(&self, cell: CellId) -> Option<LeaseHolder> {
+        self.sm.read(|s| {
+            s.cell(cell).filter(|l| l.state.is_held()).and_then(|l| {
+                l.holder.map(|holder| LeaseHolder {
+                    holder,
+                    lease_epoch: l.lease_epoch,
+                })
+            })
+        })
+    }
+}
+
+/// Most `(node, resource)` assignments held `[INVENTED]`.
+pub const MAX_ASSIGNMENTS: usize = 65_536;
+
+/// The cell manager's assignment view (TD5). M1 has no script runtime on the cluster seam, so resource assignment
+/// is an explicit table the supervisor and (from M2) the runtime fill; actor bindings fail closed.
+#[derive(Debug, Default)]
+pub struct Assignments {
+    hosted: RwLock<HashSet<(NodeId, ResourceId)>>,
+}
+
+impl Assignments {
+    /// An empty table (denies everything).
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Records that `node` hosts `resource`; false if the table is full.
+    pub fn host(&self, node: NodeId, resource: ResourceId) -> bool {
+        let mut t = self.hosted.write().unwrap_or_else(PoisonError::into_inner);
+        if t.len() >= MAX_ASSIGNMENTS && !t.contains(&(node, resource.clone())) {
+            return false;
+        }
+        t.insert((node, resource));
+        true
+    }
+    /// Forgets every assignment of `node` (child exit, deny list).
+    pub fn forget_node(&self, node: NodeId) {
+        self.hosted
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(n, _)| *n != node);
+    }
+}
+
+impl AssignmentView for Assignments {
+    fn hosts_resource(&self, node: NodeId, resource: &ResourceId) -> bool {
+        self.hosted
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&(node, resource.clone()))
+    }
+    fn acts_for(&self, _node: NodeId, _actor: vn_bus::msg::Actor) -> bool {
+        // TODO(M2): actor bindings (TD5) come with the runtime's attested caller contexts; fail closed until then.
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Configuration and counters
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Parameters of the bus endpoint (`[INVENTED]` defaults unless a contract is cited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmBusConfig {
+    /// The store's node (`CheckpointLatest` for `CellFenced.named` and the sweep's batches).
+    pub store: Option<NodeId>,
+    /// How long a sweep waits for C4 reports (ADR-0003 §D7: 500 ms).
+    pub report_wait: Duration,
+    /// Period of the session sweep, placement, re-grants and sweep completion.
+    pub poll_interval: Duration,
+    /// Deadline of requests to the store.
+    pub rpc_timeout: Duration,
+    /// Deadline of one `AuthorityQuery` hop.
+    pub query_timeout: Duration,
+    /// Most hops of a fetch chain walk (ADR-0003 §D7: 8).
+    pub max_hops: usize,
+    /// Concurrent fetches (the fetch budget; over it receivers get `Busy` and retry with backoff).
+    pub max_fetches: usize,
+    /// Concurrent request handlers needing the ConsensusLog (id blocks, releases).
+    pub max_inflight: usize,
+    /// Grant vacant Cells to live workers automatically (least loaded first). Fenced Cells are always re-granted
+    /// (Recover) once their holder may no longer act (§5.4: ≥6 s after its last acknowledged heartbeat).
+    pub auto_place: bool,
+}
+
+impl Default for CmBusConfig {
+    fn default() -> Self {
+        Self {
+            store: None,
+            report_wait: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(100),
+            rpc_timeout: Duration::from_secs(2),
+            query_timeout: Duration::from_millis(500),
+            max_hops: 8,
+            max_fetches: 256,
+            max_inflight: 1024,
+            auto_place: true,
+        }
+    }
+}
+
+/// Counters of the bus endpoint.
+#[derive(Debug, Default)]
+pub struct CmBusStats {
+    /// Heartbeats acknowledged.
+    pub heartbeats: AtomicU64,
+    /// Heartbeats refused.
+    pub heartbeats_refused: AtomicU64,
+    /// Id blocks granted.
+    pub id_blocks: AtomicU64,
+    /// Fetches answered with a record.
+    pub records: AtomicU64,
+    /// Fetches refused (chain broken, over budget).
+    pub fetches_refused: AtomicU64,
+    /// Sweeps started.
+    pub sweeps_started: AtomicU64,
+    /// Sweeps finished.
+    pub sweeps_finished: AtomicU64,
+    /// Live reports accepted as evidence.
+    pub reports_accepted: AtomicU64,
+    /// Live reports refused (unverifiable links, foreign Cells).
+    pub reports_refused: AtomicU64,
+    /// Contested sweep decisions (operator attention, A4).
+    pub contested: AtomicU64,
+    /// Resolves issued by sweeps.
+    pub resolves: AtomicU64,
+    /// Sweep results sent.
+    pub sweep_results: AtomicU64,
+    /// Cell lease grants sent.
+    pub grants: AtomicU64,
+    /// Escalations received.
+    pub escalations: AtomicU64,
+    /// Partition maps sent (all links).
+    pub maps_sent: AtomicU64,
+}
+
+fn bump(c: &AtomicU64) {
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Lease epochs remembered per Cell to verify Offers signed under earlier leases (lineage, RTJ copies).
+const LEASE_HISTORY: usize = 16;
+/// Most pending sweeps `[INVENTED]` (fences are rare; a burst merges into fewer sweeps).
+const MAX_SWEEPS: usize = 256;
+/// Most reports one sweep keeps `[INVENTED]` (≥ the entities of the fenced Cells).
+const MAX_SWEEP_REPORTS: usize = 1 << 20;
+
+#[derive(Debug)]
+struct PendingSweep {
+    fenced: BTreeMap<CellId, LeaseEpoch>,
+    batches: Vec<CheckpointBatch>,
+    started: Instant,
+    awaiting: BTreeSet<NodeId>,
+    reporters: BTreeSet<NodeId>,
+    reports: Vec<LiveReport>,
+}
+
+/// An action owed to a Cell; Activate becomes a signed Resolve only when the winner's lease is known.
+#[derive(Debug, Clone)]
+enum Owed {
+    Activate {
+        record: Box<EntityRecord>,
+        epoch: AuthorityEpoch,
+        ack_to: Vec<CellId>,
+    },
+    Plain(SweepAction),
+}
+
+#[derive(Debug, Default)]
+struct OwedCell {
+    /// The lease epoch the receiving Cell must exceed (a fenced Cell's replacement), if any.
+    after: Option<LeaseEpoch>,
+    actions: Vec<Owed>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    history: BTreeMap<CellId, VecDeque<(LeaseEpoch, NodeId)>>,
+    sent_map: BTreeMap<LinkId, u64>,
+    sweeps: Vec<PendingSweep>,
+    owed: BTreeMap<CellId, OwedCell>,
+    /// Fenced Cells to re-grant (Recover mode).
+    to_recover: BTreeSet<CellId>,
+    /// Cells being swept (not fenced again by the session sweep).
+    sweeping: BTreeSet<(CellId, LeaseEpoch)>,
+    max_seen: BTreeMap<EntityId, AuthorityEpoch>,
+}
+
+impl State {
+    fn remember(&mut self, cell: CellId, lease_epoch: LeaseEpoch, holder: NodeId) {
+        let h = self.history.entry(cell).or_default();
+        if h.iter().any(|(e, _)| *e == lease_epoch) {
+            return;
+        }
+        if h.len() >= LEASE_HISTORY {
+            h.pop_front();
+        }
+        h.push_back((lease_epoch, holder));
+    }
+    fn holder_at(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<NodeId> {
+        self.history
+            .get(&cell)
+            .and_then(|h| h.iter().find(|(e, _)| *e == lease_epoch).map(|(_, n)| *n))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The service
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The cell manager's bus endpoint.
+pub struct CmBus {
+    cm: Arc<CellManager>,
+    bus: Bus,
+    cfg: CmBusConfig,
+    state: Mutex<State>,
+    fetches: Arc<Semaphore>,
+    inflight: Arc<Semaphore>,
+    record_ids: AtomicU64,
+    deny_versions: AtomicU64,
+    stats: CmBusStats,
+}
+
+impl core::fmt::Debug for CmBus {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CmBus")
+            .field("node", &self.bus.local().node())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a fetch got no record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum FetchError {
+    /// No anchor and no creator to start from, or the start Cell holds no lease.
+    #[error("no starting point")]
+    NoStart,
+    /// A hop did not answer (deadline, closed link, no link).
+    #[error("hop did not answer")]
+    NoAnswer,
+    /// A Cell on the chain has no record (`TODO(M2)`: pair corroboration of the claimant instead).
+    #[error("chain broken")]
+    Broken,
+    /// A `Moved` link did not verify, or a holder answered behind the chain (security event).
+    #[error("chain link refused")]
+    BadLink,
+    /// More than `max_hops` hops.
+    #[error("too many hops")]
+    TooLong,
+}
+
+fn wall_ms() -> u64 {
+    UnixMillis::from_system_time(std::time::SystemTime::now())
+        .unwrap_or(UnixMillis::EPOCH)
+        .get()
+}
+
+impl CmBus {
+    /// The endpoint of `cm` on `bus` (whose lease view must be [`CellManager::lease_view`]).
+    pub fn new(cm: Arc<CellManager>, bus: Bus, cfg: CmBusConfig) -> Arc<Self> {
+        // AuthorityRecord decision ids live in their own space (top bit set) so they never collide with the
+        // logged decision ids of Resolves; seeded from the wall clock so they increase across restarts `[INVENTED]`.
+        let seed = (1u64 << 63) | (wall_ms().saturating_mul(1024) & ((1u64 << 63) - 1));
+        let me = Arc::new(Self {
+            fetches: Arc::new(Semaphore::new(cfg.max_fetches.max(1))),
+            inflight: Arc::new(Semaphore::new(cfg.max_inflight.max(1))),
+            cm,
+            bus,
+            cfg,
+            state: Mutex::new(State::default()),
+            record_ids: AtomicU64::new(seed),
+            // CertDenyList versions are monotonic per sender (B11); seeded from the wall clock across restarts.
+            deny_versions: AtomicU64::new(wall_ms()),
+            stats: CmBusStats::default(),
+        });
+        me.learn_map(&me.cm.partition_map());
+        me
+    }
+
+    fn st(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bus.
+    pub fn bus(&self) -> &Bus {
+        &self.bus
+    }
+    /// The cell manager.
+    pub fn cell_manager(&self) -> &Arc<CellManager> {
+        &self.cm
+    }
+    /// Counters.
+    pub fn stats(&self) -> &CmBusStats {
+        &self.stats
+    }
+    /// Sweeps not finished yet.
+    pub fn pending_sweeps(&self) -> usize {
+        self.st().sweeps.len()
+    }
+    /// Cells with sweep actions not yet delivered (waiting for a replacement grant).
+    pub fn owed_cells(&self) -> Vec<CellId> {
+        self.st().owed.keys().copied().collect()
+    }
+
+    /// Serves `inbox` until `stop` turns true: inbound messages, map publication and the periodic work.
+    pub async fn run(self: Arc<Self>, mut inbox: Inbox, mut stop: watch::Receiver<bool>) {
+        // A cold start or restart: every Cell that is neither vacant nor held is fenced and needs a sweep (A4,
+        // ADR-0008 §D4 cold start; live workers report, batches decide).
+        let leftover: BTreeMap<CellId, LeaseEpoch> = self.cm.read(|s| {
+            s.cells()
+                .filter(|(_, l)| matches!(l.state, LeaseState::Expired | LeaseState::Released))
+                .map(|(c, l)| (*c, l.lease_epoch))
+                .collect()
+        });
+        if !leftover.is_empty() {
+            tracing::info!(
+                cells = leftover.len(),
+                "cell manager start: sweeping fenced Cells"
+            );
+            Arc::clone(&self).start_sweep(leftover);
+        }
+        let mut map_rx = self.cm.subscribe_map();
+        let mut poll = tokio::time::interval(self.cfg.poll_interval);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                m = inbox.recv() => match m {
+                    Some(inbound) => Arc::clone(&self).on_inbound(inbound),
+                    None => break,
+                },
+                r = map_rx.changed() => {
+                    if r.is_err() {
+                        break;
+                    }
+                    let map = Arc::clone(&map_rx.borrow_and_update());
+                    self.learn_map(&map);
+                    self.bus.lease_view_changed();
+                    self.publish_map(&map, true);
+                }
+                _ = poll.tick() => self.periodic().await,
+                _ = stop.changed() => {}
+            }
+            if *stop.borrow() {
+                break;
+            }
+        }
+    }
+
+    // ---- map -----------------------------------------------------------------------------------------------
+
+    fn learn_map(&self, map: &PartitionMap) {
+        let mut st = self.st();
+        for c in &map.cells {
+            if let (Some(t), Some(h)) = (c.token(), c.holder) {
+                st.remember(t.cell, t.lease_epoch, h);
+            }
+        }
+    }
+
+    fn map_delta(map: &PartitionMap) -> PartitionMapDelta {
+        let mut changes = Vec::new();
+        for c in &map.cells {
+            let (Some(t), Some(holder)) = (c.token(), c.holder) else {
+                continue;
+            };
+            let Some(bounds) = Aabb::new(c.bounds.min, c.bounds.max) else {
+                continue;
+            };
+            changes.push(MapChange::CellLease {
+                cell: t.cell,
+                auth_space: c.auth_space,
+                interior: None,
+                bounds,
+                holder,
+                lease_epoch: t.lease_epoch,
+            });
+        }
+        for (p, e) in map.partitions.iter().enumerate() {
+            let (Ok(partition), Some(holder)) = (u16::try_from(p), e.holder) else {
+                continue;
+            };
+            if matches!(e.state, LeaseState::Granted | LeaseState::Revoking) {
+                changes.push(MapChange::Partition {
+                    partition,
+                    holder,
+                    lease_epoch: e.lease_epoch,
+                });
+            }
+        }
+        if changes.len() > vn_bus::msg::MAP_DELTA_MAX_CHANGES {
+            // TODO(M3): versioned incremental deltas; a full M1 map stays far below the cap.
+            tracing::error!(
+                entries = changes.len(),
+                "partition map exceeds one delta; truncated"
+            );
+            changes.truncate(vn_bus::msg::MAP_DELTA_MAX_CHANGES);
+        }
+        PartitionMapDelta {
+            version: map.version,
+            base_version: 0,
+            changes: BoundedVec::new(changes).unwrap_or_default(),
+        }
+    }
+
+    /// Sends the full map to every link that has not seen this version yet. `all` (a published change) and the
+    /// new-link path both skip links that already have it: receivers refuse a repeated version as a regression (B11
+    /// monotonic), so a duplicate would raise a false security event.
+    fn publish_map(&self, map: &PartitionMap, all: bool) {
+        let _ = all;
+        if map.version == 0 {
+            return;
+        }
+        let links = self.bus.links();
+        let todo: Vec<Link> = {
+            let mut st = self.st();
+            let live: BTreeSet<LinkId> = links.iter().map(Link::id).collect();
+            st.sent_map.retain(|l, _| live.contains(l));
+            let todo: Vec<Link> = links
+                .into_iter()
+                .filter(|l| !l.is_closed() && !l.peer().has_role(Role::Relay))
+                .filter(|l| st.sent_map.get(&l.id()).is_none_or(|v| *v < map.version))
+                .collect();
+            for l in &todo {
+                st.sent_map.insert(l.id(), map.version);
+            }
+            todo
+        };
+        if todo.is_empty() {
+            return;
+        }
+        let delta = Self::map_delta(map);
+        let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+        for l in todo {
+            match l.try_send(&delta, meta) {
+                Ok(()) => bump(&self.stats.maps_sent),
+                Err(e) => tracing::debug!(peer = %l.peer(), error = %e, "partition map not sent"),
+            }
+        }
+    }
+
+    fn broadcast<M: BusMsg>(&self, msg: &M, roles: &[Role], except: Option<NodeId>) {
+        let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+        for l in self.bus.links() {
+            let p = *l.peer();
+            if Some(p.node()) == except || !roles.iter().any(|r| p.has_role(*r)) {
+                continue;
+            }
+            if let Err(e) = l.try_send(msg, meta) {
+                tracing::debug!(peer = %p, error = %e, "broadcast not delivered");
+            }
+        }
+    }
+
+    // ---- inbound -------------------------------------------------------------------------------------------
+
+    fn on_inbound(self: Arc<Self>, mut inbound: Inbound) {
+        let peer = *inbound.peer();
+        let node = peer.node();
+        let now = self.cm.now_tick();
+        match &inbound.message {
+            BusMessage::NodeHeartbeat(hb) => {
+                let (seq, tick, phase) = (hb.seq, hb.tick, hb.tick_offset_us);
+                match self.cm.heartbeat(node, seq) {
+                    Ok(ack) => {
+                        bump(&self.stats.heartbeats);
+                        self.cm.observe_clock(node, tick, phase);
+                        let msg = HeartbeatAck {
+                            seq,
+                            tick: now,
+                            renewed: u32::try_from(ack.cells.len()).unwrap_or(u32::MAX),
+                        };
+                        let _ = inbound.respond(&msg, vn_bus::SendMeta::at(now));
+                    }
+                    Err(e) => {
+                        bump(&self.stats.heartbeats_refused);
+                        tracing::debug!(node = node.get(), error = %e, "heartbeat refused");
+                        let _ = inbound.respond_error(BusErrorCode::Refused, "heartbeat refused");
+                    }
+                }
+            }
+            BusMessage::EntityIdBlockRequest(_) => {
+                let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+                    let _ = inbound.respond_error(BusErrorCode::Busy, "cell manager busy");
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match self.cm.grant_id_block(node).await {
+                        Ok(block) => {
+                            bump(&self.stats.id_blocks);
+                            let _ = inbound
+                                .respond(&EntityIdBlockGrant { block }, vn_bus::SendMeta::at(now));
+                            self.broadcast(
+                                &EntityIdBlockNotice { block },
+                                &[Role::CellWorker, Role::Gateway, Role::Store, Role::Services],
+                                Some(node),
+                            );
+                        }
+                        Err(e) => {
+                            tracing::debug!(node = node.get(), error = %e, "id block refused");
+                            let _ =
+                                inbound.respond_error(BusErrorCode::Refused, "id block refused");
+                        }
+                    }
+                });
+            }
+            BusMessage::AuthorityFetch(f) => {
+                let f = *f;
+                let Ok(permit) = Arc::clone(&self.fetches).try_acquire_owned() else {
+                    bump(&self.stats.fetches_refused);
+                    let _ = inbound.respond_error(BusErrorCode::Busy, "fetch budget exhausted");
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match self.walk(&f).await {
+                        Ok(body) => {
+                            bump(&self.stats.records);
+                            let rec = self.cm.sign_record(body);
+                            let _ = inbound.respond(&rec, vn_bus::SendMeta::at(now));
+                        }
+                        Err(e) => {
+                            bump(&self.stats.fetches_refused);
+                            if e == FetchError::BadLink {
+                                security::event(
+                                    "repl",
+                                    "pair_violation",
+                                    Some(node.get()),
+                                    &format_args!("A3 fetch chain for {} refused", f.entity),
+                                );
+                            }
+                            tracing::debug!(entity = %f.entity, error = %e, "authority fetch not answered");
+                            let _ =
+                                inbound.respond_error(BusErrorCode::Refused, "no verified record");
+                        }
+                    }
+                });
+            }
+            BusMessage::RtjReturn(r) => {
+                let (fenced, reports) = (r.fenced, r.reports.clone());
+                self.on_reports(node, fenced, reports.into_vec());
+            }
+            BusMessage::CellLeaseRelease(CellLeaseRelease {
+                cell,
+                lease_epoch,
+                reason,
+            }) => {
+                let token = CellLeaseToken {
+                    cell: *cell,
+                    lease_epoch: *lease_epoch,
+                };
+                let reason = *reason;
+                let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    tracing::warn!(cell = %token.cell, node = node.get(), ?reason, "cell lease surrendered");
+                    if self.cm.release_cell(token).await.is_ok() {
+                        Arc::clone(&self)
+                            .start_sweep(BTreeMap::from([(token.cell, token.lease_epoch)]));
+                    }
+                });
+            }
+            BusMessage::AuthorityEscalate(AuthorityEscalate { offer }) => {
+                bump(&self.stats.escalations);
+                tracing::warn!(
+                    entity = %offer.header.entity,
+                    target = %offer.header.target,
+                    "offer escalated (A4): settled by the sweep if the target is fenced"
+                );
+            }
+            other => {
+                tracing::debug!(ty = ?other.message_type(), peer = %peer, "message not handled by the cell manager");
+            }
+        }
+    }
+
+    // ---- verification (A4: never a bare report) -------------------------------------------------------------
+
+    fn verify_offer(&self, keys: &vn_bus::PeerKeys, st: &State, o: &SignedOffer) -> bool {
+        let src = o.header.source;
+        st.holder_at(src.cell, src.lease_epoch) == Some(o.signer)
+            && keys
+                .get(o.signer)
+                .is_some_and(|k| ed25519::verify(&k, &o.header.digest(), &o.signature))
+    }
+
+    fn verify_resolve(&self, r: &vn_repl::Resolve) -> bool {
+        ed25519::verify(
+            &self.cm.signing_public_key(),
+            &r.body.digest(),
+            &r.signature,
+        )
+    }
+
+    /// A report counts only if it is about a Cell the reporter holds now, is internally consistent and every
+    /// signed Offer and Resolve it relies on verifies.
+    fn report_ok(&self, node: NodeId, st: &State, r: &LiveReport) -> bool {
+        let holds = self.cm.read(|s| {
+            s.cell(r.cell)
+                .is_some_and(|l| l.state.is_held() && l.holder == Some(node))
+        });
+        if !holds {
+            return false;
+        }
+        let consistent = match &r.state {
+            LiveState::Active { epoch, record, .. } => {
+                record.id == r.entity && record.authority_epoch == *epoch
+            }
+            LiveState::Offering { offer, record, .. } => {
+                offer.header.entity == r.entity
+                    && offer.header.source.cell == r.cell
+                    && record.id == r.entity
+            }
+            LiveState::AcceptedCopy(c) => {
+                c.offer.header.entity == r.entity
+                    && c.offer.header.source.cell == r.cell
+                    && c.record.id == r.entity
+            }
+            LiveState::Passed { offer, .. } => {
+                offer.header.entity == r.entity && offer.header.source.cell == r.cell
+            }
+        };
+        let keys = self.bus.peer_keys();
+        consistent
+            && r.offers()
+                .into_iter()
+                .all(|o| self.verify_offer(keys, st, o))
+            && r.resolve().is_none_or(|res| self.verify_resolve(res))
+    }
+
+    fn on_reports(&self, node: NodeId, fenced: CellLeaseToken, reports: Vec<LiveReport>) {
+        let mut st = self.st();
+        let Some(i) = st.sweeps.iter().position(|s| {
+            s.fenced.get(&fenced.cell) == Some(&fenced.lease_epoch)
+                && (s.awaiting.contains(&node) || s.reporters.contains(&node))
+        }) else {
+            tracing::debug!(node = node.get(), cell = %fenced.cell, "RTJ return for no pending sweep");
+            return;
+        };
+        let mut ok = Vec::with_capacity(reports.len());
+        for r in reports {
+            if self.report_ok(node, &st, &r) {
+                ok.push(r);
+            } else {
+                bump(&self.stats.reports_refused);
+                security::event(
+                    "repl",
+                    "pair_violation",
+                    Some(node.get()),
+                    &format_args!("A4 report for {} in {} refused", r.entity, r.cell),
+                );
+            }
+        }
+        if let Some(s) = st.sweeps.get_mut(i) {
+            for _ in 0..ok.len() {
+                bump(&self.stats.reports_accepted);
+            }
+            let room = MAX_SWEEP_REPORTS.saturating_sub(s.reports.len());
+            s.reports.extend(ok.into_iter().take(room));
+            s.awaiting.remove(&node);
+            s.reporters.insert(node);
+        }
+    }
+
+    // ---- the A4 sweep ----------------------------------------------------------------------------------------
+
+    /// Fences `fenced` together in one sweep: reads each Cell's last committed batch, broadcasts `CellFenced`, and
+    /// collects C4 reports for `report_wait`.
+    fn start_sweep(self: Arc<Self>, fenced: BTreeMap<CellId, LeaseEpoch>) {
+        {
+            let mut st = self.st();
+            let fresh: BTreeMap<CellId, LeaseEpoch> = fenced
+                .into_iter()
+                .filter(|(c, e)| st.sweeping.insert((*c, *e)))
+                .collect();
+            if fresh.is_empty() || st.sweeps.len() >= MAX_SWEEPS {
+                return;
+            }
+            st.to_recover.extend(fresh.keys().copied());
+            drop(st);
+            bump(&self.stats.sweeps_started);
+            tokio::spawn(async move { self.begin_sweep(fresh).await });
+        }
+    }
+
+    async fn latest_batch(&self, cell: CellId) -> Option<CheckpointBatch> {
+        let store = self.cfg.store?;
+        let link = self.bus.link_to(store)?;
+        match link
+            .request(
+                &CheckpointLatest { cell },
+                vn_bus::SendMeta::at(self.cm.now_tick()),
+                self.cfg.rpc_timeout,
+            )
+            .await
+        {
+            Ok(r) => r.batch.filter(|b| b.cell == cell),
+            Err(e) => {
+                tracing::warn!(cell = %cell, error = %e, "store did not return the last batch; sweeping without it");
+                None
+            }
+        }
+    }
+
+    async fn begin_sweep(self: Arc<Self>, fenced: BTreeMap<CellId, LeaseEpoch>) {
+        let mut batches = Vec::new();
+        for cell in fenced.keys() {
+            if let Some(b) = self.latest_batch(*cell).await {
+                batches.push(b);
+            }
+        }
+        let workers: BTreeSet<NodeId> = self
+            .bus
+            .links()
+            .iter()
+            .filter(|l| !l.is_closed() && l.peer().has_role(Role::CellWorker))
+            .map(|l| l.peer().node())
+            .filter(|n| self.cm.is_live(*n))
+            .collect();
+        let named: BTreeMap<CellId, Vec<EntityId>> = fenced
+            .keys()
+            .map(|c| {
+                let mut v: Vec<EntityId> = batches
+                    .iter()
+                    .filter(|b| b.cell == *c)
+                    .flat_map(|b| {
+                        b.entities
+                            .iter()
+                            .map(|e| e.record.id)
+                            .chain(b.offer_copies.iter().map(|o| o.record.id))
+                            .chain(b.tombstones.iter().map(|t| t.entity))
+                    })
+                    .collect();
+                v.sort_unstable();
+                v.dedup();
+                v.truncate(CELL_FENCED_NAMED_MAX);
+                (*c, v)
+            })
+            .collect();
+        // Register first, then broadcast: reports may arrive before this task runs again.
+        self.st().sweeps.push(PendingSweep {
+            fenced: fenced.clone(),
+            batches,
+            started: Instant::now(),
+            awaiting: workers,
+            reporters: BTreeSet::new(),
+            reports: Vec::new(),
+        });
+        for (cell, lease_epoch) in &fenced {
+            tracing::warn!(cell = %cell, lease_epoch = %lease_epoch, "cell fenced: collecting RTJ reports (C4)");
+            let msg = CellFenced {
+                cell: *cell,
+                lease_epoch: *lease_epoch,
+                named: BoundedVec::new(named.get(cell).cloned().unwrap_or_default())
+                    .unwrap_or_default(),
+            };
+            self.broadcast(&msg, &[Role::CellWorker, Role::Gateway, Role::Store], None);
+        }
+    }
+
+    fn finish_sweeps(&self) {
+        let ready: Vec<PendingSweep> = {
+            let mut st = self.st();
+            let wait = self.cfg.report_wait;
+            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.sweeps)
+                .into_iter()
+                .partition(|s| s.awaiting.is_empty() || s.started.elapsed() >= wait);
+            st.sweeps = keep;
+            done
+        };
+        for s in ready {
+            self.decide(s);
+        }
+    }
+
+    fn decide(&self, s: PendingSweep) {
+        let fenced: BTreeSet<CellId> = s.fenced.keys().copied().collect();
+        let mut st = self.st();
+        let decisions = {
+            let max_seen = &st.max_seen;
+            vn_repl::sweep(&fenced, &s.batches, &s.reports, |e| {
+                max_seen.get(&e).copied()
+            })
+        };
+        bump(&self.stats.sweeps_finished);
+        for (c, e) in &s.fenced {
+            st.sweeping.remove(&(*c, *e));
+            // Every replacement gets a result (possibly empty) so it leaves RECOVERING.
+            let o = st.owed.entry(*c).or_default();
+            o.after = Some(o.after.map_or(*e, |a| a.max(*e)));
+        }
+        for d in decisions {
+            if d.contested {
+                bump(&self.stats.contested);
+                tracing::warn!(entity = %d.entity, "contested sweep decision: operator attention (A4)");
+            }
+            for l in &d.losers {
+                st.owed
+                    .entry(*l)
+                    .or_default()
+                    .actions
+                    .push(Owed::Plain(SweepAction::Drop {
+                        entity: d.entity,
+                        upto: d.max_verified,
+                    }));
+            }
+            for r in &d.release_copies {
+                st.owed.entry(*r).or_default().actions.push(Owed::Plain(
+                    SweepAction::ReleaseCopy {
+                        entity: d.entity,
+                        upto: d.max_verified,
+                    },
+                ));
+            }
+            if let (Some(Winner::Restore { cell, record }), Some(epoch)) =
+                (d.winner, d.resolve_epoch)
+            {
+                st.max_seen.insert(d.entity, epoch);
+                st.owed
+                    .entry(cell)
+                    .or_default()
+                    .actions
+                    .push(Owed::Activate {
+                        record: Box::new(record),
+                        epoch,
+                        ack_to: d.copy_source.into_iter().collect(),
+                    });
+            }
+        }
+        tracing::info!(cells = ?fenced, reports = s.reports.len(), "sweep decided");
+    }
+
+    /// Delivers owed actions to Cells whose (replacement) lease is held now.
+    async fn deliver_owed(&self) {
+        let ready: Vec<(CellId, CellLeaseToken, NodeId, OwedCell)> = {
+            let mut st = self.st();
+            let cells: Vec<CellId> = st.owed.keys().copied().collect();
+            let mut out = Vec::new();
+            for c in cells {
+                let lease = self.cm.read(|s| s.cell(c).copied());
+                let Some(l) = lease.filter(|l| l.state.is_held()) else {
+                    continue;
+                };
+                let Some(holder) = l.holder else { continue };
+                let after = st.owed.get(&c).and_then(|o| o.after);
+                if after.is_some_and(|a| l.lease_epoch <= a) {
+                    continue;
+                }
+                if let Some(o) = st.owed.remove(&c) {
+                    out.push((
+                        c,
+                        CellLeaseToken {
+                            cell: c,
+                            lease_epoch: l.lease_epoch,
+                        },
+                        holder,
+                        o,
+                    ));
+                }
+            }
+            out
+        };
+        for (cell, token, holder, owed) in ready {
+            let mut actions = Vec::with_capacity(owed.actions.len());
+            let mut retry = OwedCell {
+                after: None,
+                actions: Vec::new(),
+            };
+            for a in owed.actions {
+                match a {
+                    Owed::Plain(p) => actions.push(p),
+                    Owed::Activate {
+                        record,
+                        epoch,
+                        ack_to,
+                    } => match self.cm.record_resolve(record.id, cell, epoch).await {
+                        Ok(r) => {
+                            bump(&self.stats.resolves);
+                            actions.push(SweepAction::Activate {
+                                record,
+                                resolve: r.to_repl(),
+                                ack_to: BoundedVec::new(ack_to).unwrap_or_default(),
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!(cell = %cell, error = %e, "Resolve not recorded; retrying");
+                            retry.actions.push(Owed::Activate {
+                                record,
+                                epoch,
+                                ack_to,
+                            });
+                        }
+                    },
+                }
+            }
+            if !retry.actions.is_empty() {
+                let mut st = self.st();
+                let o = st.owed.entry(cell).or_default();
+                o.actions.extend(retry.actions);
+            }
+            let Some(link) = self.bus.link_to(holder) else {
+                tracing::warn!(cell = %cell, holder = holder.get(), "no link to the sweep result's Cell");
+                continue;
+            };
+            let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+            let mut chunks: Vec<Vec<SweepAction>> = actions
+                .chunks(SWEEP_RESULT_MAX_ACTIONS)
+                .map(<[SweepAction]>::to_vec)
+                .collect();
+            if chunks.is_empty() {
+                chunks.push(Vec::new());
+            }
+            for chunk in chunks {
+                let msg = SweepResult {
+                    cell: token,
+                    actions: BoundedVec::new(chunk).unwrap_or_default(),
+                };
+                match link.send(&msg, meta).await {
+                    Ok(()) => bump(&self.stats.sweep_results),
+                    Err(e) => tracing::warn!(cell = %cell, error = %e, "sweep result not sent"),
+                }
+            }
+        }
+    }
+
+    // ---- periodic: sessions, placement, grants --------------------------------------------------------------
+
+    async fn periodic(self: &Arc<Self>) {
+        self.publish_map(&self.cm.partition_map(), false);
+        // Node sessions: everything that expired in this pass is fenced in one sweep (rule (d)).
+        let held: BTreeMap<CellId, (NodeId, LeaseEpoch)> = self.cm.read(|s| {
+            s.cells()
+                .filter(|(_, l)| l.state.is_held())
+                .filter_map(|(c, l)| l.holder.map(|h| (*c, (h, l.lease_epoch))))
+                .collect()
+        });
+        match self.cm.sweep().await {
+            Ok(expired) if !expired.is_empty() => {
+                let fenced: BTreeMap<CellId, LeaseEpoch> = held
+                    .iter()
+                    .filter(|(_, (h, _))| expired.contains(h))
+                    .map(|(c, (_, e))| (*c, *e))
+                    .collect();
+                for n in &expired {
+                    tracing::warn!(node = n.get(), "node session expired");
+                }
+                if !fenced.is_empty() {
+                    Arc::clone(self).start_sweep(fenced);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "session sweep failed"),
+        }
+        self.finish_sweeps();
+        self.place().await;
+        self.deliver_owed().await;
+    }
+
+    fn live_workers(&self) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = self
+            .bus
+            .links()
+            .iter()
+            .filter(|l| !l.is_closed() && l.peer().has_role(Role::CellWorker))
+            .map(|l| l.peer().node())
+            .filter(|n| self.cm.is_live(*n) && !self.cm.is_drifting(*n))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Grants fenced Cells whose sweep is owed (Recover) and, with `auto_place`, vacant Cells (Fresh) to the
+    /// least-loaded live worker.
+    async fn place(&self) {
+        let workers = self.live_workers();
+        if workers.is_empty() {
+            return;
+        }
+        let (todo, mut load): (Vec<(CellId, GrantMode)>, BTreeMap<NodeId, usize>) = {
+            let st = self.st();
+            self.cm.read(|s| {
+                let mut load: BTreeMap<NodeId, usize> = workers.iter().map(|w| (*w, 0)).collect();
+                let mut todo = Vec::new();
+                for (c, l) in s.cells() {
+                    if l.state.is_held() {
+                        if let Some(h) = l.holder
+                            && let Some(n) = load.get_mut(&h)
+                        {
+                            *n = n.saturating_add(1);
+                        }
+                        continue;
+                    }
+                    if l.state == LeaseState::Vacant {
+                        if self.cfg.auto_place {
+                            todo.push((*c, GrantMode::Fresh));
+                        }
+                    } else if st.to_recover.contains(c) && !st.sweeping.iter().any(|(x, _)| x == c)
+                    {
+                        todo.push((*c, GrantMode::Recover));
+                    }
+                }
+                (todo, load)
+            })
+        };
+        for (cell, mode) in todo {
+            let Some(node) = load.iter().min_by_key(|(n, l)| (**l, **n)).map(|(n, _)| *n) else {
+                return;
+            };
+            match self.grant(cell, node, mode).await {
+                Ok(_) => {
+                    if let Some(l) = load.get_mut(&node) {
+                        *l = l.saturating_add(1);
+                    }
+                }
+                Err(CmError::NotYetReassignable { .. }) => {}
+                Err(e) => {
+                    tracing::debug!(cell = %cell, node = node.get(), error = %e, "placement grant refused")
+                }
+            }
+        }
+    }
+
+    /// Grants `cell` to `node` and sends the `CellLeaseGrant` (the map publication follows).
+    pub async fn grant(
+        &self,
+        cell: CellId,
+        node: NodeId,
+        mode: GrantMode,
+    ) -> Result<CellLeaseToken, CmError> {
+        let token = self.cm.grant_cell(cell, node).await?;
+        let (lease, version) = self.cm.read(|s| (s.cell(cell).copied(), s.map_version()));
+        {
+            let mut st = self.st();
+            st.remember(cell, token.lease_epoch, node);
+            if mode == GrantMode::Recover {
+                st.to_recover.remove(&cell);
+            }
+        }
+        let Some(lease) = lease else { return Ok(token) };
+        let Some(bounds) = Aabb::new(lease.def.bounds.min, lease.def.bounds.max) else {
+            return Ok(token);
+        };
+        let grant = CellLeaseGrant {
+            cell,
+            auth_space: lease.def.auth_space,
+            interior: None,
+            bounds,
+            holder: node,
+            lease_epoch: token.lease_epoch,
+            map_version: version,
+            mode,
+        };
+        match self.bus.link_to(node) {
+            Some(l) => match l
+                .send(&grant, vn_bus::SendMeta::at(self.cm.now_tick()))
+                .await
+            {
+                Ok(()) => bump(&self.stats.grants),
+                Err(e) => tracing::warn!(cell = %cell, error = %e, "lease grant not sent"),
+            },
+            None => tracing::warn!(cell = %cell, node = node.get(), "no link to the grantee"),
+        }
+        tracing::info!(cell = %cell, node = node.get(), epoch = %token.lease_epoch, ?mode, "cell placed");
+        Ok(token)
+    }
+
+    /// The supervisor reported that `node` exited (B11): it is deny-listed (its NodeId never reused) and the Cells
+    /// it held are fenced together in one sweep.
+    pub async fn on_child_exit(self: &Arc<Self>, node: NodeId) -> Result<(), CmError> {
+        let held: BTreeMap<CellId, LeaseEpoch> = self.cm.read(|s| {
+            s.cells()
+                .filter(|(_, l)| l.state.is_held() && l.holder == Some(node))
+                .map(|(c, l)| (*c, l.lease_epoch))
+                .collect()
+        });
+        self.cm.deny_node(node).await?;
+        self.bus.deny_nodes([node]);
+        // B11 "the cell manager deny-lists the NodeId everywhere": every bus refuses it from now on.
+        let mut denied: Vec<NodeId> = self.cm.read(|s| {
+            s.nodes()
+                .filter(|(_, r)| r.denied)
+                .map(|(n, _)| *n)
+                .collect()
+        });
+        denied.sort_unstable();
+        // Newest denials matter most when the list is longer than one message.
+        let skip = denied.len().saturating_sub(vn_bus::msg::DENY_LIST_MAX);
+        let list = vn_bus::msg::CertDenyList {
+            version: self.deny_versions.fetch_add(1, Ordering::Relaxed),
+            nodes: BoundedVec::new(denied.into_iter().skip(skip).collect()).unwrap_or_default(),
+        };
+        self.broadcast(
+            &list,
+            &[
+                Role::CellWorker,
+                Role::Services,
+                Role::PluginHost,
+                Role::Gateway,
+                Role::Front,
+                Role::Egress,
+                Role::Assets,
+                Role::Voice,
+                Role::Ca,
+                Role::Auth,
+                Role::Store,
+                Role::Mgmt,
+            ],
+            Some(node),
+        );
+        if !held.is_empty() {
+            Arc::clone(self).start_sweep(held);
+        }
+        Ok(())
+    }
+
+    // ---- the A3 fetch chain walk -------------------------------------------------------------------------------
+
+    async fn query(
+        &self,
+        node: NodeId,
+        entity: EntityId,
+    ) -> Result<(AnswerKind, CellLeaseToken), FetchError> {
+        let link = self.bus.link_to(node).ok_or(FetchError::NoAnswer)?;
+        let (ans, lease) = link
+            .request_leased(
+                &AuthorityQuery { entity },
+                vn_bus::SendMeta::at(self.cm.now_tick()),
+                self.cfg.query_timeout,
+            )
+            .await
+            .map_err(|_| FetchError::NoAnswer)?;
+        if ans.entity != entity {
+            return Err(FetchError::BadLink);
+        }
+        // The bus checked the answer's lease is the answering node's current one (rule `lease: required`).
+        Ok((ans.answer, lease.ok_or(FetchError::BadLink)?))
+    }
+
+    fn held_by(&self, cell: CellId) -> Option<NodeId> {
+        self.cm.read(|s| {
+            s.cell(cell)
+                .filter(|l| l.state.is_held())
+                .and_then(|l| l.holder)
+        })
+    }
+
+    /// The chain walk (ADR-0003 §D7): from the receiver's anchor (its last verified holder), or for an unseen
+    /// entity from its creator (the node its id block was granted to), follow `Moved{k+1, Y, sig}` answers whose
+    /// signed Offer verifies against the lease history, ≤ `max_hops`, until a `Holder` answers at an epoch not behind
+    /// the chain.
+    pub async fn walk(&self, f: &AuthorityFetch) -> Result<AuthorityRecordBody, FetchError> {
+        let e = f.entity;
+        let (mut node, mut need) = match f.anchor {
+            Some((k, c)) => (self.held_by(c).ok_or(FetchError::NoStart)?, Some(k)),
+            None => (
+                self.cm
+                    .read(|s| s.id_block_of(e))
+                    .map(|b| b.node)
+                    .ok_or(FetchError::NoStart)?,
+                None,
+            ),
+        };
+        for _ in 0..self.cfg.max_hops.max(1) {
+            let (answer, token) = self.query(node, e).await?;
+            match answer {
+                AnswerKind::Holder { epoch } => {
+                    if need.is_some_and(|k| epoch < k) {
+                        return Err(FetchError::BadLink);
+                    }
+                    let decision = DecisionId(self.record_ids.fetch_add(1, Ordering::Relaxed));
+                    return Ok(AuthorityRecordBody {
+                        entity: e,
+                        epoch,
+                        holder: token,
+                        decision,
+                        request: f.request,
+                    });
+                }
+                AnswerKind::Moved { epoch, to, link } => {
+                    let h = link.header;
+                    let linked = h.entity == e
+                        && h.source.cell == token.cell
+                        && h.target == to
+                        && h.epoch.pair_successor().ok() == Some(epoch)
+                        && need.is_none_or(|k| h.epoch >= k)
+                        && {
+                            let st = self.st();
+                            self.verify_offer(self.bus.peer_keys(), &st, &link)
+                        };
+                    if !linked {
+                        return Err(FetchError::BadLink);
+                    }
+                    node = self.held_by(to).ok_or(FetchError::Broken)?;
+                    need = Some(epoch);
+                }
+                AnswerKind::Unknown => return Err(FetchError::Broken),
+            }
+        }
+        Err(FetchError::TooLong)
+    }
+}
+
+/// A node's world-timeline position for tests and tools: `tick` start plus the sub-tick phase in µs.
+pub fn node_position_us(tick: Tick, phase_us: i32) -> i64 {
+    i64::try_from(tick.start_offset().as_micros())
+        .unwrap_or(i64::MAX)
+        .saturating_add(i64::from(phase_us))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_history_is_bounded_and_exact() {
+        let mut st = State::default();
+        let c = CellId::new(1);
+        for e in 1..=20u32 {
+            st.remember(c, LeaseEpoch::new(e), NodeId::new(e));
+        }
+        assert_eq!(st.history.get(&c).map(VecDeque::len), Some(LEASE_HISTORY));
+        assert_eq!(st.holder_at(c, LeaseEpoch::new(20)), Some(NodeId::new(20)));
+        assert_eq!(st.holder_at(c, LeaseEpoch::new(1)), None);
+        // A known epoch is never re-assigned to another holder.
+        st.remember(c, LeaseEpoch::new(20), NodeId::new(99));
+        assert_eq!(st.holder_at(c, LeaseEpoch::new(20)), Some(NodeId::new(20)));
+    }
+
+    #[test]
+    fn assignments_fail_closed() {
+        let a = Assignments::new();
+        let r = ResourceId::new("res").unwrap();
+        assert!(!a.hosts_resource(NodeId::new(1), &r));
+        assert!(a.host(NodeId::new(1), r.clone()));
+        assert!(a.hosts_resource(NodeId::new(1), &r));
+        a.forget_node(NodeId::new(1));
+        assert!(!a.hosts_resource(NodeId::new(1), &r));
+        assert!(!a.acts_for(
+            NodeId::new(1),
+            vn_bus::msg::Actor::Entity(EntityId::new(5).unwrap())
+        ));
+    }
+
+    mod a4 {
+        use super::super::*;
+        use crate::manager::CellManagerOptions;
+        use crate::partition_map::Bounds;
+        use crate::resolve::DecisionSigner;
+        use crate::session::SystemClock;
+        use crate::state::{CellDef, CellKey};
+        use vn_bus::testing::RecordingSink;
+        use vn_repl::OfferHeader;
+        use vn_repl::authority::ed25519::Ed25519Signer;
+        use vn_storage::{MemEngine, TagKey};
+        use vn_types::{AuthSpaceId, LayerIndex, RegionId, RoleSet, Vec3, WorldId};
+
+        const WORLD: WorldId = WorldId::new(0xa4);
+        const A: CellId = CellId::new(1);
+        const B: CellId = CellId::new(2);
+
+        fn def(cell: CellId) -> CellDef {
+            CellDef {
+                key: CellKey {
+                    region: RegionId::new(1),
+                    layer: LayerIndex::BASE,
+                    cell,
+                },
+                auth_space: AuthSpaceId::new(1),
+                bounds: Bounds::new(Vec3::new(0.0, 0.0, -10.0), Vec3::new(64.0, 64.0, 10.0))
+                    .unwrap(),
+                dilation_m: 32.0,
+            }
+        }
+
+        struct Fixture {
+            cmb: Arc<CmBus>,
+            node: NodeId,
+            other: NodeId,
+            token: CellLeaseToken,
+            signer: Ed25519Signer,
+            rogue: Ed25519Signer,
+        }
+
+        async fn fixture() -> Fixture {
+            let cm = Arc::new(
+                CellManager::open_engines(
+                    Arc::new(MemEngine::new()),
+                    Arc::new(MemEngine::new()),
+                    TagKey::insecure_test_key(),
+                    DecisionSigner::from_secret(&[9; 32], WORLD),
+                    CellManagerOptions {
+                        service_partitions: 4,
+                        ..CellManagerOptions::new(WORLD)
+                    },
+                    Arc::new(SystemClock),
+                )
+                .await
+                .unwrap(),
+            );
+            let me = cm
+                .enroll_node(RoleSet::single(Role::CellManager))
+                .await
+                .unwrap();
+            let node = cm
+                .enroll_node(RoleSet::single(Role::CellWorker))
+                .await
+                .unwrap();
+            let other = cm
+                .enroll_node(RoleSet::single(Role::CellWorker))
+                .await
+                .unwrap();
+            cm.define_cell(def(A)).await.unwrap();
+            cm.define_cell(def(B)).await.unwrap();
+            cm.heartbeat(node, 1).unwrap();
+            cm.heartbeat(other, 1).unwrap();
+            let bus = Bus::new(
+                vn_bus::PeerIdentity::for_roles(WORLD, me, RoleSet::single(Role::CellManager))
+                    .unwrap(),
+                vn_bus::BusConfig::default(),
+                vn_bus::AuthzViews::deny_all(),
+                Arc::new(RecordingSink::new()),
+            );
+            let cmb = CmBus::new(cm, bus, CmBusConfig::default());
+            let token = cmb.grant(A, node, GrantMode::Fresh).await.unwrap();
+            cmb.grant(B, other, GrantMode::Fresh).await.unwrap();
+            let signer = Ed25519Signer::from_secret(node, [1; 32]);
+            let rogue = Ed25519Signer::from_secret(node, [2; 32]);
+            assert!(cmb.bus.peer_keys().insert(node, signer.public()));
+            Fixture {
+                cmb,
+                node,
+                other,
+                token,
+                signer,
+                rogue,
+            }
+        }
+
+        fn passed(cell: CellId, offer: SignedOffer) -> LiveReport {
+            LiveReport {
+                cell,
+                entity: offer.header.entity,
+                state: LiveState::Passed {
+                    offer,
+                    lineage: vn_repl::Lineage::empty(),
+                },
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reports_need_verified_links_about_the_reporters_own_cells() {
+            let f = fixture().await;
+            let e = EntityId::new(77).unwrap();
+            let header = OfferHeader {
+                entity: e,
+                epoch: AuthorityEpoch::new(3),
+                source: f.token,
+                target: B,
+                decision: None,
+            };
+            let st = f.cmb.st();
+            // Honest: A's own Offer, signed with the key of A's certificate, under a lease A held.
+            let honest = passed(A, header.sign(&f.signer));
+            assert!(f.cmb.report_ok(f.node, &st, &honest));
+            // A forged signature (a key that is not the certificate's).
+            assert!(
+                !f.cmb
+                    .report_ok(f.node, &st, &passed(A, header.sign(&f.rogue)))
+            );
+            // A report about a Cell the reporter does not hold.
+            assert!(!f.cmb.report_ok(f.other, &st, &honest));
+            // An Offer under a lease epoch the source never held.
+            let mut unheld = header;
+            unheld.source.lease_epoch = LeaseEpoch::new(f.token.lease_epoch.get() + 5);
+            assert!(
+                !f.cmb
+                    .report_ok(f.node, &st, &passed(A, unheld.sign(&f.signer)))
+            );
+            // Internally inconsistent: the report names another entity than its Offer.
+            let mut wrong = honest.clone();
+            wrong.entity = EntityId::new(78).unwrap();
+            assert!(!f.cmb.report_ok(f.node, &st, &wrong));
+            // A Resolve the cell manager never signed.
+            let bogus = vn_repl::Resolve {
+                body: vn_repl::ResolveBody {
+                    entity: e,
+                    epoch: AuthorityEpoch::new(9),
+                    winner: f.token,
+                    decision: DecisionId(1),
+                },
+                signature: vn_repl::Signature64([5; 64]),
+            };
+            let record = EntityRecord::new(e, 1, vn_repl::Kinematics::default(), Tick::new(1));
+            let mut record = record;
+            record.authority_epoch = AuthorityEpoch::new(9);
+            let active = LiveReport {
+                cell: A,
+                entity: e,
+                state: LiveState::Active {
+                    epoch: AuthorityEpoch::new(9),
+                    inbound: vn_repl::InboundLink::Resolve(bogus),
+                    record,
+                    lineage: vn_repl::Lineage::empty(),
+                },
+            };
+            assert!(!f.cmb.report_ok(f.node, &st, &active));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unverifiable_reports_never_reach_the_sweep() {
+            let f = fixture().await;
+            let e = EntityId::new(91).unwrap();
+            // A pending sweep of B awaiting the reporter.
+            f.cmb.st().sweeps.push(PendingSweep {
+                fenced: BTreeMap::from([(B, LeaseEpoch::new(1))]),
+                batches: Vec::new(),
+                started: Instant::now(),
+                awaiting: BTreeSet::from([f.node]),
+                reporters: BTreeSet::new(),
+                reports: Vec::new(),
+            });
+            let forged = OfferHeader {
+                entity: e,
+                epoch: AuthorityEpoch::new(1),
+                source: f.token,
+                target: B,
+                decision: None,
+            }
+            .sign(&f.rogue);
+            f.cmb.on_reports(
+                f.node,
+                CellLeaseToken {
+                    cell: B,
+                    lease_epoch: LeaseEpoch::new(1),
+                },
+                vec![passed(A, forged)],
+            );
+            let st = f.cmb.st();
+            assert_eq!(
+                st.sweeps[0].reports.len(),
+                0,
+                "a bare report is never evidence (A4)"
+            );
+            assert!(st.sweeps[0].awaiting.is_empty(), "the reporter answered");
+            assert_eq!(f.cmb.stats.reports_refused.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[test]
+    fn positions_add_the_phase() {
+        assert_eq!(node_position_us(Tick::new(30), 250), 1_000_250);
+    }
+}

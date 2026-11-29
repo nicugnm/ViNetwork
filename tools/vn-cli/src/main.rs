@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `vn`: the ViNetwork command-line tool (contracts rev 3 §4.1 subcommands; §5.18 management CLI).
 //!
-//! | Subcommand | Wave 1 |
+//! | Subcommand | State |
 //! |---|---|
+//! | `vn world init` | creates a world: WorldId, offline root CA, secrets and data directories, default config ([`world`]) |
 //! | `vn dev` | starts `vn-server run --profile dev`; reports clearly when that profile does not exist yet |
-//! | `vn admin status`, `vn admin top` | talk to `vn-mgmt` over the local socket (provisional wire format, see [`admin`]) |
+//! | `vn admin status`, `top`, `sessions [list\|kick]`, `leases`, `partitions` | `vn_mgmt::MgmtClient` over the local socket ([`admin`]) |
+//! | `vn admin logs`, `vn admin stop` | client side done; reported as TODO(M2) while the world's vn-mgmt does not serve them |
 //! | everything else | explicit `TODO(Mx)` message naming the milestone and the spec section ([`todo`]) |
 //!
 //! Exit codes: 0 success, 1 failure, 2 usage error, 3 not implemented yet.
@@ -12,6 +14,7 @@
 mod admin;
 mod dev;
 mod todo;
+mod world;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -148,11 +151,32 @@ struct DevArgs {
 
 #[derive(Debug, Subcommand)]
 enum WorldCmd {
-    /// Create a new world: WorldId, root CA, secrets and data directories (TODO(M1)).
-    Init {
-        /// World name.
-        name: Option<String>,
-    },
+    /// Create a new world: WorldId, offline root CA, secrets and data directories, default config.
+    Init(WorldInitArgs),
+}
+
+#[derive(Debug, Args)]
+struct WorldInitArgs {
+    /// World name (a-z, 0-9, '-', '_'; default: "world").
+    name: Option<String>,
+    /// World directory (default: --data-dir, $VN_DATA_DIR, else ./vn-data).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Store partitions, fixed for the life of the world (power of two, 4-256; ADR-0008 §D5).
+    #[arg(long, default_value_t = world::DEFAULT_PARTITIONS)]
+    partitions: u32,
+    /// Profile written into the config.
+    #[arg(long, value_enum, default_value_t = ProfileArg::Production)]
+    profile: ProfileArg,
+    /// Where the offline root CA key goes: a new file, or - for stdout (default: <world>/offline/root-ca.key.pem).
+    #[arg(long)]
+    root_key_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ProfileArg {
+    Dev,
+    Production,
 }
 
 #[derive(Debug, Subcommand)]
@@ -198,7 +222,7 @@ enum PluginCmd {
 
 #[derive(Debug, Args)]
 struct AdminArgs {
-    /// Management socket (default: $VN_MGMT_SOCKET, else <data dir>/mgmt.sock).
+    /// Management socket (default: $VN_MGMT_SOCKET, else <data dir>/run/mgmt/mgmt.sock).
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
     /// Print the raw JSON result.
@@ -212,7 +236,7 @@ struct AdminArgs {
 enum AdminCmd {
     /// World status.
     Status,
-    /// Resource monitor (CPU, memory, restarts per resource).
+    /// Resource monitor (CPU, memory, tick time per child, cell and resource).
     Top {
         /// Refresh interval (seconds).
         #[arg(long, default_value_t = 1.0)]
@@ -220,10 +244,81 @@ enum AdminCmd {
         /// Stop after this many refreshes (0 = until interrupted).
         #[arg(long, default_value_t = 0)]
         iterations: u64,
+        /// Most rows.
+        #[arg(long, default_value_t = admin::DEFAULT_LIMIT)]
+        limit: u32,
     },
-    /// Other management commands (resources, sessions, placement, deny, config, logs, store, kv, privacy, stop).
+    /// Live sessions: list (default) or kick.
+    Sessions(SessionsArgs),
+    /// Cell and fenced leases.
+    Leases {
+        /// Only this Cell.
+        #[arg(long)]
+        cell: Option<u32>,
+    },
+    /// Keyed-service partition maps.
+    Partitions,
+    /// Tail the world's logs.
+    Logs {
+        /// Most entries per request.
+        #[arg(long, default_value_t = admin::DEFAULT_LIMIT)]
+        limit: u32,
+        /// Only this child (cm, edge, sim-0, ...).
+        #[arg(long)]
+        child: Option<String>,
+        /// Keep polling for new entries.
+        #[arg(long, short)]
+        follow: bool,
+        /// Poll interval with --follow (seconds).
+        #[arg(long, default_value_t = 1.0)]
+        interval: f64,
+    },
+    /// Planned stop: drain sessions and write a final checkpoint at a tick barrier (ADR-0008 §D4).
+    Stop {
+        /// Seconds the world may take to stop.
+        #[arg(long, default_value_t = admin::DEFAULT_STOP_GRACE_S)]
+        grace: u32,
+        /// Reason for the audit log.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Confirm: stopping a world disconnects every player.
+        #[arg(long)]
+        yes: bool,
+        /// Wait until the management socket is gone.
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Other management commands (resources, placement, deny, config, store, kv, privacy).
     #[command(external_subcommand)]
     Other(Vec<OsString>),
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct SessionsArgs {
+    #[command(subcommand)]
+    cmd: Option<SessionsCmd>,
+    /// Most rows.
+    #[arg(long, default_value_t = admin::DEFAULT_LIMIT)]
+    limit: u32,
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionsCmd {
+    /// List sessions.
+    List {
+        /// Most rows.
+        #[arg(long, default_value_t = admin::DEFAULT_LIMIT)]
+        limit: u32,
+    },
+    /// Kick a session (audited; J5).
+    Kick {
+        /// SessionId.
+        session: u64,
+        /// Reason (plain text, at most 256 bytes) for the audit log.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 enum Failure {
@@ -238,6 +333,34 @@ fn todo(command: &str) -> Failure {
     }
 }
 
+fn check_interval(flag: &str, interval: f64) -> Result<Duration, Failure> {
+    if interval.is_finite() && (0.1..=3600.0).contains(&interval) {
+        Ok(Duration::from_secs_f64(interval))
+    } else {
+        Err(Failure::Error(format!(
+            "vn admin: {flag} must be in [0.1, 3600] s"
+        )))
+    }
+}
+
+fn admin_fail(e: admin::AdminError) -> Failure {
+    match e {
+        admin::AdminError::Unsupported(_) | admin::AdminError::NotServed(_) => {
+            Failure::Todo(e.to_string())
+        }
+        admin::AdminError::Usage(m) => Failure::Error(format!("vn admin: {m}")),
+        other => Failure::Error(format!("vn admin: {other}")),
+    }
+}
+
+fn print_value(json: bool, v: &serde_json::Value, render: fn(&serde_json::Value) -> String) {
+    if json {
+        outln!("{v:#}");
+    } else {
+        out!("{}", render(v));
+    }
+}
+
 fn cmd_admin(cli_data_dir: Option<&PathBuf>, a: &AdminArgs) -> Result<(), Failure> {
     let env_sock = std::env::var("VN_MGMT_SOCKET").ok();
     let env_dir = std::env::var("VN_DATA_DIR").ok();
@@ -247,32 +370,73 @@ fn cmd_admin(cli_data_dir: Option<&PathBuf>, a: &AdminArgs) -> Result<(), Failur
         cli_data_dir.map(PathBuf::as_path),
         env_dir.as_deref(),
     );
-    let fail = |e: admin::AdminError| match e {
-        admin::AdminError::Unsupported(m) => Failure::Todo(m.to_owned()),
-        other => Failure::Error(format!("vn admin: {other}")),
-    };
+    run_admin(&path, a)
+}
+
+fn run_admin(path: &std::path::Path, a: &AdminArgs) -> Result<(), Failure> {
+    // Validate everything that can be validated before connecting.
+    match &a.cmd {
+        AdminCmd::Other(args) => {
+            let first = args
+                .first()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            return Err(todo(&format!("admin {first}")));
+        }
+        AdminCmd::Stop { yes: false, .. } => {
+            return Err(Failure::Error(
+                "vn admin stop: stopping a world disconnects every player; re-run with --yes"
+                    .to_owned(),
+            ));
+        }
+        AdminCmd::Stop { grace, .. } if *grace > admin::MAX_STOP_GRACE_S => {
+            return Err(Failure::Error(format!(
+                "vn admin stop: --grace must be at most {} s",
+                admin::MAX_STOP_GRACE_S
+            )));
+        }
+        AdminCmd::Stop { reason, .. }
+        | AdminCmd::Sessions(SessionsArgs {
+            cmd: Some(SessionsCmd::Kick { reason, .. }),
+            ..
+        }) => {
+            admin::check_reason(reason.as_deref()).map_err(admin_fail)?;
+        }
+        AdminCmd::Top {
+            interval, limit, ..
+        }
+        | AdminCmd::Logs {
+            interval, limit, ..
+        } => {
+            check_interval("--interval", *interval)?;
+            admin::check_limit(*limit).map_err(admin_fail)?;
+        }
+        AdminCmd::Sessions(SessionsArgs {
+            cmd: Some(SessionsCmd::List { limit }),
+            ..
+        })
+        | AdminCmd::Sessions(SessionsArgs { cmd: None, limit }) => {
+            admin::check_limit(*limit).map_err(admin_fail)?;
+        }
+        AdminCmd::Status | AdminCmd::Leases { .. } | AdminCmd::Partitions => {}
+    }
+    let mut c = admin::Admin::connect(path).map_err(admin_fail)?;
     match &a.cmd {
         AdminCmd::Status => {
-            let v = admin::request(&path, "status").map_err(fail)?;
-            if a.json {
-                outln!("{v:#}");
-            } else {
-                out!("{}", admin::render_status(&v));
-            }
+            let v = c.status().map_err(admin_fail)?;
+            print_value(a.json, &v, admin::render_status);
             Ok(())
         }
         AdminCmd::Top {
             interval,
             iterations,
+            limit,
         } => {
-            if !(interval.is_finite() && *interval >= 0.1 && *interval <= 3600.0) {
-                return Err(Failure::Error(
-                    "vn admin top: --interval must be in [0.1, 3600] s".to_owned(),
-                ));
-            }
+            let pause = check_interval("--interval", *interval)?;
+            let limit = admin::check_limit(*limit).map_err(admin_fail)?;
             let mut n = 0u64;
             loop {
-                let v = admin::request(&path, "top").map_err(fail)?;
+                let v = c.top(limit).map_err(admin_fail)?;
                 if a.json {
                     outln!("{v}");
                 } else {
@@ -283,17 +447,188 @@ fn cmd_admin(cli_data_dir: Option<&PathBuf>, a: &AdminArgs) -> Result<(), Failur
                 if *iterations != 0 && n >= *iterations {
                     return Ok(());
                 }
-                std::thread::sleep(Duration::from_secs_f64(*interval));
+                std::thread::sleep(pause);
             }
         }
-        AdminCmd::Other(args) => {
-            let first = args
-                .first()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            Err(todo(&format!("admin {first}")))
+        AdminCmd::Sessions(s) => match &s.cmd {
+            None | Some(SessionsCmd::List { .. }) => {
+                let limit = match &s.cmd {
+                    Some(SessionsCmd::List { limit }) => *limit,
+                    _ => s.limit,
+                };
+                let limit = admin::check_limit(limit).map_err(admin_fail)?;
+                let v = c.sessions(limit).map_err(admin_fail)?;
+                print_value(a.json, &v, |v| {
+                    admin::render_table(v.as_array().map_or(&[][..], Vec::as_slice))
+                });
+                Ok(())
+            }
+            Some(SessionsCmd::Kick { session, reason }) => {
+                let reason = admin::check_reason(reason.as_deref()).map_err(admin_fail)?;
+                let v = c.kick(*session, reason.as_deref()).map_err(admin_fail)?;
+                print_value(a.json, &v, |v| {
+                    if v.get("kicked").and_then(serde_json::Value::as_bool) == Some(true) {
+                        "kicked\n".to_owned()
+                    } else {
+                        "not kicked (session no longer live)\n".to_owned()
+                    }
+                });
+                Ok(())
+            }
+        },
+        AdminCmd::Leases { cell } => {
+            let v = c.leases(*cell).map_err(admin_fail)?;
+            print_value(a.json, &v, admin::render_leases);
+            Ok(())
+        }
+        AdminCmd::Partitions => {
+            let v = c.partitions().map_err(admin_fail)?;
+            print_value(a.json, &v, admin::render_partitions);
+            Ok(())
+        }
+        AdminCmd::Logs {
+            limit,
+            child,
+            follow,
+            interval,
+        } => {
+            let pause = check_interval("--interval", *interval)?;
+            let mut q = admin::LogsQuery {
+                limit: admin::check_limit(*limit).map_err(admin_fail)?,
+                child: child.clone(),
+                after: None,
+            };
+            loop {
+                let page = c.logs(&q).map_err(admin_fail)?;
+                if a.json {
+                    for e in &page.entries {
+                        outln!("{}", serde_json::to_string(e).unwrap_or_default());
+                    }
+                } else {
+                    out!("{}", admin::render_logs(&page));
+                }
+                if !*follow {
+                    return Ok(());
+                }
+                q.after = Some(page.next);
+                std::thread::sleep(pause);
+            }
+        }
+        AdminCmd::Stop {
+            grace,
+            reason,
+            wait,
+            ..
+        } => {
+            let req = admin::StopRequest {
+                grace_s: *grace,
+                reason: admin::check_reason(reason.as_deref()).map_err(admin_fail)?,
+            };
+            let r = c.stop(&req).map_err(admin_fail)?;
+            drop(c);
+            if a.json {
+                outln!("{}", serde_json::to_string(&r).unwrap_or_default());
+            } else if r.stopping {
+                outln!("stopping (grace {} s)", r.grace_s);
+            } else {
+                outln!("a stop is already in progress");
+            }
+            if *wait {
+                // Grace plus a margin for the final checkpoint [INVENTED margin].
+                let deadline = std::time::Instant::now()
+                    + Duration::from_secs(u64::from(r.grace_s).saturating_add(30));
+                while admin::socket_alive(path) {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(Failure::Error(format!(
+                            "vn admin stop: {} still answers after the grace period",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                if !a.json {
+                    outln!("stopped");
+                }
+            }
+            Ok(())
+        }
+        AdminCmd::Other(_) => Ok(()),
+    }
+}
+
+fn world_dir(cli_data_dir: Option<&PathBuf>, flag: Option<&PathBuf>) -> PathBuf {
+    flag.or(cli_data_dir).cloned().unwrap_or_else(|| {
+        std::env::var("VN_DATA_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| PathBuf::from(admin::DEFAULT_DATA_DIR), PathBuf::from)
+    })
+}
+
+fn cmd_world_init(cli_data_dir: Option<&PathBuf>, a: &WorldInitArgs) -> Result<(), Failure> {
+    let dir = world_dir(cli_data_dir, a.dir.as_ref());
+    let root_key = match &a.root_key_out {
+        None => world::RootKeyOut::Default,
+        Some(p) if p.as_os_str() == "-" => world::RootKeyOut::Stdout,
+        Some(p) => world::RootKeyOut::File(p.clone()),
+    };
+    let to_stdout = root_key == world::RootKeyOut::Stdout;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let opts = world::InitOptions {
+        world_dir: dir,
+        name: a.name.clone().unwrap_or_else(|| "world".to_owned()),
+        partitions: a.partitions,
+        profile: match a.profile {
+            ProfileArg::Dev => world::Profile::Dev,
+            ProfileArg::Production => world::Profile::Production,
+        },
+        root_key,
+        world_id: None,
+        now: vn_types::UnixMillis::new(now),
+    };
+    let r = world::init(&opts).map_err(|e| Failure::Error(format!("vn world init: {e}")))?;
+    // Self-check: the config just written parses and names this world.
+    let written = std::fs::read_to_string(&r.config)
+        .map_err(|e| Failure::Error(format!("vn world init: {}: {e}", r.config.display())))?;
+    match world::WorldConfig::parse(&written) {
+        Ok(c) if world::parse_world_id(&c.world.id) == Some(r.world) => {}
+        Ok(_) => {
+            return Err(Failure::Error(
+                "vn world init: config self-check: world id mismatch".to_owned(),
+            ));
+        }
+        Err(e) => {
+            return Err(Failure::Error(format!(
+                "vn world init: config self-check: {e}"
+            )));
         }
     }
+    let summary = format!(
+        "world {} ({}, {}) created in {}\n  config:      {}\n  root cert:   {}\n  root key:    {}\n\
+         The root CA key signs only intermediates; the running world never reads it. Move it to offline storage\n\
+         now and keep it secret: whoever holds it can impersonate every node of this world.\n",
+        world::world_id_hex(r.world),
+        opts.name,
+        opts.profile.as_str(),
+        r.world_dir.display(),
+        r.config.display(),
+        r.root_cert.display(),
+        r.root_key_file.as_ref().map_or_else(
+            || "written to stdout".to_owned(),
+            |p| p.display().to_string()
+        ),
+    );
+    if to_stdout {
+        eprint!("{summary}");
+        if let Some(k) = &r.root_key_pem {
+            out!("{}", k.as_str());
+        }
+    } else {
+        out!("{summary}");
+    }
+    Ok(())
 }
 
 fn dispatch(cli: &Cli) -> Result<(), Failure> {
@@ -304,8 +639,8 @@ fn dispatch(cli: &Cli) -> Result<(), Failure> {
         Cmd::Verify { .. } => Err(todo("verify")),
         Cmd::Deploy => Err(todo("deploy")),
         Cmd::World {
-            cmd: WorldCmd::Init { .. },
-        } => Err(todo("world init")),
+            cmd: WorldCmd::Init(w),
+        } => cmd_world_init(cli.data_dir.as_ref(), w),
         Cmd::Cluster {
             cmd: ClusterCmd::Enroll { .. },
         } => Err(todo("cluster enroll")),
@@ -378,6 +713,18 @@ mod tests {
             &["deploy"],
             &["world", "init"],
             &[
+                "world",
+                "init",
+                "w",
+                "--dir",
+                "/x",
+                "--partitions",
+                "32",
+                "--profile",
+                "dev",
+            ],
+            &["world", "init", "--root-key-out", "-"],
+            &[
                 "cluster",
                 "enroll",
                 "--roles",
@@ -391,7 +738,15 @@ mod tests {
             &["restore", "b.vnbak"],
             &["admin", "status"],
             &["admin", "top", "--iterations", "1"],
+            &["admin", "sessions"],
+            &["admin", "sessions", "--limit", "5"],
             &["admin", "sessions", "list"],
+            &["admin", "sessions", "list", "--limit", "5"],
+            &["admin", "sessions", "kick", "7", "--reason", "spam"],
+            &["admin", "leases", "--cell", "3"],
+            &["admin", "partitions"],
+            &["admin", "logs", "--follow", "--child", "edge"],
+            &["admin", "stop", "--yes", "--grace", "10", "--wait"],
             &["plugin", "fuzz"],
             &["doctor", "--hosting", "--exposure"],
         ] {
@@ -410,7 +765,6 @@ mod tests {
             &["check"],
             &["verify"],
             &["deploy"],
-            &["world", "init"],
             &["cluster", "enroll"],
             &["cluster", "voters", "add", "x"],
             &["backup"],
@@ -418,7 +772,7 @@ mod tests {
             &["plugin", "fuzz"],
             &["doctor"],
             &["admin", "kv", "purge", "r"],
-            &["admin", "stop"],
+            &["admin", "resources", "list"],
         ] {
             match dispatch(&parse(args)) {
                 Err(Failure::Todo(m)) => {
@@ -477,5 +831,114 @@ mod tests {
                 "{t:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_dispatch_against_vn_mgmt() {
+        let live = admin::tests::live::start();
+        let sock = live.path.to_str().unwrap().to_owned();
+        let run = |args: &[&str]| {
+            let mut v = vec!["admin", "--socket", sock.as_str()];
+            v.extend_from_slice(args);
+            dispatch(&parse(&v))
+        };
+        for ok in [
+            &["status"][..],
+            &["--json", "status"],
+            &[
+                "top",
+                "--iterations",
+                "2",
+                "--interval",
+                "0.1",
+                "--limit",
+                "2",
+            ],
+            &["sessions"],
+            &["sessions", "list", "--limit", "5"],
+            &["--json", "sessions", "kick", "7", "--reason", "spam"],
+            &["leases"],
+            &["partitions"],
+        ] {
+            assert!(run(ok).is_ok(), "{ok:?}");
+        }
+        assert!(
+            matches!(run(&["sessions", "kick", "8"]), Err(Failure::Error(m)) if m.contains("not_found"))
+        );
+        // Served by a later vn-mgmt: reported as TODO (exit 3), not as a failure.
+        for todo in [&["logs"][..], &["stop", "--yes"]] {
+            assert!(
+                matches!(run(todo), Err(Failure::Todo(m)) if m.contains("TODO(M2)")),
+                "{todo:?}"
+            );
+        }
+        // Refused before anything is sent.
+        for bad in [
+            &["stop"][..],
+            &["stop", "--yes", "--grace", "99999"],
+            &["sessions", "kick", "7", "--reason", "a\nb"],
+            &["sessions", "--limit", "0"],
+            &["logs", "--interval", "0"],
+        ] {
+            assert!(matches!(run(bad), Err(Failure::Error(_))), "{bad:?}");
+        }
+        assert_eq!(live.backend.kicked.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_init_dispatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("w");
+        let d = dir.to_str().unwrap();
+        assert!(
+            dispatch(&parse(&[
+                "world",
+                "init",
+                "demo",
+                "--dir",
+                d,
+                "--profile",
+                "dev"
+            ]))
+            .is_ok()
+        );
+        let cfg =
+            world::WorldConfig::parse(&std::fs::read_to_string(dir.join("world.toml")).unwrap())
+                .unwrap();
+        assert_eq!(cfg.world.name, "demo");
+        assert!(dir.join("offline/root-ca.key.pem").is_file());
+        // Second run: refused, nothing changed.
+        assert!(matches!(
+            dispatch(&parse(&["world", "init", "demo", "--dir", d])),
+            Err(Failure::Error(m)) if m.contains("already")
+        ));
+        // --data-dir is the default world directory.
+        let other = tmp.path().join("o");
+        let o = other.to_str().unwrap();
+        assert!(
+            dispatch(&parse(&[
+                "--data-dir",
+                o,
+                "world",
+                "init",
+                "--partitions",
+                "8"
+            ]))
+            .is_ok()
+        );
+        assert!(other.join("world.toml").is_file());
+        assert!(matches!(
+            dispatch(&parse(&[
+                "world",
+                "init",
+                "--dir",
+                tmp.path().join("p").to_str().unwrap(),
+                "--partitions",
+                "6"
+            ])),
+            Err(Failure::Error(_))
+        ));
     }
 }

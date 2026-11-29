@@ -20,6 +20,9 @@ vn-proto = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 chacha20poly1305 = { workspace = true }
+# T7 gateway rank HMAC-SHA-256(k_gw, nonce ‖ gateway_id), shared by auth and relays (`select`)
+hmac = { workspace = true }
+sha2 = { workspace = true }
 rand = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["net", "time", "sync", "rt", "macros"] }
 # Not yet in [workspace.dependencies]; versions and licences checked on crates.io 2026-11-29 (D10):

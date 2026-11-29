@@ -11,16 +11,14 @@
 //! **Growth (M3).** [`CellManager::add_learner`] and [`CellManager::change_membership`] are plumbed through to
 //! openraft; with the M1 single-voter network a learner is never reached.
 //! TODO(M3): bus-backed Raft network, `transfer_leader`, `vn cluster voters add|remove` (ADR-0003 §D3).
-//! TODO(M1): the A4 sweep machinery: `CellFenced{X, lease_epoch}` broadcast, RTJ collection within 500 ms and
-//! recovery rules (a)-(c) (ADR-0003 §D7, contracts C4); `AuthorityFetch` corroboration over the forwarding chain
-//! answered with [`crate::resolve::SignedAuthorityRecord`] (A3 gap rule); both need the bus (`vn-bus`).
-//! TODO(M1): per-node tick-offset measurement and drift refusal (contracts B8).
+//! The bus side (A4 sweep, `AuthorityFetch` chain walk, map publication, heartbeats, id-block notices) is
+//! [`crate::bus`]; the B8 clock checks are [`crate::clocks`] (fed by [`CellManager::observe_clock`]).
 //! TODO(M2): fenced leases P4 (`leases.acquire`, active Space, linearizable checks; contracts §5.3, ADR-0003 §D5).
 //! TODO(M4): layer placer, layer table and the PlaceDecision stream (contracts L3; ADR-0003 §D5).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, Raft, ReadPolicy, SnapshotPolicy};
@@ -30,6 +28,7 @@ use vn_types::{
     RoleSet, Tick, UnixMillis, WorldId,
 };
 
+use crate::clocks::{ClockBook, ClockVerdict};
 use crate::cold_start::{self, Candidate, ColdStartPlan, EntityDecision};
 use crate::partition_map::{PartitionMap, SharedMap};
 use crate::resolve::{DecisionSigner, Resolve, SignedResolve, VerifiedClaim, arbitrate};
@@ -41,8 +40,8 @@ use crate::state::{
 };
 use crate::storage::network::SingleVoterNetwork;
 use crate::storage::{
-    DataLayout, DurablePolicy, Engine, EngineOptions, EngineReleaseGuard, LogStore, RedbEngine,
-    SmStore, StorageError, TagKey,
+    DataLayout, DurablePolicy, Engine, EngineOptions, EngineReleaseGuard, GroupCommitConfig,
+    LogStore, LogWriter, RedbEngine, SmStore, StorageError, TagKey,
 };
 
 openraft::declare_raft_types!(
@@ -91,6 +90,9 @@ pub enum CmError {
         /// World requested.
         expected: WorldId,
     },
+    /// The node's clock drifts beyond B8's bound: it is refused new leases.
+    #[error("node {0:?} clock drifts beyond the B8 bound")]
+    ClockDrift(NodeId),
     /// An unexpected response.
     #[error("unexpected consensus response {0:?}")]
     Unexpected(CmResponse),
@@ -174,6 +176,9 @@ pub struct CellManager {
     signer: DecisionSigner,
     map_rx: watch::Receiver<SharedMap>,
     raft_node: u64,
+    clocks: Mutex<ClockBook>,
+    /// Local monotonic anchor of the world timeline (B8): (instant, wall time) at open.
+    mono0: (Instant, UnixMillis),
     /// Waits for our engine handles to close at shutdown.
     engines: EngineReleaseGuard,
 }
@@ -223,7 +228,9 @@ impl CellManager {
             ConsensusState::with_publisher(tx),
             options.durable,
         )?;
-        let log = LogStore::<CmConfig>::new(log_engine, CONSENSUS_GROUP, tag_key);
+        // The ConsensusLog's appends go through the group-commit writer like the store's (one code path, §D2).
+        let writer = LogWriter::spawn(log_engine, GroupCommitConfig::default());
+        let log = LogStore::<CmConfig>::with_writer(writer, CONSENSUS_GROUP, tag_key);
         let raft = Raft::new(
             options.raft_node,
             raft_config()?,
@@ -251,10 +258,13 @@ impl CellManager {
             .await
             .map_err(raft_err)?;
 
+        let mono0 = (clock.now(), clock.wall());
         let cm = Self {
             raft,
             sm,
             sessions: Mutex::new(NodeSessions::new(clock.now())),
+            clocks: Mutex::new(ClockBook::new()),
+            mono0,
             clock,
             signer,
             map_rx,
@@ -324,6 +334,78 @@ impl CellManager {
         Tick::from_elapsed(self.clock.wall().saturating_since(t0))
     }
 
+    /// The cell manager's position on the world timeline (`t − t0`, µs) at local instant `at`, from its monotonic
+    /// clock anchored once to the logged t0 (B8: a wall-clock step on this host is not mistaken for node drift).
+    pub fn world_us(&self, at: Instant) -> i64 {
+        let t0 = self.world().map_or(UnixMillis::EPOCH, |w| w.t0);
+        let anchor_ms = self.mono0.1.saturating_since(t0).as_micros();
+        let since = at.saturating_duration_since(self.mono0.0).as_micros();
+        i64::try_from(anchor_ms.saturating_add(since)).unwrap_or(i64::MAX)
+    }
+
+    /// B8: records a node's reported position (its tick and sub-tick phase in µs) against this cell manager's
+    /// clock. Offsets above 5 ms warn; drift above 1,000 ppm refuses the node new leases until it recovers.
+    pub fn observe_clock(&self, node: NodeId, tick: Tick, phase_us: i32) -> ClockVerdict {
+        let at = self.clock.now();
+        let node_us = i64::try_from(tick.start_offset().as_micros())
+            .unwrap_or(i64::MAX)
+            .saturating_add(i64::from(phase_us));
+        let cm_us = self.world_us(at);
+        let v = self
+            .clocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .observe(node, node_us, cm_us, at);
+        if v.warn_offset {
+            tracing::warn!(
+                node = node.get(),
+                offset_us = v.offset_us,
+                "B8: node tick offset above 5 ms"
+            );
+        }
+        match v.drift_changed {
+            Some(true) => {
+                security::event(
+                    "node",
+                    "clock_drift",
+                    Some(node.get()),
+                    &format_args!(
+                        "drift {:?} ppm above 1000 ppm: new leases refused",
+                        v.drift_ppm
+                    ),
+                );
+            }
+            Some(false) => {
+                tracing::info!(node = node.get(), drift_ppm = ?v.drift_ppm, "B8: node clock back within bounds")
+            }
+            None => {}
+        }
+        v
+    }
+
+    /// True while `node`'s clock drifts beyond B8's bound.
+    pub fn is_drifting(&self, node: NodeId) -> bool {
+        self.clocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_drifting(node)
+    }
+
+    /// The receive-side lease view of this cell manager's bus (B4): the committed lease table.
+    pub fn lease_view(&self) -> crate::bus::CmLeaseView {
+        crate::bus::CmLeaseView::new(self.sm.clone())
+    }
+
+    /// The decision-signing public key as raw bytes (the cm certificate's key).
+    pub fn signing_public_key(&self) -> [u8; 32] {
+        self.signer.public_key()
+    }
+
+    /// Signs an `AuthorityRecord` body (A3 gap answer; not logged: records answer one fetch each).
+    pub fn sign_record(&self, body: vn_repl::AuthorityRecordBody) -> vn_repl::AuthorityRecord {
+        self.signer.sign_record(body)
+    }
+
     /// Reads the replicated state (leader-local read).
     pub fn read<R>(&self, f: impl FnOnce(&ConsensusState) -> R) -> R {
         self.sm.read(f)
@@ -387,6 +469,10 @@ impl CellManager {
         })
         .await?;
         self.sessions().remove(node);
+        self.clocks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(node);
         Ok(())
     }
 
@@ -512,6 +598,9 @@ impl CellManager {
         self.check_grantee(node, Role::CellWorker)?;
         if !self.is_live(node) {
             return Err(CmError::NotLive(node));
+        }
+        if self.is_drifting(node) {
+            return Err(CmError::ClockDrift(node));
         }
         let lease = self
             .sm
@@ -651,6 +740,9 @@ impl CellManager {
         self.check_grantee(node, Role::Services)?;
         if !self.is_live(node) {
             return Err(CmError::NotLive(node));
+        }
+        if self.is_drifting(node) {
+            return Err(CmError::ClockDrift(node));
         }
         let lease = self
             .sm

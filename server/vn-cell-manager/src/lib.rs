@@ -13,6 +13,8 @@
 //! | [`resolve`] | signed `Resolve` / `AuthorityRecord`, the A3 acceptance tuple, A4 arbitration | §3.4 A3/A4 |
 //! | [`cold_start`] | cold-start recovery from the lease table and validated batches; never highest epoch | C6; ADR-0008 §D4 |
 //! | [`manager`] | the runtime: one-voter openraft group and the cell-manager API | §3.2; ADR-0003 §D3, §D13 |
+//! | [`bus`] | the bus endpoint: lease/assignment views, heartbeats, id blocks, map publication, the A4 sweep, the A3 fetch chain walk | B4, B11, A3-A5, C4; ADR-0003 §D7 |
+//! | [`clocks`] | per-node tick offset (warn at 5 ms) and drift refusal (>1,000 ppm) | B8 |
 //! | [`storage`] | re-export of `vn-storage`, the storage layer shared with `vn-store` | ADR-0008 §D1 |
 //!
 //! ## Safety rules
@@ -33,6 +35,8 @@
 // The shared storage layer (ADR-0008 §D1 hand-off 1: `core/vn-storage`, no Cargo edge between the two roles, B2).
 pub use vn_storage as storage;
 
+pub mod bus;
+pub mod clocks;
 pub mod cold_start;
 pub mod manager;
 pub mod partition_map;
@@ -41,6 +45,7 @@ pub mod security;
 pub mod session;
 pub mod state;
 
+pub use bus::{Assignments, CmBus, CmBusConfig, CmLeaseView};
 pub use manager::{CellManager, CellManagerOptions, CmConfig, CmError, HeartbeatAck};
 pub use partition_map::PartitionMap;
 pub use resolve::{ResolveVerifier, SignedResolve};

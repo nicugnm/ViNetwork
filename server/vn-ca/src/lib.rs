@@ -7,7 +7,8 @@
 //!
 //! | Module | What | Governing text |
 //! |---|---|---|
-//! | [`identity`] | `(world, node, roles, domain, kind)` carried by every certificate as one URI SAN | §3.1 TD1/TD2, B11 |
+//! | [`identity`] | `(world, node, roles, domain)` as the one `vn://` URI SAN of the `vn_bus::identity` profile, the kind in the CN | §3.1 TD1/TD2, B11 |
+//! | [`bus`] | the bus certificate hook (`vn_bus::PeerCertVerifier`) and `vn_bus::CredentialSource` for issued certificates | B4, B6, B11 |
 //! | [`authority`] | offline root → `ca` intermediate → node (≤24 h) and child (per spawn) certificates, Ed25519 | §5.7 key table, B6, B9 |
 //! | [`enroll`] | single-use, role-bound enrollment tokens, ≤15 min | B11, §5.7 |
 //! | [`service`] | the `ca` state machine: token → enroll → renew → revoke on child exit | B11, ADR-0001 §4 I5 *Supervisor* |
@@ -49,6 +50,7 @@
 #![warn(missing_docs)]
 
 pub mod authority;
+pub mod bus;
 mod clock;
 pub mod enroll;
 pub mod identity;
@@ -60,6 +62,7 @@ pub mod service;
 pub mod verify;
 
 pub use authority::{IntermediateCa, IssuedCertificate, PkiError, RootCa, Serial};
+pub use bus::{CaPeerVerifier, IssuedCredentials, SharedDenyList};
 pub use clock::TimeRangeError;
 pub use enroll::{EnrollError, EnrollmentGrant, EnrollmentToken};
 pub use identity::{CertKind, IdentityError, NodeIdentity};

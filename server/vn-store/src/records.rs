@@ -182,7 +182,11 @@ impl FrameworkRecords {
                 }
             },
             RecordCommand::PutLock { player, lock } => {
-                if self.locks.get(player).is_some_and(|l| l.version >= lock.version) {
+                if self
+                    .locks
+                    .get(player)
+                    .is_some_and(|l| l.version >= lock.version)
+                {
                     return RecordOutcome::Stale;
                 }
                 if !self.locks.contains_key(player) && self.locks.len() >= MAX_RECORDS {
@@ -454,15 +458,30 @@ mod tests {
     fn sessions_keep_the_highest_version_and_are_bounded() {
         let mut r = FrameworkRecords::default();
         assert_eq!(
-            r.apply(&RecordCommand::PutSession(session(1, 2, SessionState::Active, 10))),
+            r.apply(&RecordCommand::PutSession(session(
+                1,
+                2,
+                SessionState::Active,
+                10
+            ))),
             RecordOutcome::Applied
         );
         assert_eq!(
-            r.apply(&RecordCommand::PutSession(session(1, 1, SessionState::Closed, 11))),
+            r.apply(&RecordCommand::PutSession(session(
+                1,
+                1,
+                SessionState::Closed,
+                11
+            ))),
             RecordOutcome::Stale
         );
         for s in 2..40 {
-            r.apply(&RecordCommand::PutSession(session(s, 1, SessionState::Closed, s)));
+            r.apply(&RecordCommand::PutSession(session(
+                s,
+                1,
+                SessionState::Closed,
+                s,
+            )));
         }
         let mine = r.sessions_of(PlayerId::new(7).unwrap());
         assert_eq!(mine.len(), MAX_SESSIONS_PER_PLAYER);
@@ -471,7 +490,11 @@ mod tests {
         r.apply(&RecordCommand::PruneSessions {
             before: UnixMillis::new(30),
         });
-        assert!(r.sessions_of(PlayerId::new(7).unwrap()).iter().all(|s| s.updated.get() >= 30));
+        assert!(
+            r.sessions_of(PlayerId::new(7).unwrap())
+                .iter()
+                .all(|s| s.updated.get() >= 30)
+        );
     }
 
     #[test]
@@ -482,7 +505,10 @@ mod tests {
             player: PlayerId::new(9).unwrap(),
             audit: BoundedBytes::empty(),
         };
-        let put = |l: IdentityLink| RecordCommand::PutIdentity { key: [5; 32], link: l };
+        let put = |l: IdentityLink| RecordCommand::PutIdentity {
+            key: [5; 32],
+            link: l,
+        };
         assert_eq!(r.apply(&put(link.clone())), RecordOutcome::Applied);
         assert_eq!(r.apply(&put(link.clone())), RecordOutcome::Stale);
         let other = IdentityLink {
@@ -500,23 +526,38 @@ mod tests {
             until: UnixMillis::new(1000),
         };
         assert_eq!(
-            r.apply(&RecordCommand::PutLock { player: p, lock: lock(2) }),
+            r.apply(&RecordCommand::PutLock {
+                player: p,
+                lock: lock(2)
+            }),
             RecordOutcome::Applied
         );
         assert_eq!(
-            r.apply(&RecordCommand::PutLock { player: p, lock: lock(1) }),
+            r.apply(&RecordCommand::PutLock {
+                player: p,
+                lock: lock(1)
+            }),
             RecordOutcome::Stale
         );
         assert_eq!(
-            r.apply(&RecordCommand::ClearLock { player: p, version: 1 }),
+            r.apply(&RecordCommand::ClearLock {
+                player: p,
+                version: 1
+            }),
             RecordOutcome::Conflict
         );
         assert_eq!(
-            r.apply(&RecordCommand::ClearLock { player: p, version: 2 }),
+            r.apply(&RecordCommand::ClearLock {
+                player: p,
+                version: 2
+            }),
             RecordOutcome::Applied
         );
         assert!(r.lock(p).is_none());
         let bytes = vn_types::codec::encode_to_vec(&r, 1 << 20).unwrap();
-        assert_eq!(vn_types::codec::decode_exact::<FrameworkRecords>(&bytes).unwrap(), r);
+        assert_eq!(
+            vn_types::codec::decode_exact::<FrameworkRecords>(&bytes).unwrap(),
+            r
+        );
     }
 }

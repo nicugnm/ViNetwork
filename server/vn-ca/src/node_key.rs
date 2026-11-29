@@ -58,6 +58,14 @@ impl NodeKey {
         Ok(p.serialize_request(&self.key)?.der().to_vec())
     }
 
+    /// The 32-byte Ed25519 seed (the key signs the node's Offers, A3; the caller keeps it zeroized).
+    pub fn ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, PkiError> {
+        let der = Zeroizing::new(self.key.serialize_der());
+        vn_bus::ed25519_seed_from_pkcs8(&der)
+            .map(Zeroizing::new)
+            .map_err(|_| PkiError::Invalid("node key is not an Ed25519 PKCS#8 key"))
+    }
+
     /// The underlying rcgen key (for TLS configuration by the bus).
     pub fn key_pair(&self) -> &KeyPair {
         &self.key

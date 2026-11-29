@@ -383,7 +383,12 @@ pub fn serve_echo(
         while let Some(d) = pending {
             idle = false;
             out.clear();
-            server.on_datagram(us(d.at.saturating_duration_since(start)), d.from, &d.data, &mut out);
+            server.on_datagram(
+                us(d.at.saturating_duration_since(start)),
+                d.from,
+                &d.data,
+                &mut out,
+            );
             send_all(&mut out, &mut send_errors);
             pending = rx.try_recv();
         }
@@ -400,7 +405,12 @@ pub fn serve_echo(
                 .min(Duration::from_millis(2));
             if let Some(d) = rx.recv_timeout(wait) {
                 out.clear();
-                server.on_datagram(us(d.at.saturating_duration_since(start)), d.from, &d.data, &mut out);
+                server.on_datagram(
+                    us(d.at.saturating_duration_since(start)),
+                    d.from,
+                    &d.data,
+                    &mut out,
+                );
                 send_all(&mut out, &mut send_errors);
             }
         }

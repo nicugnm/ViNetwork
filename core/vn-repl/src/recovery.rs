@@ -28,7 +28,7 @@
 //! This function trusts its inputs. A4 says a bare report is never evidence, so the cell manager must verify every
 //! link a live report carries (Offer signatures against the lease history, Resolves against its own key) before it
 //! calls [`sweep`]. Batches were already validated at write time (C6).
-//! `// TODO(M1-integration): vn-cell-manager verifies LiveReport links before the sweep (contracts A4).`
+//! `vn-cell-manager` (`bus::CmBus`) verifies every LiveReport link before it calls [`sweep`] (contracts A4).
 
 use std::collections::{BTreeMap, BTreeSet};
 

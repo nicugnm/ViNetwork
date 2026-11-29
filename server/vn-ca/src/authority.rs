@@ -366,10 +366,8 @@ impl IntermediateCa {
         }
         let serial = Serial::random();
         let mut p = CertificateParams::default();
-        p.distinguished_name = world_dn(
-            self.world,
-            &format!("vn {} {}", identity.kind(), identity.node()),
-        );
+        // The kind rides in the common name (`vn <kind> <node>`); the bus identity is the URI SAN.
+        p.distinguished_name = world_dn(self.world, &identity.common_name());
         p.not_before = clock::to_offset(not_before)?;
         p.not_after = clock::to_offset(not_after)?;
         p.serial_number = Some(SerialNumber::from_slice(&serial.0));

@@ -20,6 +20,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use tracing::debug;
 
+use vn_proto::Direction;
 use vn_proto::channel::ChannelId;
 use vn_proto::netcode::{
     self, CHALLENGE_BODY_BYTES, ChallengeBody, ConnectToken, EncryptedPacket, KeepAliveBody,
@@ -599,20 +600,15 @@ impl Client {
                     body,
                 } => {
                     if ty == chunk_type::TIMESYNC
-                        && let Some(t) = body.get(10..14).and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        && let Ok(TimeSync::ServerToClient {
+                            server_tick,
+                            tick_phase,
+                            path_token,
+                            ..
+                        }) = TimeSync::decode(Direction::ServerToClient, &body)
                     {
-                        self.last_path_token = u32::from_le_bytes(t);
+                        self.last_path_token = path_token;
                         if self.cfg.auto_timesync_echo {
-                            // S→C layout: client_time u32, server_tick u32, tick_phase u16, path_token u32.
-                            let u32_at = |a: usize| {
-                                body.get(a..a.saturating_add(4))
-                                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                                    .map_or(0, u32::from_le_bytes)
-                            };
-                            let phase = body
-                                .get(8..10)
-                                .and_then(|b| <[u8; 2]>::try_from(b).ok())
-                                .map_or(0, u16::from_le_bytes);
                             let since = self
                                 .connect_started
                                 .map_or(0, |t| now.saturating_duration_since(t).as_micros());
@@ -621,8 +617,8 @@ impl Client {
                             let _ = conn.send_chunk(
                                 &Chunk::TimeSync(TimeSync::ClientToServer {
                                     client_time_us: client_time,
-                                    server_tick: u32_at(4),
-                                    tick_phase: phase,
+                                    server_tick,
+                                    tick_phase,
                                     interp_delay: self.interp_delay,
                                     echo: self.last_path_token,
                                 }),

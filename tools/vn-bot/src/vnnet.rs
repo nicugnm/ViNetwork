@@ -52,6 +52,12 @@ pub enum Target {
         /// Most other avatars in each bot's view.
         max_visible: usize,
     },
+    /// The real gateway (`vn_gateway::Edge` over `vn_net::Server`) in this process with a stand-in Cell and cell
+    /// manager ([`crate::gwsim`]), over in-memory datagrams, on a virtual clock.
+    Gateway {
+        /// NPCs of the stand-in Cell.
+        npcs: u32,
+    },
     /// A vn-net server over UDP, on the wall clock.
     Udp {
         /// Server address (the tokens must list it).
@@ -188,16 +194,78 @@ pub struct VnNetReport {
     pub decode_errors: u64,
     /// REBINDs sent.
     pub rebinds: u64,
+    /// Payload packets the bots' vn-net connections sent.
+    pub packets_up: u64,
+    /// Of those, declared lost by the server's acks (upstream loss as vn-net measures it).
+    pub packets_lost_up: u64,
+    /// Reliable units the bots retransmitted.
+    pub retransmits: u64,
+    /// Socket send failures at the bots.
+    pub send_errors: u64,
+    /// System-wide kernel UDP drop counters over the run (Linux, UDP runs only; other processes count too).
+    pub kernel_udp: Option<crate::sock::KernelUdp>,
     /// Remote entities mirrored, distribution over bots at the end.
     pub entities: Summary,
     /// The in-process double's counters.
     pub server_stats: Option<ServerView>,
+    /// The in-process real gateway's counters (`--gateway`).
+    pub gateway: Option<GatewayView>,
     /// Region changes of the agents (mock world).
     pub region_changes: u64,
     /// Group-edge crossings.
     pub group_edges: u64,
     /// Resident memory.
     pub memory: MemorySamples,
+}
+
+/// The real gateway's counters and its bus-side stand-ins', for the report.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct GatewayView {
+    /// Stand-in counters (binds, authority fetches, owner items routed to the Cell).
+    pub host: crate::gwsim::GatewayHostStats,
+    /// Owner updates the gateway accepted.
+    pub owner_updates: u64,
+    /// Inputs dropped by caps, schemas or rates.
+    pub inputs_rejected: u64,
+    /// Inputs that waited for an authority fetch.
+    pub inputs_buffered: u64,
+    /// Buffered inputs that expired.
+    pub inputs_expired: u64,
+    /// Frames built.
+    pub frames: u64,
+    /// Snapshot chunks acknowledged by clients.
+    pub snapshots_acked: u64,
+    /// Snapshot chunks reported lost.
+    pub snapshots_lost: u64,
+    /// Panics contained.
+    pub panics: u64,
+    /// Packets failing AEAD at the server endpoint.
+    pub dropped_auth: u64,
+    /// Packets refused by the replay window.
+    pub dropped_replay: u64,
+    /// Handshake requests over the per-IP bucket.
+    pub dropped_rate: u64,
+}
+
+impl GatewayView {
+    fn of(h: &crate::gwsim::GatewayHost) -> Self {
+        let g = h.gateway_stats();
+        let n = h.net_stats();
+        Self {
+            host: h.stats(),
+            owner_updates: g.owner_updates,
+            inputs_rejected: g.inputs_rejected,
+            inputs_buffered: g.inputs_buffered,
+            inputs_expired: g.inputs_expired,
+            frames: g.frames,
+            snapshots_acked: g.snapshots_acked,
+            snapshots_lost: g.snapshots_lost,
+            panics: g.panics,
+            dropped_auth: n.dropped_auth,
+            dropped_replay: n.dropped_replay,
+            dropped_rate: n.dropped_rate,
+        }
+    }
 }
 
 /// The double's counters, for the report.
@@ -217,6 +285,8 @@ pub struct ServerView {
     pub records: u64,
     /// Sends vn-net refused (budget).
     pub send_refused: u64,
+    /// Datagrams the double's UDP socket dropped (send buffer full after retries; UDP only).
+    pub udp_send_dropped: u64,
     /// Packets failing AEAD at the server.
     pub dropped_auth: u64,
     /// Packets refused by the replay window.
@@ -235,6 +305,7 @@ impl ServerView {
             snapshots: s.snapshots,
             records: s.records,
             send_refused: s.send_refused,
+            udp_send_dropped: s.udp_send_dropped,
             dropped_auth: n.dropped_auth,
             dropped_replay: n.dropped_replay,
             dropped_rate: n.dropped_rate,
@@ -256,12 +327,60 @@ fn reason_name(r: DisconnectReason) -> &'static str {
     }
 }
 
+/// Largest acceleration of a bot's body (m/s²) [INVENTED; the cluster seam's simulated clients use the same]. The
+/// body follows its agent's velocity instead of copying its pose: a mock agent is already at cruise speed when the bot
+/// binds its avatar, and a real vehicle does not jump from rest to 30 m/s between two owner updates (the Cell's V8
+/// velocity check, ADR-0003 §D8, rejects that, correctly). The body never moves faster than its agent, so it stays
+/// inside the D8 path budget; it trails the agent's path by about v²/(2a) after the start.
+pub const BOT_ACCEL: f32 = 15.0;
+
+/// The bot's simulated body: position and velocity, accelerating toward the agent's velocity.
+#[derive(Debug, Clone, Copy)]
+struct Body {
+    pos: Vec3,
+    vel: Vec3,
+}
+
+impl Body {
+    /// One step of `dt` seconds toward `target` moving at `target_vel`.
+    fn step(&mut self, target: Vec3, target_vel: Vec3, dt: f32) {
+        if !(dt > 0.0 && dt.is_finite()) {
+            return;
+        }
+        // Desired velocity: the agent's. The vertical follows the agent's height directly (terrain, no inertia).
+        let want = target_vel;
+        let dv = Vec3::new(
+            want.x - self.vel.x,
+            want.y - self.vel.y,
+            want.z - self.vel.z,
+        );
+        let len = (dv.x * dv.x + dv.y * dv.y + dv.z * dv.z).sqrt();
+        let max = BOT_ACCEL * dt;
+        let k = if len > max && len > 0.0 {
+            max / len
+        } else {
+            1.0
+        };
+        self.vel = Vec3::new(
+            self.vel.x + dv.x * k,
+            self.vel.y + dv.y * k,
+            self.vel.z + dv.z * k,
+        );
+        self.pos = Vec3::new(
+            self.pos.x + self.vel.x * dt,
+            self.pos.y + self.vel.y * dt,
+            target.z,
+        );
+    }
+}
+
 /// One bot: the client core, its headless "game" and bookkeeping.
 struct Bot {
     index: usize,
     core: ClientCore,
     adapter: HeadlessAdapter,
     offset: Option<Vec3>,
+    body: Option<Body>,
     started_us: u64,
     connected_us: Option<u64>,
     ended: Option<DisconnectReason>,
@@ -278,6 +397,7 @@ impl Bot {
             }),
             adapter: HeadlessAdapter::default(),
             offset: None,
+            body: None,
             started_us: 0,
             connected_us: None,
             ended: None,
@@ -291,15 +411,23 @@ impl Bot {
         let pos = agent.pos().to_vec3();
         let vel = agent.vel().to_vec3();
         if let Some(off) = self.offset {
-            let yaw = if vel.x != 0.0 || vel.y != 0.0 {
-                vel.y.atan2(vel.x)
+            let target = Vec3::new(pos.x + off.x, pos.y + off.y, pos.z + off.z);
+            let body = self.body.get_or_insert(Body {
+                pos: target,
+                vel: Vec3::new(0.0, 0.0, 0.0),
+            });
+            #[allow(clippy::cast_precision_loss)]
+            body.step(target, vel, dt_us as f32 / 1_000_000.0);
+            let v = body.vel;
+            let yaw = if v.x != 0.0 || v.y != 0.0 {
+                v.y.atan2(v.x)
             } else {
                 0.0
             };
             self.adapter.set_local_transform(Transform {
-                position: Vec3::new(pos.x + off.x, pos.y + off.y, pos.z + off.z),
+                position: body.pos,
                 rotation: vn_client_core::msgs::quat_of_yaw(yaw),
-                velocity: vel,
+                velocity: v,
             });
         }
         let _ = self.core.pump(
@@ -355,6 +483,10 @@ struct Shard {
     records_in: u64,
     decode_errors: u64,
     rebinds: u64,
+    packets_up: u64,
+    packets_lost_up: u64,
+    retransmits: u64,
+    send_errors: u64,
     region_changes: u64,
     group_edges: u64,
 }
@@ -386,6 +518,10 @@ impl Shard {
             self.records_in = self.records_in.saturating_add(s.records_in);
             self.decode_errors = self.decode_errors.saturating_add(s.decode_errors);
             self.rebinds = self.rebinds.saturating_add(s.rebinds);
+            self.packets_up = self.packets_up.saturating_add(s.packets_sent);
+            self.packets_lost_up = self.packets_lost_up.saturating_add(s.packets_lost);
+            self.retransmits = self.retransmits.saturating_add(s.retransmits);
+            self.send_errors = self.send_errors.saturating_add(s.send_errors);
             if secs > 0.0 {
                 self.down_rate.record((s.bytes_in as f64 / secs) as u64);
             }
@@ -416,11 +552,18 @@ impl Shard {
         self.records_in = self.records_in.saturating_add(o.records_in);
         self.decode_errors = self.decode_errors.saturating_add(o.decode_errors);
         self.rebinds = self.rebinds.saturating_add(o.rebinds);
+        self.packets_up = self.packets_up.saturating_add(o.packets_up);
+        self.packets_lost_up = self.packets_lost_up.saturating_add(o.packets_lost_up);
+        self.retransmits = self.retransmits.saturating_add(o.retransmits);
+        self.send_errors = self.send_errors.saturating_add(o.send_errors);
     }
 }
 
 fn frames_for(cfg: &VnNetConfig) -> Result<(u64, u32), VnNetError> {
-    if !(cfg.duration_s.is_finite() && cfg.duration_s > 0.0 && cfg.duration_s <= crate::run::MAX_DURATION_S) {
+    if !(cfg.duration_s.is_finite()
+        && cfg.duration_s > 0.0
+        && cfg.duration_s <= crate::run::MAX_DURATION_S)
+    {
         return Err(VnNetError::Config(format!(
             "duration must be in (0, {}] s",
             crate::run::MAX_DURATION_S
@@ -445,6 +588,7 @@ fn step_world(world: &mut MockWorld, tracker: &mut CrossingTracker, now_us: u64)
 pub fn run_vn_net(cfg: &VnNetConfig) -> Result<VnNetReport, VnNetError> {
     match &cfg.target {
         Target::InProcess { npcs, max_visible } => run_in_process(cfg, *npcs, *max_visible),
+        Target::Gateway { npcs } => run_gateway(cfg, *npcs),
         Target::Udp {
             server,
             tokens,
@@ -456,10 +600,16 @@ pub fn run_vn_net(cfg: &VnNetConfig) -> Result<VnNetReport, VnNetError> {
 fn loopback_source(i: usize) -> IpAddr {
     // 127.1.0.0 + i: stays clear of 127.0.0.0/16, distinct per bot up to 16.7M bots.
     let n = u32::try_from(i).unwrap_or(0) & 0x00FF_FFFF;
-    IpAddr::V4(Ipv4Addr::from(0x7F00_0000u32 | 0x0001_0000u32.wrapping_add(n)))
+    IpAddr::V4(Ipv4Addr::from(
+        0x7F00_0000u32 | 0x0001_0000u32.wrapping_add(n),
+    ))
 }
 
-fn run_in_process(cfg: &VnNetConfig, npcs: u32, max_visible: usize) -> Result<VnNetReport, VnNetError> {
+fn run_in_process(
+    cfg: &VnNetConfig,
+    npcs: u32,
+    max_visible: usize,
+) -> Result<VnNetReport, VnNetError> {
     let (frames, dt_us) = frames_for(cfg)?;
     let n = cfg.fleet.bots;
     if n == 0 || n > MAX_BOTS_PER_THREAD {
@@ -543,8 +693,89 @@ fn run_in_process(cfg: &VnNetConfig, npcs: u32, max_visible: usize) -> Result<Vn
         wall.elapsed().as_secs_f64(),
         shard,
         server_view,
+        None,
         mem,
     ))
+}
+
+fn run_gateway(cfg: &VnNetConfig, npcs: u32) -> Result<VnNetReport, VnNetError> {
+    let (frames, dt_us) = frames_for(cfg)?;
+    let n = cfg.fleet.bots;
+    if n == 0 || n > MAX_BOTS_PER_THREAD {
+        return Err(VnNetError::Config(format!(
+            "in-process runs take 1..={MAX_BOTS_PER_THREAD} bots"
+        )));
+    }
+    let mut mem = MemorySamples::default();
+    sample(&mut mem);
+    let mut world = MockWorld::new(cfg.fleet.map.clone(), cfg.fleet.scenario, n, cfg.fleet.seed)?;
+    let mut tracker = CrossingTracker::new(&world);
+    let spawn_points: Vec<Vec3> = world.agents().iter().map(|a| a.pos().to_vec3()).collect();
+    let net = MemNet::with_capacity(n.saturating_mul(8).max(8192));
+    let gw_addr = SocketAddr::from(([127, 0, 0, 1], 40_000));
+    let mut gw_io = net.endpoint(gw_addr);
+    let first_session = 1u64;
+    let mut host = crate::gwsim::GatewayHost::new(crate::gwsim::GatewayHostConfig {
+        addr: gw_addr,
+        spawn_points,
+        first_session,
+        npcs,
+        seed: cfg.fleet.seed,
+        duration_s: cfg.duration_s,
+    })
+    .map_err(VnNetError::Config)?;
+    let mut rng = StdRng::seed_from_u64(cfg.fleet.seed);
+    let mut bots = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut b = Bot::new(i, cfg.fleet.seed);
+        let session = first_session.saturating_add(i as u64);
+        let token = host
+            .mint_token(session, &mut rng)
+            .map_err(VnNetError::Config)?;
+        let io = net.endpoint(SocketAddr::new(loopback_source(i), 50_000));
+        b.core
+            .connect_token(&token, session, Box::new(io))
+            .map_err(|e| VnNetError::Config(e.to_string()))?;
+        bots.push(b);
+    }
+    let wall = Instant::now();
+    let mut shard = Shard::default();
+    for frame in 0..frames {
+        let now = frame.saturating_mul(u64::from(dt_us));
+        if frame > 0 && frame % (30 * u64::from(cfg.fps)) == 0 {
+            sample(&mut mem);
+        }
+        step_world(&mut world, &mut tracker, now);
+        host.step(now, &mut gw_io);
+        let t = Instant::now();
+        for b in &mut bots {
+            b.frame(&world, frame, now, dt_us);
+        }
+        shard
+            .frame
+            .record(u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX));
+    }
+    let secs = frames as f64 * f64::from(dt_us) / 1e6;
+    sample(&mut mem);
+    shard.absorb(&bots, secs);
+    let totals = tracker.totals();
+    shard.region_changes = totals.region_changes;
+    shard.group_edges = totals.group_edges;
+    let mut r = report(
+        cfg,
+        "vn-net (in-process real gateway: vn_gateway::Edge over vn_net::Server; stand-in Cell and cell manager; \
+         in-memory datagrams, virtual clock)",
+        "vn-gateway (in-process)".to_owned(),
+        1,
+        secs,
+        wall.elapsed().as_secs_f64(),
+        shard,
+        None,
+        None,
+        mem,
+    );
+    r.gateway = Some(GatewayView::of(&host));
+    Ok(r)
 }
 
 fn sample(mem: &mut MemorySamples) {
@@ -567,7 +798,35 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn token_for(tokens: &Tokens, server: SocketAddr, i: usize, rng: &mut StdRng) -> Result<(Vec<u8>, u64), VnNetError> {
+/// Receive buffer each bot socket asks for [INVENTED]: a bot thread pumps hundreds of cores per frame, so a socket
+/// may wait one slow frame; the kernel charges the buffer only while datagrams are queued.
+pub const BOT_RCVBUF: usize = 1024 * 1024;
+
+/// A bot's UDP socket: bound to `source` (else an ephemeral port of the server's family), with [`BOT_RCVBUF`].
+fn bot_socket(source: Option<SocketAddr>, server: SocketAddr) -> Result<UdpIo, VnNetError> {
+    let any = |s: SocketAddr| -> SocketAddr {
+        match (s, s.ip().is_loopback()) {
+            (SocketAddr::V4(_), true) => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            (SocketAddr::V4(_), false) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            (SocketAddr::V6(_), true) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+            (SocketAddr::V6(_), false) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
+        }
+    };
+    let bound = match source {
+        Some(src) => crate::sock::bind_udp(src, BOT_RCVBUF)
+            .or_else(|_| crate::sock::bind_udp(any(server), BOT_RCVBUF)),
+        None => crate::sock::bind_udp(any(server), BOT_RCVBUF),
+    };
+    let (sock, _) = bound?;
+    Ok(UdpIo::from_socket(sock)?)
+}
+
+fn token_for(
+    tokens: &Tokens,
+    server: SocketAddr,
+    i: usize,
+    rng: &mut StdRng,
+) -> Result<(Vec<u8>, u64), VnNetError> {
     match tokens {
         Tokens::DevKey {
             key,
@@ -613,7 +872,11 @@ fn run_udp(
             list.len()
         )));
     }
-    let spread = spread_sources && server.ip().is_loopback() && server.is_ipv4() && cfg!(target_os = "linux");
+    let spread = spread_sources
+        && server.ip().is_loopback()
+        && server.is_ipv4()
+        && cfg!(target_os = "linux");
+    let kernel_before = crate::sock::KernelUdp::read();
     let mut mem = MemorySamples::default();
     sample(&mut mem);
     // Build every shard's bots and sockets before the clock starts.
@@ -626,12 +889,14 @@ fn run_udp(
         let mut bots = Vec::with_capacity(hi.saturating_sub(lo));
         for i in lo..hi {
             let mut b = Bot::new(i, cfg.fleet.seed);
-            let io = if spread {
-                UdpIo::bind(SocketAddr::new(loopback_source(i), 0))
-                    .or_else(|_| UdpIo::for_peer(server))?
-            } else {
-                UdpIo::for_peer(server)?
-            };
+            let io = bot_socket(
+                if spread {
+                    Some(SocketAddr::new(loopback_source(i), 0))
+                } else {
+                    None
+                },
+                server,
+            )?;
             let (token, session) = token_for(tokens, server, i, &mut rng)?;
             b.core
                 .connect_token(&token, session, Box::new(io) as Box<dyn DatagramIo>)
@@ -648,7 +913,8 @@ fn run_udp(
             .map(|mut bots| {
                 let fleet = cfg.fleet.clone();
                 scope.spawn(move || -> Result<Shard, VnNetError> {
-                    let mut world = MockWorld::new(fleet.map.clone(), fleet.scenario, fleet.bots, fleet.seed)?;
+                    let mut world =
+                        MockWorld::new(fleet.map.clone(), fleet.scenario, fleet.bots, fleet.seed)?;
                     let mut tracker = CrossingTracker::new(&world);
                     let mut shard = Shard::default();
                     for b in &mut bots {
@@ -656,12 +922,16 @@ fn run_udp(
                     }
                     for frame in 0..frames {
                         let due = start
-                            .checked_add(Duration::from_micros(frame.saturating_mul(u64::from(dt_us))))
+                            .checked_add(Duration::from_micros(
+                                frame.saturating_mul(u64::from(dt_us)),
+                            ))
                             .unwrap_or(start);
                         let now_inst = Instant::now();
                         if now_inst < due {
                             std::thread::sleep(due.saturating_duration_since(now_inst));
-                        } else if now_inst.saturating_duration_since(due) > Duration::from_micros(u64::from(dt_us)) {
+                        } else if now_inst.saturating_duration_since(due)
+                            > Duration::from_micros(u64::from(dt_us))
+                        {
                             shard.late_frames = shard.late_frames.saturating_add(1);
                         }
                         let now = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -722,6 +992,9 @@ fn run_udp(
         wall.elapsed().as_secs_f64(),
         total,
         None,
+        kernel_before
+            .zip(crate::sock::KernelUdp::read())
+            .map(|(b, a)| a.since(b)),
         mem,
     ))
 }
@@ -736,10 +1009,17 @@ fn report(
     wall_s: f64,
     s: Shard,
     server_stats: Option<ServerView>,
+    kernel_udp: Option<crate::sock::KernelUdp>,
     memory: MemorySamples,
 ) -> VnNetReport {
     let bots = cfg.fleet.bots.max(1) as f64;
-    let per_s = |b: u64| if secs > 0.0 { b as f64 / secs / bots } else { 0.0 };
+    let per_s = |b: u64| {
+        if secs > 0.0 {
+            b as f64 / secs / bots
+        } else {
+            0.0
+        }
+    };
     VnNetReport {
         tool: "vn-bot",
         version: env!("CARGO_PKG_VERSION"),
@@ -769,8 +1049,14 @@ fn report(
         records_in: s.records_in,
         decode_errors: s.decode_errors,
         rebinds: s.rebinds,
+        packets_up: s.packets_up,
+        packets_lost_up: s.packets_lost_up,
+        retransmits: s.retransmits,
+        send_errors: s.send_errors,
+        kernel_udp,
         entities: s.entities.summary(),
         server_stats,
+        gateway: None,
         region_changes: s.region_changes,
         group_edges: s.group_edges,
         memory,
@@ -787,7 +1073,12 @@ impl VnNetReport {
     pub fn to_text(&self) -> String {
         use std::fmt::Write as _;
         let mut o = String::new();
-        let sum = |s: &Summary| format!("p50 {} p90 {} p99 {} max {} (n={})", s.p50, s.p90, s.p99, s.max, s.count);
+        let sum = |s: &Summary| {
+            format!(
+                "p50 {} p90 {} p99 {} max {} (n={})",
+                s.p50, s.p90, s.p99, s.max, s.count
+            )
+        };
         let _ = writeln!(
             o,
             "vn-bot {} | transport: {} | server: {}",
@@ -805,7 +1096,12 @@ impl VnNetReport {
         );
         let _ = writeln!(o, "connect (to Welcome) µs: {}", sum(&self.connect_us));
         let _ = writeln!(o, "rtt (vn-net srtt) µs:    {}", sum(&self.rtt_us));
-        let _ = writeln!(o, "frame (all bots of a thread) µs: {}; late frames {}", sum(&self.frame_us), self.late_frames);
+        let _ = writeln!(
+            o,
+            "frame (all bots of a thread) µs: {}; late frames {}",
+            sum(&self.frame_us),
+            self.late_frames
+        );
         let _ = writeln!(
             o,
             "traffic per bot: up {:.0} B/s, down {:.0} B/s (down distribution B/s: {}); datagrams up {} down {}",
@@ -818,14 +1114,39 @@ impl VnNetReport {
         let _ = writeln!(
             o,
             "client: owner updates {}, corrections {}, snapshots {}, records {}, decode errors {}, rebinds {}",
-            self.owner_updates, self.corrections, self.snapshots_in, self.records_in, self.decode_errors, self.rebinds
+            self.owner_updates,
+            self.corrections,
+            self.snapshots_in,
+            self.records_in,
+            self.decode_errors,
+            self.rebinds
         );
+        let _ = writeln!(
+            o,
+            "vn-net (bots): packets up {}, lost up {} ({:.3}%), retransmits {}, socket send errors {}",
+            self.packets_up,
+            self.packets_lost_up,
+            if self.packets_up > 0 {
+                self.packets_lost_up as f64 * 100.0 / self.packets_up as f64
+            } else {
+                0.0
+            },
+            self.retransmits,
+            self.send_errors
+        );
+        if let Some(k) = &self.kernel_udp {
+            let _ = writeln!(
+                o,
+                "kernel UDP over the run (system-wide): InErrors {}, RcvbufErrors {}, SndbufErrors {}",
+                k.in_errors, k.rcvbuf_errors, k.sndbuf_errors
+            );
+        }
         let _ = writeln!(o, "remote entities per bot at end: {}", sum(&self.entities));
         if let Some(s) = &self.server_stats {
             let _ = writeln!(
                 o,
                 "dev-server double: sessions {} (closed {}), owner accepted {} rejected {}, snapshots {} records {}, \
-                 refused sends {}, dropped auth/replay/rate {}/{}/{}",
+                 refused sends {}, udp send drops {}, dropped auth/replay/rate {}/{}/{}",
                 s.sessions_opened,
                 s.sessions_closed,
                 s.owner_accepted,
@@ -833,9 +1154,34 @@ impl VnNetReport {
                 s.snapshots,
                 s.records,
                 s.send_refused,
+                s.udp_send_dropped,
                 s.dropped_auth,
                 s.dropped_replay,
                 s.dropped_rate
+            );
+        }
+        if let Some(g) = &self.gateway {
+            let _ = writeln!(
+                o,
+                "gateway: binds {}, authority fetches {}, owner updates accepted {} routed to the Cell {} \
+                 (undecodable {}, misattributed {}), inputs rejected {} buffered {} expired {}, frames {}, \
+                 snapshots acked {} lost {}, panics {}, dropped auth/replay/rate {}/{}/{}",
+                g.host.binds,
+                g.host.fetches,
+                g.owner_updates,
+                g.host.owner_items,
+                g.host.owner_undecodable,
+                g.host.owner_misattributed,
+                g.inputs_rejected,
+                g.inputs_buffered,
+                g.inputs_expired,
+                g.frames,
+                g.snapshots_acked,
+                g.snapshots_lost,
+                g.panics,
+                g.dropped_auth,
+                g.dropped_replay,
+                g.dropped_rate
             );
         }
         let _ = writeln!(
@@ -844,7 +1190,11 @@ impl VnNetReport {
             self.region_changes, self.group_edges
         );
         if let (Some(a), Some(b)) = (self.memory.start_kib, self.memory.end_kib) {
-            let _ = writeln!(o, "rss KiB: start {a} end {b} max {}", self.memory.max_kib.unwrap_or(b));
+            let _ = writeln!(
+                o,
+                "rss KiB: start {a} end {b} max {}",
+                self.memory.max_kib.unwrap_or(b)
+            );
         }
         o
     }
@@ -852,6 +1202,33 @@ impl VnNetReport {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bot_body_accelerates_within_the_limit_and_follows_its_agent() {
+        let mut b = Body {
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            vel: Vec3::new(0.0, 0.0, 0.0),
+        };
+        let dt = 1.0 / 60.0;
+        let mut prev = b.vel;
+        for i in 0..600 {
+            let t = i as f32 * dt;
+            // The agent cruises at 30 m/s along +x from the anchor.
+            b.step(Vec3::new(30.0 * t, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0), dt);
+            let dv = ((b.vel.x - prev.x).powi(2) + (b.vel.y - prev.y).powi(2)).sqrt();
+            assert!(dv <= BOT_ACCEL * dt * 1.001, "step {i}: dv {dv}");
+            prev = b.vel;
+        }
+        assert!(
+            (b.vel.x - 30.0).abs() < 0.5,
+            "cruise speed reached: {:?}",
+            b.vel
+        );
+        assert!(b.vel.x <= 30.0 + 1e-3, "never faster than the agent");
+        // It trails the agent by about v²/(2a) = 30 m.
+        let lag = 30.0 * 599.0 * dt - b.pos.x;
+        assert!((25.0..35.0).contains(&lag), "lag {lag}");
+    }
     use super::*;
     use vn_mockworld::{MockMap, Scenario};
 
@@ -897,10 +1274,23 @@ mod tests {
         let a = run_vn_net(&cfg(8, Scenario::Drive, 2.0)).unwrap();
         let b = run_vn_net(&cfg(8, Scenario::Drive, 2.0)).unwrap();
         assert_eq!(
-            (a.datagrams_up, a.datagrams_down, a.owner_updates, a.records_in),
-            (b.datagrams_up, b.datagrams_down, b.owner_updates, b.records_in)
+            (
+                a.datagrams_up,
+                a.datagrams_down,
+                a.owner_updates,
+                a.records_in
+            ),
+            (
+                b.datagrams_up,
+                b.datagrams_down,
+                b.owner_updates,
+                b.records_in
+            )
         );
-        assert_eq!(a.server_stats.unwrap().records, b.server_stats.unwrap().records);
+        assert_eq!(
+            a.server_stats.unwrap().records,
+            b.server_stats.unwrap().records
+        );
     }
 
     #[test]

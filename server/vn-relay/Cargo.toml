@@ -18,9 +18,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # route tickets (XChaCha20-Poly1305) and link-frame tags (ChaCha20-Poly1305, authenticate-only)
 chacha20poly1305 = { workspace = true }
-# gateway rank HMAC-SHA-256(k_gw, nonce ‖ gateway_id) (ADR-0002 §D2.3, contracts T7)
-hmac = { workspace = true }
-sha2 = { workspace = true }
+# (the T7 gateway rank HMAC is vn_net::select since wave 2)
 # signed snapshots (membership by the cell manager, allow-map by auth)
 ed25519-dalek = { workspace = true }
 rand = { workspace = true }

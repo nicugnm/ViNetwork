@@ -1,12 +1,60 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-server"
+description = "ViNetwork vn-server: the single binary (contracts §3.2; ADR-0001 rev 4 §4 I0-I5): roles as libraries, a minimal supervisor that re-executes itself into core, edge and script children over inherited UDS with mTLS, and the dev profile in one process"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "vn-server"
+path = "src/main.rs"
+
+[dependencies]
+vn-types = { workspace = true }
+vn-proto = { workspace = true }
+vn-net = { workspace = true }
+vn-repl = { workspace = true, features = ["ed25519"] }
+vn-spatial = { workspace = true }
+vn-bus = { workspace = true }
+vn-storage = { workspace = true }
+vn-gateway = { workspace = true }
+vn-cell-worker = { workspace = true }
+vn-cell-manager = { workspace = true }
+vn-store = { workspace = true }
+vn-ca = { workspace = true }
+vn-mgmt = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util"] }
+clap = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+serde_json = { workspace = true }
+rand = { workspace = true }
+ed25519-dalek = { workspace = true }
+zeroize = { workspace = true }
+rustls-pki-types = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["net", "fs", "thread", "process", "stdio", "pipe"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { workspace = true }
+seccompiler = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# End-to-end tests drive real clients (vn-client-core over vn-net) with the bot harness (a tool crate; dev edge only).
+vn-bot = { path = "../../tools/vn-bot" }
+vn-mockworld = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

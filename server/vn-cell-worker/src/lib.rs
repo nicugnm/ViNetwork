@@ -13,6 +13,7 @@
 //! | [`quarantine`] | attribution slot and Q1-Q4 | contracts §5.14; ADR-0001 §4 I2 |
 //! | [`ids`] | EntityId block pool | contracts §2.5; ADR-0003 §D3 |
 //! | [`ctx`] | cluster view (map, leases, grants, keys) as the A3/C6 context | contracts A3, C6 |
+//! | [`meta`] | entity metadata on the Cell stream (archetype, owner, epochs, controller) | ADR-0002 §D9; contracts A2 |
 //! | [`msg`] | sans-IO envelopes and messages | ADR-0002 §D9; ADR-0003 §D7; ADR-0008 §D4 |
 //! | [`driver`] | real-time 30 Hz driver | ADR-0002 §D7 |
 //! | [`bus_binding`] | the cluster seam: envelopes on the real `vn-bus`, certificate-key ring, async 30 Hz loop | contracts §3.3; ADR-0002 §D9 |
@@ -58,6 +59,7 @@ pub mod driver;
 pub mod events;
 pub mod hook;
 pub mod ids;
+pub mod meta;
 pub mod msg;
 pub mod quarantine;
 pub mod rtj;
@@ -66,7 +68,9 @@ pub mod worker;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-pub use bus_binding::{BindingConfig, BindingStats, CertKeyRing, PlayerDirectory, WorkerBinding};
+pub use bus_binding::{
+    BindingConfig, BindingStats, CertKeyRing, PlayerDirectory, SessionTable, WorkerBinding,
+};
 pub use cell::{Cell, CellPhase, EntityState, Ghost, Hosted};
 pub use config::WorkerConfig;
 pub use ctx::{ClusterView, KeyRing};

@@ -20,13 +20,24 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 vn-storage = { workspace = true }
+# The cluster seam (wave 2): the bus endpoint, and the one definition of Resolve/AuthorityRecord, the sweep and the
+# Offer digest from vn-repl (Ed25519 verification of report links, B2: role → core).
+vn-bus = { workspace = true }
+vn-repl = { workspace = true, features = ["ed25519"] }
 postcard = { workspace = true }
 futures-util = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Cross-crate cluster-seam test (tests/cluster_seam.rs): two workers + cm + store over the real bus, in-process and
+# UDS mTLS with vn-ca certificates. Dev-only edges (B2 lints normal edges; the trust lint is about what script
+# crates link, and nothing here links into vn-cell-worker).
+vn-cell-worker = { workspace = true, features = ["testkit"] }
+vn-store = { workspace = true }
+vn-ca = { workspace = true }
+vn-spatial = { workspace = true }
 criterion = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
 tempfile = { workspace = true }
 
 [[bench]]

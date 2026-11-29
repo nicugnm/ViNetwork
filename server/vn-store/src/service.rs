@@ -13,9 +13,9 @@ use std::sync::Arc;
 
 use tokio::sync::watch;
 use vn_bus::msg::{
-    BusErrorCode, CheckpointLatest, CheckpointLatestResult, CheckpointRecover,
-    CheckpointRecovered, CheckpointWrite, CheckpointWriteResult, MapChange, PartitionMapDelta,
-    SessionRecord, WriteOutcome,
+    BusErrorCode, CheckpointLatest, CheckpointLatestResult, CheckpointRecover, CheckpointRecovered,
+    CheckpointWrite, CheckpointWriteResult, MapChange, PartitionMapDelta, SessionRecord,
+    WriteOutcome,
 };
 use vn_bus::{Bus, BusMessage, Inbound, Inbox, MapMirror, PeerKeys, SendMeta};
 use vn_repl::{DecisionId, Digest32, Signature64};
@@ -26,6 +26,9 @@ use crate::partition::{CheckpointError, Store};
 
 /// Default A3 dilation the store applies when the map does not carry one (H at the fastest class, 125 m).
 pub const DEFAULT_DILATION_M: f32 = 125.0;
+/// Requests handled concurrently (checkpoint writes and recovers, session records) `[INVENTED]`; above it the
+/// store answers `Busy` and the writer retries (C3 keeps its Offer copies meanwhile).
+pub const MAX_INFLIGHT: usize = 1024;
 
 /// The production [`LinkVerifier`]: node signatures with the certificate keys peers authenticated with, cell-manager
 /// signatures with the cell manager's certificate key.
@@ -83,6 +86,7 @@ pub struct StoreService {
     cell_manager: NodeId,
     dilation_m: f32,
     stats: Arc<ServiceStats>,
+    inflight: Arc<tokio::sync::Semaphore>,
 }
 
 impl core::fmt::Debug for StoreService {
@@ -116,6 +120,7 @@ impl StoreService {
             cell_manager,
             dilation_m: DEFAULT_DILATION_M,
             stats: Arc::new(ServiceStats::default()),
+            inflight: Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT)),
         }
     }
 
@@ -163,12 +168,26 @@ impl StoreService {
             BusMessage::CheckpointWrite(_) | BusMessage::CheckpointRecover(_)
                 if peer.has_role(Role::CellWorker) =>
             {
-                // Raft commits are async; one task per request (bounded by the bus inbox and pending caps).
-                tokio::spawn(async move { self.on_checkpoint(inbound).await });
+                // Raft commits are async: one task per request, at most MAX_INFLIGHT at once.
+                let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+                    let _ = inbound.respond_error(BusErrorCode::Busy, "store busy");
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    self.on_checkpoint(inbound).await
+                });
             }
             BusMessage::SessionRecord(r) if peer.has_role(Role::Auth) => {
                 let r: SessionRecord = r.clone();
+                let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+                    tracing::warn!(
+                        "store busy: session record dropped (auth re-publishes on its next change)"
+                    );
+                    return;
+                };
                 tokio::spawn(async move {
+                    let _permit = permit;
                     match self.store.put_session(&r).await {
                         Ok(_) => {
                             self.stats

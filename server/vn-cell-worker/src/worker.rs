@@ -207,6 +207,50 @@ impl CellWorker {
         Some(epoch)
     }
 
+    /// Spawns a player's avatar in a hosted ACTIVE Cell: a fresh entity whose record names `session` as its
+    /// controller ([`crate::meta::CONTROLLER_COMPONENT`], so it travels with the entity), with simulation ownership
+    /// granted to `session` at `gateway` (A5). Returns the entity and the ownership epoch.
+    pub fn spawn_avatar(
+        &mut self,
+        cell: CellId,
+        archetype: u32,
+        kin: Kinematics,
+        session: SessionId,
+        gateway: NodeId,
+        now: Tick,
+    ) -> Result<(EntityId, OwnershipEpoch), SpawnError> {
+        let e = self.spawn(cell, archetype, kin, now)?;
+        let c = self.cells.get_mut(&cell).ok_or(SpawnError::NoCell)?;
+        let h = c.hosted_mut(e).ok_or(SpawnError::Rejected)?;
+        let mut comps: Vec<vn_repl::ComponentValue> = h
+            .record
+            .components
+            .iter()
+            .filter(|c| c.id != crate::meta::CONTROLLER_COMPONENT)
+            .cloned()
+            .collect();
+        comps.push(crate::meta::controller_component(session));
+        comps.sort_by_key(|c| c.id);
+        h.record.components = vn_types::BoundedVec::new(comps).map_err(|_| SpawnError::Rejected)?;
+        let epoch = self
+            .grant_ownership(cell, e, session, gateway)
+            .ok_or(SpawnError::Rejected)?;
+        Ok((e, epoch))
+    }
+
+    /// Entities in hosted Cells whose controller is `session` (its avatars), with their Cell.
+    pub fn avatars_of(&self, session: SessionId) -> Vec<(CellId, EntityId)> {
+        let mut v = Vec::new();
+        for c in self.cells.values() {
+            for (e, h) in c.entities() {
+                if h.is_active() && crate::meta::controller_of(&h.record) == Some(session) {
+                    v.push((c.id(), *e));
+                }
+            }
+        }
+        v
+    }
+
     /// Despawns an entity (tombstoned if it was checkpointed).
     pub fn despawn(&mut self, cell: CellId, entity: EntityId, now: Tick) -> bool {
         self.cells

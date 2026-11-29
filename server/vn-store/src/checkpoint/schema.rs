@@ -11,8 +11,7 @@ use vn_types::{TickSpan, Vec3};
 
 pub use vn_repl::authority::{OfferHeader, SignedOffer};
 pub use vn_repl::checkpoint::{
-    CheckpointBatch, CheckpointEntity, InboundLink, Lineage, MAX_BATCH_BYTES, OfferCopy,
-    Tombstone,
+    CheckpointBatch, CheckpointEntity, InboundLink, Lineage, MAX_BATCH_BYTES, OfferCopy, Tombstone,
 };
 pub use vn_repl::record::EntityRecord;
 

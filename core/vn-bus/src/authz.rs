@@ -170,7 +170,8 @@ pub struct LeaseHolder {
 }
 
 /// The cell-manager lease API surface a receiver consults (ADR-0003 §D3 replicated partition map). `vn-cell-manager`
-/// implements it for its map mirror; until then tests use [`crate::testing::StaticViews`].
+/// implements it over its committed lease table (`vn_cell_manager::CmLeaseView`); other roles use
+/// [`crate::MapMirror`]; tests may use [`crate::testing::StaticViews`].
 pub trait LeaseView: Send + Sync {
     /// The current lease of `cell`, or `None` if this receiver's map does not know the cell.
     fn cell_lease(&self, cell: CellId) -> Option<LeaseHolder>;

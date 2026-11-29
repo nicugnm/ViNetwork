@@ -245,6 +245,14 @@ pub struct Stats {
     pub rebinds: u64,
     /// Socket send failures.
     pub send_errors: u64,
+    /// Payload packets vn-net sent on this connection.
+    pub packets_sent: u64,
+    /// Sent packets the server's acks declared lost (upstream loss, vn-net `ConnStats`).
+    pub packets_lost: u64,
+    /// Payload packets vn-net accepted from the server.
+    pub packets_received: u64,
+    /// Reliable units vn-net retransmitted.
+    pub retransmits: u64,
 }
 
 /// Host configuration.
@@ -742,13 +750,17 @@ impl ClientCore {
         self.net_events(now);
         if let Some(link) = self.link.as_mut() {
             link.flush(&mut self.stats);
-            self.stats.rtt_us = link
-                .net
-                .connection()
-                .and_then(|c| c.srtt())
-                .map_or(self.stats.rtt_us, |d| {
-                    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
-                });
+            if let Some(c) = link.net.connection() {
+                if let Some(d) = c.srtt() {
+                    self.stats.rtt_us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+                }
+                // vn-net's per-connection counters start at zero with each connection; a core holds one.
+                let cs = c.stats();
+                self.stats.packets_sent = cs.packets_sent;
+                self.stats.packets_lost = cs.packets_lost;
+                self.stats.packets_received = cs.packets_received;
+                self.stats.retransmits = cs.retransmits;
+            }
         }
         if self.state == ConnState::InSession
             && now.saturating_sub(self.last_recv_us) > SESSION_TIMEOUT_US

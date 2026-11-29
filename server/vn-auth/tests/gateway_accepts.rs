@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Cross-crate seam: a connect token issued by `vn-auth` completes the netcode handshake at `vn-net`'s server (the
 //! gateway's transport) and its user data decodes as `vn-proto`'s `VnUserData` (wave-1 hand-off: with the old
-//! `"VINETWK1"` protocol id no token ever opened at the gateway).
+//! `"VINETWK1"` protocol id no token ever opened at the gateway). Also: `auth`'s T7 gateway rank score is the one
+//! relays rank with (`vn_net::select`), so token address *j* reaches the gateway `auth` expects.
 #![allow(
     missing_docs,
     clippy::unwrap_used,
@@ -134,4 +135,38 @@ fn token_from_another_issuer_never_connects() {
             .any(|e| matches!(e, ServerEvent::Connected { .. }))
     );
     assert!(server.stats().dropped_token_auth > 0);
+}
+
+#[test]
+fn auth_gateway_rank_score_is_the_relays_definition() {
+    use vn_auth::keys::{GatewayRank, Key as AuthKey, KeyGeneration, gateway_rank_score};
+    // The vn_net::select known answer, computed independently with Python's `hmac` (2026-11-29).
+    let raw = [0x42u8; 32];
+    let k = AuthKey::<GatewayRank>::from_bytes(raw, KeyGeneration(1));
+    let d = gateway_rank_score(&k, &[7u8; 24], 0x0102_0304);
+    let hex: String = d.iter().map(|x| format!("{x:02x}")).collect();
+    assert_eq!(
+        hex,
+        "1732be5b9f67238b1cdb8f2fd8db20b834f998031d1f9aec248956f2c61f990f"
+    );
+    // Same digest as vn-net's (the relay's) for any input; the relay ranks by ascending digest.
+    let net = Key::from_bytes(raw);
+    for g in [1u32, 2, 900, u32::MAX] {
+        for n in [[0u8; 24], [9u8; 24]] {
+            assert_eq!(
+                gateway_rank_score(&k, &n, g),
+                vn_net::select::gateway_rank_digest(&net, &n, g)
+            );
+        }
+    }
+    let live = [11u32, 12, 13, 14];
+    let nonce = [5u8; 24];
+    let lowest = live
+        .iter()
+        .copied()
+        .min_by_key(|g| gateway_rank_score(&k, &nonce, *g));
+    assert_eq!(
+        vn_net::select::select_gateway(&net, &nonce, 0, live.iter().copied()),
+        lowest
+    );
 }

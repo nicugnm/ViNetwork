@@ -483,6 +483,7 @@ mod tests {
                 flags: EntityFlags::default(),
                 controller: None,
                 owner: None,
+                ownership_epoch: vn_types::OwnershipEpoch::ZERO,
             };
             assert!(m.spawn(
                 &p,

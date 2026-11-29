@@ -7,8 +7,8 @@
 //! **this** world, a NodeId that is not deny-listed, and the caller's role/domain expectations (B4: "receivers
 //! check domain and role"). Every input is bounded and every failure is an error, never a panic (I0).
 //!
-//! The bus (`core/vn-bus`) cannot depend on this crate (B2), so `vn-server` wires this function into the bus's
-//! certificate-verifier hook (see the crate-level NEEDS).
+//! The bus (`core/vn-bus`) cannot depend on this crate (B2); [`crate::bus::CaPeerVerifier`] wraps this function
+//! as the bus's certificate-verifier hook.
 
 use std::time::Duration;
 
@@ -289,24 +289,43 @@ pub fn verify_peer(
         return Err(VerifyError::LifetimeTooLong);
     }
 
-    // Identity: exactly one `vn:node:` URI, canonical.
+    // Identity: exactly one `vn://` URI (the `vn_bus::identity` profile), canonical; the kind from the common name.
     let san = leaf
         .subject_alternative_name()
         .map_err(|_| VerifyError::Identity("subject alternative name"))?
         .ok_or(VerifyError::Identity("no subject alternative name"))?;
-    let mut identity: Option<NodeIdentity> = None;
+    let mut uris = 0usize;
+    let mut found: Option<&str> = None;
     for name in &san.value.general_names {
-        if let GeneralName::URI(uri) = name
-            && uri.starts_with(URI_PREFIX)
-        {
-            if identity.is_some() {
-                return Err(VerifyError::Identity("more than one identity URI"));
+        if let GeneralName::URI(uri) = name {
+            uris = uris.saturating_add(1);
+            if uri.starts_with(URI_PREFIX) {
+                if found.is_some() {
+                    return Err(VerifyError::Identity("more than one identity URI"));
+                }
+                found = Some(uri);
             }
-            identity = Some(
-                NodeIdentity::from_uri(uri).map_err(|_| VerifyError::Identity("malformed URI"))?,
-            );
         }
     }
+    // The bus profile says exactly one URI SAN: no other URI may ride along.
+    if uris > 1 {
+        return Err(VerifyError::Identity("more than one URI SAN"));
+    }
+    let uri = found.ok_or(VerifyError::Identity("no identity URI"))?;
+    let bus_identity =
+        vn_bus::PeerIdentity::from_uri(uri).map_err(|_| VerifyError::Identity("malformed URI"))?;
+    let mut cns = leaf.subject().iter_common_name();
+    let cn = match (cns.next(), cns.next()) {
+        (Some(cn), None) => cn
+            .as_str()
+            .map_err(|_| VerifyError::Identity("common name"))?,
+        _ => return Err(VerifyError::Identity("exactly one common name")),
+    };
+    let kind = NodeIdentity::kind_from_common_name(cn, bus_identity.node())
+        .map_err(|_| VerifyError::Identity("common name"))?;
+    let identity = Some(
+        NodeIdentity::from_uri(uri, kind).map_err(|_| VerifyError::Identity("malformed URI"))?,
+    );
     let identity = identity.ok_or(VerifyError::Identity("no identity URI"))?;
     if identity.world() != trust.world {
         return Err(VerifyError::WrongWorld {

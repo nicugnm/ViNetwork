@@ -108,6 +108,36 @@ impl StoreBuilder<TestConfig, Log, Sm, tempfile::TempDir> for RedbBuilder {
     }
 }
 
+/// The same suite with the log on the group-commit writer (ADR-0008 §D2), as `vn-store` and the cell manager run it.
+struct GroupCommitBuilder;
+
+impl StoreBuilder<TestConfig, Log, Sm, ()> for GroupCommitBuilder {
+    async fn build(&self) -> Result<((), Log, Sm), RaftStorageError<TestConfig>> {
+        let engine: Arc<dyn Engine> = Arc::new(MemEngine::new());
+        let writer = vn_store::storage::LogWriter::spawn(
+            Arc::clone(&engine),
+            vn_store::storage::GroupCommitConfig::default(),
+        );
+        let log = LogStore::with_writer(writer, 5, TagKey::insecure_test_key());
+        let sm = SmStore::open(
+            engine,
+            5,
+            TagKey::insecure_test_key(),
+            Adder::default(),
+            DurablePolicy::default(),
+        )
+        .map_err(storage_error)?;
+        Ok(((), log, sm))
+    }
+}
+
+#[test]
+fn openraft_suite_group_commit_writer() {
+    TestConfig::run(async {
+        Suite::test_all(GroupCommitBuilder).await.unwrap();
+    });
+}
+
 #[test]
 fn openraft_suite_mem_engine() {
     TestConfig::run(async {

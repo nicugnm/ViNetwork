@@ -11,6 +11,8 @@ publish.workspace = true
 
 [dependencies]
 vn-types = { workspace = true }
+# The bus seam (wave 2): the certificate hook and credential source implement vn-bus traits (B2: role → core).
+vn-bus = { workspace = true }
 # rcgen: workspace features (crypto, pem, ring) + x509-parser for CSR parsing/verification and CA reload.
 rcgen = { workspace = true, features = ["x509-parser"] }
 rustls-pki-types = { workspace = true }
@@ -19,17 +21,20 @@ rand = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-# New crates (not yet in [workspace.dependencies]; checked on crates.io 2026-11-29, D10):
-x509-parser = { version = "0.18.1", default-features = false, features = ["verify"] } # MIT OR Apache-2.0
-time = { version = "0.3.55", default-features = false, features = ["std"] }          # MIT OR Apache-2.0
-serde_json = "1.0.154"                                                                  # MIT OR Apache-2.0
-zeroize = "1.9.2"                                                                       # Apache-2.0 OR MIT
+# Hoisted into [workspace.dependencies] in wave 2 (licences checked there, D10).
+x509-parser = { workspace = true }
+time = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] } # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+rustix = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Bus-link tests: real UDS mTLS links with CA-issued certificates; the Offer key check uses vn-repl's signer.
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
+vn-repl = { workspace = true, features = ["ed25519"] }
 
 [lints]
 workspace = true

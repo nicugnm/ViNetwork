@@ -203,6 +203,7 @@ impl H {
                 },
                 controller: controller.map(sid),
                 owner: controller.map(sid),
+                ownership_epoch: vn_types::OwnershipEpoch::ZERO,
             }],
             updates: vec![],
             despawns: vec![],
@@ -724,6 +725,7 @@ fn frames_are_20_hz_regardless_of_the_30_hz_tick() {
                         velocity: Vec3::new(1.0, 0.0, 0.0),
                         heading: 0,
                         owner: None,
+                        ownership_epoch: None,
                     })
                     .collect(),
                 despawns: vec![],
@@ -953,6 +955,7 @@ fn snapshots_turn_into_deltas_once_acknowledged() {
                         velocity: Vec3::new(2.0, 0.0, 0.0),
                         heading: 0,
                         owner: None,
+                        ownership_epoch: None,
                     })
                     .collect(),
                 despawns: vec![],
@@ -1004,4 +1007,134 @@ fn snapshots_turn_into_deltas_once_acknowledged() {
     assert!(ages.iter().all(|a| *a <= 31));
     assert_eq!(h.gw.stats().snapshots_acked, acked);
     assert_eq!(h.gw.session(cid(1)).unwrap().acked_snapshots(), acked);
+}
+
+/// The replication CONTROL messages `conn` received in `fx`, decoded: `(type, slot, epoch or flags)`.
+fn replctl_msgs(fx: &[Effect], conn: ClientId) -> Vec<(u16, ClientSlot, u16)> {
+    use vn_proto::replctl::{OwnershipGrant, OwnershipRevoke, Spawn};
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Send { conn: c, frame } if *c == conn => Some(frame.messages.clone()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|(ch, _)| *ch == ChannelId::Control)
+        .filter_map(|(_, m)| {
+            let env = open_envelope(&m).ok()?;
+            if let Ok(s) = decode_message::<Spawn>(&env) {
+                return Some((env.ty.get(), s.slot, u16::from(s.flags)));
+            }
+            if let Ok(g) = decode_message::<OwnershipGrant>(&env) {
+                return Some((env.ty.get(), g.slot, g.ownership_epoch));
+            }
+            if let Ok(r) = decode_message::<OwnershipRevoke>(&env) {
+                return Some((env.ty.get(), r.slot, r.ownership_epoch));
+            }
+            None
+        })
+        .collect()
+}
+
+#[test]
+fn ownership_grants_follow_spawns_and_owner_changes_and_gate_owner_records() {
+    use vn_proto::replctl::types as rc;
+    use vn_types::OwnershipEpoch;
+    let mut h = harness();
+    let t = h.t0;
+    h.bind(1, 1, t);
+    h.place(1, 100, 1, Vec3::new(10.0, 10.0, 0.0), t);
+    let pos = Vec3::new(20.0, 10.0, 0.0);
+    let d = h.spawn_in(1, 200, pos, None, 2);
+    h.gw.on_cell_delta(&d, t);
+    let t = t + Duration::from_millis(300);
+    h.gw.tick(t);
+    h.gw.poll_frames(t);
+    let fx = h.gw.drain_effects();
+    let s = h.gw.session(cid(1)).unwrap();
+    let own = s.view.slot_of(eid(100)).unwrap();
+    let other = s.view.slot_of(eid(200)).unwrap();
+    let msgs = replctl_msgs(&fx, cid(1));
+    // Own avatar: Spawn(SELF|OWNED) then OwnershipGrant at the Cell's epoch, in that order; the other entity: a
+    // plain Spawn and no grant.
+    let spawn_at = msgs
+        .iter()
+        .position(|m| m.0 == rc::SPAWN.get() && m.1 == own)
+        .unwrap();
+    let grant_at = msgs
+        .iter()
+        .position(|m| *m == (rc::OWNERSHIP_GRANT.get(), own, 0))
+        .unwrap();
+    assert!(spawn_at < grant_at, "{msgs:?}");
+    assert!(
+        msgs.iter()
+            .any(|m| m.0 == rc::SPAWN.get() && m.1 == other && m.2 == 0)
+    );
+    assert!(!msgs.iter().any(|m| m.0 != rc::SPAWN.get() && m.1 == other));
+
+    let update = |tick: u64, owner: Option<Option<u64>>, epoch: Option<u16>| CellDeltaIn {
+        sender: token(1),
+        sender_node: NodeId::new(1),
+        tick: Tick::new(tick),
+        spawns: vec![],
+        updates: vec![UpdateIn {
+            entity: eid(200),
+            position: pos,
+            velocity: Vec3::ZERO,
+            heading: 0,
+            owner: owner.map(|o| o.map(sid)),
+            ownership_epoch: epoch.map(OwnershipEpoch::new),
+        }],
+        despawns: vec![],
+        authority: vec![],
+    };
+    let next = |h: &mut H, d: CellDeltaIn, ms: u64| {
+        let at = t + Duration::from_millis(ms);
+        h.gw.on_cell_delta(&d, at);
+        h.gw.poll_frames(at);
+        replctl_msgs(&h.gw.drain_effects(), cid(1))
+    };
+    // The Cell grants entity 200 to session 1 at epoch 3: one OwnershipGrant, sent as the change arrives.
+    let m = next(&mut h, update(3, Some(Some(1)), Some(3)), 400);
+    assert_eq!(m, vec![(rc::OWNERSHIP_GRANT.get(), other, 3)]);
+    // The same delta again changes nothing: no duplicate grant.
+    let m = next(&mut h, update(3, Some(Some(1)), Some(3)), 500);
+    assert!(m.is_empty(), "{m:?}");
+
+    // OWNER records must echo the granted epoch; a stale one is dropped silently (in-flight before a re-grant).
+    let q = h.gw.config().kin_quant;
+    let state = q.quantize(&kinematics(pos, Vec3::ZERO, 0)).unwrap();
+    let chunk = |epoch: u16| {
+        encode_owner_chunk(
+            &[OwnerRecord {
+                slot: other,
+                ownership_epoch: epoch,
+                owner_seq: 1,
+                state,
+            }],
+            &q,
+            1150,
+        )
+        .unwrap()
+    };
+    let at = t + Duration::from_millis(550);
+    let rejected = h.gw.stats().inputs_rejected;
+    h.gw.on_chunk(cid(1), chunk_type::OWNER, &chunk(2), at);
+    assert_eq!(h.gw.stats().inputs_rejected, rejected + 1);
+    let accepted = h.gw.stats().owner_updates;
+    h.gw.on_chunk(cid(1), chunk_type::OWNER, &chunk(3), at);
+    assert_eq!(h.gw.stats().owner_updates, accepted + 1);
+    assert!(!h.security_types().contains(&"val.ownership_revoked"));
+
+    // A re-grant to the same owner (epoch only) is a new grant.
+    let m = next(&mut h, update(4, None, Some(4)), 600);
+    assert_eq!(m, vec![(rc::OWNERSHIP_GRANT.get(), other, 4)]);
+    // Revocation: OwnershipRevoke naming the epoch the client holds; its OWNER records are refused from now on.
+    let m = next(&mut h, update(5, Some(None), Some(5)), 700);
+    assert_eq!(m, vec![(rc::OWNERSHIP_REVOKE.get(), other, 4)]);
+    let at = t + Duration::from_millis(750);
+    h.gw.on_chunk(cid(1), chunk_type::OWNER, &chunk(4), at);
+    assert!(h.security_types().contains(&"val.ownership_revoked"));
+    // Nothing more to revoke.
+    let m = next(&mut h, update(6, Some(None), Some(6)), 800);
+    assert!(m.is_empty(), "{m:?}");
 }

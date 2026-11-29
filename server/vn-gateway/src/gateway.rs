@@ -30,10 +30,14 @@ use crate::authority::{
     FetchRequest, RecordOutcome,
 };
 use vn_net::SendToken;
+use vn_proto::Direction;
 use vn_proto::control::{Kick, Profile, RouteTicketMsg, Welcome};
 use vn_proto::netcode::{USER_DATA_BYTES, VnUserData};
-use vn_proto::replctl::{Despawn, SPAWN_FLAG_OWNED, SPAWN_FLAG_PROXY, SPAWN_FLAG_SELF, Spawn};
-use vn_proto::vnp::chunk_type;
+use vn_proto::replctl::{
+    Despawn, OwnershipGrant, OwnershipRevoke, SPAWN_FLAG_OWNED, SPAWN_FLAG_PROXY, SPAWN_FLAG_SELF,
+    Spawn,
+};
+use vn_proto::vnp::{Budget, TimeSync, chunk_type};
 use vn_proto::vnr::ROUTE_TICKET_BYTES;
 use vn_repl::schema::KinematicQuant;
 use vn_types::BoundedString;
@@ -507,6 +511,7 @@ impl Gateway {
                 next_interest: now,
                 pending: VecDeque::new(),
                 owner_rates: HashMap::new(),
+                granted: HashMap::new(),
                 proto_minor: 0,
                 class_k: self.cfg.default_class_k,
                 snap: SnapshotEncoder::new(self.cfg.kin_quant, self.cfg.keyframe_ticks),
@@ -637,6 +642,8 @@ impl Gateway {
             // L10: a Space change is a despawn/spawn set on the client.
             for (e, slot) in s.view.clear() {
                 s.snap.forget(e);
+                // Despawn ends the grant on the client; a re-spawn in the new Space re-grants.
+                s.granted.remove(&e);
                 let _ = s
                     .queues
                     .push(ChannelId::Control, control(&Despawn { slot }));
@@ -741,12 +748,14 @@ impl Gateway {
             return;
         };
         if ty == chunk_type::TIMESYNC {
-            // C→S: client_time u32, server_tick u32, tick_phase u16, interp_delay u8 (2 ms), echo u32.
-            if let Some(t) = body.get(0..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) {
-                s.client_time_us = u32::from_le_bytes(t);
-            }
-            if let Some(&d) = body.get(10) {
-                s.interp_delay_ms = u16::from(d).saturating_mul(2).clamp(66, 200);
+            // The `vn-proto` C→S layout (the path-token echo was already consumed by `vn-net`).
+            if let Ok(t @ TimeSync::ClientToServer { client_time_us, .. }) =
+                TimeSync::decode(Direction::ClientToServer, body)
+            {
+                s.client_time_us = client_time_us;
+                if let Some(ms) = t.clamped_interp_delay_ms() {
+                    s.interp_delay_ms = ms;
+                }
             }
             return;
         }
@@ -757,9 +766,10 @@ impl Gateway {
         match ty {
             chunk_type::BUDGET => {
                 // C→S capacity hint K (L2: only ever lowers the adapter class's K).
-                if let Some(k) = body.get(0..2).and_then(|b| <[u8; 2]>::try_from(b).ok()) {
-                    let k = usize::from(u16::from_le_bytes(k));
-                    s.k = k.clamp(1, s.class_k);
+                if let Ok(Budget::ClientToServer { capacity_k }) =
+                    Budget::decode(Direction::ClientToServer, body)
+                {
+                    s.k = usize::from(capacity_k).clamp(1, s.class_k);
                 }
             }
             chunk_type::OWNER | chunk_type::INPUT => {
@@ -1035,6 +1045,15 @@ impl Gateway {
             let Some(s) = self.sessions.get_mut(&conn) else {
                 return;
             };
+            if s.granted
+                .get(&entity)
+                .is_some_and(|g| g.get() != rec.ownership_epoch)
+            {
+                // An epoch other than the one we granted: a record from before a re-grant or revoke, in flight.
+                // Dropped silently like a late datagram (the Cell re-checks the epoch anyway).
+                self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
+                continue;
+            }
             let bucket = s
                 .owner_rates
                 .entry(entity)
@@ -1216,9 +1235,15 @@ impl Gateway {
                 now,
             );
             let holder = self.authority.holder(sp.entity).map(|h| h.holder);
-            if self
+            let before = self.ownership_of(sp.entity);
+            let spawned = self
                 .mirror
-                .spawn(&self.partition, d.sender, d.tick, sp, holder, now)
+                .spawn(&self.partition, d.sender, d.tick, sp, holder, now);
+            if spawned && before.is_some() {
+                // A re-spawn of a mirrored entity may move its ownership; fresh entities are granted at Spawn.
+                self.sync_ownership(sp.entity, before, now);
+            }
+            if spawned
                 && let Some(controller) = sp.controller
                 && sp.flags.player
                 && self.by_session.contains_key(&controller)
@@ -1242,6 +1267,9 @@ impl Gateway {
                 .authority
                 .h_min
                 .max(self.cfg.authority.h_per_speed * speed(u.velocity));
+            let before = (u.owner.is_some() || u.ownership_epoch.is_some())
+                .then(|| self.ownership_of(u.entity))
+                .flatten();
             if self
                 .mirror
                 .update(&self.partition, d.sender, d.tick, u, holder, h, now)
@@ -1249,6 +1277,9 @@ impl Gateway {
                 let _ =
                     self.authority
                         .note_update(u.entity, d.sender.cell, u.position, d.tick, now);
+                if before.is_some() {
+                    self.sync_ownership(u.entity, before, now);
+                }
             }
         }
         for e in &d.despawns {
@@ -1439,6 +1470,86 @@ impl Gateway {
         self.drop_list.sweep(now);
     }
 
+    /// `(owner, ownership epoch)` of a mirrored entity (`None` if not mirrored).
+    fn ownership_of(&self, entity: EntityId) -> Option<(Option<SessionId>, OwnershipEpoch)> {
+        self.mirror
+            .get(entity)
+            .map(|m| (m.owner, m.ownership_epoch))
+    }
+
+    /// The mirror's ownership of `entity` changed from `before`: `OwnershipRevoke` to the previous owner if it
+    /// lost the entity, `OwnershipGrant` to the current owner if its epoch is new (a re-grant included). Only
+    /// clients that have the entity in view are told; others get the grant with its Spawn. O(1) per change.
+    fn sync_ownership(
+        &mut self,
+        entity: EntityId,
+        before: Option<(Option<SessionId>, OwnershipEpoch)>,
+        now: Instant,
+    ) {
+        let after = self.ownership_of(entity);
+        if before == after {
+            return;
+        }
+        let (owner, epoch) = after.unwrap_or((None, OwnershipEpoch::ZERO));
+        if let Some((Some(prev), _)) = before
+            && Some(prev) != owner
+        {
+            self.send_ownership(prev, entity, None, now);
+        }
+        if let Some(o) = owner {
+            self.send_ownership(o, entity, Some(epoch), now);
+        }
+    }
+
+    /// Sends `session` a grant at `epoch` (`Some`) or a revoke of its current grant (`None`) for `entity`, if the
+    /// entity is in its view and the client's state differs.
+    fn send_ownership(
+        &mut self,
+        session: SessionId,
+        entity: EntityId,
+        epoch: Option<OwnershipEpoch>,
+        now: Instant,
+    ) {
+        let Some(conn) = self.by_session.get(&session).copied() else {
+            return;
+        };
+        let Some(s) = self.sessions.get_mut(&conn) else {
+            return;
+        };
+        if !matches!(s.state, SessionState::Bound) {
+            return;
+        }
+        let Some(slot) = s.view.slot_of(entity) else {
+            // Not in view: the grant (if any) goes out with the Spawn; nothing to revoke on the client.
+            s.granted.remove(&entity);
+            return;
+        };
+        let msg = match epoch {
+            Some(e) => {
+                if s.granted.get(&entity) == Some(&e) {
+                    return;
+                }
+                s.granted.insert(entity, e);
+                control(&OwnershipGrant {
+                    slot,
+                    ownership_epoch: e.get(),
+                })
+            }
+            None => {
+                let Some(old) = s.granted.remove(&entity) else {
+                    return;
+                };
+                control(&OwnershipRevoke {
+                    slot,
+                    ownership_epoch: old.get(),
+                })
+            }
+        };
+        if !s.queues.push(ChannelId::Control, msg) {
+            self.close(conn, CloseReason::Backlog, now);
+        }
+    }
+
     fn update_interest(&mut self, now: Instant) {
         let cfg = self.cfg.interest;
         let interval = self.cfg.interest_interval;
@@ -1492,6 +1603,7 @@ impl Gateway {
             let mut backlog = false;
             for (e, slot) in diff.despawns {
                 s.snap.forget(e);
+                s.granted.remove(&e);
                 backlog |= !s
                     .queues
                     .push(ChannelId::Control, control(&Despawn { slot }));
@@ -1523,6 +1635,19 @@ impl Gateway {
                         flags,
                     }),
                 );
+                if m.owner == Some(session) {
+                    // The grant follows its Spawn on the same ordered channel (the client simulates from here).
+                    s.granted.insert(e, m.ownership_epoch);
+                    backlog |= !s.queues.push(
+                        ChannelId::Control,
+                        control(&OwnershipGrant {
+                            slot,
+                            ownership_epoch: m.ownership_epoch.get(),
+                        }),
+                    );
+                } else {
+                    s.granted.remove(&e);
+                }
             }
             if backlog {
                 self.close(conn, CloseReason::Backlog, now);

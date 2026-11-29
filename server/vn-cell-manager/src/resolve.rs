@@ -4,14 +4,18 @@
 //! - **A4 arbitration.** The cell manager picks one winner of a disputed transfer and sends
 //!   `Resolve{entity, epoch = max verified + 2, winner, winner lease_epoch, decision id}`; *verified* means committed
 //!   checkpoints, signed Offer digests or its own records, never a bare report ([`arbitrate`]).
-//! - **Signature.** Ed25519 by the cell manager's key over a domain-separated canonical encoding bound to the
-//!   world, so a Resolve of one world never verifies in another (B9).
+//! - **One definition, one signing scheme (wave 2).** The wire form of a Resolve is `vn_repl::Resolve` and of a
+//!   record `vn_repl::AuthorityRecord`; [`SignedResolve`] is the cell manager's typed view of the same bytes
+//!   (its codec is byte-identical, [`SignedResolve::to_repl`] is lossless). Signatures are Ed25519 by the cell
+//!   manager's **certificate key** over the SHA-256 digests `vn_repl::ResolveBody::digest` and
+//!   `vn_repl::AuthorityRecordBody::digest`, so every receiver checks them with the key the cm authenticated with
+//!   on its bus link. World separation (B9) comes from the key: each world has its own CA and cell-manager key.
 //! - **A3 acceptance tuple** ([`ResolveVerifier::accept`]): accepted only if the entity matches, winner = sender,
 //!   winner lease_epoch = the sender's current lease epoch, epoch > last_known and the decision id is unseen.
 //!   Failures raise `repl/resolve_fail`. "Highest epoch wins" is never a rule.
 //!
-//! Provisional home (reported): receivers (gateways, neighbour Cells) live in `vn-repl`, which cannot depend on a
-//! role crate; the message schema and [`ResolveVerifier`] should move to `vn-proto`/`vn-repl` (NEEDS).
+//! Receivers (gateways, neighbour Cells) use `vn_repl::AuthorityView`; [`ResolveVerifier`] is the same A3 tuple for
+//! the cell manager's own tests and tools.
 
 use std::collections::BTreeSet;
 
@@ -21,8 +25,6 @@ use vn_types::{AuthorityEpoch, CellId, EntityId, EpochError, LeaseEpoch, NodeId,
 
 use crate::security;
 
-const RESOLVE_DOMAIN: &[u8] = b"vinetwork/cm/resolve/v1\0";
-const RECORD_DOMAIN: &[u8] = b"vinetwork/cm/authority-record/v1\0";
 /// Default capacity of a receiver's seen-decision cache `[INVENTED]`.
 pub const DEFAULT_SEEN_CAPACITY: usize = 65_536;
 
@@ -62,52 +64,29 @@ impl<'de> Decode<'de> for Resolve {
     }
 }
 
-/// A signed `AuthorityRecord{entity, epoch, holder, holder lease_epoch, decision id}` (A3 gap answer).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AuthorityRecord {
-    /// The entity.
-    pub entity: EntityId,
-    /// Its verified epoch.
-    pub epoch: AuthorityEpoch,
-    /// Its verified holder Cell.
-    pub holder: CellId,
-    /// The holder's lease epoch.
-    pub holder_lease_epoch: LeaseEpoch,
-    /// The decision id the record answers under.
-    pub decision_id: u64,
-}
-
-impl Encode for AuthorityRecord {
-    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
-        self.entity.encode(w)?;
-        self.epoch.encode(w)?;
-        self.holder.encode(w)?;
-        self.holder_lease_epoch.encode(w)?;
-        w.write_u64(self.decision_id)
+impl Resolve {
+    /// The wire body (`vn_repl::ResolveBody`): the same fields, the winner as its lease token.
+    pub fn body(&self) -> vn_repl::ResolveBody {
+        vn_repl::ResolveBody {
+            entity: self.entity,
+            epoch: self.epoch,
+            winner: vn_types::CellLeaseToken {
+                cell: self.winner,
+                lease_epoch: self.winner_lease_epoch,
+            },
+            decision: vn_repl::DecisionId(self.decision_id),
+        }
     }
-}
-impl<'de> Decode<'de> for AuthorityRecord {
-    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
-        Ok(Self {
-            entity: EntityId::decode(r)?,
-            epoch: AuthorityEpoch::decode(r)?,
-            holder: CellId::decode(r)?,
-            holder_lease_epoch: LeaseEpoch::decode(r)?,
-            decision_id: r.read_u64()?,
-        })
+    /// The cm's view of a wire body.
+    pub fn from_body(b: &vn_repl::ResolveBody) -> Self {
+        Self {
+            entity: b.entity,
+            epoch: b.epoch,
+            winner: b.winner.cell,
+            winner_lease_epoch: b.winner.lease_epoch,
+            decision_id: b.decision.0,
+        }
     }
-}
-
-fn signing_bytes<T: Encode>(
-    domain: &[u8],
-    world: WorldId,
-    body: &T,
-) -> Result<Vec<u8>, EncodeError> {
-    let mut w = Writer::new(256);
-    w.write_raw(domain)?;
-    world.encode(&mut w)?;
-    body.encode(&mut w)?;
-    Ok(w.into_vec())
 }
 
 /// A [`Resolve`] with the cell manager's signature.
@@ -134,16 +113,34 @@ impl<'de> Decode<'de> for SignedResolve {
     }
 }
 
-/// An [`AuthorityRecord`] with the cell manager's signature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SignedAuthorityRecord {
-    /// The record.
-    pub record: AuthorityRecord,
-    /// Ed25519 signature.
-    pub signature: [u8; 64],
+impl SignedResolve {
+    /// The wire Resolve (`vn_repl::Resolve`, bus type `0x1008`) carrying the same signature.
+    pub fn to_repl(&self) -> vn_repl::Resolve {
+        vn_repl::Resolve {
+            body: self.resolve.body(),
+            signature: vn_repl::Signature64(self.signature),
+        }
+    }
+    /// The cm's view of a wire Resolve.
+    pub fn from_repl(r: &vn_repl::Resolve) -> Self {
+        Self {
+            resolve: Resolve::from_body(&r.body),
+            signature: r.signature.0,
+        }
+    }
 }
 
-/// The cell manager's decision signer (key from `secrets/cell-manager/`, loaded by the supervisor).
+impl From<SignedResolve> for vn_repl::Resolve {
+    fn from(s: SignedResolve) -> Self {
+        s.to_repl()
+    }
+}
+
+/// A signed `AuthorityRecord` (A3 gap answer): the wire type, one definition.
+pub type SignedAuthorityRecord = vn_repl::AuthorityRecord;
+
+/// The cell manager's decision signer. Its key is the cell manager's **certificate key** (the supervisor loads the
+/// child's PKCS#8 key and passes its seed), so receivers verify decisions with the key the cm's bus link carries.
 pub struct DecisionSigner {
     key: SigningKey,
     world: WorldId,
@@ -174,24 +171,25 @@ impl DecisionSigner {
     pub fn world(&self) -> WorldId {
         self.world
     }
-    /// Signs a Resolve.
+    /// The 32-byte public key (what the cm's certificate carries).
+    pub fn public_key(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
+    /// Signs a Resolve: Ed25519 over `vn_repl::ResolveBody::digest`.
     pub fn sign_resolve(&self, resolve: Resolve) -> Result<SignedResolve, EncodeError> {
-        let msg = signing_bytes(RESOLVE_DOMAIN, self.world, &resolve)?;
+        let digest = resolve.body().digest();
         Ok(SignedResolve {
             resolve,
-            signature: self.key.sign(&msg).to_bytes(),
+            signature: self.key.sign(&digest.0).to_bytes(),
         })
     }
-    /// Signs an AuthorityRecord.
-    pub fn sign_record(
-        &self,
-        record: AuthorityRecord,
-    ) -> Result<SignedAuthorityRecord, EncodeError> {
-        let msg = signing_bytes(RECORD_DOMAIN, self.world, &record)?;
-        Ok(SignedAuthorityRecord {
-            record,
-            signature: self.key.sign(&msg).to_bytes(),
-        })
+    /// Signs an AuthorityRecord: Ed25519 over `vn_repl::AuthorityRecordBody::digest`.
+    pub fn sign_record(&self, body: vn_repl::AuthorityRecordBody) -> SignedAuthorityRecord {
+        let digest = body.digest();
+        vn_repl::AuthorityRecord {
+            body,
+            signature: vn_repl::Signature64(self.key.sign(&digest.0).to_bytes()),
+        }
     }
 }
 
@@ -275,27 +273,26 @@ impl ResolveVerifier {
         }
     }
 
+    /// The world this verifier pins its key for.
+    pub fn world(&self) -> WorldId {
+        self.world
+    }
+
     /// Verifies the cell manager's signature only.
     pub fn signature_ok(&self, msg: &SignedResolve) -> bool {
-        match signing_bytes(RESOLVE_DOMAIN, self.world, &msg.resolve) {
-            Ok(bytes) => self
-                .key
-                .verify_strict(&bytes, &Signature::from_bytes(&msg.signature))
-                .is_ok(),
-            Err(_) => false,
-        }
+        let digest = msg.resolve.body().digest();
+        self.key
+            .verify_strict(&digest.0, &Signature::from_bytes(&msg.signature))
+            .is_ok()
     }
 
     /// Verifies an AuthorityRecord's signature (accepted "like a Resolve", only as the answer to the receiver's own
     /// fetch and with the holder's lease epoch current; the fetch bookkeeping is the receiver's).
     pub fn record_signature_ok(&self, msg: &SignedAuthorityRecord) -> bool {
-        match signing_bytes(RECORD_DOMAIN, self.world, &msg.record) {
-            Ok(bytes) => self
-                .key
-                .verify_strict(&bytes, &Signature::from_bytes(&msg.signature))
-                .is_ok(),
-            Err(_) => false,
-        }
+        let digest = msg.body.digest();
+        self.key
+            .verify_strict(&digest.0, &Signature::from_bytes(&msg.signature.0))
+            .is_ok()
     }
 
     /// The A3 acceptance tuple. `sender` is the Cell whose `AuthorityChanged` carried the Resolve and

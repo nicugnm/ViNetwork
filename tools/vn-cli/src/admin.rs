@@ -2,36 +2,44 @@
 //! `vn admin`: the management client over the local socket (contracts §5.18: before ADR-0007 only a 0600 Unix
 //! socket, authorised by peer credentials, no network listener).
 //!
-//! Wire format: `vn-mgmt`'s JSON Lines protocol as written in `server/vn-mgmt/src/proto.rs` during wave 1: one
-//! request line `{"v":1,"id":N,"cmd":"status","args":{}}`, one response line `{"v":1,"id":N,"ok":true,
-//! "result":{...}}` or `{"v":1,"id":N,"ok":false,"error":{"code":..,"message":..}}`. It is re-implemented here
-//! instead of calling `vn_mgmt::client` because that crate was mid-edit (the workspace did not build) in wave 1.
-//! TODO(M1): switch to `vn_mgmt::client::MgmtClient` once it builds (integrator).
-//! Responses are capped at [`MAX_RESPONSE`] bytes and the exchange at [`IO_TIMEOUT`].
+//! Transport and wire: [`vn_mgmt::MgmtClient`] (JSON Lines `{v, id, cmd, args}` → `{v, id, ok, result | error}`,
+//! bounded response lines, id echo checked). Results are decoded into vn-mgmt's own report types first (so a
+//! malformed reply is refused), then rendered as text or printed as JSON with `--json`.
 //!
-//! Socket path: `--socket`, else `$VN_MGMT_SOCKET`, else `<world dir>/run/mgmt/mgmt.sock` (as
-//! `vn_mgmt::default_socket_path`) with the world dir from `--data-dir`, `$VN_DATA_DIR` or `./vn-data`
+//! | Command | vn-mgmt (M1) |
+//! |---|---|
+//! | `status`, `top`, `sessions [list]`, `sessions kick`, `leases`, `partitions` | served |
+//! | `logs`, `stop` | not served yet (vn-mgmt TODO(M2)); this client sends the [INVENTED] request shapes below and reports "not served by this world yet" when the server answers `unknown_command` / `unsupported` |
+//!
+//! `logs` → `{"limit": u32, "child": str?, "after": u64?}` ⇒ `{"entries": [{"seq", "at_ms", "child", "level",
+//! "target", "message"}], "next": u64}`; `--follow` polls with `after = next`.
+//! `stop` → `{"grace_s": u32, "reason": str?}` ⇒ `{"stopping": bool, "grace_s": u32}`; a planned stop writes a final
+//! checkpoint at a tick barrier (ADR-0008 §D4).
+//!
+//! Socket path: `--socket`, else `$VN_MGMT_SOCKET`, else `<world dir>/run/mgmt/mgmt.sock`
+//! (`vn_mgmt::default_socket_path`) with the world dir from `--data-dir`, `$VN_DATA_DIR` or `./vn-data`
 //! [INVENTED default].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Largest accepted response line (bytes): `vn_mgmt::proto::MAX_RESPONSE_LINE` ([INVENTED] there).
-pub const MAX_RESPONSE: u64 = 8 * 1024 * 1024;
 /// Read/write timeout for one exchange [INVENTED].
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
-/// Protocol version (`vn_mgmt::proto::PROTOCOL_VERSION`); readers accept it and its predecessor (B1).
-pub const PROTOCOL_VERSION: u64 = 1;
-/// Correlation id of the single request per connection.
-pub const REQUEST_ID: u64 = 1;
-/// Row limit sent with `top` (`vn_mgmt::proto::DEFAULT_LIMIT`).
-pub const TOP_LIMIT: u32 = 100;
+/// Row limit for `top`, `sessions` and `logs` (`vn_mgmt::proto::DEFAULT_LIMIT`).
+pub const DEFAULT_LIMIT: u32 = 100;
+/// Largest row limit (`vn_mgmt::proto::MAX_LIMIT`).
+pub const MAX_LIMIT: u32 = 10_000;
+/// Longest kick or stop reason (`vn_mgmt::proto::MAX_REASON`).
+pub const MAX_REASON: usize = 256;
+/// Default grace period of `stop` (seconds) [INVENTED].
+pub const DEFAULT_STOP_GRACE_S: u32 = 30;
+/// Longest grace period of `stop` (seconds) [INVENTED].
+pub const MAX_STOP_GRACE_S: u32 = 3600;
 /// Default world directory [INVENTED].
 pub const DEFAULT_DATA_DIR: &str = "vn-data";
-/// Socket location inside the world directory (`vn_mgmt::default_socket_path`).
-pub const SOCKET_REL: [&str; 3] = ["run", "mgmt", "mgmt.sock"];
 
 /// Why an admin request failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +56,10 @@ pub enum AdminError {
     BadResponse(String),
     /// The server answered with an error.
     Server(String),
+    /// The server does not serve this command yet.
+    NotServed(&'static str),
+    /// Bad arguments (caught before anything is sent).
+    Usage(String),
     /// This platform has no transport yet (constructed only off Unix).
     #[cfg_attr(unix, allow(dead_code))]
     Unsupported(&'static str),
@@ -75,6 +87,12 @@ impl std::fmt::Display for AdminError {
             AdminError::Io(p, e) => write!(f, "{}: {e}", p.display()),
             AdminError::BadResponse(e) => write!(f, "bad response from vn-mgmt: {e}"),
             AdminError::Server(e) => write!(f, "vn-mgmt: {e}"),
+            AdminError::NotServed(cmd) => write!(
+                f,
+                "vn admin {cmd}: not implemented yet. TODO(M2): this world's vn-mgmt does not serve `{cmd}` yet \
+                 (vn-mgmt proto.rs lists it under TODO(M2); contracts §5.18, ADR-0008 hand-off 1)"
+            ),
+            AdminError::Usage(m) => f.write_str(m),
             AdminError::Unsupported(e) => f.write_str(e),
         }
     }
@@ -98,26 +116,293 @@ pub fn socket_path(
         .map(Path::to_path_buf)
         .or_else(|| env_data_dir.filter(|s| !s.is_empty()).map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
-    SOCKET_REL.iter().fold(dir, |p, part| p.join(part))
+    world_socket(&dir)
 }
 
-/// The arguments sent with a command.
+/// The management socket of a world directory (`vn_mgmt::default_socket_path`, Unix only there).
 #[must_use]
-pub fn args_for(cmd: &str) -> Value {
-    match cmd {
-        "top" | "sessions" => serde_json::json!({ "limit": TOP_LIMIT }),
-        _ => serde_json::json!({}),
+pub fn world_socket(world_dir: &Path) -> PathBuf {
+    world_dir.join("run").join("mgmt").join("mgmt.sock")
+}
+
+/// `logs` request [INVENTED shape; vn-mgmt TODO(M2)].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogsQuery {
+    /// Most entries.
+    pub limit: u32,
+    /// Only this child (`cm`, `edge`, `sim-0`, ...).
+    pub child: Option<String>,
+    /// Only entries after this sequence number.
+    pub after: Option<u64>,
+}
+
+/// One log entry [INVENTED shape].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    /// Sequence number (monotonic per world).
+    pub seq: u64,
+    /// Time (UTC ms).
+    pub at_ms: u64,
+    /// Child name.
+    pub child: String,
+    /// Level.
+    pub level: String,
+    /// Target.
+    #[serde(default)]
+    pub target: String,
+    /// Message.
+    pub message: String,
+}
+
+/// `logs` result [INVENTED shape].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogsPage {
+    /// Entries, oldest first.
+    pub entries: Vec<LogEntry>,
+    /// Cursor for the next poll.
+    pub next: u64,
+}
+
+/// `stop` request [INVENTED shape; vn-mgmt TODO(M2)].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StopRequest {
+    /// Seconds the world may take to drain sessions and write its final checkpoint.
+    pub grace_s: u32,
+    /// Reason for the audit log.
+    pub reason: Option<String>,
+}
+
+/// `stop` result [INVENTED shape].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopOutcome {
+    /// True if a stop was started (false if one was already running).
+    pub stopping: bool,
+    /// Grace period the server applies.
+    pub grace_s: u32,
+}
+
+/// Checks a row limit.
+pub fn check_limit(limit: u32) -> Result<u32, AdminError> {
+    if (1..=MAX_LIMIT).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(AdminError::Usage(format!(
+            "--limit must be in [1, {MAX_LIMIT}]"
+        )))
     }
 }
 
-/// The request line for a command.
-#[must_use]
-pub fn request_line(cmd: &str, args: Value) -> String {
-    let mut s =
-        serde_json::json!({ "v": PROTOCOL_VERSION, "id": REQUEST_ID, "cmd": cmd, "args": args })
-            .to_string();
-    s.push('\n');
-    s
+/// Checks a reason (plain text, bounded).
+pub fn check_reason(reason: Option<&str>) -> Result<Option<String>, AdminError> {
+    match reason {
+        None => Ok(None),
+        Some(r) if r.len() <= MAX_REASON && !r.chars().any(char::is_control) => {
+            Ok(Some(r.to_owned()))
+        }
+        Some(_) => Err(AdminError::Usage(format!(
+            "--reason must be at most {MAX_REASON} bytes of plain text"
+        ))),
+    }
+}
+
+fn to_value<T: Serialize>(v: &T) -> Result<Value, AdminError> {
+    serde_json::to_value(v).map_err(|e| AdminError::BadResponse(e.to_string()))
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use vn_mgmt::ClientError;
+    use vn_mgmt::ErrorCode;
+    use vn_mgmt::MgmtClient;
+
+    /// A connected `vn admin` session.
+    #[derive(Debug)]
+    pub struct Admin {
+        client: MgmtClient,
+        path: PathBuf,
+    }
+
+    fn io_error(path: &Path, e: &std::io::Error) -> AdminError {
+        use std::io::ErrorKind;
+        match e.kind() {
+            ErrorKind::NotFound => AdminError::NotRunning(path.to_path_buf()),
+            ErrorKind::ConnectionRefused => AdminError::Refused(path.to_path_buf()),
+            ErrorKind::PermissionDenied => AdminError::PermissionDenied(path.to_path_buf()),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => AdminError::Io(
+                path.to_path_buf(),
+                format!("no answer within {} s", IO_TIMEOUT.as_secs()),
+            ),
+            _ => AdminError::Io(path.to_path_buf(), e.to_string()),
+        }
+    }
+
+    impl Admin {
+        /// Connects to the management socket at `path`.
+        pub fn connect(path: &Path) -> Result<Admin, AdminError> {
+            let client = MgmtClient::connect(path, IO_TIMEOUT).map_err(|e| match e {
+                ClientError::Io(io) => io_error(path, &io),
+                other => AdminError::Io(path.to_path_buf(), other.to_string()),
+            })?;
+            Ok(Admin {
+                client,
+                path: path.to_path_buf(),
+            })
+        }
+
+        fn map(&self, cmd: &'static str, e: ClientError) -> AdminError {
+            match e {
+                ClientError::Io(io) => io_error(&self.path, &io),
+                ClientError::Protocol(m) => AdminError::BadResponse(m),
+                ClientError::Remote(w) => {
+                    if matches!(w.code, ErrorCode::UnknownCommand | ErrorCode::Unsupported)
+                        && matches!(cmd, "logs" | "stop")
+                    {
+                        return AdminError::NotServed(cmd);
+                    }
+                    let code = serde_json::to_value(w.code)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "error".to_owned());
+                    AdminError::Server(format!("{code}: {}", w.message))
+                }
+                other => AdminError::BadResponse(other.to_string()),
+            }
+        }
+
+        /// `status`.
+        pub fn status(&mut self) -> Result<Value, AdminError> {
+            let r = self.client.status().map_err(|e| self.map("status", e))?;
+            to_value(&r)
+        }
+
+        /// `top`.
+        pub fn top(&mut self, limit: u32) -> Result<Value, AdminError> {
+            let r = self.client.top(limit).map_err(|e| self.map("top", e))?;
+            to_value(&r)
+        }
+
+        /// `sessions`.
+        pub fn sessions(&mut self, limit: u32) -> Result<Value, AdminError> {
+            let r = self
+                .client
+                .sessions(limit)
+                .map_err(|e| self.map("sessions", e))?;
+            to_value(&r)
+        }
+
+        /// `kick` (audited by the server).
+        pub fn kick(&mut self, session: u64, reason: Option<&str>) -> Result<Value, AdminError> {
+            let r = self
+                .client
+                .kick(session, reason)
+                .map_err(|e| self.map("kick", e))?;
+            to_value(&r)
+        }
+
+        /// `leases`.
+        pub fn leases(&mut self, cell: Option<u32>) -> Result<Value, AdminError> {
+            let r = self
+                .client
+                .leases(cell)
+                .map_err(|e| self.map("leases", e))?;
+            to_value(&r)
+        }
+
+        /// `partitions`.
+        pub fn partitions(&mut self) -> Result<Value, AdminError> {
+            let r = self
+                .client
+                .partitions()
+                .map_err(|e| self.map("partitions", e))?;
+            to_value(&r)
+        }
+
+        /// `logs` ([INVENTED] shape, see the module docs).
+        pub fn logs(&mut self, q: &LogsQuery) -> Result<LogsPage, AdminError> {
+            let args = to_value(q)?;
+            let v = self
+                .client
+                .call("logs", args)
+                .map_err(|e| self.map("logs", e))?;
+            serde_json::from_value(v)
+                .map_err(|e| AdminError::BadResponse(format!("bad logs result: {e}")))
+        }
+
+        /// `stop` ([INVENTED] shape, see the module docs).
+        pub fn stop(&mut self, req: &StopRequest) -> Result<StopOutcome, AdminError> {
+            let args = to_value(req)?;
+            let v = self
+                .client
+                .call("stop", args)
+                .map_err(|e| self.map("stop", e))?;
+            serde_json::from_value(v)
+                .map_err(|e| AdminError::BadResponse(format!("bad stop result: {e}")))
+        }
+    }
+
+    /// True while something accepts connections at `path`.
+    pub fn socket_alive(path: &Path) -> bool {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+}
+
+#[cfg(unix)]
+pub use unix::{Admin, socket_alive};
+
+/// Off Unix: no transport yet.
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct Admin;
+
+#[cfg(not(unix))]
+#[allow(clippy::unused_self, clippy::missing_const_for_fn)]
+impl Admin {
+    const MSG: &'static str = "vn admin on Windows needs the named-pipe transport (a pipe admitting the world account \
+                               and Administrators): TODO(M2), contracts §5.18";
+
+    /// Not available off Unix yet.
+    pub fn connect(_path: &Path) -> Result<Admin, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable (no instance can exist).
+    pub fn status(&mut self) -> Result<Value, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn top(&mut self, _limit: u32) -> Result<Value, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn sessions(&mut self, _limit: u32) -> Result<Value, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn kick(&mut self, _session: u64, _reason: Option<&str>) -> Result<Value, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn leases(&mut self, _cell: Option<u32>) -> Result<Value, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn partitions(&mut self) -> Result<Value, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn logs(&mut self, _q: &LogsQuery) -> Result<LogsPage, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn stop(&mut self, _req: &StopRequest) -> Result<StopOutcome, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+}
+
+/// Off Unix: never alive.
+#[cfg(not(unix))]
+pub fn socket_alive(_path: &Path) -> bool {
+    false
 }
 
 fn scalar(v: &Value) -> String {
@@ -128,100 +413,7 @@ fn scalar(v: &Value) -> String {
     }
 }
 
-/// Parses a response line into its `result`.
-pub fn parse_response(bytes: &[u8]) -> Result<Value, AdminError> {
-    let v: Value = serde_json::from_slice(bytes)
-        .map_err(|e| AdminError::BadResponse(format!("not JSON: {e}")))?;
-    let obj = v
-        .as_object()
-        .ok_or_else(|| AdminError::BadResponse("not a JSON object".to_owned()))?;
-    match obj.get("v").and_then(Value::as_u64) {
-        Some(ver) if ver == PROTOCOL_VERSION || ver.saturating_add(1) == PROTOCOL_VERSION => {}
-        other => {
-            return Err(AdminError::BadResponse(format!(
-                "unsupported protocol version {other:?} (this vn speaks {PROTOCOL_VERSION})"
-            )));
-        }
-    }
-    // id 0 means the server could not parse the request (vn_mgmt::proto::Response).
-    match obj.get("id").and_then(Value::as_u64) {
-        Some(REQUEST_ID | 0) => {}
-        other => {
-            return Err(AdminError::BadResponse(format!(
-                "response id {other:?} does not match the request"
-            )));
-        }
-    }
-    match obj.get("ok").and_then(Value::as_bool) {
-        Some(true) => Ok(obj.get("result").cloned().unwrap_or(Value::Null)),
-        Some(false) => Err(AdminError::Server(match obj.get("error") {
-            Some(Value::Object(e)) => format!(
-                "{}: {}",
-                e.get("code").map_or_else(|| "error".to_owned(), scalar),
-                e.get("message").map_or_else(String::new, scalar)
-            ),
-            Some(Value::String(m)) => m.clone(),
-            _ => "unspecified error".to_owned(),
-        })),
-        None => Err(AdminError::BadResponse("missing boolean \"ok\"".to_owned())),
-    }
-}
-
-/// Sends one request and returns the `result`.
-#[cfg(unix)]
-pub fn request(path: &Path, cmd: &str) -> Result<Value, AdminError> {
-    use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let map_io = |e: std::io::Error| match e.kind() {
-        ErrorKind::NotFound => AdminError::NotRunning(path.to_path_buf()),
-        ErrorKind::ConnectionRefused => AdminError::Refused(path.to_path_buf()),
-        ErrorKind::PermissionDenied => AdminError::PermissionDenied(path.to_path_buf()),
-        _ => AdminError::Io(path.to_path_buf(), e.to_string()),
-    };
-    let too_big = || AdminError::BadResponse(format!("response exceeds {MAX_RESPONSE} bytes"));
-    let mut stream = UnixStream::connect(path).map_err(map_io)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT)).map_err(map_io)?;
-    stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(map_io)?;
-    stream
-        .write_all(request_line(cmd, args_for(cmd)).as_bytes())
-        .map_err(map_io)?;
-    stream.flush().map_err(map_io)?;
-    let mut buf = Vec::new();
-    // Read one line, at most MAX_RESPONSE + 1 bytes so an oversized reply is detected, not buffered.
-    let mut limited = (&mut stream).take(MAX_RESPONSE + 1);
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = limited.read(&mut chunk).map_err(map_io)?;
-        if n == 0 {
-            break;
-        }
-        let part = chunk.get(..n).unwrap_or(&[]);
-        if let Some(pos) = part.iter().position(|b| *b == b'\n') {
-            buf.extend_from_slice(part.get(..pos).unwrap_or(&[]));
-            if buf.len() as u64 > MAX_RESPONSE {
-                return Err(too_big());
-            }
-            return parse_response(&buf);
-        }
-        buf.extend_from_slice(part);
-        if buf.len() as u64 > MAX_RESPONSE {
-            return Err(too_big());
-        }
-    }
-    parse_response(&buf)
-}
-
-/// Sends one request and returns the `result`.
-#[cfg(not(unix))]
-pub fn request(_path: &Path, _cmd: &str) -> Result<Value, AdminError> {
-    Err(AdminError::Unsupported(
-        "vn admin on Windows needs the named-pipe transport (a pipe admitting the world account and Administrators): \
-         TODO(M2), contracts §5.18",
-    ))
-}
-
-/// Renders a `status` result: `key: value` lines, nested objects indented.
+/// Renders a `status` result: `key: value` lines, nested objects indented, arrays of objects as tables.
 #[must_use]
 pub fn render_status(v: &Value) -> String {
     fn walk(out: &mut String, v: &Value, indent: usize) {
@@ -232,6 +424,12 @@ pub fn render_status(v: &Value) -> String {
                         Value::Object(_) => {
                             out.push_str(&format!("{:indent$}{k}:\n", ""));
                             walk(out, val, indent + 2);
+                        }
+                        Value::Array(a) if a.iter().all(Value::is_object) && !a.is_empty() => {
+                            out.push_str(&format!("{:indent$}{k}:\n", ""));
+                            for line in render_table(a).lines() {
+                                out.push_str(&format!("{:w$}{line}\n", "", w = indent + 2));
+                            }
                         }
                         Value::Array(a) => {
                             out.push_str(&format!("{:indent$}{k}: [{} items]\n", "", a.len()));
@@ -248,37 +446,22 @@ pub fn render_status(v: &Value) -> String {
     out
 }
 
-/// Renders a `top` result (`vn_mgmt` `TopReport`: report fields plus `rows`), or a bare array of rows, as a table
-/// whose columns are the keys of the first row, identity columns first; anything else falls back to
-/// [`render_status`].
+/// Renders rows (JSON objects) as a table whose columns are the keys of the first row, identity columns first.
 #[must_use]
-pub fn render_top(v: &Value) -> String {
-    let rows = match v {
-        Value::Array(a) => Some(a),
-        Value::Object(m) => m.get("rows").and_then(Value::as_array),
-        _ => None,
-    };
-    let Some(rows) = rows else {
-        return render_status(v);
-    };
-    let mut out = String::new();
-    if let Value::Object(m) = v {
-        let head: Vec<String> = m
-            .iter()
-            .filter(|(k, val)| k.as_str() != "rows" && !val.is_object() && !val.is_array())
-            .map(|(k, val)| format!("{k}={}", scalar(val)))
-            .collect();
-        if !head.is_empty() {
-            out.push_str(&head.join("  "));
-            out.push('\n');
-        }
-    }
+pub fn render_table(rows: &[Value]) -> String {
     let Some(Value::Object(first)) = rows.first() else {
-        out.push_str("(no rows)\n");
-        return out;
+        return "(no rows)\n".to_owned();
     };
     // JSON objects arrive with sorted keys; show identity columns first, the rest in key order.
-    const IDENTITY: [&str; 4] = ["kind", "name", "resource", "id"];
+    const IDENTITY: [&str; 7] = [
+        "kind",
+        "name",
+        "resource",
+        "id",
+        "session",
+        "cell",
+        "partition",
+    ];
     let mut cols: Vec<&String> = first
         .keys()
         .filter(|k| IDENTITY.contains(&k.as_str()))
@@ -313,15 +496,105 @@ pub fn render_top(v: &Value) -> String {
         line.trim_end().to_owned() + "\n"
     };
     let header: Vec<String> = cols.iter().map(|c| c.to_uppercase()).collect();
-    out.push_str(&fmt_row(&header));
+    let mut out = fmt_row(&header);
     for row in &cells {
         out.push_str(&fmt_row(row));
     }
     out
 }
 
+/// Renders a `top` result (`vn_mgmt` `TopReport`: report fields plus `rows`), or a bare array of rows; anything
+/// else falls back to [`render_status`].
+#[must_use]
+pub fn render_top(v: &Value) -> String {
+    let rows = match v {
+        Value::Array(a) => Some(a),
+        Value::Object(m) => m.get("rows").and_then(Value::as_array),
+        _ => None,
+    };
+    let Some(rows) = rows else {
+        return render_status(v);
+    };
+    let mut out = String::new();
+    if let Value::Object(m) = v {
+        let head: Vec<String> = m
+            .iter()
+            .filter(|(k, val)| k.as_str() != "rows" && !val.is_object() && !val.is_array())
+            .map(|(k, val)| format!("{k}={}", scalar(val)))
+            .collect();
+        if !head.is_empty() {
+            out.push_str(&head.join("  "));
+            out.push('\n');
+        }
+    }
+    out.push_str(&render_table(rows));
+    out
+}
+
+/// Renders a `leases` result (cell leases, then fenced leases).
+#[must_use]
+pub fn render_leases(v: &Value) -> String {
+    let mut out = String::new();
+    for (key, title) in [("cells", "cell leases"), ("fenced", "fenced leases")] {
+        let rows = v
+            .get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        out.push_str(&format!("{title} ({}):\n", rows.len()));
+        out.push_str(&render_table(&rows));
+    }
+    out
+}
+
+/// Renders a `partitions` result (one table per keyed service).
+#[must_use]
+pub fn render_partitions(v: &Value) -> String {
+    let services = v
+        .get("services")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if services.is_empty() {
+        return "(no keyed services)\n".to_owned();
+    }
+    let mut out = String::new();
+    for s in &services {
+        let name = s.get("service").map_or_else(|| "-".to_owned(), scalar);
+        let p = s.get("partitions").map_or_else(|| "-".to_owned(), scalar);
+        out.push_str(&format!("{name} (P={p}):\n"));
+        let rows = s
+            .get("assignments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        out.push_str(&render_table(&rows));
+    }
+    out
+}
+
+/// Renders log entries, one line each.
+#[must_use]
+pub fn render_logs(page: &LogsPage) -> String {
+    let mut out = String::new();
+    for e in &page.entries {
+        // Control characters from the server are shown escaped, never interpreted by the terminal.
+        let msg: String = e.message.chars().flat_map(char::escape_default).collect();
+        let target = if e.target.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", e.target)
+        };
+        out.push_str(&format!(
+            "{} {:<5} {}{target}: {msg}\n",
+            e.at_ms, e.level, e.child
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -349,60 +622,34 @@ mod tests {
             p(None, None, None, None),
             PathBuf::from("vn-data/run/mgmt/mgmt.sock")
         );
+        #[cfg(unix)]
+        assert_eq!(
+            world_socket(Path::new("/w")),
+            vn_mgmt::default_socket_path(Path::new("/w"))
+        );
     }
 
     #[test]
-    fn request_and_response_shapes() {
-        // vn_mgmt::proto's own vector is request_line(7, "top", {"limit": 3}) =
-        // {"v":1,"id":7,"cmd":"top","args":{"limit":3}}; serde_json sorts keys, the server does not care.
-        assert_eq!(
-            request_line("status", args_for("status")),
-            "{\"args\":{},\"cmd\":\"status\",\"id\":1,\"v\":1}\n"
-        );
-        assert_eq!(
-            request_line("top", args_for("top")),
-            "{\"args\":{\"limit\":100},\"cmd\":\"top\",\"id\":1,\"v\":1}\n"
-        );
-        assert_eq!(
-            parse_response(br#"{"v":1,"id":1,"ok":true,"result":{"world":"w"}}"#),
-            Ok(serde_json::json!({"world":"w"}))
-        );
-        assert_eq!(
-            parse_response(
-                br#"{"v":1,"id":1,"ok":false,"error":{"code":"not_found","message":"no such session"}}"#
-            ),
-            Err(AdminError::Server("not_found: no such session".to_owned()))
-        );
-        assert_eq!(
-            parse_response(
-                br#"{"v":1,"id":0,"ok":false,"error":{"code":"bad_request","message":"malformed"}}"#
-            ),
-            Err(AdminError::Server("bad_request: malformed".to_owned()))
-        );
-        for bad in [
-            &b"{"[..],
-            b"[1]",
-            br#"{"v":1,"id":1,"result":1}"#,
-            br#"{"v":9,"id":1,"ok":true}"#,
-            br#"{"v":1,"id":5,"ok":true}"#,
-            br#"{"id":1,"ok":true}"#,
-        ] {
-            assert!(
-                matches!(parse_response(bad), Err(AdminError::BadResponse(_))),
-                "{}",
-                String::from_utf8_lossy(bad)
-            );
-        }
+    fn limits_and_reasons() {
+        assert!(check_limit(0).is_err());
+        assert!(check_limit(MAX_LIMIT + 1).is_err());
+        assert_eq!(check_limit(5), Ok(5));
+        assert_eq!(check_reason(None), Ok(None));
+        assert_eq!(check_reason(Some("spam")), Ok(Some("spam".into())));
+        assert!(check_reason(Some("a\nb")).is_err());
+        assert!(check_reason(Some(&"x".repeat(MAX_REASON + 1))).is_err());
     }
 
     #[test]
     fn renderers() {
         let s = render_status(
-            &serde_json::json!({"world": "mock", "uptime_s": 5, "roles": {"cm": "up"}, "nodes": [1, 2]}),
+            &serde_json::json!({"world": "mock", "uptime_s": 5, "roles": {"cm": "up"}, "nodes": [1, 2],
+                "children": [{"name": "edge", "pid": 7}]}),
         );
-        assert!(s.contains("world: mock"));
-        assert!(s.contains("  cm: up"));
-        assert!(s.contains("nodes: [2 items]"));
+        assert!(s.contains("world: mock"), "{s}");
+        assert!(s.contains("  cm: up"), "{s}");
+        assert!(s.contains("nodes: [2 items]"), "{s}");
+        assert!(s.contains("  NAME  PID"), "{s}");
         // The shape of vn_mgmt::backend::TopReport.
         let t = render_top(&serde_json::json!({
             "at_ms": 1, "window_ms": 1000, "tick_p50_us": 900, "tick_p99_us": 4100, "rows": [
@@ -417,77 +664,282 @@ mod tests {
         assert!(lines[1].starts_with("KIND      NAME"), "{t}");
         assert!(lines[3].starts_with("resource  racing@1.2.0"), "{t}");
         assert_eq!(render_top(&serde_json::json!([])), "(no rows)\n");
+        let l = render_leases(
+            &serde_json::json!({"cells": [{"cell": 1, "holder_node": 3}], "fenced": []}),
+        );
+        assert!(
+            l.contains("cell leases (1):\nCELL  HOLDER_NODE\n1     3\n"),
+            "{l}"
+        );
+        assert!(l.contains("fenced leases (0):\n(no rows)"), "{l}");
+        let p = render_partitions(
+            &serde_json::json!({"services": [{"service": "chat", "partitions": 4,
+            "assignments": [{"partition": 0, "holder_node": 2, "lease_epoch": 1}]}]}),
+        );
+        assert!(
+            p.starts_with("chat (P=4):\nPARTITION  HOLDER_NODE  LEASE_EPOCH\n0"),
+            "{p}"
+        );
+        let g = render_logs(&LogsPage {
+            entries: vec![LogEntry {
+                seq: 1,
+                at_ms: 10,
+                child: "edge".into(),
+                level: "WARN".into(),
+                target: "vn_gateway".into(),
+                message: "bad\x1b[31m".into(),
+            }],
+            next: 2,
+        });
+        assert_eq!(g, "10 WARN  edge vn_gateway: bad\\u{1b}[31m\n");
     }
 
+    /// `vn admin` against vn-mgmt's real server over a real Unix socket (peer-credential check included).
     #[cfg(unix)]
-    mod socket {
+    pub(crate) mod live {
         use super::super::*;
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        use vn_mgmt::backend::{
+            BackendError, BoxFuture, CellLeaseInfo, KickOutcome, LeaseReport, MgmtBackend,
+            PartitionReport, SessionInfo, StatusReport, TopReport, TopRow,
+        };
+        use vn_mgmt::{AuditLog, MgmtServer, NoChildren, NullAuditSink, PeerPolicy, ServerConfig};
+        use vn_types::{CellId, SessionId};
 
-        fn temp_dir(name: &str) -> PathBuf {
-            let dir =
-                std::env::temp_dir().join(format!("vn-cli-test-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            dir
+        #[derive(Default)]
+        pub(crate) struct Fake {
+            pub(crate) kicked: Mutex<Vec<(u64, Option<String>)>>,
         }
 
-        fn serve_once(path: &Path, reply: Vec<u8>) -> std::thread::JoinHandle<String> {
-            let listener = UnixListener::bind(path).unwrap();
-            std::thread::spawn(move || {
+        impl MgmtBackend for Fake {
+            fn status(&self) -> BoxFuture<'_, Result<StatusReport, BackendError>> {
+                Box::pin(async {
+                    Ok(StatusReport {
+                        world: "0123456789abcdef".into(),
+                        profile: "dev".into(),
+                        version: "0.0.0".into(),
+                        mode: "cluster-of-one".into(),
+                        public: false,
+                        uptime_s: 5,
+                        tick: 150,
+                        sessions: 1,
+                        capacity: 2000,
+                        reservations: 0,
+                        waitlist: 0,
+                        children: vec![],
+                    })
+                })
+            }
+            fn top(&self, limit: u32) -> BoxFuture<'_, Result<TopReport, BackendError>> {
+                Box::pin(async move {
+                    let rows = (0..limit.min(3))
+                        .map(|i| TopRow {
+                            kind: "child".into(),
+                            name: format!("sim-{i}"),
+                            cpu_permille: 100,
+                            mem_bytes: 1 << 20,
+                            tick_p99_us: Some(900),
+                            entities: None,
+                            sessions: None,
+                        })
+                        .collect();
+                    Ok(TopReport {
+                        at_ms: 1,
+                        window_ms: 1000,
+                        tick_p50_us: 400,
+                        tick_p99_us: 900,
+                        rows,
+                    })
+                })
+            }
+            fn sessions(
+                &self,
+                _limit: u32,
+            ) -> BoxFuture<'_, Result<Vec<SessionInfo>, BackendError>> {
+                Box::pin(async {
+                    Ok(vec![SessionInfo {
+                        session: 7,
+                        player: 99,
+                        gateway: Some(1),
+                        build: "vn-mock-client/0.0.0".into(),
+                        since_ms: 1,
+                    }])
+                })
+            }
+            fn kick(
+                &self,
+                session: SessionId,
+                reason: Option<String>,
+            ) -> BoxFuture<'_, Result<KickOutcome, BackendError>> {
+                self.kicked.lock().unwrap().push((session.get(), reason));
+                Box::pin(async move {
+                    if session.get() == 7 {
+                        Ok(KickOutcome {
+                            session: 7,
+                            kicked: true,
+                        })
+                    } else {
+                        Err(BackendError::NotFound("no such session".into()))
+                    }
+                })
+            }
+            fn leases(
+                &self,
+                _cell: Option<CellId>,
+            ) -> BoxFuture<'_, Result<LeaseReport, BackendError>> {
+                Box::pin(async {
+                    Ok(LeaseReport {
+                        cells: vec![CellLeaseInfo {
+                            cell: 1,
+                            auth_space: 10,
+                            holder_node: 3,
+                            lease_epoch: 4,
+                            expires_in_ms: 4000,
+                        }],
+                        fenced: vec![],
+                    })
+                })
+            }
+            fn partitions(&self) -> BoxFuture<'_, Result<PartitionReport, BackendError>> {
+                Box::pin(async { Ok(PartitionReport { services: vec![] }) })
+            }
+        }
+
+        /// A running vn-mgmt server; dropping it shuts the server down.
+        pub(crate) struct Live {
+            pub(crate) path: PathBuf,
+            pub(crate) backend: Arc<Fake>,
+            stop: Option<tokio::sync::oneshot::Sender<()>>,
+            thread: Option<std::thread::JoinHandle<()>>,
+            _dir: tempfile::TempDir,
+        }
+
+        impl Drop for Live {
+            fn drop(&mut self) {
+                if let Some(s) = self.stop.take() {
+                    let _ = s.send(());
+                }
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        pub(crate) fn start() -> Live {
+            let dir = tempfile::tempdir().unwrap();
+            let path = world_socket(dir.path());
+            let backend = Arc::new(Fake::default());
+            let server = MgmtServer::bind(
+                ServerConfig::new(path.clone()),
+                PeerPolicy::for_world_user(Arc::new(NoChildren)),
+                backend.clone(),
+                AuditLog::new(Box::new(NullAuditSink)),
+            )
+            .unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let _ = server
+                        .serve(async move {
+                            let _ = rx.await;
+                        })
+                        .await;
+                });
+            });
+            Live {
+                path,
+                backend,
+                stop: Some(tx),
+                thread: Some(thread),
+                _dir: dir,
+            }
+        }
+
+        #[test]
+        fn admin_commands_round_trip_through_vn_mgmt() {
+            let live = start();
+            let mut a = Admin::connect(&live.path).unwrap();
+            let s = a.status().unwrap();
+            assert_eq!(s["world"], "0123456789abcdef");
+            assert!(render_status(&s).contains("mode: cluster-of-one"));
+            let t = a.top(2).unwrap();
+            assert_eq!(t["rows"].as_array().unwrap().len(), 2);
+            let ss = a.sessions(10).unwrap();
+            assert!(render_table(ss.as_array().unwrap()).contains("vn-mock-client/0.0.0"));
+            assert_eq!(a.kick(7, Some("spam")).unwrap()["kicked"], true);
+            assert_eq!(
+                a.kick(8, None).unwrap_err(),
+                AdminError::Server("not_found: no such session".into())
+            );
+            assert_eq!(
+                live.backend.kicked.lock().unwrap().clone(),
+                vec![(7, Some("spam".into())), (8, None)]
+            );
+            assert!(render_leases(&a.leases(None).unwrap()).contains("cell leases (1)"));
+            assert_eq!(
+                render_partitions(&a.partitions().unwrap()),
+                "(no keyed services)\n"
+            );
+            // Not served by the M1 vn-mgmt: reported as a TODO, and the connection stays usable.
+            let q = LogsQuery {
+                limit: 10,
+                child: None,
+                after: None,
+            };
+            assert_eq!(a.logs(&q).unwrap_err(), AdminError::NotServed("logs"));
+            let st = StopRequest {
+                grace_s: 30,
+                reason: None,
+            };
+            assert_eq!(a.stop(&st).unwrap_err(), AdminError::NotServed("stop"));
+            assert!(a.status().is_ok());
+            assert!(socket_alive(&live.path));
+        }
+
+        #[test]
+        fn missing_and_stale_sockets() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = world_socket(dir.path());
+            assert_eq!(
+                Admin::connect(&path).unwrap_err(),
+                AdminError::NotRunning(path.clone())
+            );
+            assert!(
+                AdminError::NotRunning(path.clone())
+                    .to_string()
+                    .contains("is the world running")
+            );
+            let stale = dir.path().join("stale.sock");
+            drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+            assert_eq!(
+                Admin::connect(&stale).unwrap_err(),
+                AdminError::Refused(stale.clone())
+            );
+            assert!(!socket_alive(&stale));
+        }
+
+        #[test]
+        fn malformed_replies_are_refused() {
+            use std::io::{BufRead, BufReader, Write};
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("bad.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+            let h = std::thread::spawn(move || {
                 let (stream, _) = listener.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
-                let _ = (&stream).write_all(&reply);
-                line
-            })
-        }
-
-        #[test]
-        fn status_round_trip() {
-            let path = temp_dir("ok").join("mgmt.sock");
-            let h = serve_once(
-                &path,
-                b"{\"v\":1,\"id\":1,\"ok\":true,\"result\":{\"world\":\"mock\"}}\n".to_vec(),
-            );
-            let v = request(&path, "status").unwrap();
-            assert_eq!(v, serde_json::json!({"world": "mock"}));
-            assert_eq!(
-                h.join().unwrap(),
-                "{\"args\":{},\"cmd\":\"status\",\"id\":1,\"v\":1}\n"
-            );
-        }
-
-        #[test]
-        fn missing_socket_says_not_running() {
-            let path = temp_dir("missing").join("run/mgmt/mgmt.sock");
-            let e = request(&path, "status").unwrap_err();
-            assert_eq!(e, AdminError::NotRunning(path.clone()));
-            assert!(e.to_string().contains("is the world running"));
-        }
-
-        #[test]
-        fn oversized_reply_is_refused() {
-            let path = temp_dir("big").join("mgmt.sock");
-            let big = vec![b'x'; (MAX_RESPONSE + 10) as usize];
-            let h = serve_once(&path, big);
-            let e = request(&path, "top").unwrap_err();
-            assert!(
-                matches!(e, AdminError::BadResponse(ref m) if m.contains("exceeds")),
-                "{e:?}"
-            );
-            let _ = h.join();
-        }
-
-        #[test]
-        fn stale_socket_is_refused() {
-            let path = temp_dir("stale").join("mgmt.sock");
-            drop(UnixListener::bind(&path).unwrap());
-            assert_eq!(
-                request(&path, "status").unwrap_err(),
-                AdminError::Refused(path.clone())
-            );
+                // Right id, wrong result shape for `status`.
+                let _ = (&stream)
+                    .write_all(b"{\"v\":1,\"id\":1,\"ok\":true,\"result\":{\"world\":1}}\n");
+            });
+            let mut a = Admin::connect(&path).unwrap();
+            assert!(matches!(a.status(), Err(AdminError::BadResponse(_))));
+            h.join().unwrap();
         }
     }
 }

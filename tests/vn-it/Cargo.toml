@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-it"
+description = "ViNetwork M1 exit-criteria integration, chaos and soak tests (contracts §6 M1 row): a cluster of one on the real vn-bus, a bus-side test gateway, tick histograms, store latency, RTJ chaos and process-level child tests against vn-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Test-only crate: never shipped, never linked by a role. The harness lives in src/ so every test binary in tests/
+# shares it; the M1 exit tests are the files in tests/.
+
+[dependencies]
+vn-types = { workspace = true }
+vn-repl = { workspace = true, features = ["ed25519"] }
+vn-spatial = { workspace = true }
+vn-bus = { workspace = true }
+# The cell worker with its deterministic cluster simulator (testkit) for the randomized RTJ chaos runs.
+vn-cell-worker = { workspace = true, features = ["testkit"] }
+vn-cell-manager = { workspace = true }
+vn-store = { workspace = true }
+vn-storage = { workspace = true }
+vn-ca = { workspace = true }
+# Histograms and the 200-bot run against the real gateway (tools/vn-bot; not a workspace dependency entry).
+vn-bot = { path = "../../tools/vn-bot" }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+# Optional log capture in tests (`VN_IT_LOG=<filter>`), MIT, already a workspace dependency.
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+# The management client: the process-level tests read child states (`status`) from a running vn-server.
+vn-mgmt = { workspace = true }
+
+[lints]
+workspace = true

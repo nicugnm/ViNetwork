@@ -29,8 +29,8 @@ use crate::checkpoint::{
 use crate::security;
 use crate::storage::network::SingleVoterNetwork;
 use crate::storage::{
-    DataLayout, DurablePolicy, Engine, EngineOptions, EngineReleaseGuard, LogStore, RedbEngine,
-    SmStore, StorageError, TagKey,
+    DataLayout, DurablePolicy, Engine, EngineOptions, EngineReleaseGuard, GroupCommitConfig,
+    LogStore, LogWriter, RedbEngine, SmStore, StorageError, TagKey,
 };
 
 openraft::declare_raft_types!(
@@ -236,7 +236,8 @@ fn raft_err(e: impl std::fmt::Display) -> StoreError {
 }
 
 impl Partition {
-    /// Opens partition `id` as the only voter `node`, initializing the group on first start.
+    /// Opens partition `id` as the only voter `node`, initializing the group on first start, with a log writer of
+    /// its own (prefer [`Partition::open_on`] with the process's shared writer).
     pub async fn open(
         id: u16,
         node: NodeId,
@@ -245,8 +246,22 @@ impl Partition {
         tag_key: TagKey,
         config: Arc<Config>,
     ) -> Result<Self, StoreError> {
+        let writer = LogWriter::spawn(log_engine, GroupCommitConfig::default());
+        Self::open_on(id, node, writer, sm_engine, tag_key, config).await
+    }
+
+    /// Opens partition `id` on the process's group-commit log `writer` (ADR-0008 §D2: one writer per process
+    /// batches every partition's appends).
+    pub async fn open_on(
+        id: u16,
+        node: NodeId,
+        writer: LogWriter,
+        sm_engine: Arc<dyn Engine>,
+        tag_key: TagKey,
+        config: Arc<Config>,
+    ) -> Result<Self, StoreError> {
         let group = PARTITION_GROUP_BASE.saturating_add(u64::from(id));
-        let log = LogStore::<StoreConfig>::new(log_engine, group, tag_key.clone());
+        let log = LogStore::<StoreConfig>::with_writer(writer, group, tag_key.clone());
         let sm = SmStore::open(
             sm_engine,
             group,
@@ -402,12 +417,14 @@ impl Store {
             engines.track(sm);
         }
         let mut partitions = Vec::with_capacity(sm_engines.len());
+        // One group-commit writer for the shared log database (ADR-0008 §D2).
+        let writer = LogWriter::spawn(Arc::clone(&log_engine), GroupCommitConfig::default());
         for (p, sm) in (0u16..).zip(sm_engines) {
             partitions.push(
-                Partition::open(
+                Partition::open_on(
                     p,
                     options.node,
-                    Arc::clone(&log_engine),
+                    writer.clone(),
                     sm,
                     tag_key.clone(),
                     Arc::clone(&config),

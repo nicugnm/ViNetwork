@@ -191,7 +191,10 @@ async fn valid_batches_are_acknowledged_and_recovered() {
     let mut b2 = batch(
         1,
         300,
-        vec![b1.entities.as_slice()[0].clone(), b1.entities.as_slice()[2].clone()],
+        vec![
+            b1.entities.as_slice()[0].clone(),
+            b1.entities.as_slice()[2].clone(),
+        ],
     );
     b2.tombstones = BoundedVec::new(vec![Tombstone {
         entity: eid(2),
@@ -218,7 +221,10 @@ async fn zombie_write_after_recover_is_fenced() {
     let store = mem_store().await;
     follow(&store, 1);
     let b1 = batch(1, 150, vec![fresh(1, 10.0)]);
-    store.write_batch(WRITER, &b1, &k.links, now()).await.unwrap();
+    store
+        .write_batch(WRITER, &b1, &k.links, now())
+        .await
+        .unwrap();
     // The cm fenced the Cell and re-granted it at epoch 2; the successor recovered.
     store.recover(CELL, LeaseEpoch::new(2)).await.unwrap();
     // The zombie still believes it holds epoch 1 and the store's view lags: the floor fences it.
@@ -259,7 +265,10 @@ fn apply_time_floor_and_stamp_are_deterministic() {
         StoreResponse::Stale { .. }
     ));
     let b2 = batch(3, 200, vec![]);
-    assert_eq!(core.apply_command(3, &w(&b2, None)), StoreResponse::Conflict);
+    assert_eq!(
+        core.apply_command(3, &w(&b2, None)),
+        StoreResponse::Conflict
+    );
     assert!(matches!(
         core.apply_command(4, &StoreCommand::Recover { cell: CELL, lease_epoch: LeaseEpoch::new(4) }),
         StoreResponse::Recovered { floor, .. } if floor == LeaseEpoch::new(4)
@@ -291,22 +300,54 @@ async fn poisoned_batches_are_refused_and_capture_nothing() {
     let store = mem_store().await;
     follow(&store, 1);
     let good = batch(1, 150, vec![fresh(1, 10.0)]);
-    store.write_batch(WRITER, &good, &k.links, now()).await.unwrap();
+    store
+        .write_batch(WRITER, &good, &k.links, now())
+        .await
+        .unwrap();
 
     let o = offer(&k, 70_000, 4, CELL);
     let mut cases: Vec<(&str, CheckpointBatch, NodeId)> = Vec::new();
     // A fresh claim on an id from another node's block.
-    cases.push(("foreign id", batch(1, 200, vec![fresh(1, 10.0), fresh(65_600, 1.0)]), WRITER));
+    cases.push((
+        "foreign id",
+        batch(1, 200, vec![fresh(1, 10.0), fresh(65_600, 1.0)]),
+        WRITER,
+    ));
     // Out of the dilated bounds.
-    cases.push(("out of bounds", batch(1, 200, vec![fresh(1, 500.0)]), WRITER));
+    cases.push((
+        "out of bounds",
+        batch(1, 200, vec![fresh(1, 500.0)]),
+        WRITER,
+    ));
     // Inflated epoch: the link proves 5, the record claims 9.
-    cases.push(("inflated epoch", batch(1, 200, vec![fresh(1, 10.0), linked(70_000, 9, 30.0, o)]), WRITER));
+    cases.push((
+        "inflated epoch",
+        batch(1, 200, vec![fresh(1, 10.0), linked(70_000, 9, 30.0, o)]),
+        WRITER,
+    ));
     // A link the neighbour never signed (signature of the writer's own key).
     let mut forged = o;
     forged.signature = k.writer.sign(&o.header.digest());
-    cases.push(("forged signature", batch(1, 200, vec![linked(70_000, 5, 30.0, forged)]), WRITER));
+    cases.push((
+        "forged signature",
+        batch(1, 200, vec![linked(70_000, 5, 30.0, forged)]),
+        WRITER,
+    ));
     // An Offer naming another target.
-    cases.push(("wrong target", batch(1, 200, vec![linked(70_000, 5, 30.0, offer(&k, 70_000, 4, CellId::new(99)))]), WRITER));
+    cases.push((
+        "wrong target",
+        batch(
+            1,
+            200,
+            vec![linked(
+                70_000,
+                5,
+                30.0,
+                offer(&k, 70_000, 4, CellId::new(99)),
+            )],
+        ),
+        WRITER,
+    ));
     // A tombstone for an entity the Cell never held.
     let mut tomb = batch(1, 200, vec![fresh(1, 10.0)]);
     tomb.tombstones = BoundedVec::new(vec![Tombstone {
@@ -394,7 +435,10 @@ async fn poisoned_batches_are_refused_and_capture_nothing() {
             },
         ],
     );
-    store.write_batch(WRITER, &ok, &k.links, now()).await.unwrap();
+    store
+        .write_batch(WRITER, &ok, &k.links, now())
+        .await
+        .unwrap();
     store.shutdown().await.unwrap();
 }
 
@@ -417,7 +461,10 @@ async fn checkpoints_and_records_survive_a_restart_on_redb() {
             .await
             .unwrap();
         follow(&store, 1);
-        store.write_batch(WRITER, &b1, &k.links, now()).await.unwrap();
+        store
+            .write_batch(WRITER, &b1, &k.links, now())
+            .await
+            .unwrap();
         let rec = vn_bus::msg::SessionRecord {
             session: SessionId::new(9).unwrap(),
             player,
@@ -425,7 +472,10 @@ async fn checkpoints_and_records_survive_a_restart_on_redb() {
             state: vn_bus::msg::SessionState::Active,
             version: 3,
         };
-        assert_eq!(store.put_session(&rec).await.unwrap(), RecordOutcome::Applied);
+        assert_eq!(
+            store.put_session(&rec).await.unwrap(),
+            RecordOutcome::Applied
+        );
         assert_eq!(store.put_session(&rec).await.unwrap(), RecordOutcome::Stale);
         assert_eq!(
             store.put_identity([8; 32], link.clone()).await.unwrap(),
@@ -437,7 +487,10 @@ async fn checkpoints_and_records_survive_a_restart_on_redb() {
             payload: BoundedBytes::from_slice(b"cell 10").unwrap(),
             until: UnixMillis::new(1_900_000_000_000),
         };
-        assert_eq!(store.put_lock(player, lock).await.unwrap(), RecordOutcome::Applied);
+        assert_eq!(
+            store.put_lock(player, lock).await.unwrap(),
+            RecordOutcome::Applied
+        );
         store.persist_all().await.unwrap();
         store.shutdown().await.unwrap();
     }
@@ -445,14 +498,24 @@ async fn checkpoints_and_records_survive_a_restart_on_redb() {
         .await
         .unwrap();
     let latest = store.latest_batches();
-    assert_eq!(latest.len(), 1, "the acknowledged checkpoint must survive the restart");
+    assert_eq!(
+        latest.len(),
+        1,
+        "the acknowledged checkpoint must survive the restart"
+    );
     assert_eq!(*latest[0].stored.batch, b1);
     assert_eq!(store.sessions_of(player).len(), 1);
     assert_eq!(store.identity(&[8; 32]), Some(link.clone()));
     let other = IdentityLink { account: 8, ..link };
-    assert_eq!(store.put_identity([8; 32], other).await.unwrap(), RecordOutcome::Conflict);
+    assert_eq!(
+        store.put_identity([8; 32], other).await.unwrap(),
+        RecordOutcome::Conflict
+    );
     assert_eq!(store.lock(player).map(|l| l.version), Some(1));
-    assert_eq!(store.clear_lock(player, 1).await.unwrap(), RecordOutcome::Applied);
+    assert_eq!(
+        store.clear_lock(player, 1).await.unwrap(),
+        RecordOutcome::Applied
+    );
     let r = store.recover(CELL, LeaseEpoch::new(2)).await.unwrap();
     assert_eq!(r.batch, Some(b1));
     store.shutdown().await.unwrap();
@@ -479,7 +542,10 @@ async fn corrupted_log_records_are_detected() {
         .unwrap();
     follow(&store, 1);
     let b1 = batch(1, 150, vec![fresh(1, 10.0)]);
-    store.write_batch(WRITER, &b1, &k.links, now()).await.unwrap();
+    store
+        .write_batch(WRITER, &b1, &k.links, now())
+        .await
+        .unwrap();
     store.shutdown().await.unwrap();
 
     let clean = scrub_engine(log.as_ref(), &TagKey::insecure_test_key()).unwrap();

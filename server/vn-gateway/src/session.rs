@@ -12,7 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use vn_types::{EntityId, PlayerId, SessionId, SpaceId, Tick, Vec3};
+use vn_types::{EntityId, OwnershipEpoch, PlayerId, SessionId, SpaceId, Tick, Vec3};
 
 use crate::attribution::{Attribution, InputSlot};
 use crate::batch::ItemKind;
@@ -177,6 +177,9 @@ pub struct Session {
     pub(crate) next_interest: Instant,
     pub(crate) pending: VecDeque<PendingItem>,
     pub(crate) owner_rates: HashMap<EntityId, TokenBucket>,
+    /// `OwnershipGrant`s sent to this client and not revoked: entity → ownership epoch (in-view entities only,
+    /// so bounded by K). OWNER records must echo the granted epoch.
+    pub(crate) granted: HashMap<EntityId, OwnershipEpoch>,
     /// Protocol minor the client's Hello named (Welcome negotiates down from it, §D8).
     pub(crate) proto_minor: u16,
     /// The adapter class's K from `auth` (L2); the client's BUDGET hint may only lower it.

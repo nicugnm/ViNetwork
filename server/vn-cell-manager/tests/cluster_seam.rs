@@ -1,0 +1,1081 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The cluster seam end to end (contracts A3, A4, B4-B6, B11, C1-C6; ADR-0003 §D7; ADR-0008 §D4): two cell
+//! workers, the cell manager and the store talk over the real `vn-bus` (in-process serialize-always, and UDS with
+//! mTLS and `vn-ca`-issued certificates plus the CA's certificate hook). No shims: leases, the partition map,
+//! id blocks, Offers/Accepts, checkpoints, fencing, C4 reports, the A4 sweep and its signed Resolves all cross the
+//! bus as catalogue messages.
+//!
+//! Scenarios:
+//! 1. a handoff of every entity from worker A's Cell to worker B's Cell;
+//! 2. a crash of the target B mid-handoff (some entities accepted, some still offered), detection by TTL,
+//!    `CellFenced`, A's RTJ reports, the sweep, re-grant to a fresh worker C, recovery — 0 duplicate and 0 lost.
+//!
+//! The test plays the gateway: owner updates are delivered to the hosting worker directly (the edge seam is a
+//! separate integration); every cluster-internal message goes over the bus.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use vn_bus::authz::DenyAll;
+use vn_bus::testing::RecordingSink;
+use vn_bus::{
+    AuthzViews, Bus, BusConfig, BusTls, ExpectedPeer, MapMirror, PeerIdentity, TlsSide, inproc, uds,
+};
+use vn_ca::{
+    Ca, CaPeerVerifier, CaPolicy, CertKind, DenyList, EnrollRequest, EnrollmentGrant,
+    IssuedCredentials, NodeKey, PeerPolicy, RootCa,
+};
+use vn_cell_manager::manager::{CellManager, CellManagerOptions};
+use vn_cell_manager::partition_map::Bounds;
+use vn_cell_manager::resolve::DecisionSigner;
+use vn_cell_manager::session::SystemClock;
+use vn_cell_manager::state::{CellDef, CellKey};
+use vn_cell_manager::storage::{Engine, MemEngine, TagKey};
+use vn_cell_manager::{Assignments, CmBus, CmBusConfig};
+use vn_cell_worker::driver::TickClock;
+use vn_cell_worker::{
+    BindingConfig, CellPhase, CellWorker, CertKeyRing, Endpoint, Envelope, GrantMode, Message,
+    OwnerUpdate, WorkerBinding, WorkerConfig,
+};
+use vn_repl::Kinematics;
+use vn_repl::authority::ed25519::Ed25519Signer;
+use vn_spatial::{PartitionMap, Vec2};
+use vn_store::partition::{Store, StoreOptions};
+use vn_store::{CertLinks, StoreService};
+use vn_types::{
+    CellId, EntityId, NodeId, OwnershipEpoch, PlayerId, Role, RoleSet, SessionId, SpaceId,
+    UnixMillis, Vec3, WorldId,
+};
+
+const WORLD: WorldId = WorldId::new(0x0000_5eed_0001);
+/// The node the test's owner updates claim as their gateway (never on the bus).
+const GATEWAY: NodeId = NodeId::new(9_999);
+const TICK: Duration = Duration::from_nanos(1_000_000_000 / 30);
+/// Body acceleration limit (m/s²), as the simulator's clients.
+const ACCEL: f32 = 15.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    InProc,
+    Uds,
+}
+
+fn wall() -> UnixMillis {
+    UnixMillis::from_system_time(std::time::SystemTime::now()).unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// PKI (UDS mode): the real CA issues every certificate; the CA verifier is every bus's certificate hook.
+// ---------------------------------------------------------------------------------------------------------------
+
+struct Pki {
+    ca: Ca,
+    root: Vec<u8>,
+    deny: Arc<RwLock<DenyList>>,
+}
+
+impl Pki {
+    fn new() -> Self {
+        let root =
+            RootCa::generate(WORLD, wall(), vn_ca::authority::DEFAULT_ROOT_LIFETIME).unwrap();
+        let inter = root
+            .issue_intermediate(wall(), vn_ca::authority::DEFAULT_INTERMEDIATE_LIFETIME)
+            .unwrap();
+        Self {
+            ca: Ca::new(inter, CaPolicy::default(), Box::new(vn_ca::log::NullSink)).unwrap(),
+            root: root.certificate_der().to_vec(),
+            deny: Arc::new(RwLock::new(DenyList::new(WORLD))),
+        }
+    }
+
+    fn issue(&mut self, node: NodeId, roles: RoleSet, key: &NodeKey) -> IssuedCredentials {
+        let grant = EnrollmentGrant {
+            node,
+            roles,
+            domain: roles.domain().unwrap(),
+            kind: CertKind::Child,
+        };
+        let token = self
+            .ca
+            .issue_enrollment_token(grant, Duration::from_secs(60), wall())
+            .unwrap();
+        let cert = self
+            .ca
+            .enroll(
+                &EnrollRequest {
+                    token,
+                    csr_der: key.csr_der().unwrap(),
+                    roles,
+                    domain: grant.domain,
+                },
+                wall(),
+            )
+            .unwrap();
+        IssuedCredentials::new(&cert, key, &self.root).unwrap()
+    }
+
+    fn hook(&self) -> Arc<CaPeerVerifier> {
+        Arc::new(CaPeerVerifier::new(
+            self.ca.trust_bundle().clone(),
+            self.deny.clone(),
+            PeerPolicy::default(),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One node's bus, its TLS configuration (UDS) and its certificate key seed (Offer and decision signing).
+struct NodeBus {
+    bus: Bus,
+    tls: Option<BusTls>,
+    seed: [u8; 32],
+    sink: Arc<RecordingSink>,
+}
+
+fn node_bus(
+    mode: Mode,
+    pki: &mut Option<Pki>,
+    node: NodeId,
+    roles: RoleSet,
+    views: AuthzViews,
+    key: Option<&NodeKey>,
+) -> NodeBus {
+    let sink = Arc::new(RecordingSink::new());
+    match mode {
+        Mode::InProc => {
+            // In-process there is no certificate: the bus hands the node's key to peers as mTLS would.
+            let seed = match key {
+                Some(k) => *k.ed25519_seed().unwrap(),
+                None => [u8::try_from(node.get() % 251).unwrap().wrapping_add(3); 32],
+            };
+            let id = PeerIdentity::for_roles(WORLD, node, roles).unwrap();
+            let bus = Bus::new(id, BusConfig::default(), views, sink.clone());
+            bus.set_local_key(Ed25519Signer::from_secret(node, seed).public());
+            NodeBus {
+                bus,
+                tls: None,
+                seed,
+                sink,
+            }
+        }
+        Mode::Uds => {
+            let pki = pki.as_mut().unwrap();
+            let own;
+            let key = match key {
+                Some(k) => k,
+                None => {
+                    own = NodeKey::generate().unwrap();
+                    &own
+                }
+            };
+            let creds = pki.issue(node, roles, key);
+            let tls = BusTls::from_source(&creds)
+                .unwrap()
+                .with_peer_verifier(pki.hook());
+            let id = PeerIdentity::from_certificate_der(
+                vn_bus::CredentialSource::node_credentials(&creds)
+                    .unwrap()
+                    .chain[0]
+                    .as_ref(),
+            )
+            .unwrap();
+            assert_eq!(id.node(), node);
+            let bus = Bus::new(id, BusConfig::default(), views, sink.clone());
+            let seed = *creds.signing_seed();
+            bus.set_local_key(Ed25519Signer::from_secret(node, seed).public());
+            NodeBus {
+                bus,
+                tls: Some(tls),
+                seed,
+                sink,
+            }
+        }
+    }
+}
+
+async fn connect(a: &NodeBus, b: &NodeBus) {
+    match (&a.tls, &b.tls) {
+        (None, None) => {
+            inproc::connect(&a.bus, &b.bus).unwrap();
+        }
+        (Some(ta), Some(tb)) => {
+            let (sa, sb) = tokio::net::UnixStream::pair().unwrap();
+            let (la, lb) = tokio::join!(
+                uds::connect(
+                    &a.bus,
+                    ta,
+                    sa,
+                    TlsSide::Client,
+                    ExpectedPeer::node(b.bus.local().node())
+                ),
+                uds::connect(
+                    &b.bus,
+                    tb,
+                    sb,
+                    TlsSide::Server,
+                    ExpectedPeer::node(a.bus.local().node())
+                ),
+            );
+            la.unwrap();
+            lb.unwrap();
+        }
+        _ => panic!("mixed transports"),
+    }
+}
+
+struct Worker {
+    w: CellWorker,
+    b: WorkerBinding,
+    alive: bool,
+    sink: Arc<RecordingSink>,
+}
+
+struct Client {
+    entity: EntityId,
+    session: SessionId,
+    player: PlayerId,
+    ownership: OwnershipEpoch,
+    seq: u16,
+    pos: Vec3,
+    vel: Vec3,
+    target: Vec3,
+}
+
+struct Cluster {
+    mode: Mode,
+    pki: Option<Pki>,
+    map: PartitionMap,
+    cm: Arc<CellManager>,
+    cm_bus: Arc<CmBus>,
+    cm_node: NodeId,
+    store: Arc<Store>,
+    store_node: NodeId,
+    store_stats: Arc<vn_store::service::ServiceStats>,
+    nodes: BTreeMap<NodeId, NodeBus>,
+    workers: BTreeMap<NodeId, Worker>,
+    clock: TickClock,
+    stop: watch::Sender<bool>,
+    clients: Vec<Client>,
+    duplicates: Vec<(EntityId, Vec<CellId>)>,
+}
+
+/// A 256 m × 128 m world: Cell 1 is x ∈ [0, 128), Cell 2 is x ∈ [128, 256).
+fn world() -> PartitionMap {
+    vn_cell_worker::testkit::partition(&vn_cell_worker::testkit::grid_world(2, 1, 128.0, 128.0))
+}
+
+impl Cluster {
+    async fn new(mode: Mode) -> Self {
+        let map = world();
+        assert_eq!(map.cells().count(), 2, "two Cells");
+        let mut pki = (mode == Mode::Uds).then(Pki::new);
+
+        // The cell manager's key is its certificate key: generate it first (it signs decisions from open).
+        let cm_key = NodeKey::generate().unwrap();
+        let cm_seed = *cm_key.ed25519_seed().unwrap();
+        let log: Arc<dyn Engine> = Arc::new(MemEngine::new());
+        let sm: Arc<dyn Engine> = Arc::new(MemEngine::new());
+        let mut opts = CellManagerOptions::new(WORLD);
+        opts.service_partitions = 16;
+        let cm = Arc::new(
+            CellManager::open_engines(
+                log,
+                sm,
+                TagKey::insecure_test_key(),
+                DecisionSigner::from_secret(&cm_seed, WORLD),
+                opts,
+                Arc::new(SystemClock),
+            )
+            .await
+            .unwrap(),
+        );
+        let cm_node = cm
+            .enroll_node(RoleSet::single(Role::CellManager))
+            .await
+            .unwrap();
+        let store_node = cm.enroll_node(RoleSet::single(Role::Store)).await.unwrap();
+        for c in map.cells() {
+            let auth_space = map.base_auth_space(c.region).unwrap();
+            cm.define_cell(CellDef {
+                key: CellKey {
+                    region: c.region,
+                    layer: c.layer,
+                    cell: c.id,
+                },
+                auth_space,
+                bounds: Bounds::new(
+                    Vec3::new(c.bounds.min.x as f32, c.bounds.min.y as f32, -1000.0),
+                    Vec3::new(c.bounds.max.x as f32, c.bounds.max.y as f32, 10_000.0),
+                )
+                .unwrap(),
+                dilation_m: 32.0,
+            })
+            .await
+            .unwrap();
+        }
+        let t0 = cm.world().unwrap().t0;
+        let behind = wall().saturating_since(t0);
+        let clock = TickClock::new(Instant::now().checked_sub(behind).unwrap());
+
+        // Buses.
+        let cm_views = AuthzViews {
+            leases: Arc::new(cm.lease_view()),
+            sessions: Arc::new(DenyAll),
+            assignment: Arc::new(Assignments::new()),
+        };
+        let cm_nb = node_bus(
+            mode,
+            &mut pki,
+            cm_node,
+            RoleSet::single(Role::CellManager),
+            cm_views,
+            Some(&cm_key),
+        );
+        assert_eq!(
+            cm_nb.bus.local_key(),
+            Some(cm.signing_public_key()),
+            "the decision key is the certificate key"
+        );
+        let store_mirror = Arc::new(MapMirror::new());
+        let store_nb = node_bus(
+            mode,
+            &mut pki,
+            store_node,
+            RoleSet::single(Role::Store),
+            AuthzViews {
+                leases: store_mirror.clone(),
+                sessions: Arc::new(DenyAll),
+                assignment: Arc::new(DenyAll),
+            },
+            None,
+        );
+        connect(&cm_nb, &store_nb).await;
+
+        // Services.
+        let (stop, stop_rx) = watch::channel(false);
+        let cm_bus = CmBus::new(
+            cm.clone(),
+            cm_nb.bus.clone(),
+            CmBusConfig {
+                store: Some(store_node),
+                auto_place: false,
+                ..CmBusConfig::default()
+            },
+        );
+        tokio::spawn(
+            cm_bus
+                .clone()
+                .run(cm_nb.bus.take_inbox().unwrap(), stop_rx.clone()),
+        );
+        let mut sms: Vec<Arc<dyn Engine>> = Vec::new();
+        for _ in 0..4 {
+            sms.push(Arc::new(MemEngine::new()));
+        }
+        let mut sopts = StoreOptions::new(store_node);
+        sopts.partitions = 4;
+        let store = Arc::new(
+            Store::open_engines(
+                Arc::new(MemEngine::new()),
+                sms,
+                TagKey::insecure_test_key(),
+                sopts,
+            )
+            .await
+            .unwrap(),
+        );
+        let now_clock = clock;
+        let svc = StoreService::new(
+            store.clone(),
+            store_nb.bus.clone(),
+            store_mirror,
+            Arc::new(CertLinks::new(store_nb.bus.peer_keys().clone(), cm_node)),
+            cm_node,
+            Arc::new(move || now_clock.now()),
+        );
+        let store_stats = svc.stats();
+        tokio::spawn(svc.run(store_nb.bus.take_inbox().unwrap(), stop_rx));
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(cm_node, cm_nb);
+        nodes.insert(store_node, store_nb);
+        let mut c = Self {
+            mode,
+            pki,
+            map,
+            cm,
+            cm_bus,
+            cm_node,
+            store,
+            store_node,
+            store_stats,
+            nodes,
+            workers: BTreeMap::new(),
+            clock,
+            stop,
+            clients: Vec::new(),
+            duplicates: Vec::new(),
+        };
+        c.add_worker().await;
+        c.add_worker().await;
+        c
+    }
+
+    /// Enrolls and starts a cell worker linked to every live node.
+    async fn add_worker(&mut self) -> NodeId {
+        let node = self
+            .cm
+            .enroll_node(RoleSet::single(Role::CellWorker))
+            .await
+            .unwrap();
+        let mirror = Arc::new(MapMirror::new());
+        let nb = node_bus(
+            self.mode,
+            &mut self.pki,
+            node,
+            RoleSet::single(Role::CellWorker),
+            AuthzViews {
+                leases: mirror.clone(),
+                sessions: Arc::new(DenyAll),
+                assignment: Arc::new(DenyAll),
+            },
+            None,
+        );
+        let alive: Vec<NodeId> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|n| self.workers.get(n).is_none_or(|w| w.alive))
+            .collect();
+        for peer in alive {
+            connect(&nb, self.nodes.get(&peer).unwrap()).await;
+        }
+        let b = self.map.world().bounds();
+        let cfg = WorkerConfig::new(b.min.x as f32 - 1000.0, b.min.y as f32 - 1000.0).unwrap();
+        let keys = Arc::new(CertKeyRing::new(nb.bus.peer_keys().clone(), self.cm_node));
+        let w = CellWorker::new(
+            node,
+            cfg,
+            self.map.clone(),
+            keys,
+            Arc::new(Ed25519Signer::from_secret(node, nb.seed)),
+        );
+        let mut binding = WorkerBinding::new(
+            nb.bus.clone(),
+            mirror,
+            BindingConfig::new(self.cm_node, self.store_node),
+        )
+        .unwrap();
+        binding.set_clock(self.clock);
+        let sink = nb.sink.clone();
+        self.nodes.insert(node, nb);
+        self.workers.insert(
+            node,
+            Worker {
+                w,
+                b: binding,
+                alive: true,
+                sink,
+            },
+        );
+        node
+    }
+
+    fn worker_nodes(&self) -> Vec<NodeId> {
+        self.workers
+            .iter()
+            .filter(|(_, w)| w.alive)
+            .map(|(n, _)| *n)
+            .collect()
+    }
+
+    /// A process death: the node stops and every link it had closes (its peers see EOF).
+    fn crash(&mut self, node: NodeId) {
+        let w = self.workers.get_mut(&node).unwrap();
+        w.alive = false;
+        for l in self.nodes.get(&node).unwrap().bus.links() {
+            l.close();
+        }
+    }
+
+    /// Where `e` is hosted right now on live workers: `(node, cell, active)`.
+    fn holders(&self, e: EntityId) -> Vec<(NodeId, CellId, bool)> {
+        let mut v = Vec::new();
+        for (n, w) in self.workers.iter().filter(|(_, w)| w.alive) {
+            for c in w.w.cells() {
+                if c.phase() != CellPhase::Active {
+                    continue;
+                }
+                if let Some(h) = c.entities().get(&e) {
+                    v.push((*n, c.id(), h.is_active()));
+                }
+            }
+        }
+        v
+    }
+
+    fn check_duplicates(&mut self) {
+        let ids: Vec<EntityId> = self.clients.iter().map(|c| c.entity).collect();
+        for e in ids {
+            let active: Vec<CellId> = self
+                .holders(e)
+                .into_iter()
+                .filter(|(_, _, a)| *a)
+                .map(|(_, c, _)| c)
+                .collect();
+            if active.len() > 1 {
+                self.duplicates.push((e, active));
+            }
+        }
+    }
+
+    /// Owner updates for every moving client, delivered to the hosting worker (the test plays the gateway).
+    fn move_clients(&mut self) {
+        let dt = TICK.as_secs_f32();
+        let mut sends = Vec::new();
+        for c in &mut self.clients {
+            let max_dv = ACCEL * dt;
+            let dv = Vec3::new(c.target.x - c.vel.x, c.target.y - c.vel.y, 0.0);
+            let len = (dv.x * dv.x + dv.y * dv.y).sqrt();
+            let k = if len > max_dv { max_dv / len } else { 1.0 };
+            c.vel = Vec3::new(c.vel.x + dv.x * k, c.vel.y + dv.y * k, 0.0);
+            c.pos = Vec3::new(
+                (c.pos.x + c.vel.x * dt).clamp(1.0, 255.0),
+                c.pos.y + c.vel.y * dt,
+                0.0,
+            );
+            c.seq = c.seq.wrapping_add(1);
+            sends.push(OwnerUpdate {
+                session: c.session,
+                player: c.player,
+                gateway: GATEWAY,
+                entity: c.entity,
+                ownership_epoch: c.ownership,
+                owner_seq: c.seq,
+                kin: Kinematics {
+                    pos: c.pos,
+                    vel: c.vel,
+                    yaw: 0.0,
+                    flags: 0,
+                },
+            });
+        }
+        for u in sends {
+            let mut h = self.holders(u.entity);
+            h.sort_by_key(|(_, _, active)| !*active);
+            if let Some((node, cell, _)) = h.first().copied() {
+                let _ = self.workers.get_mut(&node).unwrap().w.deliver(Envelope {
+                    from: Endpoint::Gateway(GATEWAY),
+                    to: Endpoint::Cell(cell),
+                    lease: None,
+                    body: Message::Owner(u),
+                });
+            }
+        }
+    }
+
+    /// One 30 Hz tick of every live worker over the bus.
+    fn step(&mut self, moving: bool) {
+        if moving {
+            self.move_clients();
+        }
+        let now = self.clock.now();
+        for w in self.workers.values_mut().filter(|w| w.alive) {
+            w.b.step(&mut w.w, now);
+        }
+        self.check_duplicates();
+    }
+
+    /// Runs ticks in real time until `done` holds or `limit` passes; returns whether `done` held.
+    async fn run_until(
+        &mut self,
+        limit: Duration,
+        moving: bool,
+        mut done: impl FnMut(&Self) -> bool,
+    ) -> bool {
+        let start = Instant::now();
+        let mut next = Instant::now();
+        while start.elapsed() < limit {
+            self.step(moving);
+            if done(self) {
+                return true;
+            }
+            next += TICK;
+            let now = Instant::now();
+            if next > now {
+                tokio::time::sleep(next - now).await;
+            } else {
+                next = now;
+                tokio::task::yield_now().await;
+            }
+        }
+        false
+    }
+
+    /// Spawns `n` owned entities in `cell` near x = `x`, heading +x at `speed` once moving.
+    async fn spawn_clients(&mut self, cell: CellId, n: usize, x: f32, speed: f32) {
+        let node = self
+            .workers
+            .iter()
+            .find(|(_, w)| {
+                w.alive
+                    && w.w
+                        .cell(cell)
+                        .is_some_and(|c| c.phase() == CellPhase::Active)
+            })
+            .map(|(n, _)| *n)
+            .expect("a live worker hosts the Cell");
+        let mut made = 0usize;
+        let start = Instant::now();
+        while made < n {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no EntityId block arrived"
+            );
+            let i = self.clients.len();
+            let pos = Vec3::new(x, 16.0 + 12.0 * i as f32, 0.0);
+            let now = self.clock.now();
+            let w = &mut self.workers.get_mut(&node).unwrap().w;
+            match w.spawn(
+                cell,
+                1,
+                Kinematics {
+                    pos,
+                    ..Kinematics::default()
+                },
+                now,
+            ) {
+                Ok(e) => {
+                    let session = SessionId::new(1000 + i as u64).unwrap();
+                    let ownership = w.grant_ownership(cell, e, session, GATEWAY).unwrap();
+                    self.clients.push(Client {
+                        entity: e,
+                        session,
+                        player: PlayerId::new(5000 + i as u64).unwrap(),
+                        ownership,
+                        seq: 0,
+                        pos,
+                        vel: Vec3::ZERO,
+                        target: Vec3::new(speed, 0.0, 0.0),
+                    });
+                    made += 1;
+                }
+                Err(_) => {
+                    // The id block is requested on the next tick and granted over the bus.
+                    self.run_until(TICK * 3, false, |_| false).await;
+                }
+            }
+        }
+    }
+
+    /// Exactly one ACTIVE copy of every entity: `(lost, duplicated)`.
+    fn census(&self) -> (Vec<EntityId>, Vec<EntityId>) {
+        let mut lost = Vec::new();
+        let mut dup = Vec::new();
+        for c in &self.clients {
+            let n = self.holders(c.entity).iter().filter(|(_, _, a)| *a).count();
+            match n {
+                0 => lost.push(c.entity),
+                1 => {}
+                _ => dup.push(c.entity),
+            }
+        }
+        (lost, dup)
+    }
+
+    fn cell_of(&self, e: EntityId) -> Option<CellId> {
+        self.holders(e)
+            .into_iter()
+            .find(|(_, _, a)| *a)
+            .map(|(_, c, _)| c)
+    }
+
+    fn security_events(&self) -> usize {
+        self.nodes
+            .values()
+            .map(|n| n.sink.events().len())
+            .sum::<usize>()
+    }
+
+    async fn shutdown(self) {
+        let _ = self.stop.send(true);
+        drop(self.workers);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until every listed worker has a live cm session.
+async fn wait_live(c: &mut Cluster, nodes: &[NodeId]) {
+    let cm = c.cm.clone();
+    let nodes = nodes.to_vec();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |_| nodes
+            .iter()
+            .all(|n| cm.is_live(*n)))
+            .await,
+        "workers never became live"
+    );
+}
+
+const C1: CellId = CellId::new(1);
+const C2: CellId = CellId::new(2);
+
+fn cell_side(map: &PartitionMap, x: f32) -> Option<CellId> {
+    map.cell_at(SpaceId::BASE, Vec2::new(f64::from(x), 64.0))
+}
+
+async fn handoff_then_target_crash(mode: Mode) {
+    let mut c = Cluster::new(mode).await;
+    assert_eq!(cell_side(&c.map, 10.0), Some(C1));
+    assert_eq!(cell_side(&c.map, 200.0), Some(C2));
+    let nodes = c.worker_nodes();
+    let (a, b) = (nodes[0], nodes[1]);
+    wait_live(&mut c, &[a, b]).await;
+
+    // Leases from the cell manager over the bus (Fresh: vacant Cells).
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await,
+        "Cells never became ACTIVE on their workers"
+    );
+
+    // ---- 1. handoff: 6 entities walk from Cell 1 (worker A) into Cell 2 (worker B). -------------------------
+    c.spawn_clients(C1, 6, 100.0, 10.0).await;
+    let ids: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    let moved = c
+        .run_until(Duration::from_secs(20), true, |c| {
+            ids.iter().all(|e| c.cell_of(*e) == Some(C2))
+        })
+        .await;
+    assert!(
+        moved,
+        "handoff did not complete: {:?}",
+        ids.iter().map(|e| (e, c.holders(*e))).collect::<Vec<_>>()
+    );
+    assert!(
+        c.duplicates.is_empty(),
+        "duplicate authority: {:?}",
+        c.duplicates
+    );
+    let (lost, dup) = c.census();
+    assert!(
+        lost.is_empty() && dup.is_empty(),
+        "lost {lost:?} dup {dup:?}"
+    );
+    // Every holder is the Cell's current lease holder and the transfers went over the bus.
+    assert!(c.workers[&a].b.stats().sent > 0 && c.workers[&b].b.stats().delivered > 0);
+
+    // ---- 1b. the A3 gap answer: a receiver (here the store, an allowed fetcher) asks the cell manager where an
+    // entity went; the cm walks A's forwarding entry (signed Offer) to B over the bus and signs the record.
+    let e0 = ids[0];
+    // Until A receives the Accept it still answers Holder{k} for its OFFERING copy (safe: the receiver then takes
+    // B's AuthorityChanged{k+1} by the +1 rule); wait for the transfer to finish on both sides.
+    assert!(
+        c.run_until(Duration::from_secs(3), false, |c| c
+            .holders(e0)
+            .iter()
+            .all(|(n, _, _)| *n == b))
+            .await
+    );
+    let k1 = c
+        .holders(e0)
+        .iter()
+        .find(|(_, _, act)| *act)
+        .and_then(|(n, cell, _)| c.workers[n].w.cell(*cell))
+        .and_then(|x| x.entities().get(&e0).map(|h| h.record.authority_epoch))
+        .unwrap();
+    let k0 = vn_types::AuthorityEpoch::new(k1.get() - 1);
+    for (i, anchor) in [Some((k0, C1)), None].into_iter().enumerate() {
+        let link = c.nodes[&c.store_node].bus.link_to(c.cm_node).unwrap();
+        let fetch = vn_repl::AuthorityFetch {
+            entity: e0,
+            anchor,
+            request: vn_repl::FetchId(70 + i as u64),
+        };
+        let meta = vn_bus::SendMeta::at(c.clock.now());
+        let h =
+            tokio::spawn(async move { link.request(&fetch, meta, Duration::from_secs(3)).await });
+        c.run_until(Duration::from_secs(5), false, |_| h.is_finished())
+            .await;
+        let rec = h
+            .await
+            .unwrap()
+            .expect("the cell manager answers the fetch");
+        assert_eq!(rec.body.entity, e0);
+        assert_eq!(rec.body.holder.cell, C2, "the record names B's Cell");
+        assert_eq!(rec.body.epoch, k1);
+        assert_eq!(rec.body.request, fetch.request);
+        assert!(vn_repl::authority::ed25519::verify(
+            &c.cm.signing_public_key(),
+            &rec.body.digest(),
+            &rec.signature
+        ));
+    }
+
+    // ---- 2. a second wave; the target dies mid-handoff. ------------------------------------------------------
+    // Stop the first wave in Cell 2 (no more owner updates for it) and send a new wave from Cell 1.
+    let first: BTreeSet<EntityId> = ids.iter().copied().collect();
+    for cl in &mut c.clients {
+        cl.target = Vec3::ZERO;
+    }
+    c.spawn_clients(C1, 8, 120.0, 12.0).await;
+    let wave: Vec<EntityId> = c
+        .clients
+        .iter()
+        .map(|x| x.entity)
+        .filter(|e| !first.contains(e))
+        .collect();
+    // Crash B mid-handoff: at least one entity is ACTIVE at B while A still holds it OFFERING (B dies between
+    // its AuthorityChanged and A receiving the Accept, ADR-0003 §D15 chaos case), and B already accepted some.
+    let straddling = |c: &Cluster, e: EntityId| {
+        let h = c.holders(e);
+        h.iter()
+            .any(|(n, cell, act)| *n == a && *cell == C1 && !*act)
+            && h.iter()
+                .any(|(n, cell, act)| *n == b && *cell == C2 && *act)
+    };
+    let waiting = Instant::now();
+    let mid = c
+        .run_until(Duration::from_secs(20), true, |c| {
+            // Preferred: an entity in flight. Under heavy CPU load the one-tick window can be missed; after 10 s
+            // a wave split between B (accepted) and A (not yet transferred) is still a mid-handoff crash.
+            wave.iter().any(|e| straddling(c, *e))
+                || (waiting.elapsed() > Duration::from_secs(10)
+                    && wave.iter().any(|e| c.cell_of(*e) == Some(C2))
+                    && wave
+                        .iter()
+                        .any(|e| c.holders(*e).iter().any(|(_, cell, _)| *cell == C1)))
+        })
+        .await;
+    assert!(
+        mid,
+        "never caught the wave mid-handoff: {:?}",
+        wave.iter()
+            .map(|e| (
+                *e,
+                c.holders(*e),
+                c.clients.iter().find(|x| x.entity == *e).map(|x| x.pos)
+            ))
+            .collect::<Vec<_>>()
+    );
+    let in_flight: Vec<EntityId> = wave
+        .iter()
+        .copied()
+        .filter(|e| straddling(&c, *e))
+        .collect();
+    let accepted_by_b: Vec<EntityId> = wave
+        .iter()
+        .copied()
+        .filter(|e| c.cell_of(*e) == Some(C2))
+        .collect();
+    let still_in_a: Vec<EntityId> = wave
+        .iter()
+        .copied()
+        .filter(|e| c.holders(*e).iter().all(|(n, _, _)| *n == a))
+        .collect();
+    eprintln!(
+        "{mode:?}: crash of B with {} wave entities in flight (A OFFERING, B ACTIVE), {} ACTIVE at B, {} only at A",
+        in_flight.len(),
+        accepted_by_b.len(),
+        still_in_a.len()
+    );
+    c.crash(b);
+    let crash_at = Instant::now();
+    // Movement stops: what remains is the cluster's recovery, not new transfers.
+    for cl in &mut c.clients {
+        cl.target = Vec3::ZERO;
+        cl.vel = Vec3::ZERO;
+    }
+
+    // A fresh worker C joins (the supervisor respawned the child under a new NodeId).
+    let cw = c.add_worker().await;
+    wait_live(&mut c, &[a, cw]).await;
+
+    // TTL 5 s → expiry → CellFenced → A's C4 reports → sweep → Cell 2 re-granted (≥ 6 s) → SweepResult.
+    let recovered = c
+        .run_until(Duration::from_secs(25), false, |c| {
+            c.workers[&cw]
+                .w
+                .cell(C2)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.cm_bus.pending_sweeps() == 0
+                && c.cm_bus.owed_cells().is_empty()
+        })
+        .await;
+    assert!(recovered, "Cell 2 never recovered on worker C");
+    assert!(
+        crash_at.elapsed() >= Duration::from_secs(5),
+        "fenced before the TTL"
+    );
+    // Let Resolves, re-offers and checkpoints settle.
+    let settled = c
+        .run_until(Duration::from_secs(10), false, |c| {
+            let (lost, dup) = c.census();
+            lost.is_empty() && dup.is_empty()
+        })
+        .await;
+    c.run_until(Duration::from_secs(1), false, |_| false).await;
+    let (lost, dup) = c.census();
+    assert!(
+        settled && lost.is_empty() && dup.is_empty(),
+        "after recovery: lost {lost:?}, duplicated {dup:?} (accepted by B before the crash: {accepted_by_b:?})"
+    );
+    assert!(
+        c.duplicates.is_empty(),
+        "duplicate authority during the run: {:?}",
+        c.duplicates
+    );
+
+    let st = c.cm_bus.stats();
+    use std::sync::atomic::Ordering::Relaxed;
+    assert!(st.sweeps_finished.load(Relaxed) >= 1, "a sweep ran");
+    assert!(
+        st.reports_accepted.load(Relaxed) >= 1,
+        "A's C4 reports were verified and used"
+    );
+    assert_eq!(
+        st.reports_refused.load(Relaxed),
+        0,
+        "no honest report refused"
+    );
+    assert!(st.sweep_results.load(Relaxed) >= 1);
+    assert!(
+        c.store_stats.written.load(Relaxed) >= 1,
+        "checkpoints were written over the bus"
+    );
+    assert!(
+        c.workers
+            .iter()
+            .filter(|(_, w)| w.alive)
+            .map(|(_, w)| w.w.cells().count())
+            .sum::<usize>()
+            >= 2,
+        "both Cells are hosted by live workers"
+    );
+    // Honest traffic raised no bus security event on the live nodes.
+    let live_events: usize = c
+        .workers
+        .iter()
+        .filter(|(_, w)| w.alive)
+        .map(|(_, w)| w.sink.events().len())
+        .sum::<usize>();
+    assert_eq!(live_events, 0, "bus security events on live workers");
+    let _ = c.security_events();
+    let _ = &c.store;
+    eprintln!(
+        "{mode:?}: {} entities, {} accepted by B before its crash, sweeps {}, resolves {}, reports {}",
+        c.clients.len(),
+        accepted_by_b.len(),
+        st.sweeps_finished.load(Relaxed),
+        st.resolves.load(Relaxed),
+        st.reports_accepted.load(Relaxed)
+    );
+    c.shutdown().await;
+}
+
+/// The supervisor saw the child exit (B11): the cell manager deny-lists the NodeId on every bus and fences its
+/// Cells at once — recovery does not wait for the 5 s TTL.
+async fn reported_exit(mode: Mode) {
+    let mut c = Cluster::new(mode).await;
+    let nodes = c.worker_nodes();
+    let (a, b) = (nodes[0], nodes[1]);
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&b]
+                .w
+                .cell(C2)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&a]
+                    .w
+                    .cell(C1)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await
+    );
+    c.spawn_clients(C1, 5, 110.0, 10.0).await;
+    let ids: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    assert!(
+        c.run_until(Duration::from_secs(20), true, |c| ids
+            .iter()
+            .all(|e| c.cell_of(*e) == Some(C2)))
+            .await,
+        "handoff did not complete"
+    );
+    for cl in &mut c.clients {
+        cl.target = Vec3::ZERO;
+        cl.vel = Vec3::ZERO;
+    }
+    c.crash(b);
+    let t = Instant::now();
+    c.cm_bus.on_child_exit(b).await.unwrap();
+    let recovered = c
+        .run_until(Duration::from_secs(10), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C2)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.cm_bus.owed_cells().is_empty()
+                && {
+                    let (lost, dup) = c.census();
+                    lost.is_empty() && dup.is_empty()
+                }
+        })
+        .await;
+    assert!(recovered, "Cell 2 never recovered on A");
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "a reported exit does not wait for the TTL ({:?})",
+        t.elapsed()
+    );
+    assert!(c.duplicates.is_empty(), "{:?}", c.duplicates);
+    // Every live bus refuses the exited NodeId (CertDenyList, B11).
+    let live: Vec<NodeId> = c.nodes.keys().copied().filter(|n| *n != b).collect();
+    let all = c
+        .run_until(Duration::from_secs(2), false, |c| {
+            live.iter().all(|n| c.nodes[n].bus.deny_list().contains(b))
+        })
+        .await;
+    assert!(all, "the deny list did not reach every bus");
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_reported_child_exit_fences_at_once_and_deny_lists_everywhere() {
+    reported_exit(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_reported_child_exit_fences_at_once_and_deny_lists_everywhere() {
+    reported_exit(Mode::Uds).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_handoff_and_target_crash_recover_without_dup_or_loss() {
+    handoff_then_target_crash(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_mtls_handoff_and_target_crash_recover_without_dup_or_loss() {
+    handoff_then_target_crash(Mode::Uds).await;
+}

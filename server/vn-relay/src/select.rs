@@ -5,14 +5,16 @@
 //! gateways, ranked by `HMAC-SHA-256(k_gw, nonce ‖ gateway_id)` (ascending digest = rank 0). With n ≥ 3 the three
 //! token addresses reach three different gateways and retries of one address reach the same one; the key stops
 //! nonce grinding. Relays hold only `k_gw = HKDF(k_epoch, "gw")`; `k_sel` stays in `auth`.
+//!
+//! The digest and the rank order are `vn_net::select`'s, so `auth`, gateways and relays share one definition.
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use vn_net::crypto::Key;
+use vn_net::select::{gateway_rank_digest, select_gateway};
 use vn_types::NodeId;
 
-/// `k_gw` (32 B). Debug output never shows it.
+/// `k_gw` (32 B), wiped on drop. Debug output never shows it.
 #[derive(Clone)]
-pub struct GatewaySelectKey([u8; 32]);
+pub struct GatewaySelectKey(Key);
 
 impl core::fmt::Debug for GatewaySelectKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -23,34 +25,19 @@ impl core::fmt::Debug for GatewaySelectKey {
 impl GatewaySelectKey {
     /// Wraps the key bytes.
     pub fn new(key: [u8; 32]) -> Self {
-        Self(key)
+        Self(Key::from_bytes(key))
     }
 
-    /// `HMAC-SHA-256(k_gw, nonce ‖ gateway_id_le)`.
+    /// `HMAC-SHA-256(k_gw, nonce ‖ gateway_id_le)` ([`vn_net::select::gateway_rank_digest`], the definition `auth`
+    /// shares).
     pub fn rank_digest(&self, nonce: &[u8; 24], gateway: NodeId) -> [u8; 32] {
-        // HMAC accepts keys of any length, so construction cannot fail; fall back to an all-zero digest.
-        let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(&self.0) else {
-            return [0u8; 32];
-        };
-        mac.update(nonce);
-        mac.update(&gateway.get().to_le_bytes());
-        mac.finalize().into_bytes().into()
+        gateway_rank_digest(&self.0, nonce, gateway.get())
     }
 
-    /// The gateway of rank `slot mod n` among `live` (any order; duplicates ignored), or `None` if empty.
+    /// The gateway of rank `slot mod n` among `live` (any order; duplicates ignored), or `None` if empty
+    /// ([`vn_net::select::select_gateway`]: rank 0 = smallest digest).
     pub fn select(&self, nonce: &[u8; 24], slot: u8, live: &[NodeId]) -> Option<NodeId> {
-        if live.is_empty() {
-            return None;
-        }
-        let mut ranked: Vec<([u8; 32], NodeId)> = live
-            .iter()
-            .map(|g| (self.rank_digest(nonce, *g), *g))
-            .collect();
-        ranked.sort_unstable();
-        ranked.dedup_by_key(|(_, g)| *g);
-        let n = ranked.len();
-        let idx = usize::from(slot).checked_rem(n)?;
-        ranked.get(idx).map(|(_, g)| *g)
+        select_gateway(&self.0, nonce, slot, live.iter().map(|g| g.get())).map(NodeId::new)
     }
 }
 

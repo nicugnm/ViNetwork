@@ -16,7 +16,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use vn_types::{
-    AuthorityEpoch, CellId, CellLeaseToken, EntityId, NodeId, SessionId, SpaceId, Tick, Vec3,
+    AuthorityEpoch, CellId, CellLeaseToken, EntityId, NodeId, OwnershipEpoch, SessionId, SpaceId,
+    Tick, Vec3,
 };
 
 use crate::authority::AuthorityChanged;
@@ -58,6 +59,9 @@ pub struct SpawnIn {
     pub controller: Option<SessionId>,
     /// The simulation owner (a client), if any.
     pub owner: Option<SessionId>,
+    /// The Cell's ownership epoch for `owner` (bumped on every grant; carried in `OwnershipGrant`/`Revoke` and
+    /// echoed in the owner's OWNER records). Meaningless without an owner.
+    pub ownership_epoch: OwnershipEpoch,
 }
 
 /// A kinematic update.
@@ -73,6 +77,8 @@ pub struct UpdateIn {
     pub heading: u8,
     /// New simulation owner, if it changed (`Some(None)` = revoked).
     pub owner: Option<Option<SessionId>>,
+    /// New ownership epoch, if it changed (a re-grant to the same owner changes only this).
+    pub ownership_epoch: Option<OwnershipEpoch>,
 }
 
 /// One decoded Cell stream message per (cell, tick).
@@ -117,6 +123,8 @@ pub struct Mirrored {
     pub controller: Option<SessionId>,
     /// Simulation owner.
     pub owner: Option<SessionId>,
+    /// Ownership epoch of `owner`.
+    pub ownership_epoch: OwnershipEpoch,
     /// Tick of the state.
     pub tick: Tick,
     /// When the gateway last accepted an update.
@@ -253,6 +261,7 @@ impl Mirror {
                 flags: s.flags,
                 controller: s.controller,
                 owner: s.owner,
+                ownership_epoch: s.ownership_epoch,
                 tick,
                 updated: now,
             },
@@ -295,6 +304,9 @@ impl Mirror {
         m.heading = u.heading;
         if let Some(owner) = u.owner {
             m.owner = owner;
+        }
+        if let Some(epoch) = u.ownership_epoch {
+            m.ownership_epoch = epoch;
         }
         m.tick = tick;
         m.updated = now;
@@ -387,6 +399,7 @@ mod tests {
             flags: EntityFlags::default(),
             controller: None,
             owner: None,
+            ownership_epoch: OwnershipEpoch::ZERO,
         }
     }
 
@@ -430,6 +443,7 @@ mod tests {
             velocity: Vec3::ZERO,
             heading: 3,
             owner: None,
+            ownership_epoch: None,
         };
         assert!(m.update(&p, tok(1), Tick::new(2), &u, None, 32.0, t));
         assert_eq!(

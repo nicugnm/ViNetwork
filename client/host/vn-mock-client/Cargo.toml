@@ -12,11 +12,14 @@ publish.workspace = true
 [dependencies]
 vn-client-core = { workspace = true, features = ["dev-server"] }
 vn-proto = { workspace = true }
+vn-net = { workspace = true }
+vn-types = { workspace = true }
+rand = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
 # Run-time loading of the adapter shared library (ADR-0005 sec. 1). ISC licence (D10 allow-list), checked on
-# crates.io 2026-11-29: libloading 0.9.1, MSRV 1.88. Declared here (not hoisted) per the wave-1 dependency rule.
-libloading = "0.9.1"
+# crates.io 2026-11-29: libloading 0.9.1, MSRV 1.88 (hoisted into [workspace.dependencies] in wave 2).
+libloading = { workspace = true }
 
 [dev-dependencies]
 # Builds the mock adapter cdylib next to the binary for tests/run.rs.

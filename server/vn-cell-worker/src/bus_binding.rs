@@ -34,7 +34,8 @@ use vn_bus::msg::{
     Accept, AnswerKind, ArrivalCheckpointed, AuthorityAnswer, AuthorityEscalate, AuthorityQuery,
     BusErrorCode, CellFenced, CellLeaseRelease, CellLeaseRevoke, CheckpointRecover,
     CheckpointWrite, ClientBatch, ClientItem, EntityIdBlockRequest, ForwardedOwner, GhostDrop,
-    Have, MapChange, Query, RefuseReason, Refused, ReleaseReason, SweepResult, WriteOutcome,
+    Have, MapChange, Query, RefuseReason, Refused, ReleaseReason, SessionRecord, SessionState,
+    SweepResult, WriteOutcome,
 };
 use vn_bus::{
     Bus, BusMessage, Inbound, Inbox, Link, MapMirror, Message as BusMsg, PeerKeys, Request,
@@ -88,6 +89,85 @@ pub trait PlayerDirectory: Send + Sync {
     /// The session's player.
     fn player_of(&self, session: SessionId) -> Option<PlayerId>;
 }
+
+/// Sessions as `auth` announces them in `SessionRecord`s: the worker bus's T12 [`vn_bus::SessionView`] (a
+/// `ClientBatch` is accepted only from the session's bound gateway) and the [`PlayerDirectory`] for Q2. Bounded:
+/// at most `max` live sessions; closed sessions are removed. Records apply only with a version above the kept one.
+#[derive(Debug)]
+pub struct SessionTable {
+    inner: std::sync::RwLock<std::collections::HashMap<SessionId, (PlayerId, NodeId, u64)>>,
+    max: usize,
+}
+
+impl SessionTable {
+    /// An empty table holding at most `max` live sessions.
+    pub fn new(max: usize) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(std::collections::HashMap::new()),
+            max,
+        }
+    }
+
+    /// Applies one record; true if the table changed.
+    pub fn apply(&self, r: &SessionRecord) -> bool {
+        let mut m = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, _, v)) = m.get(&r.session)
+            && *v >= r.version
+        {
+            return false;
+        }
+        match r.state {
+            SessionState::Closed => m.remove(&r.session).is_some(),
+            SessionState::Active | SessionState::Linger => {
+                if !m.contains_key(&r.session) && m.len() >= self.max {
+                    tracing::warn!(session = %r.session, "session table full; record dropped");
+                    return false;
+                }
+                m.insert(r.session, (r.player, r.gateway, r.version));
+                true
+            }
+        }
+    }
+
+    /// Live sessions.
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// True if no session is live.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl vn_bus::SessionView for SessionTable {
+    fn bound_gateway(&self, session: SessionId) -> Option<NodeId> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session)
+            .map(|(_, g, _)| *g)
+    }
+}
+
+impl PlayerDirectory for SessionTable {
+    fn player_of(&self, session: SessionId) -> Option<PlayerId> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session)
+            .map(|(p, _, _)| *p)
+    }
+}
+
+/// Most session records kept for [`WorkerBinding::take_session_records`] between polls `[INVENTED]`.
+const MAX_SESSION_EVENTS: usize = 8192;
 
 /// Counters of the binding (for `vn admin top` and tests).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -153,6 +233,8 @@ pub struct WorkerBinding {
     heartbeat_seq: u64,
     clock: Option<TickClock>,
     players: Option<Arc<dyn PlayerDirectory>>,
+    sessions: Option<Arc<SessionTable>>,
+    session_events: VecDeque<SessionRecord>,
     stats: BindingStats,
 }
 
@@ -191,6 +273,8 @@ impl WorkerBinding {
             heartbeat_seq: 0,
             clock: None,
             players: None,
+            sessions: None,
+            session_events: VecDeque::new(),
             stats: BindingStats::default(),
         })
     }
@@ -203,6 +287,18 @@ impl WorkerBinding {
     /// Installs the session → player directory for gateway owner updates.
     pub fn set_players(&mut self, players: Arc<dyn PlayerDirectory>) {
         self.players = Some(players);
+    }
+
+    /// Installs the session table `auth`'s `SessionRecord`s update; it also becomes the player directory. The bus
+    /// of this binding should use the same table as its [`vn_bus::SessionView`] (T12).
+    pub fn set_sessions(&mut self, sessions: Arc<SessionTable>) {
+        self.players = Some(sessions.clone());
+        self.sessions = Some(sessions);
+    }
+
+    /// Session records received since the last call (the host's session hooks, e.g. avatar placement).
+    pub fn take_session_records(&mut self) -> Vec<SessionRecord> {
+        self.session_events.drain(..).collect()
     }
 
     /// The bus.
@@ -353,7 +449,13 @@ impl WorkerBinding {
                 ready.push(cm(Message::IdBlock(n.block)))
             }
             BusMessage::SweepResult(SweepResult { cell, actions }) if from_cm => {
-                if worker.cell(cell.cell).map(crate::Cell::token) == Some(cell) {
+                // The replacement's grant may be in this same poll (its Cell is created when the worker applies
+                // the grant), so the lease the mirror records counts as well as a hosted Cell's token.
+                let held_here = worker.cell(cell.cell).map(crate::Cell::token) == Some(cell)
+                    || self.mirror.cell(cell.cell).is_some_and(|m| {
+                        m.holder == self.node && m.lease_epoch == cell.lease_epoch
+                    });
+                if held_here {
                     ready.push(Envelope {
                         from: Endpoint::CellManager,
                         to: Endpoint::Cell(cell.cell),
@@ -453,6 +555,19 @@ impl WorkerBinding {
                         lease: None,
                         body: Message::Unsubscribe,
                     });
+                }
+            }
+            // --- from auth (T12 session bindings) -------------------------------------------------------------
+            BusMessage::SessionRecord(r) if peer.has_role(Role::Auth) => {
+                // Only records that changed the table reach the host (a re-sent record is not a new session).
+                let changed = self.sessions.as_ref().is_none_or(|t| t.apply(&r));
+                if !changed {
+                    return;
+                }
+                if self.session_events.len() < MAX_SESSION_EVENTS {
+                    self.session_events.push_back(r);
+                } else {
+                    self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
                 }
             }
             other => {
@@ -908,6 +1023,40 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_records_apply_by_version_and_close() {
+        let t = SessionTable::new(2);
+        let rec = |s: u64, v: u64, state| SessionRecord {
+            session: SessionId::new(s).unwrap(),
+            player: PlayerId::new(s).unwrap(),
+            gateway: NodeId::new(4),
+            state,
+            version: v,
+        };
+        assert!(t.apply(&rec(1, 2, SessionState::Active)));
+        assert!(
+            !t.apply(&rec(1, 2, SessionState::Active)),
+            "same version: no change"
+        );
+        assert!(
+            !t.apply(&rec(1, 1, SessionState::Closed)),
+            "older version ignored"
+        );
+        use vn_bus::SessionView;
+        assert_eq!(
+            t.bound_gateway(SessionId::new(1).unwrap()),
+            Some(NodeId::new(4))
+        );
+        assert!(t.apply(&rec(2, 1, SessionState::Active)));
+        assert!(!t.apply(&rec(3, 1, SessionState::Active)), "bounded");
+        assert!(t.apply(&rec(1, 3, SessionState::Closed)));
+        assert_eq!(t.bound_gateway(SessionId::new(1).unwrap()), None);
+        assert_eq!(
+            t.player_of(SessionId::new(2).unwrap()),
+            PlayerId::new(2).ok()
+        );
+    }
 
     #[test]
     fn defaults_fit_the_self_fence() {

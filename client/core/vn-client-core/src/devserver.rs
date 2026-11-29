@@ -123,6 +123,12 @@ pub struct DevServerStats {
     pub send_refused: u64,
     /// Path promotions (REBIND) seen.
     pub promotions: u64,
+    /// Datagrams the UDP socket refused ([`UdpDevServer`]: send buffer still full after the retries).
+    pub udp_send_dropped: u64,
+    /// UDP sends that hit a full send buffer and were retried ([`UdpDevServer`]).
+    pub udp_send_retries: u64,
+    /// Datagrams dropped because the receive queue was full ([`UdpDevServer`]).
+    pub udp_rx_queue_dropped: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -933,6 +939,72 @@ impl Drop for UdpDevServer {
     }
 }
 
+/// Datagrams the receive thread may queue ahead of the serving loop [INVENTED].
+pub const RX_QUEUE: usize = 32_768;
+
+/// A thread draining the server socket into a bounded queue, so the kernel receive buffer never waits for the
+/// snapshot and send phase of the loop (wave-1 hand-off: a single-threaded loop behind a default-sized buffer
+/// dropped 9% of upstream at 2,000 bots). Datagrams dropped because the queue is full are counted.
+struct RxQueue {
+    rx: std::sync::mpsc::Receiver<(SocketAddr, Vec<u8>)>,
+    stop: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RxQueue {
+    /// Switches the socket to blocking reads with a short timeout (the descriptor is shared with the sender, whose
+    /// sends then wait for buffer space instead of failing) and starts the thread.
+    fn spawn(sock: &UdpSocket) -> io::Result<RxQueue> {
+        let s = sock.try_clone()?;
+        s.set_read_timeout(Some(Duration::from_millis(20)))?;
+        s.set_nonblocking(false)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(RX_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let (stop2, dropped2) = (stop.clone(), dropped.clone());
+        let spawned = std::thread::Builder::new()
+            .name("vn-dev-server-rx".into())
+            .spawn(move || {
+                let mut buf = vec![0u8; RECV_BUF];
+                while !stop2.load(Ordering::Relaxed) {
+                    // Timeouts re-check the stop flag; other errors (ICMP reports) are transient.
+                    if let Ok((n, from)) = s.recv_from(&mut buf) {
+                        let data = buf.get(..n).unwrap_or(&[]).to_vec();
+                        match tx.try_send((from, data)) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                dropped2.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                        }
+                    }
+                }
+            });
+        match spawned {
+            Ok(t) => Ok(RxQueue {
+                rx,
+                stop,
+                dropped,
+                thread: Some(t),
+            }),
+            Err(e) => {
+                sock.set_nonblocking(true)?;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for RxQueue {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 fn serve(
     sock: &UdpSocket,
     mut server: DevServer,
@@ -940,29 +1012,83 @@ fn serve(
 ) -> (DevServerStats, vn_net::ServerStats) {
     let started = Instant::now();
     let mut buf = vec![0u8; RECV_BUF];
+    let mut udp = UdpSendCounters::default();
+    // Without a receive thread (spawn failed) the loop polls the non-blocking socket itself.
+    let rxq = RxQueue::spawn(sock).ok();
+    let now_us = || u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     while !stop.load(Ordering::Relaxed) {
-        let now = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let now = now_us();
         let mut idle = true;
         for _ in 0..16_384 {
-            match sock.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    idle = false;
-                    if let Some(bytes) = buf.get(..n) {
-                        server.handle_datagram(now, from, bytes);
-                    }
-                }
-                // WouldBlock: drained. Anything else (ICMP-reported errors on some platforms): retry next loop.
-                Err(_) => break,
-            }
+            let got = match &rxq {
+                Some(q) => q.rx.try_recv().ok(),
+                None => match sock.recv_from(&mut buf) {
+                    Ok((n, from)) => Some((from, buf.get(..n).unwrap_or(&[]).to_vec())),
+                    // WouldBlock: drained. Anything else (ICMP-reported errors on some platforms): retry next loop.
+                    Err(_) => None,
+                },
+            };
+            let Some((from, data)) = got else { break };
+            idle = false;
+            server.handle_datagram(now, from, &data);
         }
         server.advance(now);
         while let Some(t) = server.poll_transmit() {
             idle = false;
-            let _ = sock.send_to(&t.data, t.to);
+            send_with_retry(sock, &t.data, t.to, &mut udp);
         }
         if idle {
-            std::thread::sleep(Duration::from_millis(1));
+            match &rxq {
+                // Wake on the next datagram, or after 1 ms for the timers.
+                Some(q) => {
+                    if let Ok((from, data)) = q.rx.recv_timeout(Duration::from_millis(1)) {
+                        server.handle_datagram(now_us(), from, &data);
+                    }
+                }
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
         }
     }
-    (server.stats(), server.net_stats())
+    let mut stats = server.stats();
+    stats.udp_send_dropped = udp.dropped;
+    stats.udp_send_retries = udp.retries;
+    stats.udp_rx_queue_dropped = rxq
+        .as_ref()
+        .map_or(0, |q| q.dropped.load(Ordering::Relaxed));
+    (stats, server.net_stats())
 }
+
+/// UDP send counters of the serving loop.
+#[derive(Debug, Default)]
+struct UdpSendCounters {
+    dropped: u64,
+    retries: u64,
+}
+
+/// Most waits for send-buffer space per datagram before it is dropped [INVENTED].
+const SEND_RETRIES: u32 = 200;
+
+/// Sends one datagram; a full send buffer (`WouldBlock`, `ENOBUFS`) is waited out briefly instead of silently
+/// dropping the datagram: a snapshot tick for thousands of sessions is a burst far larger than the default send
+/// buffer. Other errors (ICMP reports for gone clients) drop it.
+fn send_with_retry(sock: &UdpSocket, data: &[u8], to: SocketAddr, c: &mut UdpSendCounters) {
+    for _ in 0..SEND_RETRIES {
+        match sock.send_to(data, to) {
+            Ok(_) => return,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(ENOBUFS) =>
+            {
+                c.retries = c.retries.saturating_add(1);
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            Err(_) => break,
+        }
+    }
+    c.dropped = c.dropped.saturating_add(1);
+}
+
+/// `ENOBUFS` (Linux and the BSDs: 105 / 55); only used to classify a send error as "buffer full".
+#[cfg(target_os = "linux")]
+const ENOBUFS: i32 = 105;
+#[cfg(not(target_os = "linux"))]
+const ENOBUFS: i32 = 55;

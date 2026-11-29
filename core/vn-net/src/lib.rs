@@ -14,6 +14,7 @@
 //! | [`conn`] | VNP connection: reliable ordered/unordered, unreliable sequenced, snapshot chunks, acks, RTO, budget |
 //! | [`path`] | gateway-side path validation (T9: candidate, 3× anti-amplification, supersede, promotion bucket, liveness) |
 //! | [`server`] / [`client`] | sans-IO endpoints |
+//! | [`select`] | T7 gateway rank per token address (one definition for `auth` and relays) |
 //! | [`sim`] | deterministic link simulator (loss, jitter, reorder, duplication) |
 //! | [`dev`] | loopback-only connect tokens for development and tests |
 //! | [`udp`] | plain tokio UDP drivers (feature `tokio`) |
@@ -68,6 +69,7 @@ pub mod limit;
 pub mod packet;
 pub mod path;
 pub mod replay;
+pub mod select;
 pub mod server;
 pub mod sim;
 pub mod transport;
