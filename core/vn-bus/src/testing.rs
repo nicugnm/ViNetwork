@@ -1,0 +1,764 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Test doubles for bus users: in-memory views, a recording security sink and one sample of every catalogue type.
+//!
+//! Not for production wiring. Role crates use these in their own tests until `vn-cell-manager` and `vn-auth`
+//! implement [`LeaseView`], [`SessionView`] and [`AssignmentView`] for real.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
+
+use vn_types::{
+    AuthSpaceId, AuthorityEpoch, BoundedBytes, BoundedString, BoundedVec, CellId, CellLeaseToken,
+    EntityId, EntityIdBlock, EntityIdBlockIndex, FenceEpoch, FencedLease, InteriorId, LayerGroupId,
+    LayerIndex, LeaseEpoch, LeaseKey, NodeId, OwnershipEpoch, PlayerId, RegionId, ResourceId,
+    SessionId, SpaceId, SpaceRef, Tick, UnixMillis, Vec3, WorldId,
+};
+
+use crate::authz::{AssignmentView, LeaseHolder, LeaseView, SessionView};
+use crate::msg::*;
+use crate::security::{SecurityEvent, SecurityEventKind, SecuritySink};
+
+fn guard<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// In-memory lease, session and assignment views.
+#[derive(Debug, Default)]
+pub struct StaticViews {
+    leases: Mutex<HashMap<CellId, LeaseHolder>>,
+    sessions: Mutex<HashMap<SessionId, NodeId>>,
+    hosted: Mutex<HashSet<(NodeId, ResourceId)>>,
+    actors: Mutex<HashSet<(NodeId, Actor)>>,
+}
+
+impl StaticViews {
+    /// Empty views (deny everything).
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Sets the current lease of a Cell.
+    pub fn set_lease(&self, cell: CellId, holder: NodeId, lease_epoch: LeaseEpoch) {
+        guard(&self.leases).insert(
+            cell,
+            LeaseHolder {
+                holder,
+                lease_epoch,
+            },
+        );
+    }
+    /// Forgets a Cell.
+    pub fn remove_lease(&self, cell: CellId) {
+        guard(&self.leases).remove(&cell);
+    }
+    /// Binds a session to a gateway.
+    pub fn bind_session(&self, session: SessionId, gateway: NodeId) {
+        guard(&self.sessions).insert(session, gateway);
+    }
+    /// Assigns a resource to a node.
+    pub fn host_resource(&self, node: NodeId, resource: ResourceId) {
+        guard(&self.hosted).insert((node, resource));
+    }
+    /// Lets a node act for an actor.
+    pub fn act_for(&self, node: NodeId, actor: Actor) {
+        guard(&self.actors).insert((node, actor));
+    }
+}
+
+impl LeaseView for StaticViews {
+    fn cell_lease(&self, cell: CellId) -> Option<LeaseHolder> {
+        guard(&self.leases).get(&cell).copied()
+    }
+}
+impl SessionView for StaticViews {
+    fn bound_gateway(&self, session: SessionId) -> Option<NodeId> {
+        guard(&self.sessions).get(&session).copied()
+    }
+}
+impl AssignmentView for StaticViews {
+    fn hosts_resource(&self, node: NodeId, resource: &ResourceId) -> bool {
+        guard(&self.hosted).contains(&(node, resource.clone()))
+    }
+    fn acts_for(&self, node: NodeId, actor: Actor) -> bool {
+        guard(&self.actors).contains(&(node, actor))
+    }
+}
+
+/// A security sink that records every event.
+#[derive(Debug, Default)]
+pub struct RecordingSink {
+    events: Mutex<Vec<SecurityEvent>>,
+}
+
+impl RecordingSink {
+    /// An empty sink.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Every event so far.
+    pub fn events(&self) -> Vec<SecurityEvent> {
+        guard(&self.events).clone()
+    }
+    /// Events of one kind.
+    pub fn count(&self, kind: SecurityEventKind) -> usize {
+        guard(&self.events)
+            .iter()
+            .filter(|e| e.kind == kind)
+            .count()
+    }
+    /// Forgets recorded events.
+    pub fn clear(&self) {
+        guard(&self.events).clear();
+    }
+}
+
+impl SecuritySink for RecordingSink {
+    fn emit(&self, event: &SecurityEvent) {
+        guard(&self.events).push(event.clone());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Samples
+// ---------------------------------------------------------------------------------------------------------------
+
+fn eid(n: u64) -> EntityId {
+    EntityId::new(n).unwrap_or(EntityId::MIN)
+}
+fn sid(n: u64) -> SessionId {
+    SessionId::new(n).unwrap_or(SessionId::MIN)
+}
+fn pid(n: u64) -> PlayerId {
+    PlayerId::new(n).unwrap_or(PlayerId::MIN)
+}
+fn bytes<const N: usize>(n: usize, fill: u8) -> BoundedBytes<N> {
+    BoundedBytes::new(vec![fill; n.min(N)]).unwrap_or_default()
+}
+fn text<const N: usize>(s: &str) -> BoundedString<N> {
+    BoundedString::try_from(s).unwrap_or_default()
+}
+fn bvec<T, const N: usize>(v: Vec<T>) -> BoundedVec<T, N> {
+    let mut out = BoundedVec::empty();
+    for x in v {
+        if out.try_push(x).is_err() {
+            break;
+        }
+    }
+    out
+}
+// Test doubles may panic on constant inputs that are valid by construction.
+#[allow(clippy::expect_used)]
+fn resource(name: &str) -> ResourceId {
+    ResourceId::new(name).expect("sample resource names are valid")
+}
+
+/// The world id used by the samples.
+pub const SAMPLE_WORLD: WorldId = WorldId::new(0xab);
+
+/// A sample fencing token.
+pub const fn sample_token(cell: u32, epoch: u32) -> CellLeaseToken {
+    CellLeaseToken {
+        cell: CellId::new(cell),
+        lease_epoch: LeaseEpoch::new(epoch),
+    }
+}
+
+fn sig(fill: u8) -> Signature {
+    Signature([fill; 64])
+}
+
+#[allow(clippy::expect_used)]
+fn aabb() -> Aabb {
+    Aabb::new(
+        Vec3::new(-100.0, -100.0, -50.0),
+        Vec3::new(100.0, 100.0, 500.0),
+    )
+    .expect("min <= max on every axis")
+}
+
+/// A sample receipt from `gateway` for `session`.
+pub fn sample_receipt(gateway: NodeId, session: SessionId, player: PlayerId) -> Receipt {
+    Receipt {
+        world: SAMPLE_WORLD,
+        gateway,
+        session,
+        player,
+        event_type: text("shop:buy"),
+        audience: text("plugin:db/orders"),
+        payload_digest: Digest32([3; 32]),
+        attest_seq: 41,
+        tick: Tick::new(900),
+        exp: UnixMillis::new(1_800_000_000_000),
+        sig: sig(0x5a),
+    }
+}
+
+/// A sample Offer from `source` to `target`.
+pub fn sample_offer(entity: u64, source: CellLeaseToken, target: CellId) -> Offer {
+    Offer {
+        entity: eid(entity),
+        epoch: AuthorityEpoch::new(4),
+        source,
+        target,
+        decision: Some(DecisionId::new(77)),
+        unit: bvec(vec![
+            eid(entity.saturating_add(1)),
+            eid(entity.saturating_add(2)),
+        ]),
+        state_tick: Tick::new(1234),
+        position: Vec3::new(10.5, -3.25, 7.0),
+        velocity: Vec3::new(1.0, 0.0, 0.0),
+        owner: Some(sid(9)),
+        ownership_epoch: OwnershipEpoch::new(3),
+        owner_seq: 17,
+        components: bytes(300, 0xc1),
+        timers: bytes(20, 0x71),
+        links: bytes(8, 0x11),
+        attach: bytes(2, 0),
+        sig: sig(0xa1),
+    }
+}
+
+/// A sample `AuthorityChanged` held by `holder`.
+pub fn sample_authority_changed(entity: u64, holder: CellId, previous: CellId) -> AuthorityChanged {
+    AuthorityChanged {
+        entity: eid(entity),
+        epoch: AuthorityEpoch::new(5),
+        holder,
+        previous,
+        position: Vec3::new(1.0, 2.0, 3.0),
+        tick: Tick::new(1235),
+        link: AuthorityLink::Offer(OfferLink {
+            source_lease_epoch: LeaseEpoch::new(2),
+            decision: None,
+            sig: sig(0xa1),
+        }),
+    }
+}
+
+fn sample_resolve() -> Resolve {
+    Resolve {
+        body: ResolveBody {
+            entity: eid(50),
+            epoch: AuthorityEpoch::new(9),
+            winner: CellId::new(3),
+            winner_lease_epoch: LeaseEpoch::new(4),
+            decision: DecisionId::new(1001),
+        },
+        sig: sig(0xcc),
+    }
+}
+
+fn sample_batch(cell: CellLeaseToken) -> CheckpointBatch {
+    CheckpointBatch {
+        cell: cell.cell,
+        auth_space: AuthSpaceId::new(1),
+        lease_epoch: cell.lease_epoch,
+        tick: Tick::new(150),
+        entities: bvec(vec![
+            CheckpointEntity {
+                entity: eid(60),
+                authority_epoch: AuthorityEpoch::new(1),
+                position: Vec3::new(5.0, 5.0, 0.0),
+                inbound: Some(InboundLink::FreshId),
+                components: bytes(40, 1),
+            },
+            CheckpointEntity {
+                entity: eid(61),
+                authority_epoch: AuthorityEpoch::new(6),
+                position: Vec3::new(6.0, 5.0, 0.0),
+                inbound: Some(InboundLink::Offer {
+                    source: sample_token(2, 1),
+                    decision: None,
+                    sig: sig(2),
+                }),
+                components: bytes(10, 2),
+            },
+            CheckpointEntity {
+                entity: eid(62),
+                authority_epoch: AuthorityEpoch::new(11),
+                position: Vec3::new(7.0, 5.0, 0.0),
+                inbound: Some(InboundLink::Resolve(sample_resolve())),
+                components: BoundedBytes::empty(),
+            },
+            CheckpointEntity {
+                entity: eid(63),
+                authority_epoch: AuthorityEpoch::new(2),
+                position: Vec3::new(8.0, 5.0, 0.0),
+                inbound: None,
+                components: BoundedBytes::empty(),
+            },
+        ]),
+        offer_copies: bvec(vec![sample_offer(
+            70,
+            cell,
+            CellId::new(cell.cell.get().wrapping_add(1)),
+        )]),
+        tombstones: bvec(vec![Tombstone {
+            entity: eid(80),
+            authority_epoch: AuthorityEpoch::new(3),
+        }]),
+    }
+}
+
+/// One sample of every catalogue type (property tests, conformance, benches). Tokens in samples use cell 1,
+/// lease epoch 2 where a body must agree with the header.
+pub fn sample_messages() -> Vec<BusMessage> {
+    let token = sample_token(1, 2);
+    let cell1 = CellId::new(1);
+    let cell2 = CellId::new(2);
+    let node = NodeId::new(10);
+    let lease = FencedLease {
+        resource: resource("shop"),
+        key: lease_key("vault:1"),
+        epoch: FenceEpoch::new(12),
+    };
+    let receipt = sample_receipt(NodeId::new(20), sid(5), pid(6));
+    vec![
+        sample_offer(42, token, cell2).into(),
+        Accept {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(5),
+        }
+        .into(),
+        Have {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(5),
+        }
+        .into(),
+        Refused {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(4),
+            reason: RefuseReason::PairCheck,
+        }
+        .into(),
+        Query {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(4),
+        }
+        .into(),
+        Defer {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(4),
+            retry_after_ms: 250,
+        }
+        .into(),
+        sample_authority_changed(42, cell1, cell2).into(),
+        sample_resolve().into(),
+        AuthorityFetch {
+            entity: eid(42),
+            anchor: Some(FetchAnchor {
+                epoch: AuthorityEpoch::new(3),
+                holder: cell2,
+            }),
+        }
+        .into(),
+        AuthorityRecord {
+            body: AuthorityRecordBody {
+                entity: eid(42),
+                epoch: AuthorityEpoch::new(5),
+                holder: cell1,
+                holder_lease_epoch: LeaseEpoch::new(2),
+                decision: Some(DecisionId::new(8)),
+            },
+            sig: sig(0xcd),
+        }
+        .into(),
+        AuthorityQuery { entity: eid(42) }.into(),
+        AuthorityAnswer {
+            entity: eid(42),
+            answer: AnswerKind::Moved {
+                epoch: AuthorityEpoch::new(5),
+                to: cell2,
+                link: OfferLink {
+                    source_lease_epoch: LeaseEpoch::new(2),
+                    decision: Some(DecisionId::new(1)),
+                    sig: sig(7),
+                },
+            },
+        }
+        .into(),
+        CellFenced {
+            cell: cell2,
+            lease_epoch: LeaseEpoch::new(7),
+        }
+        .into(),
+        RtjReturn {
+            fenced: sample_token(2, 7),
+            entries: bvec(vec![
+                RtjEntry {
+                    entity: eid(42),
+                    epoch: AuthorityEpoch::new(5),
+                    peer: cell2,
+                    direction: RtjDirection::Outgoing,
+                    offer: Some(sample_offer(42, token, cell2)),
+                },
+                RtjEntry {
+                    entity: eid(43),
+                    epoch: AuthorityEpoch::new(2),
+                    peer: cell2,
+                    direction: RtjDirection::Incoming,
+                    offer: None,
+                },
+            ]),
+        }
+        .into(),
+        Spawn {
+            entity: eid(90),
+            epoch: AuthorityEpoch::new(1),
+            position: Vec3::new(0.5, 0.5, 0.0),
+            archetype: 3,
+            state: bytes(64, 9),
+        }
+        .into(),
+        Ghost {
+            entity: eid(91),
+            epoch: AuthorityEpoch::new(2),
+            tick: Tick::new(10),
+            position: Vec3::new(1.5, 0.5, 0.0),
+            velocity: Vec3::new(0.0, 2.0, 0.0),
+            state: bytes(32, 8),
+        }
+        .into(),
+        Despawn {
+            entity: eid(92),
+            epoch: AuthorityEpoch::new(3),
+            reason: DespawnReason::OutOfScope,
+        }
+        .into(),
+        CellDelta {
+            tick: Tick::new(2000),
+            records: bytes(1500, 0xde),
+            authority: bvec(vec![sample_authority_changed(42, cell1, cell2)]),
+        }
+        .into(),
+        Resync {
+            tick: Tick::new(2001),
+            entries: bvec(vec![
+                sample_authority_changed(42, cell1, cell2),
+                AuthorityChanged {
+                    link: AuthorityLink::Resolve(sample_resolve()),
+                    ..sample_authority_changed(44, cell1, CellId::new(9))
+                },
+                AuthorityChanged {
+                    link: AuthorityLink::Decision(DecisionId::new(5)),
+                    ..sample_authority_changed(45, cell1, CellId::new(9))
+                },
+            ]),
+            records: bytes(4000, 0xee),
+        }
+        .into(),
+        CellSubscribe {
+            cells: bvec(vec![cell1, cell2]),
+            from_tick: Tick::new(1999),
+        }
+        .into(),
+        CellUnsubscribe {
+            cells: bvec(vec![cell2]),
+        }
+        .into(),
+        DamageIntent {
+            source: eid(42),
+            target: eid(43),
+            tick: Tick::new(5),
+            kind: 2,
+            magnitude: 12.5,
+            point: Vec3::new(1.0, 1.0, 1.0),
+        }
+        .into(),
+        AreaDamageIntent {
+            source: eid(42),
+            tick: Tick::new(5),
+            center: Vec3::new(3.0, 3.0, 0.0),
+            radius: 6.0,
+            kind: 4,
+            magnitude: 30.0,
+        }
+        .into(),
+        ClaimQuery {
+            claim: 7,
+            source: eid(42),
+            target: eid(43),
+            kind: 1,
+            view_tick: Tick::new(4),
+            data: bytes(16, 1),
+        }
+        .into(),
+        ClaimAnswer {
+            claim: 7,
+            accepted: true,
+            data: bytes(4, 2),
+        }
+        .into(),
+        EntityMessage {
+            from: Some(eid(42)),
+            to: eid(43),
+            resource: resource("chat"),
+            kind: text("say"),
+            payload: bytes(20, 3),
+        }
+        .into(),
+        ClientBatch {
+            session: sid(5),
+            tick: Tick::new(77),
+            items: bvec(vec![
+                ClientItem::OwnerUpdate {
+                    entity: eid(42),
+                    ownership_epoch: OwnershipEpoch::new(1),
+                    owner_seq: 9,
+                    record: bytes(40, 4),
+                },
+                ClientItem::Claim {
+                    kind: 2,
+                    payload: bytes(24, 5),
+                },
+                ClientItem::Event {
+                    resource: resource("shop"),
+                    event: text("buy"),
+                    payload: bytes(100, 6),
+                    receipt: Some(Box::new(receipt.clone())),
+                },
+                ClientItem::Input {
+                    payload: bytes(8, 7),
+                },
+            ]),
+        }
+        .into(),
+        ClientDelivery {
+            sessions: bvec(vec![sid(5), sid(6)]),
+            channel: ClientChannel::Events,
+            resource: Some(resource("shop")),
+            payload: bytes(64, 8),
+        }
+        .into(),
+        CheckpointWrite {
+            batch: sample_batch(token),
+        }
+        .into(),
+        CheckpointWriteResult {
+            cell: cell1,
+            tick: Tick::new(150),
+            outcome: WriteOutcome::Invalid {
+                reason: text("position outside dilated bounds"),
+            },
+        }
+        .into(),
+        CheckpointRecover {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
+        }
+        .into(),
+        CheckpointRecovered {
+            cell: cell1,
+            batch: Some(sample_batch(token)),
+        }
+        .into(),
+        ServiceCall {
+            call_id: CallId::from_parts(1_800_000_000_000, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            target: resource("shop"),
+            service: text("orders"),
+            method: text("place"),
+            ctx: CallerContext {
+                resource: Some(resource("shop-ui")),
+                side: ScriptSide::Sim,
+                actor: Some(Actor::Player(pid(6))),
+                space: Some(SpaceRef::BASE),
+            },
+            receipt: Some(receipt.clone()),
+            attested_record: Some(bytes(30, 1)),
+            fence: Some(lease.clone()),
+            args: bytes(200, 2),
+        }
+        .into(),
+        ServiceReply {
+            call_id: CallId::from_parts(1_800_000_000_000, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]),
+            result: ServiceResult::Err {
+                code: 409,
+                message: text("conflict"),
+            },
+        }
+        .into(),
+        BusPing { nonce: 99 }.into(),
+        BusPong { nonce: 99 }.into(),
+        BusError {
+            code: BusErrorCode::Busy,
+            detail: text("queue full"),
+        }
+        .into(),
+        NodeHeartbeat {
+            seq: 3,
+            tick: Tick::new(90),
+            wall: UnixMillis::new(1_800_000_000_000),
+            tick_offset_us: -1200,
+        }
+        .into(),
+        HeartbeatAck {
+            seq: 3,
+            tick: Tick::new(91),
+            renewed: 4,
+        }
+        .into(),
+        CellLeaseGrant {
+            cell: cell1,
+            auth_space: AuthSpaceId::new(1),
+            interior: Some(InteriorId::new(5)),
+            bounds: aabb(),
+            holder: node,
+            lease_epoch: LeaseEpoch::new(2),
+            map_version: 40,
+        }
+        .into(),
+        CellLeaseRevoke {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
+            reason: RevokeReason::Migration,
+        }
+        .into(),
+        CellLeaseRelease {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
+            reason: ReleaseReason::Faulted,
+        }
+        .into(),
+        PartitionLeaseGrant {
+            partition: 513,
+            holder: node,
+            lease_epoch: LeaseEpoch::new(1),
+            map_version: 41,
+        }
+        .into(),
+        PartitionMapDelta {
+            version: 42,
+            base_version: 41,
+            changes: bvec(vec![
+                MapChange::CellLease {
+                    cell: cell1,
+                    auth_space: AuthSpaceId::new(1),
+                    interior: None,
+                    bounds: aabb(),
+                    holder: node,
+                    lease_epoch: LeaseEpoch::new(2),
+                },
+                MapChange::CellRemoved { cell: cell2 },
+                MapChange::Partition {
+                    partition: 513,
+                    holder: node,
+                    lease_epoch: LeaseEpoch::new(1),
+                },
+            ]),
+        }
+        .into(),
+        LayerTableDelta {
+            version: 3,
+            groups: bvec(vec![LayerGroupEntry {
+                group: LayerGroupId::new(1),
+                layers: bvec(vec![LayerEntry {
+                    index: LayerIndex::BASE,
+                    space: SpaceId::BASE,
+                    state: LayerState::Open,
+                    regions: bvec(vec![RegionLayer {
+                        region: RegionId::new(4),
+                        auth_space: AuthSpaceId::new(1),
+                    }]),
+                }]),
+            }]),
+        }
+        .into(),
+        PlaceDecision {
+            body: PlaceDecisionBody {
+                decision: DecisionId::new(500),
+                entities: bvec(vec![eid(42), eid(43)]),
+                target: SpaceRef::BASE,
+                cause: 1,
+                tick: Tick::new(80),
+            },
+            sig: sig(0xdd),
+        }
+        .into(),
+        FenceCheck {
+            lease: lease.clone(),
+            actor: Actor::Entity(eid(42)),
+            space: SpaceId::BASE,
+        }
+        .into(),
+        FenceCheckResult {
+            admitted: false,
+            current: Some(FenceEpoch::new(13)),
+        }
+        .into(),
+        FencedLeaseRecord {
+            lease,
+            holder: eid(42),
+            active_space: SpaceId::BASE,
+            expires: UnixMillis::new(1_800_000_060_000),
+            version: 2,
+        }
+        .into(),
+        EntityIdBlockRequest {}.into(),
+        EntityIdBlockGrant {
+            block: EntityIdBlock {
+                index: EntityIdBlockIndex::new(7).unwrap_or(EntityIdBlockIndex::FIRST),
+                node,
+                grant_tick: Tick::new(30),
+            },
+        }
+        .into(),
+        CertDenyList {
+            version: 5,
+            nodes: bvec(vec![NodeId::new(66), NodeId::new(67)]),
+        }
+        .into(),
+        SessionBind {
+            session: sid(5),
+            token_hmac: Digest32([9; 32]),
+            proto_minor: 1,
+            features: 0b101,
+            build: text("vn-mock-client 0.0.0"),
+            adapter: text("mock"),
+            adapter_version: text("0.0.0"),
+            schema_hash: Digest32([4; 32]),
+        }
+        .into(),
+        SessionBindResult {
+            session: sid(5),
+            outcome: BindOutcome::Bound { player: pid(6) },
+        }
+        .into(),
+        Evict {
+            session: sid(5),
+            reason: EvictReason::Kick,
+        }
+        .into(),
+        SessionRecord {
+            session: sid(5),
+            player: pid(6),
+            gateway: NodeId::new(20),
+            state: SessionState::Active,
+            version: 1,
+        }
+        .into(),
+        ReceiptKeySet {
+            version: 8,
+            keys: bvec(vec![ReceiptKey {
+                gateway: NodeId::new(20),
+                public_key: [6; 32],
+                not_before: UnixMillis::new(1_800_000_000_000),
+                not_after: UnixMillis::new(1_800_086_400_000),
+            }]),
+            sig: sig(0xee),
+        }
+        .into(),
+        CertRenewRequest {
+            csr: bytes(300, 0x30),
+        }
+        .into(),
+        CertIssued {
+            chain: bvec(vec![bytes(400, 0x30), bytes(380, 0x30)]),
+        }
+        .into(),
+    ]
+}
+
+#[allow(clippy::expect_used)]
+fn lease_key(key: &str) -> LeaseKey {
+    LeaseKey::new(key).expect("sample lease keys are valid")
+}

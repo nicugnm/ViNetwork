@@ -1,12 +1,40 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-bus"
+description = "ViNetwork intra-cluster bus: message catalogue, frames, receiver-side authorization, in-process and UDS+mTLS links (contracts §3.3, ADR-0002 §D9)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[features]
+default = []
+
+# Every dependency is an existing [workspace.dependencies] entry (licences checked there, D10 / ADR-0001 rev 4 §11):
+# tokio, bytes, tracing (MIT); thiserror, sha2, rustls-pki-types, tokio-rustls (MIT OR Apache-2.0);
+# rustls (Apache-2.0 OR ISC OR MIT, ring provider only); rcgen, proptest, criterion (dev, MIT OR Apache-2.0).
+[dependencies]
+vn-types = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "io-util", "net"] }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+proptest = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "macros", "io-util", "net", "test-util"] }
+
+[[bench]]
+name = "bus"
+harness = false
 
 [lints]
 workspace = true
