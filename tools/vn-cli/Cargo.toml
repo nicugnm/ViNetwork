@@ -1,12 +1,25 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-cli"
+description = "ViNetwork command-line tool `vn` (contracts §4.1 subcommands, §5.18 management CLI)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "vn"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+# serde_json 1.0.154, MIT OR Apache-2.0 (crates.io, checked 2026-11-29). Not yet in [workspace.dependencies]:
+# integrator hoists it.
+serde_json = "1.0.154"
+# TODO(M1): depend on vn-mgmt's request/response types once it publishes them (the admin wire format below is a
+# provisional shim; contracts §5.18).
 
 [lints]
 workspace = true

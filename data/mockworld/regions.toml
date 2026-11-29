@@ -1,0 +1,462 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# ViNetwork synthetic mock world ("mockworld"): the map every test, bot and the mock adapter run on.
+#
+# Contracts rev 3 R5 / G7 and ADR-0003 rev 4 §D1 ("data/<world>/regions.toml"; the repo ships only data/mockworld).
+# Every name, shape, speed and number in this file is [INVENTED] for testing. It contains NO GTA or Leonida data:
+# no real polygons, no real place names, no real coordinates. County, Region, road and venue names are made up.
+#
+# Coordinates: metres, x = east, y = north, z = up. The world is the square [-8000, 8000]^2 (16 km), which fits
+# the 21-bit-per-axis kinematic record of ADR-0003 §D12 (20.97 km at 1 cm). Polygons are listed counter-clockwise.
+#
+# Layout (top = north):
+#
+#   y=8000 +---------------------------+---------------------------+
+#          |  9 North Shore (marlow)   |  10 Ridge Hills (marlow)  |   group 2 "northlands" (l_max 2)
+#   y=1700 +--------+---+----+----+----+--+---------------------------+
+#          |        | 1 | 2  | 3  |       |                           |
+#          |   11   +---+-+--+----+   14  |  group 1 "metro": Regions 1-8, district-sized, dense,
+#          |  West  |  4  |  5    |  East |  an island ringed by a 600 m water channel; the group edge runs
+#          |  Marsh +--+--+--+----+  Bay  |  mid-channel, crossed only by bridges and a tunnel (G4).
+#          |        |6 | 7  | 8   |       |
+#  y=-1700 +--------+--+----+-----+-------+---------------------------+
+#          |  12 Port Flats (calder)    |  13 Airfield (calder)        |
+#  y=-8000 +----------------------------+------------------------------+
+#        x=-8000  -2200             2200                            8000
+#
+# Validation (core/vn-mockworld `validate`, run by its tests): R1 tiling, no land point where >= 4 Regions meet,
+# G1, G4 chokepoint coverage + approach strips + 300 m spawn/venue clearance, G7, V9 (<= 4 groups in 400 m),
+# R3 (expected peak share <= 10%), highways cross group edges at large angles.
+
+[world]
+name = "mockworld"
+schema = 1
+synthetic = true
+min = [-8000.0, -8000.0]
+max = [8000.0, 8000.0]
+ground_z = 0.0
+ceiling_z = 1500.0
+
+# ---------------------------------------------------------------------------------------------------------------
+# Counties: labels only, not a runtime unit (contracts §2.1). Three synthetic counties.
+# ---------------------------------------------------------------------------------------------------------------
+
+[[county]]
+id = "vesper"
+name = "Vesper County (synthetic metro)"
+
+[[county]]
+id = "marlow"
+name = "Marlow County (synthetic north and west)"
+
+[[county]]
+id = "calder"
+name = "Calder County (synthetic south and east)"
+
+# ---------------------------------------------------------------------------------------------------------------
+# Regions (R1: tile the whole world, sea and air included; ids stable). expected_peak_share is the planning share
+# of the world target (R3: <= 0.10). Metro rows are staggered so that no land point joins four Regions.
+# ---------------------------------------------------------------------------------------------------------------
+
+# Metro, north row (y 600 .. 1700)
+[[region]]
+id = 1
+name = "Northgate"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[-2200.0, 600.0], [-700.0, 600.0], [-700.0, 1700.0], [-2200.0, 1700.0]]
+
+[[region]]
+id = 2
+name = "Cathedral Hill"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[-700.0, 600.0], [800.0, 600.0], [800.0, 1700.0], [-700.0, 1700.0]]
+
+[[region]]
+id = 3
+name = "Lantern Quarter"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[800.0, 600.0], [2200.0, 600.0], [2200.0, 1700.0], [800.0, 1700.0]]
+
+# Metro, middle row (y -500 .. 600)
+[[region]]
+id = 4
+name = "Old Exchange"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[-2200.0, -500.0], [0.0, -500.0], [0.0, 600.0], [-2200.0, 600.0]]
+
+[[region]]
+id = 5
+name = "Riverside Central"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[0.0, -500.0], [2200.0, -500.0], [2200.0, 600.0], [0.0, 600.0]]
+
+# Metro, south row (y -1700 .. -500)
+[[region]]
+id = 6
+name = "Dockside"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[-2200.0, -1700.0], [-800.0, -1700.0], [-800.0, -500.0], [-2200.0, -500.0]]
+
+[[region]]
+id = 7
+name = "Market Steps"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[-800.0, -1700.0], [700.0, -1700.0], [700.0, -500.0], [-800.0, -500.0]]
+
+[[region]]
+id = 8
+name = "Glass Pier"
+county = "vesper"
+density = "dense"
+expected_peak_share = 0.075
+polygon = [[700.0, -1700.0], [2200.0, -1700.0], [2200.0, -500.0], [700.0, -500.0]]
+
+# Outer Regions
+[[region]]
+id = 9
+name = "North Shore"
+county = "marlow"
+density = "suburban"
+expected_peak_share = 0.08
+polygon = [[-8000.0, 1700.0], [0.0, 1700.0], [0.0, 8000.0], [-8000.0, 8000.0]]
+
+[[region]]
+id = 10
+name = "Ridge Hills"
+county = "marlow"
+density = "rural"
+expected_peak_share = 0.06
+polygon = [[0.0, 1700.0], [8000.0, 1700.0], [8000.0, 8000.0], [0.0, 8000.0]]
+
+[[region]]
+id = 11
+name = "West Marsh"
+county = "marlow"
+density = "rural"
+expected_peak_share = 0.06
+polygon = [[-8000.0, -1700.0], [-2200.0, -1700.0], [-2200.0, 1700.0], [-8000.0, 1700.0]]
+
+[[region]]
+id = 12
+name = "Port Flats"
+county = "calder"
+density = "urban"
+expected_peak_share = 0.08
+polygon = [[-8000.0, -8000.0], [0.0, -8000.0], [0.0, -1700.0], [-8000.0, -1700.0]]
+
+[[region]]
+id = 13
+name = "Airfield"
+county = "calder"
+density = "rural"
+expected_peak_share = 0.06
+polygon = [[0.0, -8000.0], [8000.0, -8000.0], [8000.0, -1700.0], [0.0, -1700.0]]
+
+[[region]]
+id = 14
+name = "East Bay"
+county = "calder"
+density = "sea"
+expected_peak_share = 0.06
+polygon = [[2200.0, -1700.0], [8000.0, -1700.0], [8000.0, 1700.0], [2200.0, 1700.0]]
+
+# ---------------------------------------------------------------------------------------------------------------
+# Layer groups (G1-G7). Every Region is in exactly one group. G7: >= 2 groups including a multi-Region one.
+# approach_strip_m >= max(250 m, longest chokepoint on the group's edges) (G4).
+# ---------------------------------------------------------------------------------------------------------------
+
+[[layer_group]]
+id = 1
+name = "metro"
+regions = [1, 2, 3, 4, 5, 6, 7, 8]
+l_max = 8
+preset = "city"
+approach_strip_m = 600.0
+
+[[layer_group]]
+id = 2
+name = "northlands"
+regions = [9, 10]
+l_max = 2
+preset = "suburb"
+approach_strip_m = 600.0
+
+[[layer_group]]
+id = 3
+name = "west-marsh"
+regions = [11]
+l_max = 1
+preset = "rural"
+approach_strip_m = 250.0
+
+[[layer_group]]
+id = 4
+name = "port-flats"
+regions = [12]
+l_max = 1
+preset = "rural"
+approach_strip_m = 250.0
+
+[[layer_group]]
+id = 5
+name = "airfield"
+regions = [13]
+l_max = 1
+preset = "rural"
+approach_strip_m = 250.0
+
+[[layer_group]]
+id = 6
+name = "east-bay"
+regions = [14]
+l_max = 1
+preset = "rural"
+approach_strip_m = 250.0
+
+# ---------------------------------------------------------------------------------------------------------------
+# Chokepoints (G4): segments lying on group edges. kind = bridge | causeway | tunnel | fence | water | sparse.
+# length_m is the physical length of the chokepoint (bridge span, tunnel bore, channel width); sparse land uses 250.
+# ---------------------------------------------------------------------------------------------------------------
+
+[[chokepoint]]
+id = "north-channel"
+kind = "water"
+a = [-2500.0, 1700.0]
+b = [2500.0, 1700.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "south-channel"
+kind = "water"
+a = [-2200.0, -1700.0]
+b = [2200.0, -1700.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "west-channel"
+kind = "water"
+a = [-2200.0, -1700.0]
+b = [-2200.0, 1700.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "east-channel"
+kind = "water"
+a = [2200.0, -1700.0]
+b = [2200.0, 1700.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "north-bridge"
+kind = "bridge"
+a = [-1530.0, 1700.0]
+b = [-1470.0, 1700.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "west-bridge"
+kind = "bridge"
+a = [-2200.0, 270.0]
+b = [-2200.0, 330.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "east-bridge"
+kind = "bridge"
+a = [2200.0, 270.0]
+b = [2200.0, 330.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "south-tunnel"
+kind = "tunnel"
+a = [270.0, -1700.0]
+b = [330.0, -1700.0]
+length_m = 600.0
+
+[[chokepoint]]
+id = "marsh-levee"
+kind = "sparse"
+a = [-8000.0, 1700.0]
+b = [-2200.0, 1700.0]
+length_m = 250.0
+
+[[chokepoint]]
+id = "ridge-tunnel"
+kind = "tunnel"
+a = [2500.0, 1700.0]
+b = [3200.0, 1700.0]
+length_m = 400.0
+
+[[chokepoint]]
+id = "bay-north-shore"
+kind = "water"
+a = [3200.0, 1700.0]
+b = [8000.0, 1700.0]
+length_m = 250.0
+
+# ---------------------------------------------------------------------------------------------------------------
+# Water (sea and channels). Peds and road vehicles never stand in water; aircraft fly over it.
+# ---------------------------------------------------------------------------------------------------------------
+
+[[water]]
+id = "channel-north"
+polygon = [[-2500.0, 1400.0], [2500.0, 1400.0], [2500.0, 2000.0], [-2500.0, 2000.0]]
+
+[[water]]
+id = "channel-south"
+polygon = [[-2500.0, -2000.0], [2500.0, -2000.0], [2500.0, -1400.0], [-2500.0, -1400.0]]
+
+[[water]]
+id = "channel-west"
+polygon = [[-2500.0, -1400.0], [-1900.0, -1400.0], [-1900.0, 1400.0], [-2500.0, 1400.0]]
+
+[[water]]
+id = "channel-east"
+polygon = [[1900.0, -1400.0], [2500.0, -1400.0], [2500.0, 1400.0], [1900.0, 1400.0]]
+
+[[water]]
+id = "east-bay-sea"
+polygon = [[3200.0, -1700.0], [8000.0, -1700.0], [8000.0, 1700.0], [3200.0, 1700.0]]
+
+# ---------------------------------------------------------------------------------------------------------------
+# Roads (ground level). class = street | arterial | expressway; speed_mps is the class's design speed
+# (ADR-0003 §D15 N1 drives at 20 / 40 / 70 m/s). closed = true means the last point joins the first.
+# Bridges and tunnels are the road segments that cross the channel.
+# ---------------------------------------------------------------------------------------------------------------
+
+[[road]]
+id = "cross-county-expressway"
+class = "expressway"
+speed_mps = 70.0
+points = [[-4600.0, 300.0], [-1900.0, 300.0], [0.0, 300.0], [1900.0, 300.0], [3100.0, 300.0]]
+
+[[road]]
+id = "north-bridge-highway"
+class = "expressway"
+speed_mps = 70.0
+points = [[-1500.0, 1000.0], [-1500.0, 1400.0], [-1500.0, 2000.0], [-1500.0, 4000.0], [2500.0, 4000.0]]
+
+[[road]]
+id = "island-ring"
+class = "street"
+speed_mps = 20.0
+closed = true
+points = [[-1700.0, -1200.0], [1700.0, -1200.0], [1700.0, 1200.0], [-1700.0, 1200.0]]
+
+[[road]]
+id = "south-tunnel-road"
+class = "arterial"
+speed_mps = 40.0
+points = [[300.0, -1200.0], [300.0, -1400.0], [300.0, -2000.0], [300.0, -4000.0], [4000.0, -4000.0]]
+
+[[road]]
+id = "port-road"
+class = "arterial"
+speed_mps = 40.0
+points = [[-6000.0, -4000.0], [300.0, -4000.0]]
+
+# ---------------------------------------------------------------------------------------------------------------
+# Corridors: kind = air (altitude_m above ground_z) | pedestrian (ground). Aircraft live in the Region below.
+# ---------------------------------------------------------------------------------------------------------------
+
+[[corridor]]
+id = "grand-circuit"
+kind = "air"
+speed_mps = 250.0
+altitude_m = 450.0
+closed = true
+points = [[-6000.0, -6000.0], [6000.0, -6000.0], [6000.0, 6000.0], [-6000.0, 6000.0]]
+
+[[corridor]]
+id = "metro-overflight"
+kind = "air"
+speed_mps = 250.0
+altitude_m = 300.0
+closed = true
+points = [[-6000.0, 0.0], [6000.0, 0.0], [6000.0, 900.0], [-6000.0, 900.0]]
+
+[[corridor]]
+id = "harbour-promenade"
+kind = "pedestrian"
+speed_mps = 1.5
+closed = true
+points = [[-1800.0, -1300.0], [1800.0, -1300.0], [1800.0, 1300.0], [-1800.0, 1300.0]]
+
+# ---------------------------------------------------------------------------------------------------------------
+# Spawn points (G4: >= 300 m from every group edge). kind = ped | vehicle | aircraft.
+# Ped spawns sit ~50-100 m from the metro's three-Region junctions so walkers exercise internal-border handoffs.
+# ---------------------------------------------------------------------------------------------------------------
+
+[[spawn]]
+id = "central-plaza"
+kind = "ped"
+pos = [150.0, 100.0, 0.0]
+
+[[spawn]]
+id = "cathedral-steps"
+kind = "ped"
+pos = [50.0, 650.0, 0.0]
+
+[[spawn]]
+id = "dockside-market"
+kind = "ped"
+pos = [-850.0, -600.0, 0.0]
+
+[[spawn]]
+id = "glass-pier-walk"
+kind = "ped"
+pos = [750.0, -550.0, 0.0]
+
+[[spawn]]
+id = "northgate-park"
+kind = "ped"
+pos = [-750.0, 650.0, 0.0]
+
+[[spawn]]
+id = "lantern-arcade"
+kind = "ped"
+pos = [850.0, 650.0, 0.0]
+
+[[spawn]]
+id = "expressway-west"
+kind = "vehicle"
+pos = [-4400.0, 300.0, 0.0]
+
+[[spawn]]
+id = "island-ring-sw"
+kind = "vehicle"
+pos = [-1700.0, -1200.0, 0.0]
+
+[[spawn]]
+id = "north-highway"
+kind = "vehicle"
+pos = [-1000.0, 4000.0, 0.0]
+
+[[spawn]]
+id = "airfield-runway"
+kind = "aircraft"
+pos = [4000.0, -5000.0, 0.0]
+
+# ---------------------------------------------------------------------------------------------------------------
+# Venues: crowd gathering points (ADR-0003 §D15 S3/S4; G4: >= 300 m from group edges).
+# ---------------------------------------------------------------------------------------------------------------
+
+[[venue]]
+id = "central-plaza"
+pos = [150.0, 100.0]
+radius_m = 100.0

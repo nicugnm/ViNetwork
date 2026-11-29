@@ -1,12 +1,24 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-mockworld"
+description = "ViNetwork synthetic mock world: map data, validator, seeded kinematics and scenarios (contracts §2.1 R5/G7, ADR-0003 §D15)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+vn-types = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+# toml 1.2.3+spec-1.1.0, MIT OR Apache-2.0 (crates.io, checked 2026-11-29; deps serde_spanned, toml_datetime,
+# toml_parser, toml_writer: MIT OR Apache-2.0; winnow: MIT). Not yet in [workspace.dependencies]: integrator hoists it.
+toml = "1.2.3"
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true
