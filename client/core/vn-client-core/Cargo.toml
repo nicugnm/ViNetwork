@@ -1,12 +1,35 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-client-core"
+description = "ViNetwork client core: net client, interpolation, reconciliation, and the vn_client_core.h C ABI driving a Game Adapter (ADR-0001 rev 4 §3, ADR-0005)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[lib]
+# staticlib: the one Rust staticlib a C/C++ host links (ADR-0001 rev 4 §1, §3); header: abi/vn_client_core.h (cbindgen).
+# rlib: Rust consumers (vn-mock-client, vn-bot) use the same code without the C ABI.
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+# In-crate test double of the server side of the dev wire (src/devserver.rs). Not a server crate: it exists only so
+# the client can be exercised before vn-gateway/vn-net land (wave-1 NEEDS). Never enabled in the staticlib build.
+dev-server = []
+
+[dependencies]
+vn-types = { workspace = true }
+# TODO(M1-integration): vn-net (netcode 1.03 + VNP, ADR-0002 §D1/§D5) and vn-proto replace src/wire.rs and
+# src/transport.rs once their APIs exist (both are placeholders in wave 1).
+
+[dev-dependencies]
+proptest = { workspace = true }
+vn-adapter-mock = { workspace = true }
+# Self dev-dependency: integration tests always get the dev-server test double.
+vn-client-core = { path = ".", features = ["dev-server"] }
 
 [lints]
 workspace = true

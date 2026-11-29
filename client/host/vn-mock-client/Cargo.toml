@@ -1,12 +1,25 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-mock-client"
+description = "Headless ViNetwork client: loads a Game Adapter (default vn-adapter-mock) at run time, drives vn-client-core through its C ABI and runs a mock-world scenario"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+vn-client-core = { workspace = true, features = ["dev-server"] }
+clap = { workspace = true }
+anyhow = { workspace = true }
+# Run-time loading of the adapter shared library (ADR-0005 sec. 1). ISC licence (D10 allow-list), checked on
+# crates.io 2026-11-29: libloading 0.9.1, MSRV 1.88. Declared here (not hoisted) per the wave-1 dependency rule.
+libloading = "0.9.1"
+
+[dev-dependencies]
+# Builds the mock adapter cdylib next to the binary for tests/run.rs.
+vn-adapter-mock = { workspace = true }
 
 [lints]
 workspace = true

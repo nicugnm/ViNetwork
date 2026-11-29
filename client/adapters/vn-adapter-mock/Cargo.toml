@@ -1,12 +1,25 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-adapter-mock"
+description = "Deterministic headless Game Adapter implementing abi/vn_adapter.h v1.0 (ADR-0005) over a synthetic mock world"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[lib]
+# cdylib: the shared library hosts load through `vn_adapter_query` (ADR-0005 §1).
+# rlib: Rust consumers (vn-client-core tests, vn-bot) link the same table in-process.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The synthetic map and seeded kinematics (`world=<scenario>` drives the local player from a vn-mockworld agent).
+vn-mockworld = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true

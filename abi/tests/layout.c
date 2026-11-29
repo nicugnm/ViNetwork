@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// C11 layout pins for abi/vn_adapter.h and abi/vn_client_core.h (ADR-0001 rev 4 sec. 3 "CI layout tests with
+// offsetof and Rust const asserts"). The same numbers are asserted in Rust: abi/rust/vn_adapter.rs and
+// client/core/vn-client-core/src/ffi.rs. Both headers must also compile together as C11 (this file) and C++23
+// (layout.cpp).
+#include <stddef.h>
+
+#include "vn_adapter.h"
+#include "vn_client_core.h"
+
+#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFu
+_Static_assert(sizeof(vn_str) == 16, "vn_str");
+_Static_assert(sizeof(vn_vec3) == 12, "vn_vec3");
+_Static_assert(sizeof(vn_quat) == 16, "vn_quat");
+_Static_assert(sizeof(vn_transform) == 40, "vn_transform");
+_Static_assert(offsetof(vn_transform, rotation) == 12, "vn_transform.rotation");
+_Static_assert(offsetof(vn_transform, velocity) == 28, "vn_transform.velocity");
+_Static_assert(sizeof(vn_value) == 48, "vn_value");
+_Static_assert(offsetof(vn_value, bits) == 8, "vn_value.bits");
+_Static_assert(offsetof(vn_value, vec3) == 16, "vn_value.vec3");
+_Static_assert(offsetof(vn_value, str) == 32, "vn_value.str");
+_Static_assert(sizeof(vn_adapter_frame) == 32, "vn_adapter_frame");
+_Static_assert(offsetof(vn_adapter_frame, frame_index) == 8, "frame.frame_index");
+_Static_assert(offsetof(vn_adapter_frame, time_us) == 16, "frame.time_us");
+_Static_assert(offsetof(vn_adapter_frame, dt_us) == 24, "frame.dt_us");
+_Static_assert(sizeof(vn_adapter_info) == 56, "vn_adapter_info");
+_Static_assert(offsetof(vn_adapter_info, id) == 8, "info.id");
+_Static_assert(offsetof(vn_adapter_info, version) == 24, "info.version");
+_Static_assert(offsetof(vn_adapter_info, game_build) == 40, "info.game_build");
+_Static_assert(sizeof(vn_adapter_caps) == 24, "vn_adapter_caps");
+_Static_assert(offsetof(vn_adapter_caps, supported) == 8, "caps.supported");
+_Static_assert(offsetof(vn_adapter_caps, confirmed) == 16, "caps.confirmed");
+_Static_assert(sizeof(vn_adapter_cap_info) == 24, "vn_adapter_cap_info");
+_Static_assert(offsetof(vn_adapter_cap_info, source) == 8, "cap_info.source");
+_Static_assert(sizeof(vn_adapter_create_info) == 48, "vn_adapter_create_info");
+_Static_assert(offsetof(vn_adapter_create_info, seed) == 8, "create_info.seed");
+_Static_assert(offsetof(vn_adapter_create_info, config) == 16, "create_info.config");
+_Static_assert(offsetof(vn_adapter_create_info, log) == 32, "create_info.log");
+_Static_assert(offsetof(vn_adapter_create_info, log_user) == 40, "create_info.log_user");
+_Static_assert(sizeof(vn_spawn_desc) == 64, "vn_spawn_desc");
+_Static_assert(offsetof(vn_spawn_desc, model) == 8, "spawn_desc.model");
+_Static_assert(offsetof(vn_spawn_desc, transform) == 16, "spawn_desc.transform");
+_Static_assert(offsetof(vn_spawn_desc, flags) == 56, "spawn_desc.flags");
+_Static_assert(sizeof(vn_adapter_api) == 112, "vn_adapter_api");
+_Static_assert(offsetof(vn_adapter_api, get_info) == 8, "api.get_info");
+_Static_assert(offsetof(vn_adapter_api, step) == 56, "api.step");
+_Static_assert(offsetof(vn_adapter_api, natives_invoke) == 104, "api.natives_invoke");
+
+_Static_assert(sizeof(vn_core_config) == 48, "vn_core_config");
+_Static_assert(offsetof(vn_core_config, client_build) == 16, "core_config.client_build");
+_Static_assert(offsetof(vn_core_config, log) == 32, "core_config.log");
+_Static_assert(sizeof(vn_core_pump_in) == 32, "vn_core_pump_in");
+_Static_assert(offsetof(vn_core_pump_in, time_us) == 16, "pump_in.time_us");
+_Static_assert(sizeof(vn_core_pump_out) == 32, "vn_core_pump_out");
+_Static_assert(sizeof(vn_core_stats) == 128, "vn_core_stats");
+_Static_assert(offsetof(vn_core_stats, assumed_caps_used) == 120, "stats.assumed_caps_used");
+_Static_assert(sizeof(vn_core_event) == 24, "vn_core_event");
+_Static_assert(sizeof(vn_core_entity) == 24, "vn_core_entity");
+#endif
+
+_Static_assert(VN_ADAPTER_ABI_VERSION == 0x10000u, "adapter ABI v1.0");
+_Static_assert(VN_CORE_ABI_VERSION == 0x10000, "core ABI v1.0");
+_Static_assert(VN_CAP_COUNT_V1 == 16u, "16 capability bits in v1.0");
+_Static_assert(VN_E_INTERNAL == -12, "status space");
+
+int main(void) {
+    // The header macro must agree with offsetof for an entry present in v1.0.
+    vn_adapter_api api = {0};
+    api.struct_size = (uint32_t)sizeof(vn_adapter_api);
+    api.natives_invoke = NULL;
+    if (VN_ADAPTER_HAS(&api, natives_invoke)) {
+        return 1; // null entry: not present
+    }
+    api.struct_size = (uint32_t)offsetof(vn_adapter_api, natives_invoke);
+    return VN_ADAPTER_HAS(&api, get_info) ? 1 : 0; // get_info is NULL too
+}
