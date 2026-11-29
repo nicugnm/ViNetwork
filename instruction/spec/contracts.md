@@ -1,8 +1,9 @@
 # ViNetwork contracts sheet: canonical vocabulary and cross-ADR contracts
 
-- Status: **Proposed** (rev 3). Owner: chief-architect. Date: 2026-11-29. Written against the human decisions D1-D11
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `../adr/reviews/2026-11-29-review-r4.md`.
-  and the orchestrator's binding reading of D11 (`instruction/decisions.md`; D6 is superseded by D9).
+- Status: **Proposed** (rev 3, revision 4.1). Owner: chief-architect. Date: 2026-11-29. Written against the human
+  decisions D1-D11 and the orchestrator's binding reading of D11 (`instruction/decisions.md`; D6 is superseded by D9).
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
+  `../adr/reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end); a T4 spot check remains.
 - Answers review r3 (`../adr/reviews/2026-11-29-review-r3.md`, findings RED-n, SEC-n); the mapping is "Revision 4" at
   the end. Proposed until the round-4 T4 re-review (which needs `spec/threat-model.md` v0) and the human accepts it with
   ADR-0001 rev 4.
@@ -54,7 +55,8 @@
   through KV (P9) and the management API, never through SQL.
 - **F6 Owner guidance (non-normative).** Pick your database and reach it through a plugin service (P8) or HTTP (P7);
   give each resource its own credentials in it, kept in the plugin's secrets; build value flows on idempotency keys
-  (P3), fenced leases (P4) and receipts (P6); reject fencing epochs below the highest seen per key; keep copy-sensitive
+  (P3), fenced leases (P4) and call-bound receipts (P6), deriving amounts from the attested event and your own data,
+  never from resource arguments; reject fencing epochs below the highest seen per key; keep copy-sensitive
   state (cooldowns, event progress) world-scoped so layer hopping pays nothing. Components, replicated state records
   and KV are not ledgers: a Cell crash loses up to C = 5 s of transient state.
 
@@ -226,7 +228,7 @@ to subscribing executors, and ADR-0004 caps `space` state size.
 | InteriorId | u32 | map data / adapter | static | server scripts |
 | **EntityId** | u64, 1 ≤ id < 2^53 | cell manager grants **time-scoped blocks** of 2^16 ids, persisting the high-water mark first and recording the grant tick; a block issues ids for ≤10 s [INVENTED] (≈140 years of ids at 300 creating processes) | never reused, also across restore (S6); stable across handoff, Space changes, reconnect | server scripts |
 | Wire entity id | u64 < 2^53 | gateways: keyed Feistel permutation | as EntityId | clients |
-| PlayerId | u64 < 2^53 random | `auth`, first join per (account, world) | stable, unlinkable across worlds | server scripts, own client |
+| PlayerId | u64 < 2^53 random | `auth`, first join per (account, world); keyed derivation (ADR-0008 §D3) | stable, unlinkable across worlds, survives an older restore | server scripts, own client |
 | AccountId | opaque | `auth`, from an identity provider (J1) | global | `auth` only (scripts via `identity.account`) |
 | SessionId | u64 < 2^53 monotonic | `auth` at `/join` | one session | scripts, own client |
 | Client slot | 9 bits + 3-bit generation | gateway | per connection | wire (u16, top 7 bits 0) |
@@ -241,8 +243,8 @@ to subscribing executors, and ADR-0004 caps `space` state size.
 
 | Epoch | Width | Issued by | Changes when |
 |---|---|---|---|
-| `lease_epoch` | u32 | cell manager | every cell or partition lease grant |
-| `authority_epoch` | u32 per entity | accepting Cell of a transfer pair, or `Resolve` (A3) | every authority transfer |
+| `lease_epoch` | u32 per lease (each Cell and partition has its own) | cell manager | every grant of that cell or partition lease |
+| `authority_epoch` | u32 per entity | accepting Cell of a transfer pair, or `Resolve` (A3) | every authority transfer: +1 per linked transfer, +2 per Resolve over verified epochs, never a bare claim (A3); ≥13 years at a sustained 10 transfers/s per entity [computed] |
 | `ownership_epoch` | u16 per entity | authority Cell | OwnershipGrant/Revoke only |
 | fenced-lease `epoch` | u64 per key | lease authority | every grant of the key |
 
@@ -253,7 +255,7 @@ to subscribing executors, and ADR-0004 caps `space` state size.
 | Role | Crate | Does | Holds | Domain | Exposure |
 |---|---|---|---|---|---|
 | `relay` | `vn-relay` | public game UDP, stateless forwarding, cheapest-first admission, attack mode; off-site and outbound-dialled from M3; the separate `web` pool MAY pass TCP 443 through to `front` (T11) | flow table, route-ticket key, `k_gw`, link keys | edge | public UDP (web: TCP 443) |
-| `gateway` | `vn-gateway` | netcode sessions, channels, interest, encoding, wire ids, IDL validation, receipts (P6), routing | sessions, mirrors (no authority); its group's token, route and receipt keys | edge | behind relays |
+| `gateway` | `vn-gateway` | netcode sessions, channels, interest, encoding, wire ids, IDL validation, receipts (P6), routing | sessions, mirrors (no authority); its group's token and route keys, its own receipt key | edge | behind relays |
 | `front` | `vn-front` | internet HTTPS for `auth` and `assets`: TLS, framing, size caps; forwards parsed requests | HTTPS keys | edge | public HTTPS |
 | `egress` | `vn-egress` | outbound broker for `http` and plugin grants (§5.12); passes connected descriptors; MAY go via a relay | — | edge | outbound |
 | `assets` | `vn-assets` | content-addressed bundles; replaceable by any static host | blobs | edge | via `front` |
@@ -280,15 +282,20 @@ Domains (mechanism ADR-0001 rev 4 §4 I5); certificates carry (world, node, role
 - **TD3** Resource executors never create sockets: descriptors are inherited or brokered (bus links by the host's
   supervisor, only to addresses in the cell manager's signed membership; internet connections by `egress`). Plugin
   hosts create sockets only under an approved `net.direct` grant (P8).
-- **TD4 Fail closed.** Public listeners open only after every script and edge child passed its start self-test:
-  canaries in other children's secrets, in the store and behind the management socket are unreadable, and `socket()`
+- **TD4 Fail closed.** A world is **public** when the internet reaches it by any path: a non-loopback listener, a
+  relay link (game or web pool) or a port forward; relay links are dialled under the same gate as binds. It becomes
+  public only after every script and edge child passed its start self-test: canaries in other children's secrets and
+  data, in the store and behind the management socket are unreadable, siblings' memory cannot be opened, and `socket()`
   and `connect()` fail in resource executors. Barriers that count: Linux Landlock (any ABI) or a real distinct uid (an
   unprivileged user namespace cannot give one, S-UNS); Windows AppContainer, or a restricted token whose restricting
-  SIDs exclude the world account, at Low integrity. Without one the world refuses public listeners. macOS is never
+  SIDs exclude the world account, at Low integrity. **Per-child separation:** every child instance whose secret ACLs
+  differ (edge, `front`, `egress`, each secret-holding plugin host, each dedicated child) has its own identity: on
+  Windows its own AppContainer package SID or restricting SID; in Linux uid mode its own uid (Landlock domains already
+  separate children). Every child is non-dumpable. Without a barrier the world refuses public exposure. macOS is never
   public.
 - **TD5 Principals are bound to assignment.** A receiver accepts a resource principal only if the cell manager's
   assignment says the sender hosts that resource, and an acting player or entity only if the sender holds its authority
-  Cell or the context carries a receipt for that player (P6).
+  Cell or the context carries a receipt for that player (P6; service children and nested calls per P6).
 
 `vn-list` is a separate binary and trust domain: no tokens, no world keys, not needed by any world; it delists worlds
 below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉) [INVENTED].
@@ -305,8 +312,9 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
   and release clients warn and grant it no consent-tier capability.
 - **Cluster of one:** every role on one host, children on the network bus over inherited UDS descriptors (mTLS, B6), no
   cluster listener; cell workers default to `max(2, cores − 2)` [INVENTED].
-- **Distributed:** `vn-server run --roles <ids> --join <addr>`, the same code. A single-role node MAY run under systemd
-  or the Windows SCM with `--no-supervisor` and applies its own sandbox.
+- **Distributed:** `vn-server run --roles <ids> --join <addr>`, the same code. A single-role core or edge node MAY run
+  under systemd or the Windows SCM with `--no-supervisor` and applies its own sandbox; script roles always run under
+  the supervisor, which brokers their bus descriptors (TD3).
 - **Consensus from M1:** openraft in every mode, one voter in a cluster of one, growth by `add_learner` then
   `change_membership`, moves by `transfer_leader`, HA by configuration (S-RAFT). ADR-0008 names its storage.
 - **Growth.** Config-only: enrolling or draining cell workers, gateways, relays, service and plugin hosts and store
@@ -336,35 +344,47 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
 - **B11 Enrollment.** `vn cluster enroll --roles --domain` issues a single-use token valid ≤15 min [INVENTED], bound to
   roles and domain, which never change across renewals. Child certificates are issued per spawn and live no longer
   than the child: on exit the supervisor reports it and the cell manager deny-lists the NodeId everywhere. Role table:
-  cell leases only to `cell-worker`, partitions only to `services`, `Resolve` only from `cell-manager`, signing only via
-  `ca` enrollment. Relays have no control-plane RPCs; they receive only signed snapshots (membership, allow-maps) over
-  their link. The CA never runs in the cell manager's process. Placer inputs are fuzzed.
+  cell leases only to `cell-worker`, partitions only to `services`, `Resolve`, `AuthorityRecord` and `AuthorityQuery`
+  only from `cell-manager`, signing only via `ca` enrollment. Relays have no control-plane RPCs; they receive only
+  signed snapshots (membership, allow-maps) over their link. The CA never runs in the cell manager's process. Placer
+  inputs are fuzzed.
 
 ### 3.4 Authority invariants
 
 - **A1** Each entity has exactly one authority Cell. **A2** Relays and gateways hold no authority; recovery takes only
   validated kinematic fields from gateway mirrors, gameplay fields only from checkpoints.
 - **A3 Epoch rules.** A receiver accepts an authority-bearing message only if its (cell, lease_epoch) is current, and:
-  - **Pair continuity:** an Offer carries the entity's epoch *k*; the target issues exactly *k* + 1; the source accepts
-    only an acknowledgement for *k* + 1.
-  - **Third parties** (gateways, neighbour Cells) accept `AuthorityChanged{entity, epoch, holder, previous}` only if
-    epoch > last_known. Epoch = last_known + 1 with `previous` = the last known holder is accepted. On a **gap** (a
-    larger epoch, an unseen entity, an unknown `previous`, or no update for > 2 s [INVENTED]) it is accepted only if the
-    sender's cell-lease bounds contain the entity's position (partition-map check); otherwise the receiver fetches the
-    authority record along the forwarding chain from its last known holder (ADR-0003) and treats the entity as unknown
-    until then. Gaps never raise security events. RESYNC keyframes carry (entity, epoch, holder) and are checked the
-    same way. A Byzantine holder can thus take over only entities inside its own leased bounds.
-  - Offer, Ghost and DamageIntent count only from the entity's current authority in the receiver's view.
+  - **Pair continuity:** an Offer carries the entity's epoch *k* and the source's signature (its certificate key) over
+    the Offer digest (entity, *k*, source cell and lease_epoch, target cell, decision id); the target issues exactly
+    *k* + 1; the source accepts only an acknowledgement for *k* + 1.
+  - **Third parties** (gateways, neighbour Cells) accept `AuthorityChanged{entity, epoch, holder, previous, link}`
+    (RESYNC keyframe entries carry the same fields) without a fetch only if epoch = last_known + 1, `previous` = the
+    last known holder and **both** hold: (i) **bounds and reachability:** the sender's current cell-lease bounds,
+    dilated as in ADR-0002 §D9 (hysteresis H; 300 m in approach strips), contain the claimed position, and it is
+    reachable from the last known position (≤ v_max × elapsed × 1.1 + H); (ii) a **decision link** to the transferring
+    pair: `link` is the previous holder's signed Offer digest naming the sender, or, for discontinuous moves (Space
+    changes, teleports, interior and Instance transitions; (i) then checks bounds only), a cell-manager decision id
+    (PlaceDecision, teleport epoch) from its signed decision stream.
+  - Anything else is a **gap** (a larger epoch, an unseen entity, an unknown `previous`, a failed check, or no update
+    for > 2 s [INVENTED]): the receiver keeps its last verified record, treats the entity as unknown and **fetches the
+    authority record from the cell manager**, which corroborates it with the transferring pair (ADR-0003 §D7) and
+    answers with a signed `AuthorityRecord{entity, epoch, holder, holder lease_epoch, decision id}`, accepted like a
+    Resolve. A bare claim is never accepted on a gap, so no sender can inflate a receiver's epoch.
+  - Offer, Ghost and DamageIntent count only from the entity's current authority in the receiver's verified view.
   - **Unseen Spawn/Ghost** need an id from a block granted to the sender's node within that block's issue window + 2 s
     (§2.5) and the position inside the sender's bounds.
   - **Resolve** (`{entity, epoch, winner, winner lease_epoch, decision id}`, signed by the cell manager, carried with the
     winner's next `AuthorityChanged`) is accepted only if the entity matches, winner = sender, winner lease_epoch = the
-    sender's current lease epoch, epoch > last_known and the decision id is unseen.
-  - Security events only for pair-rule violations, senders failing both the bounds check and the fetch, and failed
-    Resolves. "Highest epoch wins" is never a rule.
+    sender's current lease epoch, epoch > last_known and the decision id is unseen. An `AuthorityRecord` is accepted
+    only as the answer to the receiver's own fetch, with the holder's lease_epoch current.
+  - Security events only for pair-rule violations, invalid links, claims an `AuthorityRecord` refutes and failed
+    Resolves; gaps and fetches never raise one. "Highest epoch wins" is never a rule. **Bound:** a single Byzantine
+    holder cannot capture, in an honest receiver's view, an entity it never held; colluding holders move entities only
+    between themselves, inside their dilated bounds and reachability (RES-18).
 - **A4** The cell manager arbitrates disputed transfers via the sweep, picks one winner and sends `Resolve{epoch = max
-  seen + 2}`; replacement Cells keep entities RECOVERING until Resolve. After a cell-manager restart a holder whose
-  fenced Cell state is intact is re-granted at lease_epoch + 1 and resumes without rehydration (ADR-0003).
+  verified + 2}` (verified: committed checkpoints, signed Offer digests or its own records, never a bare report);
+  replacement Cells keep entities RECOVERING until Resolve. After a cell-manager restart a holder whose fenced Cell
+  state is intact is re-granted at lease_epoch + 1 and resumes without rehydration (ADR-0003).
 - **A5** Only the cell manager issues cell, partition and fenced leases and id blocks; only the authority Cell issues
   OwnershipGrant/Revoke.
 - **A6 Executor-scoped VMs.** Cells own their entity, component and timer state, so a faulted Cell is discarded and
@@ -380,18 +400,30 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
   2,000-player cluster of one; whether the engine carries this is [ASSUMED] until N0/N1 measure it. Checkpoints have
   their own write path ahead of KV (P9).
 - **C3** RTJ retention ≥ C + TTL + sweep + margin = **12 s** [INVENTED]; a source keeps an Offer copy until the target's
-  checkpoint acknowledges the entity and at least the retention. **C4** When Cell X is fenced, every worker returns its
-  RTJ entries naming X with their Offer copies.
-- **C5 Safety** (TLA+, loom, chaos): no duplicate authority, no lost entity. The model includes a Byzantine holder,
-  partial observers and message loss; chaos kills X at 0.5C and 0.9C after an arrival. An entity created < C before a
-  crash and never transferred may be lost.
+  checkpoint acknowledges the entity and at least the retention. Offer copies also ride in the source's checkpoint
+  batches until its first checkpoint ≥ C after the target's acknowledging checkpoint committed, and despawn tombstones
+  `{EntityId, authority_epoch}` for 3C, so every checkpointed entity survives a whole-world crash (ADR-0008 §D4).
+  **C4** When Cell X is fenced, every worker returns its RTJ entries naming X with their Offer copies.
+- **C5 Safety** (TLA+, loom, chaos): no duplicate authority, no lost entity. The model includes a Byzantine holder
+  (also "+1 with correct previous" and epoch inflation), partial observers, message loss and a whole-world crash with a
+  Byzantine checkpoint writer; chaos kills X at 0.5C and 0.9C after an arrival. An entity created < C before a crash
+  and never transferred may be lost.
+- **C6 Checkpoint validation and cold start.** `store` accepts a batch only from the current lease holder (fence floor)
+  and only if every record passes A3: positions inside the writer's dilated leased bounds; an entity new to that Cell
+  carries its inbound link (signed Offer digest, decision id or Resolve) at exactly *k* + 1, or a fresh id from the
+  writer node's block; tombstones only for entities the same Cell's previous batch held. A failing batch is refused
+  with a `repl` security event. A cold start (any whole-world restart, crash or restore) recovers authority from the
+  Raft-committed lease table plus each committed lease's latest validated batch; an EntityId in several batches is
+  decided by pair evidence (the target's record at *k* + 1 linked to the source's Offer copy at *k* wins), else by a
+  cell-manager Resolve. Highest epoch never wins.
 
 ### 3.6 Framework-internal state (D11)
 
 - **S1** One framework store per world, embedded in the data directory and run by `store`, the same implementation at
   every size (D2); no mode needs an external service. It exposes no SQL or owner schema (F5).
-- **S2** It holds checkpoints, session and lock records, KV, management accounts, the audit log and issuance counters;
-  the ConsensusLog uses the same engine in its own directory. **S3** Secrets are never in it (§5.7).
+- **S2** It holds checkpoints, session records (session metadata; keys live in the secrets directory), lock records,
+  KV, management accounts, the audit log and issuance counters; the ConsensusLog uses the same engine in its own
+  directory. **S3** Secrets are never in it (§5.7).
 - **S4** Writes are durable when acknowledged. In distributed mode store partitions are replicated so an acknowledged
   write survives the loss of its writer's host and of any one store host; ADR-0008 SHOULD reuse openraft (one voter per
   partition in a cluster of one) to keep one code path.
@@ -411,7 +443,7 @@ Cargo packages `vn-*` (libraries `vn_*`), one workspace; C/C++ via CMake; "Hold"
 |---|---|---|---|
 | root | `LICENSE-MIT`, `LICENSE-APACHE`, `SECURITY.md`, `deny.toml`, `rust-toolchain.toml` | — | M0; `SECURITY.md` M1 |
 | `abi/` | `vn_adapter.h` (ADR-0005), `vn_client_core.h` (cbindgen), `vn_plugin.h`/`.hpp` (from `vn-idl`), tests | C11, C++23 | M1; plugin M3 |
-| `core/` | `vn-types`, `vn-proto`, `vn-net`, `vn-repl`, `vn-spatial`, `vn-bus`, `vn-mockworld` | Rust | M0-M1 |
+| `core/` | `vn-types`, `vn-proto`, `vn-net`, `vn-repl`, `vn-spatial`, `vn-bus`, `vn-storage` (store engine and log storage, ADR-0008), `vn-mockworld` | Rust | M0-M1 |
 | `server/` edge | `vn-relay`, `vn-gateway`, `vn-front`, `vn-egress`, `vn-assets`, `vn-voice` (deferred) | Rust | M1 relay, gateway; M2 front, egress, assets; M3 off-site relays, web pool |
 | `server/` script | `vn-cell-worker`, `vn-services`, `vn-plugin-host` | Rust | M1; plugin host M3 |
 | `server/` core | `vn-cell-manager`, `vn-ca`, `vn-auth`, `vn-store`, `vn-kv`, `vn-mgmt` | Rust | M1 (mgmt local socket); M2 kv; M5 network mgmt API |
@@ -424,7 +456,7 @@ Cargo packages `vn-*` (libraries `vn_*`), one workspace; C/C++ via CMake; "Hold"
 | `data/mockworld`, `tests/`, `deploy/` | synthetic map (G7); integration, sim, chaos, load, fuzz, conformance (P3-P9, adapters, ABIs); container, compose, k8s, systemd, windows-service, examples, hosting | TOML, Rust, C++ | M1+; hosting M3 |
 
 `vn` subcommands: `new`, `build`, `check`, `verify`, `dev`, `deploy`, `world init`, `cluster enroll|voters`, `backup`,
-`restore`, `admin` (incl. `top`), `plugin fuzz`, `doctor` (`--hosting`, `--exposure`).
+`restore`, `admin` (incl. `top`, `store`, `kv`, `privacy`, `stop`), `plugin fuzz`, `doctor` (`--hosting`, `--exposure`).
 
 ### 4.2 C ABI headers: exactly three
 
@@ -490,8 +522,9 @@ The IDL declares each member's class (ADR-0006).
   not authorization.
 - **P2 Delivery semantics** per class (§5.2).
 - **P3 Idempotency keys.** Every at-least-once call carries a CallId; `vn.durableKey(parts…)` derives deterministic
-  keys (lease key ‖ epoch ‖ slot gives at-most-once per lease and slot). KV, lease and service helpers dedupe for ≥24 h
-  [INVENTED]; plugins get the key as a typed field, HTTP as `Idempotency-Key`.
+  keys (lease key ‖ epoch ‖ slot gives at-most-once per lease and slot). A retry is deduplicated or refused, never
+  applied twice: KV, lease and service helpers dedupe for ≥24 h [INVENTED] within bounded tables and refuse calls behind
+  an eviction watermark (ADR-0008 §D7); plugins get the key as a typed field, HTTP as `Idempotency-Key`.
 - **P4 Fenced leases.** `leases.acquire(key, {holder, ttlS, cooldownS?})` → `Lease{key, epoch}` or `Denied{until}`.
   - The holder is an engagement component: a **scene** (acquire with members pins the members present in the caller's
     Space) or one **entity** with its attachment group (one live copy of a persistent object). Crews, friends and other
@@ -500,8 +533,9 @@ The IDL declares each member's class (ADR-0006).
     it moves the whole holder component.
   - A **fenced operation** (`fence: lease` on KV writes, service and plugin calls and HTTP; IDL `fenced`) is admitted
     only if, at one linearization point in the lease authority, (key, epoch) is current, the actor is a member of the
-    holder component and the actor's Space is the active Space. The lease travels with it; KV rejects stale epochs
-    atomically with the write.
+    holder component and the actor's Space is the active Space. The **receiving host** requests admission for the
+    TD5-bound actor (`store` for KV, the plugin host or service runtime for calls, `egress` for HTTP), never the
+    caller's runtime. The lease travels with it; KV rejects stale epochs atomically with the write.
   - On `entity.arrived{reason: "recovered"}` the runtime re-checks an entity lease before scripts run and despawns a
     stale copy. The holder renews within `ttlS`; release or expiry starts the optional world-scoped cooldown.
   - Conformance: a holder forced across two Spaces attempts the same fenced operation from both under chaos, and
@@ -514,18 +548,30 @@ The IDL declares each member's class (ADR-0006).
 - **P6 Caller context.**
   - **Asserted:** the runtime attaches (resource, side, node, acting player or entity, SpaceRef, CallId, trace);
     receivers bind it to assignment (TD5). A compromised script child can assert the resources and players it hosts.
-  - **Attested:** for client events tagged `@vn attest` the gateway issues a receipt: an Ed25519 signature by its
-    group's receipt key over (world, gateway, session, PlayerId, event type, payload digest, client sequence, tick,
-    expiry ≤30 s [INVENTED]). Handlers MAY attach it downstream. Verifiers check it against the receipt key set `auth`
-    publishes (signed, rotated daily) and enforce single use per (session, sequence): the plugin host for plugin
-    services, owner backends with the SDK's reference verifier. A compromised child can only replay receipts it
-    received, once, within expiry, for their payload. Owners choose what to require.
+    Nested calls forward the inbound receipt; gateways attach one (audience = the target service) to
+    `client->service` events too, and a service child asserts a player only with that player's receipt ≤30 s old,
+    else the call is service-originated.
+  - **Attested:** for client events tagged `@vn attest audience=<plugin:<p>/<svc> | https://<host>>` the session's
+    bound gateway (T12) issues a receipt: an Ed25519 signature by its own receipt key over (world, gateway, session,
+    PlayerId, event type, audience, payload digest, gateway `attest_seq`, tick, UTC `exp` ≤30 s [INVENTED]). A call
+    that spends it also carries the attested event record (≤ its max-bytes).
+  - **Verification, before invoking** (the plugin host, the service runtime, or owner backends with the SDK's
+    reference verifier): the key set `auth` signs under a per-world attestation root that owners pin (keys rotate
+    daily; the set is re-fetched ≤60 s [INVENTED]); signer = the session's bound gateway; audience = self; `exp`;
+    single use per (session, `attest_seq`), refusing receipts older than the verifier's start unless its replay cache
+    persists; the payload digest recomputed from the carried record; and every argument bound by `receipt-bind(...)`
+    (ADR-0006) equal to its attested field. The callee gets the verified player and event (`ctx.attested`) and acts
+    only for that player.
+  - **Bound:** a compromised child can spend only receipts it received, once per audience, within `exp`, on calls whose
+    bound arguments equal what the player sent; `vn idl lint` makes every unbound argument an explicit owner choice.
+    Owners choose what to require.
 - **P7 HTTP:** a per-resource destination allow-list under §5.12; connections opened by `egress`, never by scripts.
 - **P8 Plugin services.** Plugins (`vn_plugin.h`) provide IDL services, identity providers and hooks. A resource calls
   one only with the world-config grant `plugin:<plugin>/<service>[#<method>]`. The plugin's signed manifest declares
   what it provides and needs (egress destinations, `net.direct` for drivers that open their own sockets, its data
-  directory, its secrets), and the plugin host enforces it; plugins receive caller context and receipts. Code that must
-  not share a principal with co-hosted code runs with `isolation = "dedicated"` in its own child.
+  directory, its secrets), and the plugin host enforces it; plugins receive caller context and the host-verified
+  `ctx.attested` (P6). Code that must not share a principal with co-hosted code runs with `isolation = "dedicated"` in
+  its own child.
 - **P9 KV.** One namespace per resource: get, set, delete, compare-and-set on a version, paged prefix list; keys
   ≤256 B, values ≤16 KB, 64 MB and ≤200 writes/s per resource with a 2 s burst [INVENTED, config]. Single-key only, so
   no lock spans a script yield. Durable on ack; a fair per-resource write queue below checkpoint priority (conformance:
@@ -580,7 +626,11 @@ removed only on real Space changes.
   world keys; a central identity MAY issue Ed25519 assertions (ADR-0007).
 - **T3** Token keys are per world (per gateway group where possible), rotated daily with overlap, then destroyed; no
   forward secrecy, documented (S-NC). **T4** No privileges in token user data; `Hello` is checked against the `/join`
-  record. **T5** Resume tickets are single-use, bound to a client secret, sealed with a separate key.
+  record. **T5 Proof-of-possession resume.** `/join` registers a per-session Ed25519 resume public key, covered by the
+  identity proof (J1); `/resume` signs (ticket_id ‖ WorldId ‖ a single-use `auth` nonce ‖ the next key) with the
+  current key. No resume secret ever transits `front`, and `front` cannot substitute a key. Tickets are single-use,
+  sealed with a separate key that the runbook rotates (outstanding tickets void) when `front` is suspect. Residual:
+  TMR-6 (§9).
 - **T6 Relay addresses.** Tokens list relays, never gateways: the top three of the account's pool by
   `HMAC(k_sel[epoch], PlayerId ‖ relay_id)`; new or low-reputation accounts use a probation pool rotated per wave; under
   attack `RelaySet` goes only to the attacked relays' sessions, in groups with disjoint replacements, with attribution
@@ -613,11 +663,11 @@ removed only on real Space changes.
 | Key / credential | Holder | Rotation |
 |---|---|---|
 | Connect-token key | `auth` + one gateway group | daily, overlap, destroy |
-| Resume-ticket key | `auth` | daily |
+| Resume-ticket key; per-session resume keys (Ed25519) | `auth`; the client (`auth` keeps the public key) | daily and on `front` suspicion; each `/resume` |
 | Route-ticket key | `auth`, gateways, relays | daily |
 | `k_epoch` → `k_gw` (relays, gateways), `k_sel` (`auth`) | `auth` | per relay epoch |
 | Relay-link keys | one mTLS session (TLS exporter) | per session |
-| Receipt keys (Ed25519); receipt key set signed by `auth` | one gateway group; public set to verifiers | daily |
+| Receipt keys (Ed25519); key set signed under the per-world attestation root (owners pin it) | one gateway; `auth` | daily |
 | Session-signed resource list (Ed25519) | `auth` | with token keys |
 | Root CA (offline) → intermediate (`ca`) → node certificates ≤24 h, child certificates per spawn | operator, `ca` | per certificate |
 | Enrollment tokens | `ca` | single-use, ≤15 min |
@@ -629,19 +679,21 @@ removed only on real Space changes.
 | Client compile-cache MAC key | client install | per install |
 | Management accounts (passkeys, recovery codes hashed in the store) | `mgmt` | operator |
 
-**Secrets** live in a separate directory (0700/0600; Windows ACL) with one subdirectory per child kind, readable only by
-that child (TD4); never inline in config, environment or argv (`vn doctor` refuses them). Token and route keys are
-generated per boot where rotation allows.
+**Secrets** live in a separate directory (0700/0600; Windows ACL) with one subdirectory per child
+(`secrets/plugins/<id>/` per plugin), readable only by that child's identity (TD4 per-child separation); never inline
+in config, environment or argv (`vn doctor` refuses them). Token and route keys are generated per boot where rotation
+allows.
 
 ### 5.8 Telemetry and data protection
 
 Product telemetry is opt-in, default off; the framework never phones home (D3). Security and anti-cheat logging is
 mandatory, held by the operator, who controls framework and owner data (guidance: Art. 6(1)(f) with Recital 49,
-S-GDPR). Minimised: pseudonymous per-world ids, no AccountIds or IPs as metric labels, IPs truncated after 30 days, raw
-security events ≤90 days [INVENTED]. Captures per incident only (≤14 days, never voice or keys); crash dumps opt-in and
-scrubbed; client error reports are a capped, rate-limited IDL event with fuzzed ingestion and escaped logs. The project
-ships a privacy/DPA template, erasure tooling for framework-held data and a 72 h breach runbook; the security event
-schema is in `spec/threat-model.md`.
+S-GDPR). Minimised: pseudonymous per-world ids, no AccountIds or IPs as metric labels; privacy-protective defaults of
+IPs truncated after 30 days and raw security events kept 90 days [INVENTED], which the operator (the controller) MAY
+extend with a recorded justification (e.g. a legal hold) that `vn doctor` reports. Captures per incident only (≤14
+days, never voice or keys); crash dumps opt-in and scrubbed; client error reports are a capped, rate-limited IDL event
+with fuzzed ingestion and escaped logs. The project ships a privacy/DPA template, erasure tooling for framework-held
+data and a 72 h breach runbook; the security event schema is in `spec/threat-model.md`.
 
 ### 5.9 Time dilation
 
@@ -789,7 +841,10 @@ service turn, A6).
 
 - **J1** Identity providers are pluggable through an IDL interface, built in or from plugins: built in are
   `device-key` (a client-held Ed25519 key per install and world) and `oidc` [INVENTED choice]. Owners choose which are
-  enabled; `auth` maps (provider, subject) to an AccountId and a per-world PlayerId. Entitlement is [UNKNOWN] (Q-021).
+  enabled; `auth` maps (provider, subject) to an AccountId and a per-world PlayerId. Every proof binds a single-use
+  `auth` nonce, the world audience and the session's resume key (device-key signatures over nonce ‖ WorldId ‖ key;
+  OIDC `aud` and a `nonce` derived from them), so a proof seen at `front` can be neither replayed nor re-bound (T5).
+  Entitlement is [UNKNOWN] (Q-021).
 - **J2** `/join` order: identity → issuance caps → capacity (J4) → owner hook (J3) → token. Everything answers at login
   over HTTPS; nothing waits in-world.
 - **J3** One `connection.request` handler per world (service method or plugin) receives the PlayerId, the claims its
@@ -808,8 +863,8 @@ service turn, A6).
 | Milestone | Scope | Exit criteria (ADRs refine) |
 |---|---|---|
 | **M0** Foundations (Phase 0) | skeleton, CI tier 0, licence files, SPDX, `deny.toml`, dynamic-dependency check; this sheet accepted | CI green; seeded D3DX9-include, architecture and licence violations fail |
-| **M1** Cluster of one + mock client (Phase 1, N0) | minimal supervisor; core children (one-voter cell manager, `ca`, store, auth, local-socket mgmt); edge child; ≥2 cell workers, services; checkpoints and RTJ; static Cells with layer groups (base Space only); A3 rules; attributed quarantine; `vn-mock-client`, `vn-bot`, `SECURITY.md` | 200 bots at tick p99 < 15 ms; seeded Cell panic quarantines only the attributed session; child abort recovered with ring attribution; cell-manager, store and auth child kills recover within RTO, and a supervisor kill leaves no orphans; serialize-always green; RTJ chaos: 0 duplicate, 0 lost; an entity with ≥3 transfers outside a gateway's subscription routes correctly on return without a security event; store latency measured |
-| **M2** Scripting and primitives (Phase 2) | Luau and TS both sides; IDL codegen; hot reload; P1-P7, P9; `device-key`, `oidc`, J3/J4 hooks; `front`, `egress`, `assets`; production layout with the fail-closed self-test; deterministic `vn-tsc`, `vn verify`, attestations; Luau fuzzing; TS differential suite; backup/restore | example gamemode in both languages on both sides; reload < 1 s; hostile-client fuzz clean; A6 test; primitives conformance (P4 split holder, stale copy, P9 hostile resource, replayed/expired receipts); I5 escape tests on Linux and Windows, "no Landlock, single uid" refuses public listeners; I5 overhead ≤10% tick p99 [INVENTED] |
+| **M1** Cluster of one + mock client (Phase 1, N0) | minimal supervisor; core children (one-voter cell manager, `ca`, store, auth, local-socket mgmt); edge child; ≥2 cell workers, services; checkpoints and RTJ; static Cells with layer groups (base Space only); A3 rules; attributed quarantine; `vn-mock-client`, `vn-bot`, `SECURITY.md` | 200 bots at tick p99 < 15 ms; seeded Cell panic quarantines only the attributed session; child abort recovered with ring attribution; cell-manager, store and auth child kills recover within RTO, and a supervisor kill leaves no orphans; serialize-always green; RTJ chaos: 0 duplicate, 0 lost; an entity with ≥3 transfers outside a gateway's subscription routes correctly on return without a security event; a "+1 with correct previous" claim without a link and a poisoned checkpoint batch capture nothing, and a whole-world power cut loses no checkpointed entity (C6); store latency measured |
+| **M2** Scripting and primitives (Phase 2) | Luau and TS both sides; IDL codegen; hot reload; P1-P7, P9; `device-key`, `oidc`, J3/J4 hooks; `front`, `egress`, `assets`; production layout with the fail-closed self-test; deterministic `vn-tsc`, `vn verify`, attestations; Luau fuzzing; TS differential suite; backup/restore | example gamemode in both languages on both sides; reload < 1 s; hostile-client fuzz clean; A6 test; primitives conformance (P4 split holder, stale copy, P9 hostile resource, replayed/expired, substituted-argument, cross-audience and foreign-gateway receipts); resume-proof negative test; I5 escape tests incl. sibling probes on Linux and Windows, "no Landlock, single uid" refuses public exposure; I5 overhead ≤10% tick p99 [INVENTED] |
 | **M3** Distributed (Phase 3, N1-N3) | multi-host bus, role-bound enrollment, child-certificate revocation; store replication; off-site relays, web pool, DNS-01/CAA checks; T9; plugin hosts and P8; tenant separation, `vn doctor --hosting/--exposure`; runbooks, tested restore; Raft-adapter chaos; TLA+ (partial observers, loss, Byzantine holder) | 2,000 bots per box; 10k on a small cluster; 0 duplicate and 0 lost entities in 10^6 transfers under chaos; Attacks C, E′, F pass in both modes; ADR-0007 accepted before any public world |
 | **M4** Layers and 50k (N4-N6) | placer, layers, drain, group-edge attachment, deferred admission, predictive approach placement, split/merge, 3-voter HA | 2k/5k crowds layered with no queue; L10 within budget for the worst crosser class; L13 within V7(c) budgets; 50k bots in one world: design target, benchmark-gated (no GTA platform has exceeded 2,048 slots) |
 | **M5** Platform (Phase 4) | network management API (ADR-0007), `vn-list` delisting, launcher + TUF updater + SDK channel, voice ADR | launcher → browser → join with `vn-mock-client` |
@@ -856,8 +911,9 @@ Round 4:
 - **W5** All resource code runs in script children when public listeners are open; provenance gates only eval and
   the non-public opt-out. Rejected: the signer-based trigger.
 - **W6** Minimal supervisor, core children and an edge HTTPS front. Rejected: the supervisor as core parent, and
-  systemd/SCM as the only supervisor (no portable descriptor brokering; allowed for single-role nodes).
-- **W7** A3 pair rule plus gap rule with a bounds check. Rejected: exact +1 at every receiver, and an entity directory.
+  systemd/SCM as the only supervisor (no portable descriptor brokering; allowed for single-role core and edge nodes).
+- **W7** A3 pair rule; third-party +1 only with bounds, reachability and a decision link; gaps answered by the cell
+  manager (r4.1). Rejected: exact +1 at every receiver, an entity directory, and gaps accepted on a bounds check alone.
 - **W8** Resource executors never create sockets; `egress` brokers internet connections (found while revising: rev 2
   denied sockets to script children yet offered `http:fetch`).
 - **W9** Predictive approach placement and authored venues, not more group splits (G4). LP's dynamic-bubble fallback
@@ -870,26 +926,17 @@ adopted defaults (Q-026 with J4, D4 scope, district-sized Regions, the cluster-o
 public M3 world). (4) Acknowledge ADR-0004's X1-X15 dialect list. (5) Approve glibc as the recorded LGPL entry and the
 GCC runtime-exception reading (ADR-0001 rev 4 §11). (6) Accept this sheet with ADR-0001 rev 4.
 
-**Hand-offs this round.** Each document maps every finding aimed at it in a "Revision 4" changelog, contradicts nothing
-here and is ≥25% shorter than its predecessor where one exists.
-- **network-architect (ADR-0002/0003):** vocabulary and renames; A3/A4, the TLA+ scope and the M1 gap test; L0, L2,
-  L5(f), L6, L11; V3, V7(a)/(c) with L10/L13, V8, V9; the fenced check and active-Space moves in the cell manager (P4);
-  gateway receipts (P6); T6-T12; egress residual and relay egress; B11 relay rights; node behaviour on core-child
-  restarts.
-- **runtime-architect (ADR-0004/0006):** delete ledger, items, escrow, `db`/`econ`, `db.tx`, the fuel/bank canonical
-  example and `holder: crew`; add a non-normative "economy on a DB plugin" example on P3/P4/P6; IDL and API for P1-P9
-  (`@vn attest`, `fenced`, delivery class, `plugin:` grants, `kv`), placement API (L0), identity-provider interface and
-  hooks (§5.20); §2.4 base-Space rules; §5.12 eval; §5.6/§5.17 attestations, digests, compile placement; renames;
-  `vn-luau-dap`.
-- **server-engineer (ADR-0008 "Framework state and owner data access", new):** S1-S6 with numbers (engine, replication,
-  openraft adapter and pin, fsync policy measured against C2 and P9, KV fairness, session and lock records,
-  backup/restore with id and epoch advancement, secrets layout); owner data: plugin services and HTTP as the only
-  owner-DB paths, per-resource credentials, `net.direct` (RES-8).
-- **security-engineer (`spec/threat-model.md` v0):** assets, TD1-TD5, attacker classes, the event schema and a bound
-  for every residual below; then the round-4 T4 sign-off.
-- **gameplay-designer (`design/layering-policy.md` rev 2):** align with L0-L12 and V1-V9; remove QBCore lines (paraphrase,
-  link only); adapter-class K; `rp_city` threshold; approach seams and authored venues; the bubble rejection (W9);
-  police, wanted and economy content marked as non-normative examples.
+**Hand-offs.** Round 4's hand-offs landed (the r4 review records each); revision 4.1 applied its majors. Open r4
+minors, with owners (text before acceptance unless a gate is given):
+- runtime-architect: ADR-0004 §e example on ADR-0006 §3b's signatures (amounts from the plugin, accepted party members,
+  `ctx.attested`'s player only) and SR8 as non-normative guidance; ADR-0004 §d.2 receiving-host admission (P4) with
+  per-resource fence and lease quotas and heartbeat priority (with network-architect, M2).
+- chief-architect with network-architect and gameplay-designer: per-class V7(c)/L13 budgets, the L0 placement input
+  list (LP B4-B6) and one Space-change/drain policy enum.
+- network-architect: T11 vs PROXY v2 DGRAM; REBIND clear-sequence key `k_rb` and F-3 (M3); the DNS-01 credential's
+  holder (never `front`, M3); ADR-0002/0003 length.
+- server-engineer: signed backups (M2); per-resource HTTP credentials injected by `egress` (F-6, M2); forged-ring
+  session caps (Q5, M1). ADR-0008 hand-off 1 landed in r4.1 (§2.5, §2.6, §4.1, P3).
 
 **Later:** research-analyst (D8/D9 banners on two research files, the RFC date fix, primary Microsoft sources on
 AppContainer and restricted tokens with inherited pipes); tooling-engineer (licence, SPDX and dynamic-dependency checks,
@@ -902,8 +949,8 @@ AppContainer and restricted tokens with inherited pipes); tooling-engineer (lice
 |---|---|---|---|---|
 | RES-1 | Hot-spot fill inside a group (V7 c) | L5(f), approach seams, venues; L13 budgets | network-architect + gameplay-designer | M4 |
 | RES-2 | Blind strip, "moved by nobody", no precedent at vehicle speed | chokepoint edges; L10 on the worst class; prototype | network-architect | prototype M3, budget M4 |
-| RES-3 | A compromised script child asserts context for what it hosts and replays its receipts once within 30 s | TD3-TD5, P6, dedicated isolation | security-engineer | T4 r4; M2 tests |
-| RES-4 | A compromised gateway signs receipts for its group's sessions | per-group keys, daily rotation, edge sandbox | security-engineer | threat model |
+| RES-3 | A compromised script child asserts context for what it hosts (≈330 players per sim child at 50k) and spends receipts it received once per audience within 30 s, only with the arguments the player sent | TD3-TD5, P4 receiving-host admission, P6 binding, dedicated isolation | security-engineer | M2 (receipt conformance) |
+| RES-4 | A compromised gateway signs receipts for its own sessions (≈5,000) | per-gateway keys, bound-gateway check, daily rotation, edge sandbox | security-engineer | M2 drill; M3 runbook |
 | RES-5 | A fenced operation admitted just before its actor leaves lands later | ≤20 s call deadline | runtime-architect | M2 |
 | RES-6 | Hosts with no barrier (TD4) cannot open public listeners | refusal, `vn doctor` guidance | tooling-engineer | M2 |
 | RES-7 | Windows AppContainer with inherited pipes is [ASSUMED] | M2 spike, primary sources | server-engineer + security-engineer | M2 |
@@ -917,6 +964,18 @@ AppContainer and restricted tokens with inherited pipes); tooling-engineer (lice
 | RES-15 | Network management RBAC/step-up/audit unwritten (ADR-0007) | local socket only until accepted | server-engineer + security-engineer | before any public M3 world |
 | RES-16 | Entity created < C before a crash, never transferred, may be lost | ≤5 s | network-architect | M1 |
 | RES-17 | `rp_city` value, dialect list, Q-015, Q-025 | defaults kept | gameplay-designer, human | M4, acceptance |
+| RES-18 | Colluding Byzantine holders move entities between themselves inside their dilated bounds (H ≤125 m at a 250 m/s planning speed [INVENTED]; +300 m in approach strips) | A3 bounds, reachability and links; cm fetch | network-architect | FZ-7 M1; TLA+ before M3 |
+| TMR-1, TMR-2 | Positional ESP inside the interest set; D4 owner-reported damage | interest caps; damage-deficit review | network-architect | M4; M2 |
+| TMR-3 | On-path REBIND move | availability only (AEAD) | network-architect | M3 |
+| TMR-4, TMR-5 | Hostile world vs player PC; operator sees player IPs and granted claims | §5.17 caps, ceiling, SLA, floor; launcher privacy note | security-engineer + scripting-engineer; tooling-engineer | M2 fuzz, M5 floor; M5 |
+| TMR-6 | Compromised `front` (after T5) | it can hijack each join or resume passing through it during the compromise, for that one connection; it can resume no session after cleanup | network-architect | M2 (`front` ships; resume-proof test) |
+| TMR-7, TMR-8 | Probation fault loop; release-key collusion | F-7 drop list and budget; 2-of-3 targets plus both builders | server-engineer; tooling-engineer | before any public M3 world; M5 |
+| R8-1, R8-2 | redb 5.0 maturity; drives that ignore fsync | exact pin, 2PC, tags, crash suite, SQLite fallback (human licence approval); 3 voters on distinct hosts | server-engineer | M1; M3 |
+| R8-3, R8-4, R8-5 | Distributed backup cut needs skew < C; restore advancement relies on caps and the clock; erasure cannot reach backups | skew retried; ×2 + 24 h margin; erasure log re-applied, `backup.keep` | server-engineer (+ security-engineer for R8-4) | M3; M2; M2 |
+| R8-6 | A compromised script child reaches the KV and plugin grants of the resources it hosts | TD5, `isolation = "dedicated"` | security-engineer | M2 |
+
+Threat-model findings: F-1 M2 (J3); F-2 adopted (T5, J1; TMR-6); F-3 M3; F-4 and F-5 adopted in P6 (M2 tests); F-6 M2
+(egress ships); F-7 before any public M3 world (TMR-7); F-8 M3.
 
 ## Changelog
 
@@ -933,38 +992,16 @@ singleton leases → P4; value intents → P6 receipts; `kv.cluster` → P9; pre
 gamemode locks; world objects → L12 projections; drop claims → V5 reach; persistence → §3.6; admin → §5.18. **Added:**
 §1, §3.6, §5.3, §5.20, TD1-TD5, T11, T12. **Length:** 127,999 → ≈89,800 bytes (−30%), 19,728 → ≈13,700 words (−31%).
 
-| Finding | Resolution |
+The per-finding mapping table (RED-n, SEC-n of r3) was removed in revision 4.1 for length; the r4 reviews' "Earlier
+findings: status" tables record every outcome.
+
+## Revision 4.1 — 2026-11-29 (paragraph fixes from `../adr/reviews/2026-11-29-review-r4.md`)
+
+| Finding | Change |
 |---|---|
-| SEC-1 (critical) Postgres role escape, direct ledger calls | Moot under D11 (F2, W1): no SQL broker, ledger or framework DB. Replaced by F6 owner guidance (per-resource credentials) and plugin-service scoping (P8 grants, TD5, dedicated isolation) |
-| RED-4; RED-5 / SEC-3; SEC-4 | Moot under D11 (W2). SEC-3's lesson kept in P9: single-key KV, no interactive transactions, fair queue below checkpoints, conformance case |
-| RED-3 / SEC-2 crew-held singleton pays twice | Generalized: P4 scene or entity holder, one active Space moved only with the component, membership + Space check at one linearization point, split-holder test (W3) |
-| RED-8 / SEC-10 forged acting player | Generalized: P6 asserted vs attested context, single-use Ed25519 receipts, TD5, dedicated isolation; RES-3 |
-| RED-1 hot spots without fill moments; cap below R3 | V7(c), L5(f) predictive placement and approach seams, L13 budgets, L6 cap ≥ R3 peak; RES-1 (M4) |
-| RED-2 exact +1 drops legitimate changes | A3 pair continuity, gap rule with bounds check and forwarding fetch, no gap events, RESYNC keyframes; C5 model; M1 test (W7) |
-| RED-6 / SEC-9 / SEC-8 I5 fails open, signer trigger | TD2-TD4, §3.2 (fail-closed self-test, Landlock or real uid only, no opt-out with public listeners), §5.7 no secrets in env/argv, §5.17 compile placement; mechanism ADR-0001 I5 |
-| RED-7 / SEC-19 supervisor and auth HTTPS in the core parent | §3.1 `front`, separate `auth`; §3.2 minimal supervisor (W6); death table and M1 chaos |
-| RED-9 threat model missing | security-engineer writes v0 this round (§5.19, §9); ADRs stay Proposed until the r4 T4 sign-off |
-| RED-10 blind-strip mean | V7(a) per-crosser distribution, worst-class budget; V3, V9 |
-| RED-11 / SEC-5 REBIND replay and drop | T9 |
-| RED-12 / SEC-6 PROXY v2, ACME via relays, DNS, egress IP | T11, §5.15 egress residual (RES-9) |
-| RED-13 two SessionBinds | T12 |
-| RED-14 Raft store, restart, young openraft | S5, A4 re-grant, exact pin and chaos (RES-12) |
-| RED-15 / SEC-7 quarantine weaponisable | §5.14 Q1-Q6 |
-| RED-16 u32 Space ids | §2.5 u64 |
-| RED-17 base-Space broadcast | §2.4 |
-| RED-18 restore into DRAINING; SEC-21 lock record lost in linger | L11 |
-| RED-19 signer opt-out, secret provisioning | TD2; §5.7 per-child secrets |
-| RED-20 GPL wording, FiveM terms; RED-21 stale LP and research, bubble | §5.16, §0, §4.4; hand-offs (§9); W9 |
-| SEC-11 drop reach | V5 (escrow moot) |
-| SEC-12 client-reported K; SEC-13 srtt rewind lever | L2; V8 |
-| SEC-14 CGNAT deny; SEC-15 enumeration cost | T10; T6, RES-10 |
-| SEC-16 eval grants and cross-resource flow | §5.12, RES-14 |
-| SEC-17 `vn verify` on nodes | §5.6, §5.17 attestation, fail closed |
-| SEC-18 plugin privileges, DT_NEEDED, resmon | P8, RES-13, §4.4; mechanism ADR-0001 §2 |
-| SEC-20 Resolve replay, untimed blocks | A3, §2.5 |
-| SEC-22 child certificates, relay control-plane reads | B11 |
-| SEC-23 loopback metrics, LAN dev bind | §5.18, §3.2 |
-| Earlier partials: red team #9, security #14, SE-3 / security #6 / security #8, red team #4 / security #12 | TD1-TD5 + ADR-0001 I5 / P4 / moot (W2) / §5.14 |
-| Earlier partials: red team #16, #17; SE-16; SE-17; RT-1 | RES-17; research-analyst; Q-025; RES-15; C5 extended |
-| r3 cross-document items | T7 and the key split; B11 relays; 20 s deadline (§5.2); four digests; `record.deleting` moot; `vn-luau-dap`; renames; ADR-0003's hot-spot clause, interp clamp and 200 ms exception (L2, V8); dialect pending; per-child secrets; `front`; P4 holder; DRAINING; V9; L6 vs R3; `vn verify`; TD4 default; dev bind; threat model |
-| Found while revising | `egress` (W8); restore must not reuse ids or epochs (S6); drivers that open sockets → `net.direct` (RES-8); `ca` moved to M1, because M1 children need mTLS certificates and B11 keeps the CA out of the cell manager |
+| RED4-1 / SEC4-2 (major) A3 "+1" path unchecked; gap epoch inflation | A3: third-party +1 only with bounds + reachability **and** a decision link (signed Offer digest or cm decision id); everything else is a gap answered by a cm-signed `AuthorityRecord`; Offers signed; bound restated (RES-18); A4 Resolve from verified epochs; B11 cm-only `AuthorityQuery`; W7; C5 model; M1 exit |
+| RED4-2 / SEC4-1 (major) receipts not bound to the call | P6: `receipt-bind`, attested record carried and digest recomputed, audience, bound-gateway signer, per-gateway keys, UTC `exp`, pinned attestation root, gateway `attest_seq`; RES-3/RES-4 bounds and M-gates; M2 exit |
+| RED4-3 / SEC4-5 (major) F-2 not adopted | T5 proof-of-possession resume, key covered by the identity proof; J1 nonce-, audience- and key-bound proofs; key table; TMR-6 registered |
+| SEC4-3 (major) per-kind sandbox identities | TD4 per-child separation, non-dumpable children, sibling probes; §5.7 per-child secrets; M2 exit |
+| SEC4-4 / RED4-4 cold start "highest epoch wins" | C3 Offer copies and tombstones in batches; new C6 write-time validation and cold start from the lease table, pair evidence, else Resolve |
+| Minors in the same paragraphs | TD4 "public" = reachable by any path (SEC4-11); `--no-supervisor` only for core/edge roles (SEC4-16, W6); nested-call and `client->service` receipts (RED4-6, F-5); P4 admission requested by the receiving host (RED4-7, SEC4-8 part 2); §3.1 per-gateway receipt key, P8 `ctx.attested`, F6 amounts never from resource arguments; §2.6 `authority_epoch` headroom (SEC4-2 part 4); ADR-0008 hand-off 1 (RED4-14: `vn-storage`, admin subcommands, PlayerId note, per-lease `lease_epoch`, P3 "deduplicated or refused"); §5.8 retention as operator-extendable defaults; S2 "session metadata (keys live in the secrets directory)"; register gains RES-18, TMR-1..8, R8-1..6 and F-gates (RED4-5); remaining minors listed under §9 Hand-offs |

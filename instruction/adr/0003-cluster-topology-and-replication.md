@@ -1,7 +1,8 @@
 # ADR-0003: Cluster topology, Regions, layer groups, Cells and replication for one world of up to 50,000 players
 
-- Status: **Proposed** (revision 4) until the round-4 T4 sign-off on `spec/threat-model.md` v0 (contracts §5.19).
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
+- Status: **Proposed** (revision 4.1) until the round-4 T4 sign-off on `spec/threat-model.md` v0 (contracts §5.19).
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
+  `reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
 - Reviews: r1 `reviews/2026-11-28-review-0001-0006.md`, r2 `reviews/2026-11-28-review-r2.md`, r3
   `reviews/2026-11-29-review-r3.md` (red team: changes required; security: accept with edits).
 - Date: 2026-11-28 (rev 1-3), 2026-11-29 (rev 4). Author: network-architect. Reviewers: chief-architect (acceptance),
@@ -106,10 +107,12 @@ authority spaces and layers are invisible to clients; every decision that moves 
 - **Node sessions:** a 1 s heartbeat renews all of a node's leases; TTL 5 s; self-fence after 4 s unacknowledged;
   reassignment ≥6 s after the last ack. Clocks (B8): drift ≤1,000 ppm; per-node tick offset (warn at 5 ms).
 - **Budgets at 50k:** ≈200 node sessions (153 cell-worker children + ≈45 others [ASSUMED]) and heartbeats/s (budget
-  1,000); ≤1,000 log appends/s; ≤1,000 placer decisions/s (≈405 expected); ≤2,000 fenced checks/s [INVENTED; N3].
+  1,000); ≤1,000 log appends/s; ≤1,000 placer decisions/s (≈405 expected); ≤2,000 fenced checks/s and ≤2,000
+  authority fetches/s [INVENTED; N3].
 - **Replicated partition map** (versioned deltas): Cell leases, the **layer table** `{LayerGroupId → [(layer i,
-  SpaceId, OPEN | DRAINING, [(RegionId, AuthSpaceId)])]}`, interior-copy and Instance tables. Entity location comes from
-  `AuthorityChanged` plus the forwarding chain (§D7); no entity directory.
+  SpaceId, OPEN | DRAINING, [(RegionId, AuthSpaceId)])]}`, interior-copy and Instance tables, and a **signed decision
+  stream** (PlaceDecision ids, teleport epochs, Resolves) that receivers use as A3 decision links. Entity location
+  comes from `AuthorityChanged` plus cm-answered fetches over the forwarding chain (§D7); no entity directory.
 - **Lazy Region-layers (G5):** Cells of (R, i) are leased only while a layer-i entity is within interest + ghost lead of
   R, released after 60 s empty. **Ids:** EntityId blocks of 2^16 per creating process, high-water mark logged first,
   grant tick recorded, ≤10 s of issuance per block (§2.5); no id reused, also across restore (S6); t0 in the log.
@@ -215,43 +218,55 @@ authority spaces and layers are invisible to clients; every decision that moves 
 ### D7 Authority, ownership, epochs and the transfer machine (A1-A6, C1-C5)
 - **Epochs (A3):** `lease_epoch` fences Cells. `authority_epoch` (u32) obeys **pair continuity**: the Offer carries k,
   the accepting Cell issues exactly k + 1, the source accepts only k + 1; it jumps only by a signed `Resolve` carried in
-  the winner's next `AuthorityChanged{entity, epoch, holder, previous}`. `ownership_epoch` (u16) changes only on
-  OwnershipGrant/Revoke. Third parties use the **gap rule** (receiver table ADR-0002 §D9); "highest epoch wins" is never
-  a rule.
+  the winner's next `AuthorityChanged{entity, epoch, holder, previous, link}`. `ownership_epoch` (u16) changes only on
+  OwnershipGrant/Revoke. Third parties accept +1 only with dilated bounds, reachability and a decision link, and fetch
+  everything else from the cell manager (receiver table and gap rule ADR-0002 §D9); "highest epoch wins" is never a
+  rule.
 ```
  per (entity, cell): ABSENT | GHOST | ACTIVE | OFFERING | RECOVERING
  A (ACTIVE @k) on crossing past H | PlaceDecision(space, id) | interior or Instance transition: ACTIVE→OFFERING, RTJ_out
- ── Offer{e, k, unit, state@n, owner, ownership_epoch, owner_seq, components, timers, links, attach, decision_id} ──► B
+ ── Offer{e, k, unit, state@n, owner, ownership_epoch, owner_seq, components, timers, links, attach, decision_id, sig_A} ──► B
  ── later owner updates for e on the same ordered link ──►
                                  B: pair check, bounds or decision_id, deferred admission; not admissible → Defer: A stays @k
-                                 admissible → ACTIVE @k+1, RTJ_in; A keeps a forwarding entry
-                                 AuthorityChanged{e, k+1, B, previous A} in delta(n+1) → gateways route to B
+                                 admissible → ACTIVE @k+1, RTJ_in, keeps sig_A as e's inbound link; A keeps a forwarding entry
+                                 AuthorityChanged{e, k+1, B, previous A, link = sig_A | decision_id} in delta(n+1) → gateways route to B
  ◄── Accept{e, k+1} ── A: OFFERING→GHOST | ABSENT; stragglers ≤1 s; Offer copy kept until B's checkpoint has e AND ≥ RTJ retention
 ```
 - **Timeouts:** 500 ms without Accept → `Query{e, k}`; `Have(k+1)` counts as Accept; `Refused` → A returns to ACTIVE @k;
   no answer in 1 s → A escalates to the cell manager (A4), stays OFFERING (updates buffered ≤2 s; observers extrapolate
   ≤250 ms, then hold).
-- **Forwarding chain (A3 fetch):** beyond the RTJ each Cell keeps `entity → (k+1, target Cell)` for 60 s [INVENTED]
-  (≈32 B each). `AuthorityQuery{e}` to the last known holder returns `Holder{e, epoch}` or `Moved{e, k+1, Y}`; receivers
-  follow ≤8 hops. A broken chain leaves e unknown until a message about it passes the bounds check, which every honest
-  authority's next delta does; gateways buffer an unknown entity's owner updates ≤2 s.
-- **Recovery (C1-C4, A4):** C = 5 s; each Cell keeps a recent-transfer journal (RTJ) for **12 s**, outgoing entries
-  with Offer copies. On fencing Cell X the cell manager broadcasts `CellFenced{X, lease_epoch}`; within 500 ms every
-  worker returns its RTJ entries naming X. One winner per entity: (a) e left X for live Y that holds it → Y; (b) e came
-  to X from live Y → X' restores e from X's checkpoint if it holds e at ≥ that epoch, else from Y's Offer copy; (c) Y
-  escalated an Offer to X with no Accept → Y; (d) several parties fenced → the newest committed checkpoint or Offer copy.
-  The winner gets `Resolve{e, epoch = max seen + 2, winner, winner lease_epoch, decision id}`; replacements keep entities
-  RECOVERING (no writes, no publishing) until Resolve. A FAULTED Cell surrenders its lease at once. Same in-process.
-- **Safety (C5):** no duplicate authority, no lost entity: every entity in a committed checkpoint or retained Offer copy
-  exists in exactly one Cell after recovery. An entity created < C before a crash and never transferred may be lost
-  (RES-16, ≤5 s). Recovery takes gameplay fields only from checkpoints or Offer copies; gateway mirrors give validated
-  kinematic hints (≤ v_max × elapsed × 1.1 + 1 m). Before scripts run on `entity.arrived{recovered}`, entity leases are
-  re-checked (P4) and stale copies despawn. Owner data outside the framework is never touched.
-- **Proof obligation (before M3):** TLA+ of transfer, sweep, Resolve and the gap rule with both safety properties, a
-  **Byzantine lease holder**, **partial observers** and **message loss** (at-most-once links, RESYNC), plus liveness (an
-  honest observer converges once the true holder publishes); `loom` on the code. Chaos: kill X at 0.5C and 0.9C after an
-  arrival, B between AuthorityChanged and Accept, A after Offer, both, X during a sweep; ≥3 transfers outside a
-  gateway's subscription (M1).
+- **Forwarding chain and cm fetch (A3):** beyond the RTJ each Cell keeps `entity → (k+1, target Cell, signed Offer
+  digest)` for 60 s [INVENTED] (≈130 B each). Only the cell manager sends `AuthorityQuery{e}` (B11), so Byzantine Cells
+  cannot scan. On `AuthorityFetch{e, anchor}` from a receiver the cm follows `Holder{e, epoch}` / `Moved{e, k+1, Y,
+  sig}` answers from the receiver's last verified holder, ≤8 hops, checking each signature against the lease table;
+  if that chain is broken it corroborates the claimant with its pair instead (the claimant's inbound link plus the
+  predecessor's `Moved`) and checks the claimant's dilated bounds. It answers with a signed `AuthorityRecord{e, epoch,
+  holder, holder lease_epoch, decision id}`; unprovable or conflicting claims go to A4. Over the fetch budget receivers
+  keep e unknown and retry with backoff; gateways buffer an unknown entity's owner updates ≤2 s.
+- **Recovery (C1-C4, A4):** C = 5 s; each Cell keeps a recent-transfer journal (RTJ) for **12 s**, outgoing entries with
+  Offer copies. On fencing Cell X the cell manager broadcasts `CellFenced{X, lease_epoch}`; within 500 ms every worker
+  returns its RTJ entries naming X. One winner per entity: (a) e left X for live Y that holds it → Y; (b) e came to X
+  from live Y → X' restores e from X's checkpoint if it holds e at ≥ that epoch, else from Y's Offer copy; (c) Y
+  escalated an Offer to X with no Accept → Y; (d) several parties fenced → pair evidence over their committed
+  checkpoints and Offer copies (contracts C6); (e) whole-world crash or restore → the same rules over checkpoint
+  batches, which carry Offer copies and tombstones and were bounds- and link-checked at write time (contracts C3, C6;
+  ADR-0008 §D4): pair evidence first, else Resolve. The winner gets `Resolve{e, epoch = max verified + 2, winner, winner
+  lease_epoch, decision id}`; replacements keep entities RECOVERING (no writes, no publishing) until Resolve. A FAULTED
+  Cell surrenders its lease at once. Same in-process.
+- **Safety (C5):** no duplicate authority, no lost entity: every entity in a committed checkpoint batch (record or Offer
+  copy) or retained Offer copy exists in exactly one Cell after recovery, whole-world crashes included. An entity
+  created < C before a crash and never transferred may be lost (RES-16, ≤5 s). Recovery takes gameplay fields only from
+  checkpoints or Offer copies; gateway mirrors give validated kinematic hints (≤ v_max × elapsed × 1.1 + 1 m). Before
+  scripts run on `entity.arrived{recovered}`, entity leases are re-checked (P4) and stale copies despawn. Owner data
+  outside the framework is never touched.
+- **Proof obligation (before M3):** TLA+ of transfer, sweep, Resolve, the +1 checks, the gap rule and the cm fetch with
+  both safety properties, a **Byzantine lease holder** (incl. "+1 with correct previous" and epoch inflation),
+  **partial observers**, **message loss** (at-most-once links, RESYNC) and a **whole-world crash with a Byzantine
+  checkpoint writer**, plus liveness (an honest observer converges once the cm answers its fetch) and the bound (a
+  Byzantine holder affects honest receivers only for entities it held or, colluding, inside its dilated bounds, RES-18);
+  `loom` on the code. Chaos: kill X at 0.5C and 0.9C after an arrival, B between AuthorityChanged and Accept, A after
+  Offer, both, X during a sweep; ≥3 transfers outside a gateway's subscription and a whole-world power cut with a
+  poisoned batch (M1).
 - **Ownership** (authority Cell, 5 Hz with hysteresis): a player's ped by its client; a driven vehicle by its driver; a
   driverless moving vehicle or object keeps its last owner within 150 m while connected; promoted NPCs by the promoter;
   re-homing candidates have the entity in T0/T1, score = RTT + 10 ms × owned + cheat penalty, ≤16 non-player entities
@@ -415,11 +430,12 @@ gap test.
 - **M1:** cluster of one, `vn-mock-client` + `vn-bot` on `vn-mockworld`; static Regions, groups (base Space only) and
   Cells; the full §D7 machine between ≥2 workers; one-voter openraft; checkpoints, RTJ. Exit: 0 duplicate and 0 lost
   under 0.5C/0.9C chaos; the gap test (≥3 transfers outside a gateway's subscription, correct routing on return, no
-  security event); core-child kills within RTO. **M2:** scripting; I5 layout; P1-P9 conformance (P4 split holder, stale
-  copy). **M3:** distributed; 2,000 bots per box (worker count reported); 10k on a small cluster; 0 duplicate and 0 lost
-  in 10^6 transfers under chaos; TLA+ (Byzantine holder, partial observers, loss); ADR-0002 Attacks C, E', F; copy-seam
-  prototype at vehicle speed (RES-2). **M4:** layers, drain, attachments, deferred admission, predictive placement,
-  split/merge, 3 voters; 2k and 5k crowds with no queue; L10 and L13 within budget; 50k bots gated at N6.
+  security event); a link-less "+1" and a poisoned checkpoint batch capture nothing; a whole-world power cut loses no
+  checkpointed entity; core-child kills within RTO. **M2:** scripting; I5 layout; P1-P9 conformance (P4 split holder,
+  stale copy). **M3:** distributed; 2,000 bots per box (worker count reported); 10k on a small cluster; 0 duplicate and
+  0 lost in 10^6 transfers under chaos; TLA+ (Byzantine holder, partial observers, loss); ADR-0002 Attacks C, E', F;
+  copy-seam prototype at vehicle speed (RES-2). **M4:** layers, drain, attachments, deferred admission, predictive
+  placement, split/merge, 3 voters; 2k and 5k crowds with no queue; L10 and L13 within budget; 50k bots gated at N6.
 - **Benchmarks** (replace §D12; bare metal gates; VM, container, Windows labelled): N0 cluster of one, 200 bots, store
   latency; N1 2,000 bots per M node (walk, drive 20/40/70 m/s, fly 250 m/s, fights; 0 unspawned within 30 m; per-PE
   cost; checkpoint load); N2 multi-process, one host (transfer p99 < 3 ticks, 0 duplicate, 0 lost, honest hit rejects
@@ -468,21 +484,13 @@ presence edges → L0 inputs; wanted lock → gamemode locks; owned parked vehic
 claims → V5 reach; drain value rules → drain policies + `space.closing`; persistence → framework store. **Renamed:**
 population owners → ambient owners; state bags → replicated state records. **Length:** 57,425 → 48,173 bytes (-16.1%), 521 → 487 lines.
 
+The per-finding table (r3 ids) was removed in revision 4.1 for length; the r4 reviews' "Earlier findings: status"
+tables record each outcome against this ADR.
+
+## Revision 4.1 — 2026-11-29
+Paragraph fixes from `reviews/2026-11-29-review-r4.md` (no new design round).
+
 | Finding | Resolution |
 |---|---|
-| SEC-1 (critical), RED-4, RED-5, SEC-3, SEC-4 | Moot under D11 (no framework DB, broker or ledger); plugin scoping is P8/TD5; checkpoints write ahead of KV (§D12) |
-| RED-3 / SEC-2 | Generalized: §D5 fenced leases (scene or entity holder; active Space moved with the component in one log entry; membership + Space in one linearizable read; split rule); L12, S8; payout budgets rejected (W3) |
-| RED-8 / SEC-10 | Generalized: TD5 at acquire (§D5); receipts in ADR-0002 §D3; RES-3, RES-4 |
-| RED-1 | §D5 hot-spot fill: residual stated; venues, approach seams, predictive placement ≥150 m out by destination fill; S2 estimate; L13 reports both V7(c) shares; hard cap ≥1.2 × R3 peak; RES-1 (M4) |
-| RED-2 | §D7 pair continuity, gap rule (ADR-0002 §D9), forwarding chain; TLA+ partial observers, loss, liveness; M1 gap test, S18 |
-| RED-10 | §D6 per-crosser distribution, worst-class budget; no attachments beyond R (V9); NPC attachments via an owner in its Space (V3) |
-| RED-14 | §D3 Raft storage per ADR-0008, exact pin, chaos (RES-12); §D13 `cm` restart and re-grant (A4) |
-| RED-16, RED-17 | §D1 u64 Space ids; §D11 base-Space emit refusal and write cap |
-| RED-18 / SEC-21 | §D5 DRAINING treated like retired; placer writes the lock record at disconnect; L11 extended |
-| RED-7 | §D13 per-child rows (supervisor, `cm`, `store`, `auth`/`front`/`ca`/`egress`/`mgmt`); §D14 stage 0 |
-| SEC-7 / RED-15 | §D13 Q1-Q6 (attribution stack, ≤3-sender digests with intersection, poison data, ring filtered by assignment, scoped safe mode) |
-| SEC-12, SEC-13 | §D5 K_eff from the adapter class with clamp, exclusions, floor (L14); §D8 rtt_c centre, ≤50 ms behind min-RTT, `ack_delay` cap, telemetry (S15) |
-| SEC-20, SEC-11 | §D3 time-scoped blocks; §D7 Resolve fields (tuple in ADR-0002 §D9); §D6 V5 reach (escrow moot) |
-| RED-9, RED-19, RED-20, RED-21 | status gated on the threat model; I5 children (§D2, §D14); renames; LP rev 2 is gameplay-designer's, bubbles rejected (Options, W9) |
-| Not in this ADR | RED-6, RED-11-13, SEC-5, SEC-6, SEC-8, SEC-9, SEC-14-19, SEC-22, SEC-23: ADR-0001/0002/0004/0006, contracts |
-| Found while revising | S2 cannot hold at core density (≈148 players within 150 m), so prediction leans on S1 and seams ([UNKNOWN] effect); store outages lengthen Offer-copy retention (bounded, §D13); the gap bounds check needs dilation by H and the deferral allowance or honest Cells fail it; ADR-local fact ids no longer collide with contracts F-rules |
+| RED4-1 / SEC4-2 (major) unchecked +1; gap epoch inflation | §D7: Offers signed (`sig_A`, kept as the inbound link), +1 only with bounds, reachability and link, gaps answered by a cm-signed `AuthorityRecord` after a cm-driven chain walk or pair corroboration, `AuthorityQuery` only from `cm`, Resolve from verified epochs; §D3 signed decision stream and fetch budget; TLA+ Byzantine "+1" and bound property; RES-18 |
+| RED4-4 / SEC4-4 whole-world crash; "highest epoch wins" | §D7 Recovery (d) by pair evidence and (e), Safety and proof obligation: checkpoint-carried Offer copies and tombstones, write-time validation and cold start per contracts C6 and ADR-0008 §D4, Byzantine checkpoint writer, M1 power cut with a poisoned batch (§D15) |

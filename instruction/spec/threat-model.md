@@ -1,9 +1,10 @@
 # ViNetwork threat model v0 (framework scope, D11)
 
-- Status: **Proposed** (v0). Owner: security-engineer. Date: 2026-11-29. Written against D1-D11 (with the orchestrator's
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `../adr/reviews/2026-11-29-review-r4.md`.
-  reading of D11), `spec/contracts.md` rev 3 (binding; it wins on conflict, and §5 lists the changes requested) and
-  ADR-0001 rev 4. Precondition of the round-4 T4 sign-off (contracts §5.19, RED-9).
+- Status: **Proposed** (v0, revision 4.1). Owner: security-engineer. Date: 2026-11-29. Written against D1-D11 (with the
+  orchestrator's reading of D11), `spec/contracts.md` rev 3 (binding; it wins on conflict, and §5 lists the changes
+  requested) and ADR-0001 rev 4. Precondition of the round-4 T4 sign-off (contracts §5.19, RED-9).
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
+  `../adr/reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
 - Normative here: §6 action ladders, §9 event schema, §10 fuzz list, §11 process, §12 checklist. Everything else cites
   contracts (§n.m, P4, TD5, T9 …; a bare §n is this file) or ADR sections. Tags: `[CONFIRMED](URL, date)`,
   `[ASSUMED]`, `[UNKNOWN]`; our numbers are `[INVENTED]` data-file budgets. Game facts stay behind the adapter (D1).
@@ -84,7 +85,7 @@ world or sit on a path; **E3** needs a node compromise, a supply-chain position 
 | egress | destinations and redirects from script children, DNS answers | allow-list, address classes (§5.12) | FZ-20 |
 | cell-worker, services | owner updates, claims, events; authority messages; checkpoints; bundles to compile | §6 rules, A3, ingestion caps | FZ-6..FZ-10, FZ-14 |
 | plugin-host | IPC calls and results; owner backend replies (plugin's own parsers) | generated validators | FZ-11 |
-| cm, ca, store | heartbeats, lease and fenced-check requests, placer inputs, crash rings, CSRs, KV, restore archives | B11 role table, P9 limits | FZ-6, FZ-12, FZ-13, FZ-14, FZ-24 |
+| cm, ca, store | heartbeats, lease and fenced-check requests, authority fetches, placer inputs, crash rings, CSRs, checkpoint batches, KV, restore archives | B11 role table, P9 limits, C6 | FZ-6, FZ-12, FZ-13, FZ-14, FZ-24, FZ-27 |
 | mgmt, supervisor, vn CLI | local socket (peer credentials); control pipes (fixed format); packages, lockfiles, manifests, provenance | no network listener before ADR-0007; signatures, digests | FZ-21, FZ-25, FZ-26 |
 | client core, launcher | snapshots, schema over BULK, events, Luau source, signed list, cards; TUF metadata | §5.17 caps, ceiling, TUF | FZ-9, FZ-18, FZ-22, FZ-23 |
 
@@ -115,17 +116,17 @@ Threats, most exploitable first. "Mitigation" cites the binding clause; "Test" i
 | T-21 | E2 | AC2 pushes its own adapter or client binary | A1 | adapters and client only from the project TUF repo (ADR-0001 §5) | TUF client tests |
 | T-22 | E2 | AC3: fetch-and-eval backdoor, eval console, fetched text flowing into an eval resource | A5, A7 | §5.12 eval: first-party only, never with `http`, pure modules unless approved grants; `vn check` | eval-grant tests; RES-14 |
 | T-23 | E2 | AC3: SSRF to store, cluster, link-local or mapped-v4 addresses; redirects; DNS rebinding; domain fronting | A2, A4 | P7, §5.12, `egress` (W8); F-6 | FZ-20; egress conformance |
-| T-24 | E2 | AC3 escapes the VM, then reads secrets or the store, opens sockets, ptraces, injects TIOCSTI, signals the supervisor | A2, A9 | TD3, TD4 fail-closed self-test, ADR-0001 I5 (Landlock or real uid, seccomp, spawn hygiene, Windows token/DACL/job) | I5 escape matrix, Linux and Windows (M2) |
-| T-25 | E2 | AC3 escaped child asserts co-hosted principals and hosted players, uses their `plugin:` and KV grants, replays receipts | A5, owner data | TD5, P6, P8, `isolation = "dedicated"`; F-4, F-5 | RES-3 tests |
+| T-24 | E2 | AC3 escapes the VM, then reads secrets or the store, opens sockets, ptraces or opens a sibling child's memory or secrets (plugin DB credentials, a dedicated child), injects TIOCSTI, signals the supervisor | A2, A9 | TD3, TD4 fail-closed self-test and per-child separation, ADR-0001 I5 (Landlock or per-child uids, non-dumpable children, seccomp, spawn hygiene, per-instance Windows SIDs, DACLs, jobs) | I5 escape matrix with sibling probes, Linux and Windows (M2) |
+| T-25 | E2 | AC3 escaped child asserts co-hosted principals and hosted players, uses their `plugin:` and KV grants, spends receipts on other arguments or at a second verifier | A5, owner data | TD5, P6 (`receipt-bind`, audience, bound gateway), P8, `isolation = "dedicated"`; F-4, F-5 adopted | RES-3 tests; FZ-15 |
 | T-26 | E2 | AC3 starves CPU, memory, KV or the checkpoint path; base-Space broadcast | A4 | §5.10, P9 fair queue below checkpoints, §2.4 | P9 hostile-resource conformance; budget kills |
 | T-27 | E2 | AC3 abuses links, pull links, locks, Instances or teleports to drag or trap players | A5 | P5 grants, per-target rate limits, `LockedError`, audited `.locked` | L4/L11 scenarios |
 | T-28 | E2 | AC4: plugin memory bug or malicious plugin reaches other secrets, the store or keys | A2, owner data | plugin-host child (I5), enforced manifest, validators, memfd/handle load, `plugin:` grants | FZ-11; swapped-file and undeclared-call tests; RES-8, RES-13 |
 | T-29 | E2 | AC1 on path relays the REBIND challenge to move a session onto its path | A4 | AEAD; availability only | TLA+ path model; TMR-3 |
 | T-30 | E2 | operator error: `vn dev`, metrics or DAP exposed; secrets inline in config or env | A2, A4 | §3.2 loopback-only dev, no UPnP; §5.7, §5.18 | `vn doctor` tests |
-| T-31 | E3 | AC5 Byzantine cell worker forges AuthorityChanged, replays an old Resolve, spawns with foreign ids | A5 | A3 pair + gap rule with bounds check, Resolve tuple, time-scoped id blocks, A4 | FZ-7; TLA+ (Byzantine holder, partial observers, loss); M1 chaos |
+| T-31 | E3 | AC5 Byzantine cell worker forges AuthorityChanged ("+1 with correct previous" anywhere in the world, or an inflated epoch on a gap), replays an old Resolve, spawns with foreign ids | A5 | A3: +1 only with bounds, reachability and a signed decision link; gaps only via a cm `AuthorityRecord`; Resolve tuple, time-scoped id blocks, A4; RES-18 | FZ-7; TLA+ (Byzantine holder, partial observers, loss); M1 chaos |
 | T-32 | E3 | AC5 compromised gateway forges inputs and receipts for its sessions, mints tokens, double-binds | A3, A5 | T4 (Hello vs `/join` record), T12, edge sandbox; F-4(e) | token-without-record test; key-revocation drill; RES-4 |
 | T-33 | E3 | AC5 compromised relay logs IPs, drops, forges route tickets for every relay, gets `auth`'s certificate, spoofs PROXY v2 | A3, A4, A6 | T7 key split, T11, B11 (no control-plane RPCs); F-3 | Attack E′ with a key-holding relay; CAA check |
-| T-34 | E3 | AC5 compromised `front` reads resume secrets, assertions and tokens, spoofs client IPs to `auth` | A3 | §3.1 `front` holds only HTTPS keys; F-2 | FZ-16; resume-proof test; TMR-6 |
+| T-34 | E3 | AC5 compromised `front` reads resume requests, assertions and tokens, swaps resume keys, spoofs client IPs to `auth` | A3 | §3.1 `front` holds only HTTPS keys; T5 proof-of-possession resume, J1 nonce-, audience- and key-bound proofs (F-2 adopted) | FZ-16; resume-proof test; TMR-6 |
 | T-35 | E3 | AC5 reuses or exfiltrates a child certificate; rogue enrollment; CA key theft | A2 | B11 per-spawn certificates deny-listed at exit, single-use role-bound tokens, separate `ca`, offline root | certificate-reuse and enrollment negative tests |
 | T-36 | E3 | AC6 reads another world's files, caches or loopback metrics; ptrace; DNS rebinding to local HTTP | A2, A6 | B9, B10, §5.18 (0600 UDS, bearer token, Host allow-list, no CORS), Yama ≥ 1 | `vn doctor --hosting`; rebinding test |
 | T-37 | E3 | AC8: poisoned npm package, `vn-tsc` fork, lualib or TypeScript emits backdoored Luau | A7 | §5.17 deterministic build, four digests, unknown lualib refused, `vn verify` attestation (fail closed) | reproducibility; missing attestation refused |
@@ -135,48 +136,52 @@ Threats, most exploitable first. "Mitigation" cites the binding clause; "Test" i
 | T-41 | E3 | insider or operator error: an old snapshot restore re-issues ids or epochs | A5 | S6 advances high-water marks and epochs | tested restore (M3) |
 | T-42 | E3 | network management takeover | A4, A5 | §5.18 local socket only until ADR-0007 | socket-permission tests; RES-15 |
 | T-43 | E3 | fault or AC7: two writers after a `cm` restart, partition or clock drift | A5 | §5.4 node sessions, B8, A4 re-grant at lease_epoch + 1 | Jepsen-style chaos (M3); RES-12 |
+| T-44 | E3 | AC5 Byzantine cell worker writes batches with foreign EntityIds, out-of-bounds positions, inflated epochs or foreign tombstones, to capture or delete entities at the next cold start or C4 recovery | A5 | C6: write-time bounds and link checks in `store`; cold start from the lease table, pair evidence, else Resolve; never highest epoch | M1 power cut with a poisoned batch; FZ-27; TLA+ |
+| T-45 | E3 | attacker with write access to off-site backups plants an archive (age needs only the public recipient), injecting secrets or shrinking S6 advancement | A2, A5 | decoders treat backups as untrusted; `--secrets` restores refused unless encrypted; **proposed:** signed manifests (ADR-0008 §D6, NEEDS) | FZ-24 forged-archive case (M2) |
 
 ## 5. New findings from this review (v0), most exploitable first
 
 - **F-1 [MINOR] `fail = open` hooks bypass owner bans (E1).** A banned player who slows the owner's ban backend is
   admitted on every J3 timeout. **Fix:** `fail = open` admits only accounts the hook accepted in the last 7 days
-  [INVENTED], never new or denied ones; `vn doctor` warns. Owner: runtime-architect (J3).
+  [INVENTED], never new or denied ones; `vn doctor` warns. Owner: runtime-architect (J3). Gate: M2.
 - **F-2 [MAJOR] TLS ends in `front`, so `/resume` secrets outlive a `front` compromise (E3).** Since SEC-19, `/resume
   {ticket, s}`, identity assertions and connect tokens cross `front` in plaintext. An RCE in its TLS/HTTP stack captures
   `s` and the newest ticket of every session resuming meanwhile, and after cleanup can still `/resume` (take over) each
   of them until it ends or resumes again, ≤24 h.
-  **Fix:** (1) proof-of-possession resume: the client registers a per-session Ed25519 key at `/join` and `/resume` signs
-  (ticket_id ‖ world ‖ `auth` nonce or timestamp ±30 s [INVENTED]); `auth` stores only the public key; (2) identity
-  assertions bind a single-use `auth` nonce and the world audience; (3) the runbook rotates the resume key when `front`
-  is suspect; (4) optional HPKE (S-HPKE) of `/join`/`/resume` bodies to `auth`. Owner: network-architect (ADR-0002 §D3).
+  **Adopted (r4.1; contracts T5, J1; ADR-0002 §D3):** proof-of-possession resume (a per-session Ed25519 key registered
+  at `/join` under the identity proof; `/resume` signs ticket_id ‖ world ‖ a single-use `auth` nonce ‖ the next key);
+  nonce-, audience- and key-bound identity proofs; runbook rotation of the resume-ticket key. Optional later: HPKE
+  (S-HPKE) of `/join`/`/resume` bodies to `auth`. Residual TMR-6. Owner: network-architect. Gate: M2.
 - **F-3 [MINOR] One relay's route-ticket key forges tickets for every relay (E3).** A compromised (perhaps third-party)
   relay mints tickets for arbitrary (session, gen) that pass every other relay's per-ticket rate and evict honest
   candidates: Attack E′ without spoofing limits. **Fix:** `k_rt,r = HKDF(k_route, relay_id)`, each relay holding only
   its own; tickets carry one 16 B MAC per relay of the account's set (≤3); gateways verify with `k_route`; Attack E′
-  re-run with a key-holding relay (M3). Owner: network-architect (ADR-0002 §D2.5).
+  re-run with a key-holding relay. Owner: network-architect (ADR-0002 §D2.5). Gate: M3.
 - **F-4 [MINOR] Receipt verification is under-specified (E3).** (a) Single use is per verifier, so one receipt spends at
   two verifiers; (b) a restarted verifier loses its replay cache inside 30 s; (c) external verifiers lack the tick;
-  (d) the key set's trust anchor is unnamed; (e) a group key lets one gateway sign for its whole group. **Fix:** signed
-  `audience` from the IDL tag (`@vn attest(audience = "plugin:<p>/<svc>")` or an HTTP destination), checked = self;
-  refuse receipts issued before the verifier started unless its cache persists; UTC `exp`, ≤5 s skew [INVENTED]; key
-  set signed by a per-world attestation root that owners pin, re-fetched ≤60 s [INVENTED], revoked by re-publication;
-  per-gateway keys (T12 binds one gateway per session). Owners: runtime-architect (ADR-0006), network-architect.
+  (d) the key set's trust anchor is unnamed; (e) a group key lets one gateway sign for its whole group. **Adopted
+  (r4.1, contracts P6):** signed `audience` from `@vn attest audience=…`, checked = self; receipts older than the
+  verifier's start refused unless its cache persists; UTC `exp`, ≤5 s skew [INVENTED]; key set under a per-world
+  attestation root that owners pin, re-fetched ≤60 s; per-gateway keys and a bound-gateway check. Owners:
+  runtime-architect (ADR-0006), network-architect. Gate: M2 (receipt conformance).
 - **F-5 [MINOR] TD5 has no binding for `client->service` events (E2).** ADR-0006 allows them, but a service child holds
   no authority Cell, so TD5 lets it assert a player only with a receipt, which only `@vn attest` events get. Builds will
-  either break player-scoped service calls or trust the child (bound: every player). **Fix:** gateways issue a receipt
-  for every `client->service` event (bounded by its IDL rate); nested calls forward it; TD5 accepts a player from a
-  service child only with one ≤30 s old. Owners: chief-architect (TD5), runtime-architect.
+  either break player-scoped service calls or trust the child (bound: every player). **Adopted (r4.1, contracts P6,
+  TD5):** gateways attach a receipt to every `client->service` event (bounded by its IDL rate); nested calls forward it;
+  a service child asserts a player only with one ≤30 s old, else the call is service-originated. Owners: chief-architect
+  (TD5), runtime-architect. Gate: M2.
 - **F-6 [MINOR] Descriptor passing makes the `http` allow-list an IP allow-list (E2).** With a connected descriptor the
   child picks SNI and `Host` and reaches any site sharing a CDN front end. **Fix:** `egress` terminates TLS, verifies the
   allow-listed name, enforces SNI = `Host` = that name and serves an HTTP stream over the bus; raw descriptors only for
-  declared `host:port` plugin grants (this also makes egress-via-relay coherent). Owner: server-engineer.
+  declared `host:port` plugin grants (this also makes egress-via-relay coherent). Owner: server-engineer. Gate: M2.
 - **F-7 [MINOR] Probation fault budget undefined until ADR-0007 (E1 once a panic bug exists).** `device-key` identities
   are free, so one reproducible Cell panic rolls a crowded Cell back ≤5 s per fresh identity per RTO, limited only by
   T8. **Fix:** gateways drop, from every session for 30 min, inputs whose Q2 normalised digest caused an attributed
   fault; ADR-0007 adds a world-wide probation budget (3 attributed faults in 10 min → those event types refused for
   probation sessions for 30 min) [INVENTED]. Gate: before any public M3 world. Owner: server-engineer.
 - **F-8 [MINOR] `net.direct` ports are unbounded below Landlock ABI 4** (ADR-0001 I5). **Fix:** with public listeners,
-  refuse `net.direct` without ABI ≥ 4 (Windows: a per-AppContainer firewall rule [ASSUMED], RES-7). Owner: server-engineer.
+  refuse `net.direct` without ABI ≥ 4 (Windows: a per-AppContainer firewall rule [ASSUMED], RES-7). Owner:
+  server-engineer. Gate: M3.
 
 ## 6. Server-side validation rules and cheater telemetry
 
@@ -209,8 +214,10 @@ srtt − min_rtt divergence, damage deficit, movement-failure, correction and at
   `plugin:<plugin>/<service>#<method>` per resource and method, never wildcards; resources calling value-bearing
   methods run `isolation = "dedicated"` so co-hosted code cannot assert their principal (TD5, RES-3); plugin manifests
   SHOULD be able to mark methods "dedicated callers only", enforced by the plugin host (proposed, NEEDS).
-- **Economy and value flows.** Require **attested** context (P6) for player-initiated value operations and check that
-  the receipt payload is the operation performed; asserted context is forgeable world-wide after one VM escape (RES-3).
+- **Economy and value flows.** Require **attested** context (P6) for player-initiated value operations: bind every
+  argument the player chose with `receipt-bind`, derive amounts from the verified event plus your own state (never from
+  resource-supplied arguments) and act only for ctx's verified player; asserted context is forgeable world-wide after
+  one VM escape (RES-3).
   Dedupe on CallId and `vn.durableKey` (P3); reject fenced epochs below the highest seen per key (P4, RES-5); cap
   per-player outflow rate and amount and reconcile in your backend. Components, records and KV are not a ledger: a
   Cell crash loses up to C = 5 s (RES-16).
@@ -219,21 +226,22 @@ srtt − min_rtt divergence, damage deficit, movement-failure, correction and at
   `device-key` identities are free.
 - **Admin panels** are owner software: until ADR-0007 they use only `vn admin` on the local socket (never proxy it to a
   network), then passkeys, RBAC and step-up; the panel's XSS, CSRF and sessions are the owner's.
-- **Hosting:** pass `vn doctor --hosting --exposure`; one OS user or container per world (B10); Landlock or a second uid
-  (TD4); off-site relays and upstream scrubbing for public worlds (RES-11); `--secrets` backups only encrypted (S6).
+- **Hosting:** pass `vn doctor --hosting --exposure`; one OS user or container per world (B10); Landlock or per-child
+  uids (TD4); off-site relays and upstream scrubbing for public worlds (RES-11); `--secrets` backups only encrypted
+  (S6).
 - **Gameplay validation:** P1 checks shape and range, not authority; authorise against caller context; use V5 reach,
   V8 kinematics and world-scoped cooldowns. **Data protection:** owners are controllers of owner data (§5.8); keep
   secrets and personal data out of KV, which backups copy.
 
 ## 8. Residuals with bounds and gates
 
-Bounds are [INVENTED] planning values unless sourced; RES ids are contracts §9's, TMR ids are new (register: NEEDS).
+Bounds are [INVENTED] planning values unless sourced; RES, TMR and R8 ids are all in the contracts §9 register (r4.1).
 
 | Id | Residual | Bound | Owner | Gate |
 |---|---|---|---|---|
 | RES-1, RES-2 | Hot-spot fill; blind strip and "moved by nobody" | Fairness and UX, not security: no data crosses Spaces (V1); budgets L10/L13 | network-architect, gameplay-designer | M3 prototype, M4 |
-| RES-3 | Escaped script child asserts context; replays receipts | **Asserted:** a sim child asserts the players whose authority Cell it holds (≈ world players ÷ sim children, ~625 at 50k on 80 children [INVENTED]). A sim resource loads on every sim executor, so **plan for world-wide forgery of asserted context after one escape.** A service child asserts only players whose receipt it holds (after F-5). **Attested:** each receipt authorises once per audience (F-4), ≤30 s, only for the payload the player sent; no secret, store or socket access | security-engineer | M2 tests (forged principal refused at KV, plugin host and `cm`; cross-audience and replay refused); round-4 T4 |
-| RES-4 | Compromised gateway signs receipts | Its own sessions (T12; ~10,000 per gateway at ADR-0002's sizing [INVENTED]) after F-4(e), its group's before; until revocation (key set ≤60 s, certificate deny-list). It could already forge those sessions' inputs; it cannot create sessions (T4) | security-engineer | M2 drill; M3 runbook |
+| RES-3 | Escaped script child asserts context; spends receipts | **Asserted:** a sim child asserts the players whose authority Cell it holds (≈ world players ÷ cell-worker children, ≈330 at 50k on 153 children, ADR-0003 §D12). A sim resource loads on every sim executor, so **plan for world-wide forgery of asserted context after one escape.** A service child asserts only players whose receipt it holds (F-5). **Attested:** a receipt it received is spent once per audience, ≤30 s, only with bound arguments equal to what the player sent (P6 `receipt-bind`); unbound arguments are the owner's declared choice; no secret, store or socket access. **Fenced:** admission is requested by the receiving host (P4), so a caller cannot skip it, but it can still assert a hosted member; per-resource fence quotas and owner-floor poisoning stay open (contracts §9 hand-offs, M2) | security-engineer | M2 (forged principal refused at KV, plugin host and `cm`; substituted-argument, cross-audience, foreign-gateway and replayed receipts refused) |
+| RES-4 | Compromised gateway signs receipts | Its own sessions only (T12; per-gateway keys; verifiers check the bound gateway): ≈5,000 at ADR-0002's planning sizing, 10,000 at its benchmark target; until revocation (key set ≤60 s, certificate deny-list). It could already forge those sessions' inputs; it cannot create sessions (T4) | security-engineer | M2 drill; M3 runbook |
 | RES-5 | Fenced op admitted just before its actor leaves | ≤1 op per (lease key, epoch, slot) via P3, landing ≤20 s late | runtime-architect | M2 conformance |
 | RES-6 | Hosts with no TD4 barrier | No public exposure (fail closed); adoption cost only | tooling-engineer | M2 |
 | RES-7 | Windows token shape [ASSUMED] | The self-test (canaries, pipe connect, OpenProcess) refuses public listeners if wrong. The gap is anything it does not probe, such as inherited-handle leaks | server-engineer + security-engineer | M2 spike |
@@ -247,19 +255,24 @@ Bounds are [INVENTED] planning values unless sourced; RES ids are contracts §9'
 | RES-15 | Network management unwritten | Zero network exposure: local socket with peer credentials only | server-engineer + security-engineer | before any public M3 world |
 | RES-16 | Entity created < C before a crash is lost | ≤5 s transient state; owners keep value out of components | network-architect | M1 chaos |
 | RES-17 | `rp_city`, dialect list, Q-015, Q-025 | Not security, except Q-025: no named SLA owner (§11) | gameplay-designer, human | M4; acceptance |
+| RES-18 | Colluding Byzantine cell workers move entities between themselves | Only between colluders, inside their dilated bounds (H ≤125 m at 250 m/s, +300 m in approach strips) and reachability; a single compromised holder captures nothing it never held (A3) | network-architect | FZ-7 M1; TLA+ before M3 |
+| R8-1, R8-2 | redb 5.0 maturity; drives that ignore fsync | Lost acknowledged framework writes (≤ C of simulation, KV) are detected by tags, never silent; 3 voters on distinct hosts survive a lying drive | server-engineer | M1 crash suite; M3 |
+| R8-3..R8-5 | Backup cut skew; restore advancement; erasure vs backups | No entity lost while skew < C; ids and epochs advance ×2 + 24 h over enforced caps; erased data lives in backups until `backup.keep` expires, restore re-applies the log | server-engineer (+ security-engineer, R8-4) | M3; M2; M2 |
+| R8-6 | Escaped script child uses hosted resources' KV and plugin grants | RES-3 class: the namespaces and grants of resources it hosts; `isolation = "dedicated"` | security-engineer | M2 |
 | TMR-1 | Positional ESP inside the interest set | ≤K entities within the interest radius, walls included ([UNKNOWN] occlusion data); never other Spaces or Instances | network-architect | M4 isolation suite; occlusion culling if the adapter offers it |
 | TMR-2 | D4 owner-reported damage | A client can under-report only non-derivable damage to itself; damage-deficit review | network-architect | M2 mock; adapter on hold |
 | TMR-3 | On-path REBIND move | Availability only (AEAD); the attacker could already drop traffic | network-architect | M3 |
 | TMR-4 | Hostile world vs player PC (Luau compiler, VM, client decoders) | Any world a player joins can attempt it. Exposure window = patch time (72 h critical) + floor rollout; no FS, network or native ceiling breach without a VM exploit | security-engineer + scripting-engineer | M2 fuzz; M5 floor |
 | TMR-5 | Operator sees player IPs and granted claims | Everything the client sends that world; cross-world linking only via shared OIDC subjects | tooling-engineer (launcher privacy note) | M5 |
-| TMR-6 | Compromised `front` | Until F-2: takeover, after cleanup, of sessions that resumed during the compromise, while they stay active (≤24 h). After F-2: one resume per such session, during the compromise only | network-architect | M2 (`front` ships) |
+| TMR-6 | Compromised `front` | F-2 adopted (T5, J1): it can hijack each join or resume passing through it during the compromise, for that one connection; resume keys never transit it and cannot be swapped, so it resumes no session after cleanup | network-architect | M2 (`front` ships; resume-proof negative test) |
 | TMR-7 | Probation fault loop | One Cell rollback ≤5 s per fresh identity per RTO until F-7 | server-engineer | before any public M3 world |
 | TMR-8 | Release-key collusion | 2 of 3 target holders plus both builders must collude | tooling-engineer | M5 |
 
 ## 9. Security event schema (normative)
 
-**Mandatory logging vs opt-in telemetry.** Security events are always on in production; the operator picks sinks and
-retention within §5.8 (raw ≤90 days, IPs truncated to /24 or /48 after 30 days). Product telemetry is a separate opt-in
+**Mandatory logging vs opt-in telemetry.** Security events are always on in production; the operator picks sinks, and
+retention follows the §5.8 defaults (raw 90 days, IPs truncated to /24 or /48 after 30 days), which the operator MAY
+extend with a recorded justification that `vn doctor` reports. Product telemetry is a separate opt-in
 stream (default off) of aggregate counters without PlayerIds, IPs or security events, sent only where the operator
 chooses; the project receives nothing (D3). Record `vn:security/event` v1, JSON Lines and an IDL record:
 
@@ -275,10 +288,12 @@ chooses; the project receives nothing (D3). Record `vn:security/event` v1, JSON 
 | `detail` | typed per type, ≤1 KB | client-supplied text escaped and ≤256 B |
 | `count`, `window_ms`, `trace`, `chain` | u32, u32, W3C trace id, SHA-256 of the previous record | aggregation (below); `chain` on audit families (mgmt, supply, sbx.selftest, node) |
 
-- **Writers:** each child, over the bus to `store` (local spool if the bus is down). Script and edge events are
-  evidence, not truth; core events (`cm`, `auth`, `store`) are authoritative. **Flood control:** aggregate per (type,
-  subject) per 10 s; ≤200 events/s and ≤1 GB/day per child [INVENTED]; overflow emits `log.dropped`; logging never
-  blocks a tick or a handshake.
+- **Writers:** each child appends to its own log file through an inherited descriptor (never the store, ADR-0008 §D3);
+  only the hash-chained audit families (mgmt, supply, sbx.selftest, node) also go to the store's audit log. Script and
+  edge events are evidence, not truth; core events (`cm`, `auth`, `store`) are authoritative. **Flood control:**
+  aggregate per (type, subject) per 10 s, pre-auth events sampled per type; ≤200 events/s and ≤1 GB/day per child and
+  a world-wide byte cap with size-based rotation that never eats the store's reserved free space [INVENTED]; overflow
+  emits `log.dropped`; logging never blocks a tick or a handshake.
 - **Access:** `vn admin events`, the management API (§5.18), optional OTLP or syslog to the operator's sink; owner
   resources only via an audited `security.read` grant (proposed, NEEDS). **Client:** a local player-owned log (consent,
   ceiling refusals, signature and floor failures), never uploaded; the player may attach it to a report.
@@ -309,7 +324,7 @@ every crash joins the regression corpus.
 | FZ-4 | relay admission and attack-mode allow-map | `vn-relay` | only classified sizes forwarded | M1 |
 | FZ-5 | relay link frames, signed snapshots | `vn-relay` | unsigned or stale snapshots refused | M3 |
 | FZ-6 | bus frames and control-plane messages, N and N−1 | `vn-bus` | role/domain checks precede handling | M1 |
-| FZ-7 | authority sequences (Offer, AuthorityChanged, Resolve, Spawn, Ghost) | `vn-repl` | model: no duplicate authority; foreign holder only inside its bounds | M1 |
+| FZ-7 | authority sequences (Offer, AuthorityChanged, AuthorityRecord, Resolve, Spawn, Ghost) | `vn-repl` | model: no duplicate authority; a foreign holder never captures without a valid link or record; "+1 with correct previous" and epoch-jump cases | M1 |
 | FZ-8 | generated validators per `client->*` event, boundary corpus | `vn-api` | every out-of-range input rejected | M2 |
 | FZ-9 | Luau compile + run of hostile source, server and client | `vn-runtime-luau` | caps and interrupts hold; no escape from `sandbox(true)` | M2 |
 | FZ-10 | Luau ↔ Rust marshalling | `vn-runtime-core` | depth, cycle and size limits are errors | M2 |
@@ -317,8 +332,8 @@ every crash joins the regression corpus.
 | FZ-12 | placer inputs (links, locks, affinity, K reports) | `vn-cell-manager` | no queue; caps; L11 whole-component moves | M1, M4 |
 | FZ-13 | crash-ring decoder | `vn-cell-manager` | only assigned sessions eligible (Q5) | M1 |
 | FZ-14 | KV requests incl. CAS and fenced epochs | `vn-kv` | stale epochs refused atomically; limits | M2 |
-| FZ-15 | receipt verifier (SDK reference) | `vn-gateway`, SDK | expiry, single use, audience, key-set signature | M2 |
-| FZ-16 | TLS SNI peek, HTTP framing, `/join`, `/resume`, identity assertions | `vn-front`, `vn-auth` | size caps; nonce and audience binding (F-2) | M2 |
+| FZ-15 | receipt verifier (SDK reference) | `vn-gateway`, SDK | expiry, single use, audience, bound gateway, key-set signature, bound arguments | M2 |
+| FZ-16 | TLS SNI peek, HTTP framing, `/join`, `/resume`, identity assertions | `vn-front`, `vn-auth` | size caps; nonce, audience and resume-key binding (F-2) | M2 |
 | FZ-17 | PROXY v2 (internal listeners only) | `vn-front`, `vn-auth` | refused on public listeners | M3 |
 | FZ-18 | connection-hook messages and cards; client card renderer | `vn-auth`, `vn-client-core` | schema-valid only; no markup execution | M2 |
 | FZ-19 | client error reports (`vn:diag`) | `vn-services` | escaped logs; rate | M2 |
@@ -329,6 +344,7 @@ every crash joins the regression corpus.
 | FZ-24 | backup and restore archives | `vn-store` | ids and epochs never go backwards (S6) | M3 |
 | FZ-25 | supervisor control pipes | `vn-server` | fixed format only | M1 |
 | FZ-26 | management socket commands; network API later | `vn-mgmt` | peer-credential checks precede parsing | M1; M5 |
+| FZ-27 | checkpoint batch decode, write validation and cold-start merge | `vn-store`, `vn-storage` | model: no out-of-bounds, foreign or epoch-jumped record accepted; merge never by highest epoch (C6) | M1 |
 
 ## 11. Security process
 
@@ -359,11 +375,14 @@ every crash joins the regression corpus.
       in prohibitions, renames or changelogs (grep contracts, ADR-0001/2/3/4/6/8).
 - [ ] AC1-AC8 each have threat rows with a binding mitigation and a test (§4); every RES id has a bound, owner and gate
       (§8); TMR-1..8 are in the contracts register; F-1..F-8 are fixed or gated.
-- [ ] TD4 self-test matrix = ADR-0001 I5 (foreign-secret, `data/` and management-socket canaries; socket, connect,
-      ptrace, exec, unshare, setns, TIOCSTI; clone3 ENOSYS; Windows OpenProcess and pipe; "no barrier" refuses public).
-- [ ] TD5/P6 with F-4, F-5: receipt fields, audience, expiry, single use, key-set anchor, SDK verifier vectors, RES-3 tests.
-- [ ] Conformance: P4 split holder and stale copy; P9 hostile resource; S6 restore. A3/A4: TLA+ (Byzantine holder,
-      partial observers, loss) and the M1 ≥3-transfers test. Transport: T9 (E′, F), T10, T11, T12 in ADR-0002 rev 4.
+- [ ] TD4 self-test matrix = ADR-0001 I5 (foreign-secret, `data/` and management-socket canaries; sibling ptrace,
+      `/proc/<pid>/mem` and OpenProcess probes; socket, connect, exec, unshare, setns, TIOCSTI; clone3 ENOSYS; Windows
+      pipe; per-instance identities; "no barrier" refuses public).
+- [ ] TD5/P6 with F-4, F-5: receipt fields, audience, expiry, single use, key-set anchor, bound gateway, `receipt-bind`
+      and substituted-argument cases, SDK verifier vectors, RES-3 tests.
+- [ ] Conformance: P4 split holder and stale copy; P9 hostile resource; S6 restore. A3/A4/C6: TLA+ (Byzantine holder
+      incl. "+1 with correct previous", partial observers, loss, Byzantine checkpoint writer), the M1 ≥3-transfers test
+      and the poisoned-batch power cut. Transport: T9 (E′, F), T10, T11, T12 in ADR-0002 rev 4.
 - [ ] Q1-Q6 in ADR-0001 I2/I3, F-7 assigned to ADR-0007. Client: ceiling, no eval or bytecode, consent, §5.17 caps,
       FZ-9/FZ-22 by M2, floor at `/join` and `Hello`.
 - [ ] §9 covers every emitter in contracts (§5.11, §5.13, §5.14, A3, T10, T12, TD4, §5.18); §10 covers every §4 entry point.
@@ -388,14 +407,16 @@ ledger, SEC-10 fix 5), threats to ledger, items, escrow and SQL broker, the host
 oracles. **Generalized:** value-path threats → T-16 (P4), T-25 (TD5/P6/P8) and §7; "acting player = payer" →
 "attested context for value operations".
 
-| Finding | Resolution here |
+The per-finding table of r3 ids was removed in revision 4.1 for length; the r4 reviews' "Earlier findings: status"
+tables record each outcome.
+
+## Revision 4.1 — 2026-11-29 (paragraph fixes from `../adr/reviews/2026-11-29-review-r4.md`)
+
+| Finding | Change here |
 |---|---|
-| RED-9 threat model missing | This file: assets, domains, attacker classes, flows, threats, residual bounds, event schema, process, checklist |
-| SEC-1 (critical), RED-4, RED-5 / SEC-3, SEC-4 | Moot under D11; replaced by §7 "Database" and "Which resources may call which plugin services", T-25, T-28 |
-| RED-3 / SEC-2; RED-8 / SEC-10 | Generalized: T-16, P4 conformance, §7 epoch rule, RES-5; RES-3 (world-wide for asserted context, per receipt for attested), RES-4, F-4, F-5 |
-| RED-2, SEC-20; RED-6, SEC-8, SEC-9 (earlier SE-3, security #14, red team #9) | T-31, FZ-7, TLA+ in §12; T-24, the §12 self-test item, RES-6, RES-7 |
-| RED-7, SEC-19; RED-11 / SEC-5; RED-15 / SEC-7 (earlier security #12) | T-24, T-34, FZ-25, new F-2; T-12, FZ-3, new F-3; T-08, FZ-13, new F-7 |
-| RED-12 / SEC-6; RED-13; RED-14; RED-17; RED-18 / SEC-21 | T-33, RES-9, RES-11; T-32; T-43, RES-12; T-26; T-06 |
-| SEC-11 … SEC-16; SEC-17; SEC-18; SEC-22; SEC-23 | T-03, T-07, T-02, T-13, T-14, T-22 / RES-14; T-37; T-28 / RES-13; T-35; T-36, T-30 |
-| RED-1, RED-10, RED-16, RED-19, RED-20, RED-21 | Not threat-model items (fairness or UX as RES-1/RES-2, id widths, provenance under T-40, licence and LP edits) |
-| Earlier: SE-17; RT-7 (D4 damage); r2 positional ESP, V5; r1 security #8, #9 | RES-15; TMR-2; TMR-1, T-03; §6 |
+| RED4-1 / SEC4-2 A3 "+1" capture and epoch inflation | T-31, FZ-7 oracle (links, records, "+1 with correct previous", epoch jumps), RES-18 |
+| RED4-2 / SEC4-1 receipts not bound to the call | T-25, §7 economy guidance, RES-3 attested bound, FZ-15; F-4 and F-5 adopted |
+| RED4-3 / SEC4-5 F-2 not adopted | F-2 adopted (T5, J1, key bound by the identity proof); T-34, TMR-6, FZ-16 |
+| SEC4-3 per-kind sandbox identities | T-24, §7 hosting, §12 self-test item (sibling probes, per-instance identities) |
+| SEC4-4 cold-start "highest epoch wins" | T-44, FZ-27, store entry row (C6) |
+| Minors in the same paragraphs | RES-3 fenced line (receiving-host admission, RED4-7); RES-3/RES-4 sizing (≈330 per sim child, ≈5,000 per gateway; RED4-16, SEC4-17 b/c); gates on F-1, F-3..F-6, F-8 (SEC4-17 d); R8-1..R8-6 bounded (RED4-5); §9 retention as operator-extendable defaults; security events in per-child files, audit families only in the store, world-wide cap (SEC4-6 parts 1-3); T-45 backup tampering (fix proposed, NEEDS) |

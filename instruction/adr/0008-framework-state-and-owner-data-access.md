@@ -1,9 +1,10 @@
 # ADR-0008: Framework state and owner data access
 
-- Status: **Proposed**. Date: 2026-11-29. Author: server-engineer. Reviewers: chief-architect (accepts),
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
+- Status: **Proposed** (revision 4.1). Date: 2026-11-29. Author: server-engineer. Reviewers: chief-architect (accepts),
   network-architect (§D4, §D5), runtime-architect (§D7-§D9), security-engineer (T4 on §D2, §D6-§D9 against
   `spec/threat-model.md` v0), tooling-engineer (§D6, §D10).
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
+  `reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
 - Binding inputs: `spec/contracts.md` rev 3 (§1 F1-F6, §2.5, §3.5 C1-C5, §3.6 S1-S6, §5.2, §5.3 P3/P4/P6-P9, §5.7, §5.8,
   §5.19), ADR-0001 rev 4 (§2 plugins, §4 I1/I5), ADR-0003 (checkpoints, RTJ, sizing). Contracts changes this ADR needs
   are listed under "Hand-offs"; until they land, contracts wins.
@@ -116,13 +117,14 @@ secrets/<child>/                                         separate root (contract
 | Cell fence floors | CellId | store, on recovery | bytes | as the Cell |
 | Session records: SessionId, PlayerId, gateway, generation, client build, times; no IP, no key | PlayerId | `auth` | ≈256 B each, ≈13 MB; bursts ≤5,000/s (T7) | 30 days after the session [INVENTED] |
 | Identity links: (provider, subject) → AccountId → PlayerId, audit token | hash(provider, subject) | `auth` | ≈200 B per account | until erased (§D9) |
-| Lock records (L11) | PlayerId | the Cell at disconnect and linger end; the placer | ≤1 KB | until the lock ends |
+| Lock records (L11) | PlayerId | the placer (cell-manager) at disconnect, from the session and the last checkpointed lock state; the Cell at linger end | ≤1 KB | until the lock ends |
 | KV namespaces, KV fence floors, KV dedupe (§D7) | resource | script children hosting the resource; `mgmt` | ≤64 MiB + ≤200k dedupe entries per resource | until deleted; dedupe ≥24 h |
-| Management accounts (passkey public keys, Argon2id recovery-code hashes); hash-chained audit log | partition 0 | `mgmt`, `auth`, `cell-manager` | small | accounts until removed; audit 1 year [INVENTED]; security events ≤90 days (§5.8) |
+| Management accounts (passkey public keys, Argon2id recovery-code hashes); hash-chained audit log (the mgmt, supply, sbx.selftest and node event families) | partition 0 | `mgmt`, `auth`, `cell-manager` | small | accounts until removed; audit 1 year [INVENTED] by default, operator-extendable (§5.8) |
 | Issuance counters (T8), DoS deny entries (T10) | AccountId / deny key | `auth`, gateways | small | deny entries ≤24 h |
 
-- **Never in the store:** keys and credentials (§5.7, S3: per-session AEAD keys live only in gateway memory, so D11's
-  "session keys" means session *metadata* here), security logs and traces (§5.8), bundles, crash rings, owner data (F5).
+- **Never in the store:** keys and credentials (§5.7, S3): the store keeps session metadata (keys live in the secrets
+  directory; per-connection AEAD keys only in gateway memory); security event logs (per-child append-only files,
+  threat model §9; only the audit families above), traces, bundles, crash rings, owner data (F5).
 - **PlayerId derivation** [INVENTED]: PlayerId = 1 + (keyed BLAKE3(k_pid, the account's primary identity link ‖ counter)
   mod (2^53 − 1)), k_pid in `secrets/auth/`, counter 0 unless taken or tombstoned. It meets §2.5 (random-looking,
   per-world, assigned at first join) and survives an older restore, so owner data keyed by PlayerId stays linked.
@@ -131,21 +133,31 @@ secrets/<child>/                                         separate root (contract
 
 - **One batch per Cell per C = 5 s** (C1; ≤8 MiB [INVENTED]; a fuzz-decoded `vn-proto` schema):
   `{CellId, AuthSpaceId, lease_epoch, tick, entities[], offer_copies[], tombstones[]}`; an entity carries
-  `{EntityId, authority_epoch, components}`.
+  `{EntityId, authority_epoch, position, inbound link, components}`.
 - **Fence floor.** `CheckpointRecover{cell, lease_epoch}` raises floor[cell] to lease_epoch and returns the last batch
   in one apply. `CheckpointWrite` applies only if the sender holds (cell, lease_epoch) in the cell manager's lease table
   as the store follows it (B4), lease_epoch ≥ floor and (lease_epoch, tick) exceeds the stored pair; otherwise `Fenced`.
   A zombie Cell's late write never replaces its successor's recovery point.
+- **Write-time validation** (contracts C6; batches are writer-chosen, so `store` checks them against the lease table):
+  every position lies in the writer Cell's leased bounds dilated as in A3; an EntityId absent from the Cell's previous
+  batch carries its inbound link (the predecessor's signed Offer digest at k, a cm decision id or a Resolve) and
+  authority_epoch exactly k + 1 (or the Resolve's epoch), or is fresh from an id block granted to the writer's node
+  within its issue window; a tombstone names only an entity the Cell's previous batch held. A failing batch is refused
+  (`Invalid`, `repl` security event); the cell manager may then fence the Cell. Cost: bounds compares on ≤10,000
+  records/s and ≈675 signature checks/s at 50k [computed from C2 and ADR-0003 §D12].
 - **Offer copies and tombstones ride in checkpoints** [INVENTED rule, new]. A source includes each retained Offer copy
   until its first checkpoint starting ≥ C after the target's acknowledging checkpoint committed; a Cell includes
   `{EntityId, authority_epoch}` tombstones for entities it despawned in the last 3C. Every checkpointed entity is then
   in some committed batch at all times, even across a whole-world crash that loses all RTJ memory (a cluster of one
-  losing power), which C5 does not cover today. **Cold-start rule:** per EntityId the highest authority_epoch wins, then
-  the highest tick; a tombstone wins at its epoch. Cost at ≈675 handoffs/s (50k, ADR-0003 §D12): ≈7% more bytes, ≤20%
-  worst case [computed]. Hand-off 2.
+  losing power). Cost at ≈675 handoffs/s (50k, ADR-0003 §D12): ≈7% more bytes, ≤20% worst case [computed].
 - **Cold start** (after a stop, crash or restore) treats every Cell as fenced: each is granted a new lease_epoch and
-  recovers through `CheckpointRecover`. Planned stops (`vn admin stop`) write a final checkpoint at a tick barrier, so a
-  planned restart rolls nothing back. Entities created < C before a crash and never checkpointed stay lost (RES-16).
+  recovers through `CheckpointRecover`. Authority comes from the Raft-committed lease table plus the latest validated
+  batch of each committed (cell, lease_epoch), never from batch contents alone. Per EntityId: one candidate → its Cell;
+  several → pair evidence (the target's record at k + 1 whose inbound link is the source's signed Offer at k beats that
+  Offer copy; a tombstone at k beats only the same Cell's record at ≤ k); anything still contested goes to the cell
+  manager's A4 sweep, whose winner gets `Resolve{max verified + 2}`. "Highest epoch wins" is never applied (A3). Planned
+  stops (`vn admin stop`) write a final checkpoint at a tick barrier, so a planned restart rolls nothing back. Entities
+  created < C before a crash and never checkpointed stay lost (RES-16).
 
 ### §D5 Cluster: partitions, replication, re-seeding
 
@@ -190,7 +202,7 @@ secrets/<child>/                                         separate root (contract
   lease_epoch, the fenced-lease epoch floor) becomes max(manifest value, value in `--from-live` or any reachable
   surviving voter) + cap × (age + 24 h) × 2; age = now − snapshot time (future snapshots are refused); cap = the issue
   rate the cell manager and `auth` enforce [INVENTED: 50 EntityId blocks/s, 20,000 SessionIds/s, 1,000 Spaces/s, 1
-  grant/s per cell lease (lease_epoch read as per lease [ASSUMED]), 10 fenced grants/s per key]. Fenced grants issue
+  grant/s per cell lease (lease_epoch is per lease, contracts §2.6), 10 fenced grants/s per key]. Fenced grants issue
   max(stored + 1, floor): no per-key rewrite. A 7-day-old backup uses ≈0.05% of the EntityId space, a year-old ≈2.3%.
 - **No point-in-time recovery** for framework state (≤5 s of simulation plus KV, not a ledger, F6).
 
@@ -212,8 +224,9 @@ secrets/<child>/                                         separate root (contract
 - **Access.** Own namespace only, from the asserted principal bound to the sender's assignment (TD5); cross-resource
   only with the operator grant `kv:<resource>/<prefix>:r|rw` (P9), checked against the signed world config; operators
   use `vn admin kv`. A compromised script child reaches the namespaces of resources it hosts (R8-6). **Fenced writes
-  (P4):** a write with `fence: {lease key, epoch}` applies only if epoch ≥ floor[(resource, lease key)], raising the
-  floor in the same apply; otherwise `StaleLease`.
+  (P4):** for a write with `fence: {lease key, epoch}`, `store` (the receiving host) first obtains the P4 admission for
+  the TD5-bound actor from the lease authority; the write then applies only if epoch ≥ floor[(resource, lease key)],
+  raising the floor in the same apply; otherwise `StaleLease`.
 - **Dedupe (P3):** a per-resource CallId table kept ≥24 h within 200k entries [INVENTED]; when full, the oldest are
   evicted and a watermark rises, and a call whose UUIDv7 time is ≤ the watermark or > 24 h old is refused `Expired`. A
   retry is deduplicated or refused, never applied twice; at 200 writes/s the horizon is ≥16 min ≫ the 20 s deadline.
@@ -229,9 +242,10 @@ The framework ships no owner database, SQL API, ORM, migration runner or databas
 methods recommended); `vn-idl` generates the `vn_plugin.h` table and the `vn-plugin-sdk` trait.
 - **Async calls:** the host invokes a method with (ctx, args, completion); it returns within ≤1 ms [INVENTED] and
   completes later from any thread. ctx carries the caller context (P6: resource, side, acting player or entity,
-  SpaceRef, CallId, trace, any attached receipt), the deadline (≤20 s, §5.2), the idempotency key (P3), the fence (P4)
-  for `fenced` methods and the caller's credential handle. At the deadline the host answers `DeadlineExceeded` and calls
-  `cancel(call)`; late completions are dropped and counted. The plugin MUST make its database honour the deadline.
+  SpaceRef, CallId, trace; for `receipt=` methods `attested`, the player and event the host verified before invoking),
+  the deadline (≤20 s, §5.2), the idempotency key (P3), the fence (P4, admitted by the host) for `fenced` methods and
+  the caller's credential handle. At the deadline the host answers `DeadlineExceeded` and calls `cancel(call)`; late
+  completions are dropped and counted. The plugin MUST make its database honour the deadline.
 - **Bounds:** ≤256 in-flight calls per (resource, service), ≤4,096 per plugin [INVENTED], else `Busy` at once; generated
   validators check arguments and results (P1, ≤1 MiB [INVENTED]). Pools and threads belong to the plugin, one pool per
   credential (`clone` with `CLONE_THREAD` is allowed, ADR-0001 I5).
@@ -245,8 +259,8 @@ methods recommended); `vn-idl` generates the `vn_plugin.h` table and the `vn-plu
   `secrets/plugins/<id>/`; the host resolves the caller's credential and passes an opaque handle, so the plugin never
   picks a credential from a caller-supplied value and resources never see one.
 - **Isolation:** `"process"` by default, `"dedicated"` where a principal must not be assertable by co-hosted code,
-  in-process only in a script child ("full trust"); `data/plugins/<id>/` is owner data, backed up only via
-  `snapshot(dir)`.
+  in-process only in a script child ("full trust") and only for plugins with no secrets, egress or `net.direct`
+  (ADR-0001 §2); `data/plugins/<id>/` is owner data, backed up only via `snapshot(dir)`.
 
 **(b) HTTP** (P7): allow-listed HTTPS destinations via `egress` (W8); private and loopback ones are refused for
 resources (use a plugin); at-most-once unless the IDL marks a call idempotent with `Idempotency-Key` (P3). On request
@@ -270,7 +284,7 @@ async fn transfer(&self, ctx: CallCtx, a: TransferArgs) -> Result<TransferOk, Ba
     let ms = ctx.remaining_ms().to_string();
     tx.execute("SELECT set_config('statement_timeout', $1, true)", &[&ms]).await?;
     tx.execute("INSERT INTO bank_calls(call_key) VALUES ($1)", &[&ctx.idempotency_key()]).await?; // unique key
-    // owner logic: check ctx.fence() against the highest epoch seen, verify ctx.receipt(), move the value
+    // owner logic: refuse ctx.fence() below the highest epoch seen; act for ctx.attested().player; own amounts
     tx.commit().await?;
     Ok(TransferOk {})
 } // pools connect via host.connect("db.internal.example:5432") + cfg.connect_raw(stream, tls): no net.direct
@@ -291,20 +305,21 @@ async fn transfer(&self, ctx: CallCtx, a: TransferArgs) -> Result<TransferOk, Ba
   (5 min [INVENTED]) and never reports those as complete. A manifest MAY declare `kv.playerPrefix = "p/{player}/"`
   [INVENTED] so the framework exports and erases those keys itself.
 - **Backups and retention:** erasure cannot edit existing backups; every backup carries `erasures.log`, restore
-  re-applies the union it finds, backups expire under `backup.keep`, and the DPA template says so (R8-5). Retention:
-  sessions 30 days, audit 1 year, security events ≤90 days, IPs truncated at 30 days (§5.8); the operator is controller.
+  re-applies the union it finds, backups expire under `backup.keep`, and the DPA template says so (R8-5). Retention
+  defaults: sessions 30 days, audit 1 year, security events 90 days, IPs truncated at 30 days (§5.8); the operator is
+  controller and MAY extend them with a recorded justification that `vn doctor` reports.
 
 ### §D10 Milestone gates and residuals
 
 | Gate | Deliverable | Exit criteria (raw numbers reported) |
 |---|---|---|
-| **M1** | `core/vn-storage`; `vn-store` with one-voter partitions; ConsensusLog storage; checkpoints with fence floors, Offer copies and tombstones; session, identity and lock records | crash suite: 10,000 kill -9 runs during group commit, plus a fault-injecting `StorageBackend` (K5) that drops unsynced writes, tears 4 KiB pages and fails fsync: 0 acknowledged writes lost, 0 undetected corruptions; a whole-world power cut loses no checkpointed entity; store-child kill recovers ≤5 s; N0 reports log-commit, checkpoint and KV latency p50/p99 and fsync rate, with ≥10× headroom over 1.6 MB/s [INVENTED]; criterion benches (envelope, batcher, apply, snapshot stream) in CI with regression alerts; loom on the log writer; R8-1 decided |
+| **M1** | `core/vn-storage`; `vn-store` with one-voter partitions; ConsensusLog storage; checkpoints with fence floors, write-time validation, Offer copies and tombstones; session, identity and lock records | crash suite: 10,000 kill -9 runs during group commit, plus a fault-injecting `StorageBackend` (K5) that drops unsynced writes, tears 4 KiB pages and fails fsync: 0 acknowledged writes lost, 0 undetected corruptions; a whole-world power cut loses no checkpointed entity, and a poisoned batch (foreign EntityIds, out-of-bounds positions, inflated epochs, foreign tombstones) is refused at write time and captures nothing at cold start (FZ-27); store-child kill recovers ≤5 s; N0 reports log-commit, checkpoint and KV latency p50/p99 and fsync rate, with ≥10× headroom over 1.6 MB/s [INVENTED]; criterion benches (envelope, batcher, apply, snapshot stream) in CI with regression alerts; loom on the log writer; R8-1 decided |
 | **M2** | `vn-kv` (P9), owner switch, `vn admin kv`; backup and restore on one host; scrub, salvage; privacy export/erase with resource hooks | P9 conformance: a hostile resource at every limit, CAS and fenced-write races, `Expired` never double-applies (proptest against a model); restore leaves every id and epoch above anything issued before the cut, also with the data directory lost; corruption drills (bit flips caught by tags, salvage lists the losses); request, envelope, snapshot and backup decoders fuzzed ≥24 h per target before release (§5.14) |
 | **M3** | 3-voter partitions on distinct hosts, learner re-seed, leader transfer, distributed backup cut; plugin owner-data path (P8) | Jepsen-style chaos on both Raft uses (partitions, pauses, clock jumps, disk full, fsync errors, kill -9): KV histories linearizable, no acknowledged write lost, openraft pinned exactly (RES-12); losing any one store host loses no data; tested restore runbook with an off-site copy (§5.19); the §D8 example plugin against a real Postgres in CI (test service only, never shipped) with per-resource credentials, a brokered stream, deadline cancel and in-flight caps; RES-8 and RES-13 spikes |
 | **M4** | store at 50k | sustained 40 MB/s of checkpoints plus KV and ≤1,000 log appends/s on the reference topology within the §D2 budgets; online rebuild under load; disk-full drill |
 | **M5** | management API (ADR-0007) | backup, restore status, store health and privacy export/erase on the network API with RBAC, step-up and audit; DPA template text for backups and erasure |
 
-Residuals, proposed for the contracts register (each bounded in `spec/threat-model.md`):
+Residuals, in the contracts register since r4.1 (each bounded in `spec/threat-model.md`):
 
 | Id | Residual | Bound / mitigation | Owner | Gate |
 |---|---|---|---|---|
@@ -313,7 +328,7 @@ Residuals, proposed for the contracts register (each bounded in `spec/threat-mod
 | R8-3 | A distributed backup is a consistent cut only while mark skew < C | skew measured; > 1 s retried | server-engineer | M3 |
 | R8-4 | Restore advancement relies on enforced issue caps and the host clock | ×2 and +24 h margin, `--from-live`, future snapshots refused | server-engineer + security-engineer | M2 |
 | R8-5 | Erasure cannot reach existing backups | erasure log re-applied on restore, `backup.keep`, DPA text | server-engineer | M2 |
-| R8-6 | A compromised script child reaches the KV and plugin grants of the resources it hosts | TD5, `isolation = "dedicated"` (RES-3 class) | security-engineer | T4 round 4 |
+| R8-6 | A compromised script child reaches the KV and plugin grants of the resources it hosts | TD5, `isolation = "dedicated"` (RES-3 class) | security-engineer | M2 |
 
 ## Consequences
 
@@ -324,13 +339,14 @@ rules; hostile bytes cannot forge integrity (K3); KV is bounded per resource in 
 **Negative.** redb maturity risk (R8-1); two fsyncs per log commit, unmeasured; 16 Raft groups even in a cluster of one;
 NVMe store hosts at 50k; operators manage backup keys; owners must build a plugin or HTTP backend for durable game data.
 
-**Hand-offs.** (1) chief-architect (contracts): `core/vn-storage` in §4.1, the R8 rows in the register, the
-`vn admin store|kv|privacy|stop` subcommands, the §2.5 PlayerId note, §2.6 `lease_epoch` stated as per lease.
-(2) network-architect (ADR-0003 §D7, C5): Offer copies and tombstones in checkpoints, the cold-start rule, a whole-world
-crash in the TLA+ model. (3) runtime-architect (ADR-0004/0006): KV IDL and errors, plugin ctx fields (deadline,
-credential handle, cancel), privacy hooks and `kv.playerPrefix`, the non-normative DB-plugin example in `sdk/examples`.
-(4) security-engineer: bound R8-1 to R8-6 in the threat model. **Revisit if** redb fails the M1 gate, 2PC log-commit p99
-exceeds 5 ms on NVMe at N0, one-voter groups cost > 5% CPU in a cluster of one [INVENTED], or restore caps bind.
+**Hand-offs.** (1) Landed in r4.1 (contracts §2.5, §2.6, §4.1, P3, register): `core/vn-storage`, the `vn admin
+store|kv|privacy|stop` subcommands, the PlayerId note, per-lease `lease_epoch`, the R8 rows. (2) Landed in r4.1:
+Offer copies and tombstones in checkpoints, the corrected cold start and a whole-world crash with a Byzantine writer in
+the TLA+ model (contracts C3, C5, C6; ADR-0003 §D7). (3) runtime-architect (ADR-0004/0006): KV IDL and errors, plugin
+ctx fields (deadline, credential handle, cancel), privacy hooks and `kv.playerPrefix`, the non-normative DB-plugin
+example in `sdk/examples`. (4) Landed in r4.1: R8-1 to R8-6 bounded in the threat model. **Revisit if** redb fails
+the M1 gate, 2PC log-commit p99 exceeds 5 ms on NVMe at N0, one-voter groups cost > 5% CPU in a cluster of one
+[INVENTED], or restore caps bind.
 
 ## Revision 4 — 2026-11-29
 
@@ -340,15 +356,20 @@ Postgres and `vn db migrate` (E10), `db.tx`, `vn:db`, ledger/items/escrow tables
 hostile-SQL corpus. **Generalized:** persistence → framework store (§D1-§D6); `kv.cluster` → per-resource KV (§D7); the
 economy DB → owner databases via plugins and HTTP (§D8).
 
+Found while writing: the whole-world crash gap in C5 (§D4); P3's 24 h dedupe versus the KV quota (§D7 watermark);
+PlayerIds lost by an old restore (§D3); B2 forbids `cm` depending on `vn-store` (§D1); a restore resurrecting revoked
+management accounts (§D6); redb's 1-phase checksum attack with hostile content (§D2). The per-finding table (r3 ids)
+was removed in revision 4.1 for length; the r4 reviews' "Earlier findings: status" tables record each outcome.
+
+## Revision 4.1 — 2026-11-29
+
+Paragraph fixes from `reviews/2026-11-29-review-r4.md` (no new design round).
+
 | Finding | Resolution |
 |---|---|
-| SEC-1 (critical) | Moot under D11: no SQL broker or framework database. Replaced by owner guidance (§D8 c: one role per resource, never switching roles on shared sessions) and capability scoping (`plugin:` grants, host-resolved per-resource credentials, TD5, `isolation = "dedicated"`) |
-| RED-4; SEC-4 | Moot under D11: one engine at every size, no Postgres (§D1, W2); no resource SQL, and stored resource bytes carry keyed tags (§D2) |
-| RED-5 / SEC-3 | Moot under D11. Lessons kept: single-key KV, no transaction across a yield, a fair queue below checkpoints (§D7); owner guidance: database timeouts ≤ the deadline, one call = one transaction (§D8 c) |
-| RED-14 (1), (3) | ConsensusLog and store storage named (redb, shared log DB, group commit, logical snapshots: §D1, §D2, §D5); append latency measured at N0; exact pin and Jepsen-style chaos before M3 (RES-12, §D10). Part (2) is contracts A4 |
-| RED-3 / SEC-2; RED-8 / SEC-10 (generalized) | P4's store half: KV fence floors per (resource, lease key), applied atomically (§D7). P6: plugin ctx carries asserted context and receipts (§D8), KV principal bound to assignment (§D7), R8-6 |
-| SEC-21; SE-19 (round 1, partial: backups, PITR) | Lock records written at disconnect and linger end (§D3). §D6 backups and tested restore; point-in-time recovery for framework state rejected with reason |
-| r3 cross-document: no broker abort at the 20 s deadline | Moot (no broker); plugin calls get the deadline and `cancel`, owner databases set timeouts (§D8); KV operations are single commands |
-| RES-8, RES-12, RES-13; RED-9 | Bounded in §D8 (brokered streams preferred) and gated at M3 (§D10); R8-1 to R8-6 go to the threat model v0 |
-| Other RED/SEC ids | Not aimed at this ADR; mapped in contracts' Revision 4 table |
-| Found while writing | whole-world crash gap in C5 (§D4); P3's 24 h dedupe versus P9's 64 MiB quota (§D7 watermark); PlayerIds lost by an old restore (§D3); B2 forbids the cell manager depending on `vn-store` (§D1 `vn-storage`); a restore resurrecting revoked management accounts (§D6); "session keys" in the D11 reading versus S3 (§D3); redb's 1-phase checksum attack with hostile content (§D2) |
+| SEC4-4 (major) cold start "highest epoch wins" over writer-chosen batches | §D4: write-time bounds and link validation in `store`; cold start from the Raft-committed lease table plus validated batches, pair evidence, else a cm Resolve; never highest epoch (contracts C6); §D10 M1 poisoned-batch gate |
+| RED4-11 lock-record writer | §D3: the placer at disconnect, the Cell at linger end |
+| SEC4-6 (1) where security events live; D11 retention | §D3: per-child log files, only audit families in the store; §D3/§D9 retention as operator-extendable defaults |
+| D11 "session keys" | §D3: session metadata (keys live in the secrets directory) |
+| RED4-5, RED4-14 | R8 rows in the contracts register; R8-6 gated at M2; hand-offs 1, 2 and 4 landed; §D6 `lease_epoch` per lease (no longer [ASSUMED]) |
+| RED4-2, RED4-7, SEC4-12 (same paragraphs) | §D7 `store` requests the P4 admission for fenced writes; §D8(a) ctx carries the host-verified `attested`, in-process plugins only without secrets, egress or `net.direct`; §D8(d) acts only for `ctx.attested()`'s player |

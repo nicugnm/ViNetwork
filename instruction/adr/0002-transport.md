@@ -1,8 +1,9 @@
 # ADR-0002: Transport — client ↔ edge (relay, gateway, front) and intra-cluster
 
-- Status: **Proposed** (revision 4). Stays Proposed until the §D11 gate passes and security-engineer gives the round-4
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
+- Status: **Proposed** (revision 4.1). Stays Proposed until the §D11 gate passes and security-engineer gives the round-4
   T4 sign-off, which needs `spec/threat-model.md` v0 (contracts §5.19).
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
+  `reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
 - Reviews: r1 `reviews/2026-11-28-review-0001-0006.md`, r2 `reviews/2026-11-28-review-r2.md`, r3
   `reviews/2026-11-29-review-r3.md` (accept with minor edits; SEC-5 and SEC-6 mandatory).
 - Date: 2026-11-28 (rev 1-3), 2026-11-29 (rev 4). Author: network-architect. Reviewers: security-engineer (T4),
@@ -186,7 +187,7 @@
 ### D3 Join, tokens, keys, sessions, receipts (contracts §5.7, §5.20, P6)
 ```
  client                      front → auth (HTTPS)                                  relay → gateway (UDP)
- POST /join {identity, world, build, s_hash=SHA-256(s)} ──► J2: identity → caps (T8) → capacity (J4) → owner hook (J3)
+ POST /join {proof(nonce, world, rk), build, rk} ──────► J2: identity → caps (T8) → capacity (J4) → owner hook (J3)
  ◄── {connect token 30 s, resume ticket, session_id} | DENIED{world_full, retry_after} | deferred — all at login
  ConnectionRequest (1,086 B) on address j ────────────────────────────► rank-j gateway: cheap checks → private part → VN-E1
  ◄──────────────────────────── ConnectionChallenge ;  ChallengeResponse ─────────────────────────► CONNECTED
@@ -204,28 +205,37 @@
   gateways each MAY hold 3/n; alert at 50%; ≥2,000 handshakes/s per gateway. **Issuance** ([INVENTED], ADR-0007):
   ≤2 unexpired tokens per (account, world); ≤6 `/join` per account and ≤30 per IP per minute; burst ≥5,000/s; 50%
   reserved for accounts with history; per-ASN fairness only in attack mode.
-- **Resume** (T5): ticket `{ticket_id 128-bit, session_id, s_hash, expiry ≤24 h}` under the resume key; `/resume
-  {ticket, s}` checks the hash, single use and an ACTIVE or LINGER session; `s` never crosses a gateway. **Gateway
+- **Resume** (T5; threat-model F-2 adopted): `/join` registers a per-session Ed25519 public key `rk`, covered by the
+  identity proof, which binds a single-use `auth` nonce and the world audience (J1); the private half never leaves
+  the client. Ticket `{ticket_id 128-bit, session_id, rk, expiry ≤24 h}` under the resume key. `/resume` fetches a fresh
+  `auth` nonce, then sends `{ticket, rk', Sig_rk(ticket_id ‖ WorldId ‖ nonce ‖ rk')}`; `auth` checks the signature,
+  single use and an ACTIVE or LINGER session, and binds `rk'`. No resume secret crosses `front` or a gateway, and
+  `front` cannot swap a key, so a `front` compromise hijacks at most the joins and resumes passing through it, one
+  connection each (TMR-6); the runbook rotates the resume-ticket key when `front` is suspect. Optional later: HPKE of
+  `/join`/`/resume` bodies to `auth`. Gate: M2 (`front` ships), with a resume-proof negative test. **Gateway
   loss** always goes through `auth` (T7): 5,000 orphans re-admit in ≈1.3 s with two survivors, ≈0.25 s with eleven;
   detection (3 s) dominates the ≤5 s target.
-- **Receipts (P6).** For an event type tagged `@vn attest` (≤2/s per client, §5.11) the gateway, after IDL validation
-  (P1), signs with its group's Ed25519 key `{world, gateway_id, session_id, PlayerId, event_type, payload SHA-256,
-  attest_seq u64, tick, expiry ≤30 s}` (≈150 B) and attaches it to the ClientBatch item. `attest_seq` is a gateway
-  counter per session, so clients cannot choose it; verifiers use `auth`'s signed key set and accept each (session,
-  attest_seq) once. ≤10,000 signatures/s per 5,000 clients ≈ 0.2-0.5 core [ASSUMED; Attack K measures]. A compromised
-  gateway can sign for its group's sessions (RES-4).
+- **Receipts (P6).** For an event type tagged `@vn attest audience=…` (≤2/s per client, §5.11), and for every
+  `client->service` event (TD5 binding, audience = the target service, within its IDL rate), the session's bound
+  gateway, after IDL validation (P1), signs with **its own** Ed25519 key `{world, gateway_id, session_id, PlayerId,
+  event_type, audience, payload SHA-256, attest_seq u64, tick, exp (UTC)}` (≈170 B, exp ≤30 s) and attaches it to the
+  ClientBatch item. `attest_seq` is a gateway counter per session, so clients cannot choose it. Verifiers use the key
+  set `auth` signs under the pinned attestation root, check signer = bound gateway (T12), audience = self and the bound
+  arguments against the carried event record (P6), and accept each (session, attest_seq) once. ≤10,000 signatures/s per
+  5,000 clients ≈ 0.2-0.5 core [ASSUMED; Attack K measures]. A compromised gateway can sign only for its own sessions
+  (RES-4).
 
 | Key (per world, in the holder's `secrets/<child>/`) | Holders | Rotation |
 |---|---|---|
 | Connect-token key (no key id in netcode; no forward secrecy, F1) | `auth` + one gateway group | 24 h with overlap, destroyed |
 | Per-connection packet keys | client + gateway | per attempt (F1) |
-| Resume-ticket key | `auth` | 24 h |
+| Resume-ticket key; per-session resume keys `rk` | `auth`; client (`auth` keeps the public half) | 24 h and on `front` suspicion; each `/resume` |
 | Route-ticket key (steers REBIND, opens no session) | `auth`, gateways, game relays | per `auth` boot, then 24 h |
 | `k_epoch` → `k_gw` (relays, gateways) and `k_sel` (`auth` only) | `auth` | per relay epoch |
 | Relay-link keys | one (relay, gateway or `front`) pair | per mTLS session |
-| Receipt keys (Ed25519); public set signed by `auth` | one gateway group | daily |
+| Receipt keys (Ed25519); public set signed by `auth` under the per-world attestation root | one gateway | daily |
 | Wire entity-id permutation key | gateways | world lifetime |
-| HTTPS keys | `front` | operator (DNS-01 or PKI) |
+| HTTPS keys (certificate and key only; the DNS-01 API credential never lives in `front`) | `front` | operator (DNS-01 or PKI) |
 | Node certificates (≤24 h), child certificates per spawn, deny-listed on exit (B11) | every node | per certificate |
 
 ### D4 State machines
@@ -321,9 +331,10 @@ builds below the TUF-signed floor (ADR-0001 §5) with `DENIED{update_required}`.
 | Message | Sender | Receiver checks |
 |---|---|---|
 | ClientBatch (owner updates, claims, events, receipts) | gateway | session bound to it (T12); owner updates only for entities the session owns |
-| Offer, Accept, Have, Refused, Query | cell-worker | lease current; **pair continuity**: Offer carries k, the target issues exactly k + 1, the source accepts only Accept/Have(k + 1) |
-| DamageIntent, AreaDamageIntent, ClaimQuery, Ghost (seen entity) | cell-worker | lease current; sender = the (source) entity's current authority in the receiver's view after gap resolution; area receivers apply the source's visibility (V5) |
-| AuthorityChanged{entity, epoch, holder, previous}, RESYNC keyframes | cell-worker | epoch > last_known; last_known + 1 with `previous` = last known holder → accept; else the gap rule |
+| Offer, Accept, Have, Refused, Query | cell-worker | lease current; **pair continuity**: Offer carries k and the source's signature over its digest, the target issues exactly k + 1, the source accepts only Accept/Have(k + 1) |
+| DamageIntent, AreaDamageIntent, ClaimQuery, Ghost (seen entity) | cell-worker | lease current; sender = the (source) entity's current authority in the receiver's verified view; area receivers apply the source's visibility (V5) |
+| AuthorityChanged{entity, epoch, holder, previous, link}, RESYNC keyframes | cell-worker | accept only if epoch = last_known + 1, `previous` = last known holder, dilated bounds + reachability pass **and** `link` verifies (previous holder's signed Offer digest naming the sender, or a cm decision id); else the gap rule |
+| AuthorityRecord (fetch answer), AuthorityQuery | cell-manager only, signed | record answers this receiver's fetch; holder lease_epoch current; Cells answer AuthorityQuery only from `cm` |
 | Spawn or Ghost of an unseen entity | cell-worker | id from a block granted to the sender's node within its issue window + 2 s (§2.5); position inside the sender's bounds |
 | Resolve | cell-manager, signed | entity matches; winner = sender; winner lease_epoch = sender's current; epoch > last_known; decision id unseen |
 | Leases, heartbeat acks, partition map, layer table, PlaceDecision, fence, fenced-lease records, certificate deny-list | cell-manager | role certificate; monotonic version |
@@ -331,18 +342,25 @@ builds below the TUF-signed floor (ADR-0001 §5) with `DENIED{update_required}`.
 | Resource service and plugin calls | per method ACL | asserted context bound to assignment (TD5); receipts verified where required (P6) |
 | Link frames, passthrough streams | relay | pair key; listener of the gateway's group, or a web relay of `front` |
 
-- **Gap rule (A3).** A gap is a larger epoch, an unseen entity, an unknown `previous` or >2 s without an update
-  [INVENTED]. Accept only if the sender's lease bounds, dilated by the entity's hysteresis H and, in approach strips,
-  by the 300 m deferral allowance (ADR-0003 §D5-§D6), contain the claimed position, and the claim is reachable from the
-  receiver's last known position (≤ v_max × elapsed × 1.1 + H) when it has one. A (cell, lease_epoch) newer than the
-  receiver's map waits ≤1 s for the map delta. Otherwise the receiver fetches the record along the forwarding chain
-  (ADR-0003 §D7) and treats the entity as unknown until then. **Gaps never raise security events**; only pair-rule
-  violations, senders failing both bounds check and fetch, failed Resolves and deny-listed certificates do. A Byzantine
-  holder can capture, in a receiver's view, only entities it claims inside its own dilated bounds.
+- **+1 checks and gap rule (A3).** *Dilated bounds:* the sender's lease bounds, dilated by the entity's hysteresis H
+  and, in approach strips, by the 300 m deferral allowance (ADR-0003 §D5-§D6). *Reachability:* ≤ v_max × elapsed ×
+  1.1 + H from the last verified position; discontinuous moves (Space change, teleport, interior or Instance) need the
+  cm decision id instead. *Link:* the previous holder's Ed25519 signature (child certificate key, from the signed
+  membership) over the Offer digest naming the sender, or a decision id from the cm's signed decision stream. A gap
+  is anything the +1 path does not accept: a larger epoch, an unseen entity, an unknown `previous`, a failed check or
+  >2 s without an update [INVENTED]. The receiver keeps its last verified record, treats the entity as unknown and
+  sends `AuthorityFetch{e, anchor}` to the cell manager, which answers with a signed `AuthorityRecord` (ADR-0003 §D7);
+  fetches are coalesced per entity and rate-limited per receiver, and a (cell, lease_epoch) newer than the receiver's
+  map waits ≤1 s for the map delta. **Gaps and fetches never raise security events**; only pair-rule violations,
+  invalid links, claims a record refutes, failed Resolves and deny-listed certificates do. A single Byzantine holder
+  cannot capture an entity it never held; colluding holders stay inside their dilated bounds (RES-18). Cost: ≈675
+  signed Offers/s world-wide at 50k and one verification per subscriber per AuthorityChanged [ASSUMED small; N2
+  measures].
 - **Control plane** (gRPC over the same mTLS; B11): cell and fenced leases only to `cell-worker`, partitions only to
-  `services`, `Resolve` only from `cell-manager`, signing only via `ca`; relays have none. One heartbeat per node per
-  second renews all its leases (≈200 nodes at 50k, ADR-0003 §D3); renewals never hit the log. ConsensusLog: openraft
-  from M1, one voter in a cluster of one, `add_learner` → `change_membership`, `transfer_leader`; storage ADR-0008.
+  `services`, `Resolve`, `AuthorityRecord` and `AuthorityQuery` only from `cell-manager`, signing only via `ca`;
+  relays have none. One heartbeat per node per second renews all its leases (≈200 nodes at 50k, ADR-0003 §D3);
+  renewals never hit the log. ConsensusLog: openraft from M1, one voter in a cluster of one, `add_learner` →
+  `change_membership`, `transfer_leader`; storage ADR-0008.
 - Bus and control-plane decoders are fuzzed like VNP. **Assets:** content-addressed, signed manifests over HTTPS via
   `front` or any static host. **Voice** (own ADR): voice-scoped tokens through relays, SFUs never public, V6.
 
@@ -423,21 +441,15 @@ partitions, economy wording. **Generalized:** service-call caller context → TD
 policy only at `/join` (J3-J5); CHAT/UI is transport only. **Renamed:** state bags → replicated state records.
 **Length:** 54,930 → 43,858 bytes (-20.2%), 521 → 442 lines.
 
+The per-finding table (r3 ids) was removed in revision 4.1 for length; the r4 reviews' "Earlier findings: status"
+tables record each outcome against this ADR.
+
+## Revision 4.1 — 2026-11-29
+Paragraph fixes from `reviews/2026-11-29-review-r4.md` (no new design round).
+
 | Finding | Resolution |
 |---|---|
-| SEC-1 (critical), RED-4, RED-5, SEC-3, SEC-4 | Moot under D11 (no framework DB, broker or ledger); none were in this ADR. Plugin-service scoping is the TD5 row of §D9 |
-| SEC-5 / RED-11 | §D2.5: relay opens the ticket, forwards each (session, gen, seq) once, attempt sketch, ≤1 replacing provisional flow per (session, gen), oldest-unvalidated eviction; gateway pre-AEAD session/sequence/attempt checks; supersede; 3-per-5 s promotion bucket; §D4 relay machine; Attacks E', C'' gated; TLA+ extended |
-| SEC-6 / RED-12 | §D2.1 disjoint `web` pool, game relays never in DNS; §D2.6 TLS only at `front`, DNS-01/PKI with CAA (F18), no port 80 or `acme-tls/1`, PROXY v2 only on web-relay links, per-relay `/join` caps and allow-map tags, optional SPKI pin; §D2.7 egress residual, relay egress, `--exposure` (RES-9); Attack J |
-| RED-13 | §D3, §D4: first bind wins (T12), later binds refused without an event; differential tests |
-| RED-2 | §D9: pair continuity; gap rule with dilated bounds, reachability, map-lag hold and forwarding-chain fetch (ADR-0003 §D7); no gap events; RESYNC keyframes with (entity, epoch, holder) |
-| SEC-20 | §D9 Resolve acceptance tuple; time-scoped id blocks for unseen Spawn/Ghost |
-| SEC-22 | §D2.2, §D9: relays only signed snapshots, no control plane; child certificates per spawn, deny-listed on exit |
-| SEC-14 | §D10.4 deny keys (IP, port) or account/session; ticketed REBINDs exempt; §D10.3 |
-| SEC-15 | §D2.4 honest coalition cost, probation rotation, reputation on validated play; RES-10 (M3) |
-| SEC-12, SEC-13 (transport side) | §D5 BUDGET K clamped to the adapter class; §D7 `ack_delay` cap and 30 s min_rtt; mechanisms ADR-0003 §D5, §D8 |
-| RED-8 / SEC-10 | Generalized: §D3 gateway receipts (Ed25519, gateway `attest_seq`, ≤30 s), §D9 TD5; RES-4; Attack K |
-| RED-7 / SEC-19 | §D2.6 `front` edge child terminates TLS; `auth` never public |
-| RED-19, SEC-7, RED-9, RED-20 | Keys per `secrets/<child>/` (§D3); per-item gateway containment (§D1, Q1-Q2); status gated on the threat model; rename (§D6) |
-| r3 cross-document | T7 rank rule and `k_gw`/`k_sel` split now in contracts (NEEDS removed); B11 relay rights aligned |
-| Not in this ADR | RED-1, RED-3/SEC-2, RED-10, RED-14, RED-16-18, SEC-11, SEC-21: ADR-0003. RED-6, SEC-8, SEC-9, SEC-18: ADR-0001. RED-15: contracts Q3. RED-17, SEC-16, SEC-17: ADR-0004/0006. RED-21: gameplay-designer, research-analyst. SEC-23: contracts §5.18 |
-| Found while revising | netcode's replay-before-decrypt order verified (F1), making the pre-AEAD sequence check free; relays read the clear sequence, so they dedupe replays without session keys; the old 1-per-5 s rule let a sniffed replay block failover for 5 s (now one retry); Attacks J and K added; `front` dials web relays, so HTTPS needs no inbound port either |
+| RED4-1 / SEC4-2 (major) unchecked +1, gap epoch inflation | §D9: +1 needs dilated bounds, reachability and a signed link; every gap is answered by a cm `AuthorityRecord`; Offers signed; `AuthorityQuery` only from `cm`; RES-18 |
+| RED4-3 / SEC4-5 (major) F-2 | §D3 proof-of-possession resume (`rk` under the identity proof, signed nonce, rotating key), nonce- and audience-bound proofs, runbook rotation; TMR-6; M2 gate |
+| SEC4-1 / RED4-15 receipts | §D3 per-gateway keys, signed audience, UTC `exp`, pinned attestation root, bound-gateway and bound-argument checks; `client->service` receipts (F-5) |
+| SEC4-14 DNS-01 credential | §D3 key table: never in `front` (where it lives is still open, M3) |

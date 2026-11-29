@@ -1,8 +1,9 @@
 # ADR-0001: Language split, FFI boundary, fault isolation, process model, toolchains, licensing, workspace and packaging
 
-- Status: **Proposed** (revision 4, 2026-11-29). Author: chief-architect. Reviewers: network-architect,
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
+- Status: **Proposed** (revision 4.1, 2026-11-29). Author: chief-architect. Reviewers: network-architect,
   runtime-architect, client-engineer, server-engineer, tooling-engineer, security-engineer (T4 on §2, §4, §5, §11).
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
+  `reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
 - Reviews: round 1 `reviews/2026-11-28-review-0001-0006.md`, round 2 `reviews/2026-11-28-review-r2.md`, round 3
   `reviews/2026-11-29-review-r3.md` (changes required).
 - Revision 4 applies D11 and `spec/contracts.md` rev 3 and answers every r3 finding aimed at this ADR (changelog at the
@@ -143,8 +144,10 @@ services, the persistence broker and the SQLite/Postgres backends as framework c
    - **Isolated by default:** `plugin.isolation = "process"` loads each plugin (or declared group) in a plugin-host
      child, script domain, hardened per §4 I5, called through the same generated function table over IPC (`vn-idl`
      emits both), so a plugin binary is identical in both modes.
-   - **In-process** is an explicit per-plugin opt-in, only into a script child, never into a core or edge process. The
-     resource monitor (`vn admin top`) labels such plugins "full trust"; isolated plugins are labelled by their declared
+   - **In-process** is an explicit per-plugin opt-in, only into a script child, never into a core or edge process, and
+     only for plugins that declare no secrets, egress or `net.direct`; otherwise only into a dedicated child whose
+     co-hosted code is first-party by provenance (`vn doctor` fails a public world that breaks this). The resource
+     monitor (`vn admin top`) labels such plugins "full trust"; isolated plugins are labelled by their declared
      capabilities.
    - **Capabilities:** the signed manifest declares the services provided and the capabilities required (egress
      destinations, `net.direct` destinations for drivers that open their own sockets, its data directory, its
@@ -232,7 +235,7 @@ or a readable file with keys, the CA or the framework store. Servers and `vn-cli
     |---|---|---|---|---|
     | supervisor | none | none | install dir, config; never `secrets/` or `data/` | no listener; dials bus links for its children, only to signed-membership addresses |
     | `cm` | core | cell-manager | `secrets/cm/`, `data/raft/` | bus |
-    | `store` | core | store, KV | `secrets/store/`, `data/store/` | bus |
+    | `store` | core | store, KV | `secrets/store/`, `data/store/`, `data/privacy/`, `data/backups/` | bus |
     | `auth` | core | auth | `secrets/auth/` | bus |
     | `ca` | core | ca | `secrets/ca/` | bus (enrollment) |
     | `mgmt` | core | mgmt | `secrets/mgmt/` | local socket |
@@ -240,7 +243,7 @@ or a readable file with keys, the CA or the framework store. Servers and `vn-cli
     | `front` | edge | front, assets | `secrets/front/`, bundles (ro) | public TCP 443 |
     | `egress` | edge | egress | — | outbound only |
     | `sim-N`, `svc-N`, `dedicated-N` | script | cell-worker / services | install dir and verified bundles (ro), own scratch | none |
-    | `plugin-N` | script | plugin-host | its plugins and `secrets/plugins/<id>/` | via `egress`; `net.direct` ports only if granted |
+    | `plugin-N` | script | plugin-host | its plugins, `secrets/plugins/<id>/` and `data/plugins/<id>/` | via `egress`; `net.direct` ports only if granted |
 
     Each child is an ordinary node: a certificate issued per spawn through the enrollment path (token on an inherited
     descriptor), bus links over inherited UDS descriptors with mTLS (contracts B6, B11). This is distributed mode on one
@@ -249,30 +252,36 @@ or a readable file with keys, the CA or the framework store. Servers and `vn-cli
     Without public listeners `isolation.scripts = "in-process"` is accepted only when all resource code is first-party
     by provenance (contracts TD2): the operator-signed provenance record that `vn build` writes lists every source
     package's publisher and digest. The dev profile may run as one process.
-  - *Secrets.* Each child reads only its own `secrets/<child>/`; certificates and enrollment tokens arrive over an
-    inherited descriptor; nothing secret travels in environment or argv. Core children and the supervisor set
-    `PR_SET_DUMPABLE 0` [CONFIRMED V29: attach needs a dumpable target].
+  - *Secrets.* Each child reads only its own `secrets/<child>/`, under its own identity wherever secret ACLs differ
+    (contracts TD4 per-child separation; barriers below); certificates and enrollment tokens arrive over an inherited
+    descriptor; nothing secret travels in environment or argv. Every child and the supervisor set `PR_SET_DUMPABLE 0`
+    [CONFIRMED V29: attach needs a dumpable target]; the `prctl` allow-list never re-enables it.
   - *Start gate.* Order: supervisor → `ca` → `cm` → `store` → `auth` → `mgmt` → `egress` → `front`, `edge` → script
     children. Each edge and script child runs its **self-test** after applying its sandbox and before reporting ready;
-    `cm` lets `edge` and `front` bind public listeners only when every self-test passed. Otherwise the world runs
-    without public listeners and `vn doctor --hosting` names the missing barrier and the fix.
-  - *Self-test* (also the CI escape matrix): opening a canary in every other child's `secrets/` subdirectory and in
-    `data/` fails; connecting to the management socket or pipe fails. Resource executors additionally: `socket()` (any
-    family) and `connect()` fail; `ptrace` and `process_vm_readv` on the parent fail; `execve`, `fork`, `unshare`,
-    `setns` fail; `clone3` returns ENOSYS; `ioctl(0, TIOCSTI)` fails. Windows: `OpenProcess(PROCESS_VM_READ |
-    PROCESS_DUP_HANDLE)` on the supervisor and core children fails, as do opens of foreign secrets and the management
-    pipe. The matrix includes "no Landlock, single uid" (Linux) and "unrestricted token" (Windows); both MUST refuse
-    public listeners.
+    `cm` lets `edge` and `front` bind public listeners or dial relay links (contracts TD4 "public") only when every
+    self-test passed. Otherwise the world stays non-public and `vn doctor --hosting` names the missing barrier and fix.
+  - *Self-test* (also the CI escape matrix): opening a canary in every other child's `secrets/` subdirectory, in
+    `data/store/`, `data/raft/`, `data/privacy/` and in other plugins' `data/plugins/<id>/` fails; connecting to the
+    management socket or pipe fails; reaching a sibling fails (Linux: `ptrace` and opening `/proc/<pid>/mem` of one
+    child of every other kind; Windows: `OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_DUP_HANDLE |
+    PROCESS_CREATE_THREAD)` on the supervisor, core children and one child of every other kind). Resource executors
+    additionally: `socket()` (any family) and `connect()` fail; `ptrace` and `process_vm_readv` on the parent fail;
+    `execve`, `fork`, `unshare`, `setns` fail; `clone3` returns ENOSYS; `ioctl(0, TIOCSTI)` fails. The matrix includes
+    "no Landlock, single uid", a user-namespace child with capabilities or inside uid 0 (Linux), "unrestricted token"
+    and one shared AppContainer for secret-holding children (Windows); all MUST refuse public exposure.
   - *Linux barriers:*
     - **Landlock** (default, any ABI [CONFIRMED V23]): a per-child ruleset from the table, applied in the forked child
       before it executes `vn-server` in child mode (rulesets persist across execve); script children also deny TCP bind
       and connect where ABI ≥ 4; ABI ≥ 6 adds signal and abstract-UNIX-socket scoping [CONFIRMED V37].
-    - **Distinct uid** (alternative or addition): installer-created per-world uids `vn-<world>-edge` and
-      `vn-<world>-sbx`, entered either through `newuidmap`/`newgidmap` with `/etc/subuid` ranges assigned to the world
-      user (unprivileged at run time; distributions that restrict unprivileged user namespaces [ASSUMED, e.g. recent
-      Ubuntu AppArmor policy] make the self-test fail visibly), or through a supervisor whose service unit grants only
-      CAP_SETUID/CAP_SETGID, used solely on the spawn path and never passed to children. `secrets/edge/` and
-      `secrets/front/` are owned by the edge uid; everything else stays owned by the world uid, 0700/0600.
+    - **Distinct uid** (alternative or addition): installer-created per-world uids from the `/etc/subuid` range
+      assigned to the world user, one per child instance whose secrets differ (`vn-<world>-edge`, `-front`, `-egress`,
+      `-plg-<id>` per secret-holding plugin host, one per dedicated child) plus one shared `vn-<world>-sbx` for sim and
+      service children, which hold no secrets. They are entered either through `newuidmap`/`newgidmap` (unprivileged at
+      run time; distributions that restrict unprivileged user namespaces [ASSUMED, e.g. recent Ubuntu AppArmor policy]
+      make the self-test fail visibly) with a non-zero inside uid, an empty capability bounding set and
+      `no_new_privs`, or through a supervisor whose service unit grants only CAP_SETUID/CAP_SETGID, used solely on the
+      spawn path and never passed to children. Each `secrets/<child>/` is owned by its child's uid; everything else
+      stays owned by the world uid, 0700/0600.
   - *Spawn hygiene (Linux):* spawn from one long-lived spawner thread, because the parent-death signal follows the
     creating thread [CONFIRMED V38]. In the child: `setsid()`; stdin from `/dev/null`; stdout and stderr as pipes to the
     supervisor; close every descriptor except the allow-list (bus, ring, log, certificate); rebuild the environment from
@@ -294,21 +303,25 @@ or a readable file with keys, the CA or the framework store. Servers and `vn-cli
     - core children: no exec, ptrace, unshare, setns, mount or bpf.
   - *Limits:* each child gets its own cgroup v2 leaf (`memory.max`, `pids.max`) when the hierarchy is delegated, rlimits
     otherwise.
-  - *Windows:* an AppContainer per child kind (edge, script) by default, else a restricted token whose restricting SIDs
-    exclude the world account, at Low integrity; only inherited handles (bus pipes, ring, log). Both shapes are
-    [ASSUMED] until research-analyst supplies primary sources (M2 spike, RES-7). Each `secrets\<child>\` grants only
-    its child; `data\`, other secrets and the management pipe grant no child identity; the supervisor's and core
-    children's process DACLs deny `PROCESS_VM_READ`, `PROCESS_VM_WRITE`, `PROCESS_DUP_HANDLE` and
-    `PROCESS_CREATE_THREAD` to children. One job object per child: `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` [CONFIRMED
-    V25], a memory limit, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` [CONFIRMED V39], with the supervisor holding the only
-    handles, so its death kills every child. Environment and argv are rebuilt as on Linux; no console.
+  - *Windows:* a distinct AppContainer profile (own package SID) per child instance wherever secret ACLs differ (`edge`,
+    `front`, `egress`, each secret-holding plugin host, each dedicated child; secret-less sim and service children MAY
+    share one), else a restricted token with a per-instance restricting SID that excludes the world account, at Low
+    integrity; only inherited handles (bus pipes, ring, log). Both shapes, and per-instance profiles for ≈20 children,
+    are [ASSUMED] until research-analyst supplies primary sources (M2 spike, RES-7). Each `secrets\<child>\` grants only
+    its child's SID; `data\`, other secrets and the management pipe grant no child identity; every process DACL
+    (supervisor, core and edge children, every script child) denies `PROCESS_VM_READ`, `PROCESS_VM_WRITE`,
+    `PROCESS_DUP_HANDLE` and `PROCESS_CREATE_THREAD` to every other child identity. One job object per child:
+    `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` [CONFIRMED V25], a memory limit, `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+    [CONFIRMED V39], with the supervisor holding the only handles, so its death kills every child. Environment and argv
+    are rebuilt as on Linux; no console.
   - *macOS:* developer tier, no hardening; production refuses public listeners.
   - *Supervisor.* No roles, secrets or listeners. It holds child handles, descriptor pairs and exit statuses; spawns
     children in order; restarts a dead child and passes fresh bus descriptors to its live peers over their control
     pipes; reports every exit to `cm`, which deny-lists the child's certificate (contracts B11); and parses no hostile
-    input (rings go to `cm`, I3; control-pipe messages are fixed-format and fuzzed). It SHOULD itself run under
-    systemd, the Windows SCM or a container runtime, which restarts the world if it dies. A single-role distributed node
-    MAY run without it (`--no-supervisor`) and then sandboxes itself.
+    input (rings go to `cm`, I3; control-pipe messages are fixed-format and fuzzed; relayed child output is stripped of
+    control characters and capped per line). It SHOULD itself run under systemd, the Windows SCM or a container
+    runtime, which restarts the world if it dies. A single-role distributed core or edge node MAY run without it
+    (`--no-supervisor`) and then sandboxes itself; script roles always run under it (it brokers their bus links, TD3).
   - *What a child's death does* (RTOs [INVENTED], measured by the chaos suite):
 
     | Dead | Effect | Recovery |
@@ -322,7 +335,8 @@ or a readable file with keys, the CA or the framework store. Servers and `vn-cli
   - *Residual, stated honestly* (bounded in `spec/threat-model.md`): a compromised script child acts within its
     certificate and assignment. It can assert caller context for the resources and players it hosts (contracts TD5),
     falsify state of entities it holds authority for, replay receipts it received once within their expiry (P6) and
-    send any bus message its role allows. It cannot read secrets or store files, create sockets, or forge receipts.
+    send any bus message its role allows. It cannot read secrets or store files, open a sibling child, create
+    sockets, or forge receipts.
     Code whose principal must not be assertable by co-hosted code runs `isolation = "dedicated"`.
   - *Cost and gate.* M2 measures the layout against a single process: ≤10% tick p99 and ≤15% host CPU [INVENTED], and
     reports the process count on a single PC. If exceeded, the fix is the same-world shared-memory bus accelerator,
@@ -528,8 +542,9 @@ Binaries: `vn-server`, `vn-list`, `vn`, `vn-bot`, `vn-mock-client`, `vn-launcher
    session; a seeded child abort is recovered with ring attribution read by `cm`; killing `cm`, `store` or `auth`
    recovers within the death-table RTOs, and killing the supervisor leaves no orphans; RTJ chaos loses no entity.
 3. **server-engineer with security-engineer, production process model (M2):** I5 is the default; the self-test matrix
-   passes on Linux (Landlock; subordinate uids) and Windows (AppContainer; restricted token); "no Landlock, single uid"
-   and "unrestricted token" refuse public listeners; no child reads foreign keys; overhead ≤10% tick p99.
+   passes on Linux (Landlock; per-child subordinate uids) and Windows (per-instance AppContainer; restricted token),
+   sibling probes included; "no Landlock, single uid" and "unrestricted token" refuse public exposure; no child reads
+   foreign keys or opens a sibling; overhead ≤10% tick p99.
 4. **client-engineer with tooling-engineer, client FFI spike (M1):** `vn::host` + `vn-client-core` + both adapters on
    Linux and Windows pump at 60 Hz for 10 minutes without CRT, allocator or symbol conflicts; an injected Rust panic
    returns `VN_E_PANIC` and the host survives; ASan clean; sizes reported.
@@ -558,21 +573,18 @@ Applies D11 and contracts rev 3. Findings owned by other documents are mapped in
 81,026 → ≈58,900 bytes (−27%) and 11,245 → ≈8,300 words (−26%). The revision 2 and 3 changelogs are
 removed for length; the r2 and r3 reviews record the outcome of every earlier finding.
 
-| Finding / decision | Resolution |
+Found while revising: `ca` is an M1 child (M1 children need certificates); script children in distributed mode get
+bus links dialled by the supervisor; the `egress` child; `net.direct` for database drivers; the parent-death signal
+follows the spawning thread and is cleared on uid change [CONFIRMED V38]. The per-finding table (r3 ids) was removed
+in revision 4.1 for length; the r4 reviews' "Earlier findings: status" tables record each outcome.
+
+## Revision 4.1 — 2026-11-29
+
+Paragraph fixes from `reviews/2026-11-29-review-r4.md` (no new design round).
+
+| Finding | Resolution |
 |---|---|
-| **D11** framework, not a game server | §1 built-in services, persistence broker and DB backends removed; `vn-store`, `vn-kv`, `vn-plugin-host`, `vn-mgmt`, `vn-front`, `vn-egress` added; §2 plugins as the owner extension point; I5 domains without value services; §8 no external dependency in any mode |
-| RED-6 impossible userns uid; fails open | Options B1-B4; I5 barriers (Landlock or real distinct uid only [CONFIRMED V33]), fail-closed start gate and self-test, "no Landlock, single uid" in the matrix |
-| RED-7 supervisor in the uncaught core parent; auth HTTPS in core | Options S1-S3; I5 minimal supervisor, five core children, `front` edge child, death table, parent-death signal and job objects; I1 control-plane aborts cost one core child; follow-up 2 chaos gates |
-| RED-8 / SEC-10 (process side) | I5 residual restated against contracts TD5 and P6; `isolation = "dedicated"` |
-| RED-15 / SEC-7 quarantine and safe mode | I2 attribution stack and Q3 rules; I3 ring decoded by `cm` with assignment filtering, scoped safe mode, probation fault budget; new tests |
-| RED-19 signer-based opt-out; secret provisioning | I5 coverage by provenance (first-party only, non-public only); per-child `secrets/<child>/`, certificates over inherited descriptors |
-| RED-20 GPL wording; resmon | §11 "denied in any form", LGPL rule, runtime carve-outs [CONFIRMED V40, V41], dynamic-dependency check; §2 resource monitor (`vn admin top`) |
-| SEC-8 signer-based I5 trigger | I5 coverage: unconditional with public listeners |
-| SEC-9 TIOCSTI, env/argv, clone3, unshare/setns/kill, Windows token, compile cache, containers | I5 spawn hygiene (V38), seccomp (clone3 ENOSYS, unshare/setns/personality denied, scoped kill, ioctl allow-list without TIOCSTI/TIOCLINUX; V34-V36), Landlock scopes (V37), Windows token shape, DACLs and kill-on-close jobs (V39); compilation only in script children; §8 container rule |
-| SEC-17 `vn verify` needs Node on nodes | §1: Node only on build machines; attestation per contracts §5.6 |
-| SEC-18 plugin privileges, DT_NEEDED, full-trust label | §2 manifest capabilities enforced by the plugin host, dependency preload or static linking (RES-13), "full trust" only for in-process plugins |
-| SEC-19 auth beside persistence and the cell manager | I5 `auth` as its own core child; TLS and HTTP framing in `front` |
-| SEC-22 (process side) child certificates | I5 certificates per spawn, deny-listed on exit by `cm` |
-| Earlier partials: red team #9, security #14, SE-3; security #12 | I5 rewritten to fail closed; I2/I3 |
-| r3 cross-document items | I5 default now matches ADR-0003 §D14 (children always with public listeners); "resmon" removed; per-child secrets for `ca` and `edge` |
-| Found while revising | `ca` is an M1 child (M1 children need certificates); script children in distributed mode get bus links dialled by the supervisor (no sockets of their own); the `egress` child; `net.direct` for database drivers; the parent-death signal follows the spawning thread and is cleared on uid change [CONFIRMED V38] |
+| SEC4-3 (major) sandbox identity per child kind | I5: per-instance identities wherever secret ACLs differ (Windows package or restricting SID; Linux per-child uids incl. `-plg-<id>` and dedicated children); every child non-dumpable; DACLs deny every other child; sibling probes in the self-test and follow-up 3; contracts TD4 |
+| RED4-12 data directories vs canaries | I5 table: `store` gets `data/privacy/` and `data/backups/`, `plugin-N` its `data/plugins/<id>/`; canaries narrowed to `data/store/`, `data/raft/`, `data/privacy/` and other plugins' data |
+| RED4-13 uid-only hosts with plugin secrets; user-namespace capabilities | per-plugin uids; non-zero inside uid, empty bounding set and `no_new_privs`, both in the matrix |
+| SEC4-11, SEC4-16, SEC4-12, SEC4-6 (4) | start gate covers relay links ("public", TD4); `--no-supervisor` only for core and edge roles; in-process plugins only without secrets, egress or `net.direct`; supervisor strips control characters from child output |

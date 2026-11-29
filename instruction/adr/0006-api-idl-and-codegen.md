@@ -1,9 +1,10 @@
 # ADR-0006: Public API IDL, code generation, SDKs, versioning and docs
 
-- Status: **Proposed** (revision 4, 2026-11-29). Author: runtime-architect. Reviewers: chief-architect,
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
+- Status: **Proposed** (revision 4.1, 2026-11-29). Author: runtime-architect. Reviewers: chief-architect,
   scripting-engineer (generators, harness), network-architect (codecs, wire ids, receipts), security-engineer
   (validation, receipts, natives classes, plugin harnesses), tooling-engineer (docs site, CI).
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
+  `reviews/2026-11-29-review-r4.md`. Revision 4.1 applies the receipt binding (changelog at the end).
 - Reviews: rounds 1-3 in `reviews/` (r3: accept with minor edits). Revision 4 applies D11 and `spec/contracts.md` rev 3
   (changelog at the end); Proposed until the human accepts it with contracts rev 3 and the §9 spike passes.
 - Binding: D1-D11; contracts rev 3 (**C§n** and its rule ids); ADR-0004 rev 4 (**4§x**); ADR-0001 rev 4 §2, §4 I0.
@@ -84,14 +85,15 @@ Syntax: `/// @vn key[=value] ...` as an item's last doc lines; `vn idl lint` rej
 | `component replicate=owner\|nearby\|space\|none persist=<bool> max-bytes=<n> space-change=keep\|drop` (record) | ECS component; default `owner`; `max-bytes` required (ADR-0003 rich-state term); `drop` only on real Space changes |
 | `state scope=space\|region\|world max-bytes=<n> view=<bool>` (record) | replicated state record (4§c.2) |
 | `net-event dir=client->sim\|client->service\|sim->client\|service->client rate=<n>/s burst=<n> max-bytes=<n>` (record) | typed event; `client->*` needs `rate`, `burst`, `max-bytes`, `range` on numbers, `max-len` on strings and lists |
-| `attest` (`client->*` event) | the gateway signs a receipt per accepted event (P6), within the ≤2/s attest cap (C§5.11) |
+| `attest audience=<plugin:<p>/<svc>\|https://<host>>` (`client->*` event) | the session's bound gateway signs a receipt per accepted event for that one audience (P6), within the ≤2/s attest cap (C§5.11) |
 | `reach=<kind>` (`entity-id` field of a `client->sim` event) | V5: before dispatch the host checks mutual visibility at the claim tick, the kind's reach radius and line of sight |
 | `ui-message dir=script->view\|view->script max-bytes=<n>` (record) | typed UI traffic (4§j) |
 | `export` / `service placement=singleton\|keyed key=<type>` / `plugin-service` (interface) | sync exports; async resource services (C§5.4); plugin services (P8) behind `plugin:<id>/<service>[#<fn>]` |
 | `callers=<list>` (export or service function) | ACL: `self` (export default), `self-sim`, `self-service`, `dependents`, `granted` (`svc:` grant), `any-resource` (warning); required on services |
 | `mutating` (function) | at-least-once: the runtime supplies an idempotency key (the CallId by default; a typed field for plugins) and dedupes resource services ≥24 h (P3) |
-| `fenced` (`mutating` function) | needs a `fence` option; admitted at the lease authority only if the epoch is current and the actor is in the holder and its active Space (P4); the callee gets (key, epoch) |
-| `receipt=<event>\|any` (service or plugin function) | the call carries a fresh, unused receipt for that event and the acting player, checked before dispatch by the plugin host (or the service runtime: RES-3) |
+| `fenced` (`mutating` function) | needs a `fence` option; the receiving host (plugin host, service runtime, `store`, `egress`) requests admission at the lease authority, which admits only if the epoch is current and the TD5-bound actor is in the holder and its active Space (P4); the callee gets (key, epoch) |
+| `receipt=<event>` + `receipt-bind(<arg path> = <event field>, …)` (service or plugin function) | the call carries a fresh, unused receipt and the attested event record; before invoking, the plugin host (or the service runtime) checks the signature, the bound gateway, audience = self, `exp` and single use, recomputes the payload digest and refuses unless every bound argument equals its attested field (P6). The callee gets `ctx.attested` (verified player and event) and acts only for that player |
+| `unbound` (field of a `receipt=` function's argument) | the owner accepts that this field is not tied to the player's event (docs badge) |
 | `server-only`, `exclusive-with=<cap>`, `provenance=first-party` (interface) | never in the client world; not requestable together (`script.eval` ⟂ `http`, also across dependencies and callers); first-party provenance only (TD2) |
 | `spatial`, `errors=value`, `yields` (function) | visibility-bounded (V6; joins the cheat-bot isolation cases); results as values; yielding badge |
 | `capability=<id>` (interface; function: extra grant), `consent` (interface) | e.g. `instances.move.locked`; `consent` needs the prompt |
@@ -100,15 +102,19 @@ Syntax: `/// @vn key[=value] ...` as an item's last doc lines; `vn idl lint` rej
 **Caller context.** Every export, service and plugin call gets a `caller-context` (§3a; the acting player is the root
 of the causal chain). Scripts cannot forge it. Receivers accept the resource principal only if the cell manager's
 assignment says the sender hosts it, and the acting player only if the sender holds its authority Cell or the call
-carries that player's receipt (TD5). A compromised script child can still assert what it hosts and replay receipts it
-received, once, within 30 s (RES-3).
+carries that player's receipt (TD5); nested calls forward the inbound receipt, and a service child without one sends a
+service-originated call with no acting player (P6). A compromised script child can still assert what it hosts and
+spend receipts it received, once per audience, within 30 s, only with the arguments the player sent (RES-3).
 
 **Lint gate** (`vn idl lint`, CI; error unless noted): unknown or misplaced tag; bare 64-bit integer in a script world;
 a `client->*` event missing `rate`/`burst`/`max-bytes`, `range` or `max-len`; `attest`, `reach` or `receipt=` in the
-wrong place or naming a non-`attest` event; `fenced` without `mutating`; a component without `max-bytes`; a service
-function without `callers`; `any-resource` (warning); an `open` type without `other`; a `vn:*` item with no gate or both
-(W09); a client world importing `server-only`; an ad-hoc `safe-int` in a client-facing record (warning). `vn check` adds
-paired `exclusive-with` capabilities, `provenance=first-party` in third-party bundles and the 4§h eval-flow flags.
+wrong place or naming a non-`attest` event; `attest` without `audience` or with `max-bytes` > 768 [INVENTED]; a
+`receipt=` function with an argument field neither bound by `receipt-bind` nor marked `unbound`, a `receipt-bind` path
+or field that does not type-match, or a `player-id` argument (the callee uses `ctx.attested`); `fenced` without
+`mutating`; a component without `max-bytes`; a service function without `callers`; `any-resource` (warning); an `open`
+type without `other`; a `vn:*` item with no gate or both (W09); a client world importing `server-only`; an ad-hoc
+`safe-int` in a client-facing record (warning). `vn check` adds paired `exclusive-with` capabilities,
+`provenance=first-party` in third-party bundles and the 4§h eval-flow flags.
 
 ### 3. Examples (gates elided; every `vn:*` item carries `@since`, W11)
 **a) Built-in packages** (`sdk/api/*.wit`):
@@ -129,8 +135,8 @@ interface core {
   type idem-key = string;
   /// Fencing token (P4).
   record lease { key: string, epoch: epoch }
-  /// Gateway receipt (P6, C§5.3), opaque to scripts.
-  /// @vn max-len=256
+  /// Gateway receipt plus its attested event record (P6, C§5.3), opaque to scripts; `attest` events are <= 768 B.
+  /// @vn max-len=1024
   type receipt = list<u8>;
 }
 /// @vn server-only
@@ -142,9 +148,11 @@ interface server {
   /// The logical Space (C§2.1, C§2.5); never an AuthSpaceId (L10).
   record space-ref { id: space-id, kind: space-kind }
   enum side { client, sim, service }
+  /// Set only by the host after P6 verification; `event` is the canonical encoding of the attested record.
+  record attested { player: player-id, event-type: string, event: list<u8> }
   record caller-context { %resource: string, side: side, node: u32, player: option<player-id>,
     entity: option<entity-id>, space: space-ref, call-id: string, idem: idem-key, fence: option<lease>,
-    receipt: option<receipt> }
+    receipt: option<receipt>, attested: option<attested> }
 }
 ```
 ```wit
@@ -202,7 +210,7 @@ is declared the same way) and the WIT package `acme:bank` of the owner's DB plug
 ```wit
 package acme:shop@1.0.0;
 interface types {
-  /// @vn net-event dir=client->sim rate=1/s burst=2 max-bytes=8 attest
+  /// @vn net-event dir=client->sim rate=1/s burst=2 max-bytes=8 attest audience=plugin:acme-bank/shop
   record buy-request {
     /// @vn range=1..500
     item: u16,
@@ -214,35 +222,32 @@ interface types {
 ```wit
 package acme:bank@1.0.0;
 interface types {
-  use vn:types/core@1.0.0.{player-id};
-  record purchase { player: player-id, item: u16, count: u8 }
-  record grant {
-    player: player-id,
-    /// @vn range=1..1000000
-    units: u32,
-    /// @vn max-len=64
-    memo: string,
-  }
+  /// No player and no amount: the plugin acts for ctx.attested's player and prices from its own data.
+  record purchase { item: u16, count: u8 }
   /// @vn open
-  enum bank-error { other, insufficient, stale-fence }
+  enum bank-error { other, insufficient, stale-fence, nothing-due }
 }
 /// @vn plugin-service
 interface shop {
   use types.{purchase, bank-error};
   /// Prices from the owner's catalog; debit and item grant in one transaction of the owner's database.
-  /// @vn mutating receipt=acme:shop/types.buy-request errors=value
+  /// @vn mutating receipt=acme:shop/types.buy-request receipt-bind(p.item = item, p.count = count) errors=value
   buy: async func(p: purchase) -> result<_, bank-error>;
 }
 /// @vn plugin-service
 interface bank {
-  use types.{grant, bank-error};
+  use types.{bank-error};
+  /// Pays the verified player's share of the fenced (key, epoch) once; the amount comes from the plugin's own table.
   /// @vn mutating fenced receipt=acme:heist/types.collect-share errors=value
-  credit: async func(g: grant) -> result<_, bank-error>;
+  credit: async func() -> result<_, bank-error>;
 }
 ```
 Resources get `@plugin/acme-bank` (needs `plugin:acme-bank/shop`): `buy(this: void, p: Purchase, opts?: CallOpts):
-Promise<VnResult<void, BankError>>`, `CallOpts = { idem?, fence?, receipt? }`. The plugin implements it in its
-`vn_plugin.h` table and gets a `vn_call_ctx` with the key, the fence and the verified receipt's player.
+Promise<VnResult<void, BankError>>`, `CallOpts = { idem?, fence?, receipt? }`; the binding sends the attested event
+record with the receipt. The plugin implements it in its `vn_plugin.h` table and gets a `vn_call_ctx` with the key,
+the fence and `attested` (the verified player and event). Acting only for that player, with amounts from its own data,
+it cannot be made to buy another item or count, nor to mint a share, by a child holding a click's receipt; 4§e must use
+these signatures (`shop.buy({ item, count }, { receipt })`, `bank.credit({ fence, receipt, idem })`).
 
 ### 4. Versioning and deprecation
 1. **One train** for `vn:*` (`MAJOR.MINOR.PATCH`); a world refuses clients whose API range does not cover its
@@ -315,7 +320,8 @@ Promise<VnResult<void, BankError>>`, `CallOpts = { idem?, fence?, receipt? }`. T
 - **Primitives conformance**, generated from the tags (CI `tests/conformance`; owners via `vn check --test`): a
   retried `mutating` call has one effect at a mock receiver (P3); a `fenced` call from a non-member, outside the active
   Space or with a stale epoch is refused, and with a holder split across two Spaces exactly one of two racing calls
-  succeeds (P4); `receipt=` functions refuse missing, expired, replayed, foreign-player and wrong-event receipts (P6);
+  succeeds (P4); `receipt=` functions refuse missing, expired, replayed, foreign-player, wrong-event, cross-audience
+  and foreign-gateway receipts, and valid receipts with altered bound arguments, also on nested calls (P6);
   out-of-reach or out-of-sight `reach` claims are refused (V5); KV refuses stale fences atomically and a resource at
   its KV limits keeps checkpoint and other-resource p99 in budget (P9); RES-5 and RES-14 (4§d.2, 4§h).
 
@@ -362,15 +368,15 @@ the `acme:fuel` schema and typings; economy assertions and two-backend conforman
 primitives conformance (§8). **Added:** delivery classes, `plugin-service`, `vn:leases`, `vn:connect`, `@plugin/<id>`
 modules, §10.
 
+The per-finding table (r3 ids) was removed in revision 4.1 for length; the r4 reviews' "Earlier findings: status"
+tables record each outcome against this ADR.
+
+## Revision 4.1 — 2026-11-29
+Paragraph fixes from `reviews/2026-11-29-review-r4.md` (RED4-2 / SEC4-1 major, SEC4-9, RED4-6, RED4-15).
+
 | Finding | Resolution |
 |---|---|
-| SEC-1 (critical); RED-4; RED-5 / SEC-3 (`vn:db`, `vn:econ`, `tx` limits) | Moot under D11 (F2, W1); owner databases sit behind `plugin-service` interfaces reachable only with `plugin:` grants (§2, §5) |
-| RED-3 / SEC-2 `fenced` without an active Space; payout budget | `fenced` = P4 admission (epoch, holder membership, active Space) at the lease authority (§2, §3a); payout budget rejected (W3) for `vn.durableKey(lease.key, lease.epoch, slot)` |
-| RED-8 / SEC-10 caller context; `@vn value-intent` | context bound by TD5 (§2); `attest` + `receipt=` with Ed25519 receipts owners verify without a shared secret (W4); RES-3 |
-| SEC-11; SEC-16; SEC-18 | escrow moot, `reach=<kind>` (§2, §8); `exclusive-with` across dependencies and callers, eval-flow flags (§2); `plugin-service` interfaces with host-validated calls and per-grant modules (§2, §5) |
-| RED-16 (cross-document); RED-20 | `space-ref.id` is a `safe-int` u64, was u32 (§3a); resource monitor `vn admin top` (§4) |
-| r3 per-document and cross-document edits | `vn:db` limits and EXECUTE path moot; `fenced` checks active Space and membership; principal bound by assignment; typings digest in C§5.17 (§4.8); 20 s deadline in C§5.2 (§1) |
-| Earlier partials | security #6 → `lease`, `fenced`; security #8 → moot; SE-3 → RES-3; SE-17 → no `mgmt.*` before ADR-0007 (RES-15); red team #6, security #27, RT-10 (fuel) → moot |
-
-Not aimed here: RED-1, RED-2, RED-6, RED-7, RED-9 to RED-15, RED-17 to RED-19, RED-21; SEC-4 to SEC-9, SEC-12 to
-SEC-15, SEC-17, SEC-19 to SEC-23.
+| Receipts not bound to the call (major) | §2: `attest audience=…`; `receipt=<event>` + `receipt-bind(…)` checked by the host before invoking against the carried event record, plus bound gateway, audience and `exp`; `ctx.attested`; `unbound` tag; lint for unbound fields, type mismatches, `player-id` arguments and a missing audience; `receipt=any` withdrawn (a binding needs one event schema) |
+| SDK example can mint (SEC4-9) | §3b: `purchase` loses `player`, `grant` (units 1..1,000,000) removed; `buy` binds item and count; `credit` takes no amount; the plugin acts for `ctx.attested`'s player only. ADR-0004 §e must follow (hand-off) |
+| Conformance; nested calls; attest_seq | §8 adds altered bound arguments, cross-audience, foreign-gateway and nested-call cases; §2 caller context forwards receipts on nested calls (contracts P6) |
+| Consistency (RED4-7; §3a) | `fenced`: the receiving host requests admission (P4); §3a `caller-context.attested` and a `receipt` large enough for its event record (`attest` events ≤768 B [INVENTED], lint) |
