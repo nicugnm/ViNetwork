@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Typed, size-capped client events (contracts rev 3 §5.2 "Client → server event", §5.3 P1, §5.11, §5.13;
+//! ADR-0006 rev 4 `net-event dir=client->sim|client->service rate=<n>/s burst=<n> max-bytes=<n>`).
+//!
+//! The gateway checks every `client->*` event before it reaches a Cell or a service: the type must be registered,
+//! the payload within its `max-bytes`, the per-(session, type) rate and burst respected, `@vn attest` events within
+//! the ≤2/s cap. Validation is not authorization (P1): handlers authorize.
+//!
+//! TODO(M2): the IDL-generated validators (`range`, `max-len`, finite floats, enums, `entity-id` translation,
+//! ADR-0006 §8) run here before routing, and `@vn attest` / `client->service` events get gateway receipts (P6,
+//! ADR-0002 §D3). Until then the registry is filled programmatically and payloads are opaque bytes.
+//!
+//! Wire form on the EVENTS channel (local `[INVENTED]` until `vn-proto` exports the event envelope):
+//! `type u16 LE ‖ payload`.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use thiserror::Error;
+
+use crate::bucket::{Rate, TokenBucket};
+
+/// Largest payload any event may declare (the §5.11 reliable-message cap minus the 2 B type).
+pub const MAX_EVENT_BYTES: usize = 16 * 1024 - 2;
+
+/// Where an event goes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EventTarget {
+    /// `client->sim`: the authority Cell of the session's player entity.
+    Sim,
+    /// `client->service`: a keyed resource service; the key is the session's PlayerId at M1 `[INVENTED]` default.
+    Service {
+        /// Service name (`resource/service`).
+        service: String,
+    },
+}
+
+/// One registered event type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventSchema {
+    /// Wire ordinal.
+    pub type_id: u16,
+    /// IDL name (for logs).
+    pub name: String,
+    /// Direction / target.
+    pub target: EventTarget,
+    /// `max-bytes` of the payload.
+    pub max_bytes: usize,
+    /// `rate`/`burst`.
+    pub rate: Rate,
+    /// `@vn attest`.
+    pub attest: bool,
+}
+
+/// Why an event schema cannot be registered (the IDL linter refuses these too, ADR-0006).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SchemaError {
+    /// `max-bytes` above the reliable-message cap.
+    #[error("max-bytes above {MAX_EVENT_BYTES}")]
+    TooLarge,
+    /// Missing or non-positive rate or burst.
+    #[error("rate and burst must be positive")]
+    Rate,
+    /// Duplicate ordinal.
+    #[error("duplicate event type {0}")]
+    Duplicate(u16),
+}
+
+/// The event registry (generated from the IDL at M2).
+#[derive(Debug, Default, Clone)]
+pub struct EventRegistry {
+    schemas: HashMap<u16, EventSchema>,
+}
+
+impl EventRegistry {
+    /// An empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a schema.
+    pub fn register(&mut self, s: EventSchema) -> Result<(), SchemaError> {
+        if s.max_bytes > MAX_EVENT_BYTES {
+            return Err(SchemaError::TooLarge);
+        }
+        if !(s.rate.per_sec > 0.0 && s.rate.burst >= 1.0) {
+            return Err(SchemaError::Rate);
+        }
+        if self.schemas.contains_key(&s.type_id) {
+            return Err(SchemaError::Duplicate(s.type_id));
+        }
+        self.schemas.insert(s.type_id, s);
+        Ok(())
+    }
+
+    /// The schema of `type_id`.
+    pub fn get(&self, type_id: u16) -> Option<&EventSchema> {
+        self.schemas.get(&type_id)
+    }
+
+    /// Number of types.
+    pub fn len(&self) -> usize {
+        self.schemas.len()
+    }
+
+    /// True if empty.
+    pub fn is_empty(&self) -> bool {
+        self.schemas.is_empty()
+    }
+}
+
+/// Why an event was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
+pub enum EventReject {
+    /// Shorter than the 2 B type.
+    #[error("truncated event")]
+    Truncated,
+    /// Unknown type.
+    #[error("unknown event type")]
+    UnknownType,
+    /// Payload above `max-bytes`.
+    #[error("event payload above max-bytes")]
+    TooLarge,
+    /// Per-type rate/burst exceeded.
+    #[error("event rate exceeded")]
+    Rate,
+    /// `@vn attest` cap (2/s) exceeded.
+    #[error("attest cap exceeded")]
+    AttestCap,
+    /// The input digest is on the F-7 drop list.
+    #[error("input digest dropped after an attributed fault")]
+    Poisoned,
+}
+
+impl EventReject {
+    /// Security event type and rule.
+    pub fn event(self) -> (&'static str, &'static str) {
+        match self {
+            EventReject::Truncated => ("net.decode_error", "events.envelope"),
+            EventReject::UnknownType => ("val.idl_reject", "IDL.type"),
+            EventReject::TooLarge => ("val.idl_reject", "IDL.max-bytes"),
+            EventReject::Rate => ("net.cap_exceeded", "IDL.rate"),
+            EventReject::AttestCap => ("net.cap_exceeded", "§5.11.attest"),
+            EventReject::Poisoned => ("flt.quarantine", "F-7.digest"),
+        }
+    }
+}
+
+/// Splits the EVENTS envelope.
+pub fn decode_event(msg: &[u8]) -> Result<(u16, &[u8]), EventReject> {
+    let (t, payload) = msg.split_at_checked(2).ok_or(EventReject::Truncated)?;
+    let t: [u8; 2] = t.try_into().map_err(|_| EventReject::Truncated)?;
+    Ok((u16::from_le_bytes(t), payload))
+}
+
+/// Encodes the EVENTS envelope.
+pub fn encode_event(type_id: u16, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(payload.len().saturating_add(2));
+    v.extend_from_slice(&type_id.to_le_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+/// Per-session per-type buckets (bounded by the registry size).
+#[derive(Debug, Default, Clone)]
+pub struct SessionEventRates {
+    buckets: HashMap<u16, TokenBucket>,
+}
+
+impl SessionEventRates {
+    /// Checks an event of `schema` against its rate and burst.
+    pub fn admit(&mut self, schema: &EventSchema, now: Instant) -> bool {
+        let b = self
+            .buckets
+            .entry(schema.type_id)
+            .or_insert_with(|| TokenBucket::full(schema.rate));
+        b.try_take(schema.rate, 1.0, now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    pub(crate) fn schema(type_id: u16, max_bytes: usize, rate: f64, burst: f64) -> EventSchema {
+        EventSchema {
+            type_id,
+            name: format!("test/ev{type_id}"),
+            target: EventTarget::Sim,
+            max_bytes,
+            rate: Rate::new(rate, burst),
+            attest: false,
+        }
+    }
+
+    #[test]
+    fn registry_rules() {
+        let mut r = EventRegistry::new();
+        assert!(r.register(schema(1, 64, 10.0, 20.0)).is_ok());
+        assert_eq!(
+            r.register(schema(1, 64, 10.0, 20.0)),
+            Err(SchemaError::Duplicate(1))
+        );
+        assert_eq!(
+            r.register(schema(2, 20_000, 10.0, 20.0)),
+            Err(SchemaError::TooLarge)
+        );
+        assert_eq!(r.register(schema(3, 64, 0.0, 20.0)), Err(SchemaError::Rate));
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn envelope_and_rates() {
+        assert_eq!(decode_event(&[1]), Err(EventReject::Truncated));
+        let m = encode_event(0x0102, b"abc");
+        assert_eq!(decode_event(&m), Ok((0x0102, &b"abc"[..])));
+        let s = schema(1, 64, 2.0, 3.0);
+        let mut rates = SessionEventRates::default();
+        let t = Instant::now();
+        assert!(rates.admit(&s, t) && rates.admit(&s, t) && rates.admit(&s, t));
+        assert!(!rates.admit(&s, t));
+        assert!(rates.admit(&s, t + Duration::from_millis(500)));
+    }
+}

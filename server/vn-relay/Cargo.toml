@@ -1,12 +1,41 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-relay"
+description = "ViNetwork game relay: stateless, cheapest-first UDP forwarder with REBIND path validation (ADR-0002 rev 4 §D2)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+vn-types = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# route tickets (XChaCha20-Poly1305) and link-frame tags (ChaCha20-Poly1305, authenticate-only)
+chacha20poly1305 = { workspace = true }
+# gateway rank HMAC-SHA-256(k_gw, nonce ‖ gateway_id) (ADR-0002 §D2.3, contracts T7)
+hmac = { workspace = true }
+sha2 = { workspace = true }
+# signed snapshots (membership by the cell manager, allow-map by auth)
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros", "io-util"] }
+# relay-link control session: TLS 1.3 mutual auth, link keys from the TLS exporter (ADR-0002 §D2.2)
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "macros", "io-util"] }
+
+[[bench]]
+name = "relay"
+harness = false
 
 [lints]
 workspace = true

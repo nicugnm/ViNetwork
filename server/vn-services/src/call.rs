@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Service calls (contracts rev 3 §5.2 "Resource service call: at-least-once, one CallId; 20 s deadline, then no
+//! turn commits; one turn per key; retried until the deadline; dedupe on CallId (P3)"; §5.3 P6 caller context;
+//! §2.5 CallId = UUIDv7 `[INVENTED]`).
+
+use std::time::Instant;
+
+use thiserror::Error;
+use vn_types::{LeaseEpoch, NodeId, PlayerId, SessionId};
+
+use crate::partition::{PartitionId, ServiceName};
+
+/// The call deadline (contracts §5.2, `[INVENTED]`).
+pub const CALL_DEADLINE_SECS: u64 = 20;
+/// Largest arguments `[INVENTED]` (P9-sized values; services are not a bulk channel).
+pub const MAX_ARGS: usize = 64 * 1024;
+/// Largest method name.
+pub const MAX_METHOD: usize = 64;
+
+/// A call id: an RFC 9562 UUIDv7, stable across retries (P3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CallId([u8; 16]);
+
+impl CallId {
+    /// Validates a UUIDv7 (version nibble 7, variant `10`).
+    pub fn parse(bytes: [u8; 16]) -> Option<Self> {
+        let version = bytes.get(6).map(|b| b >> 4);
+        let variant = bytes.get(8).map(|b| b >> 6);
+        (version == Some(7) && variant == Some(0b10)).then_some(Self(bytes))
+    }
+
+    /// Builds a UUIDv7 from a Unix-ms timestamp and 10 random bytes.
+    pub fn v7(unix_ms: u64, random: [u8; 10]) -> Self {
+        let mut b = [0u8; 16];
+        let ts = unix_ms.to_be_bytes();
+        for (dst, src) in b.iter_mut().zip(ts.iter().skip(2)) {
+            *dst = *src;
+        }
+        for (dst, src) in b.iter_mut().skip(6).zip(random.iter()) {
+            *dst = *src;
+        }
+        if let Some(x) = b.get_mut(6) {
+            *x = (*x & 0x0F) | 0x70;
+        }
+        if let Some(x) = b.get_mut(8) {
+            *x = (*x & 0x3F) | 0x80;
+        }
+        Self(b)
+    }
+
+    /// The bytes.
+    pub fn bytes(&self) -> [u8; 16] {
+        self.0
+    }
+}
+
+/// Who may call a method (ADR-0006: "methods declare allowed callers").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallerKind {
+    /// A sim executor (cell worker).
+    Sim,
+    /// Another service.
+    Service,
+    /// A client event routed by its gateway (`client->service`).
+    Client,
+    /// A native plugin.
+    Plugin,
+    /// The management API.
+    Mgmt,
+}
+
+impl CallerKind {
+    fn bit(self) -> u8 {
+        match self {
+            CallerKind::Sim => 1,
+            CallerKind::Service => 2,
+            CallerKind::Client => 4,
+            CallerKind::Plugin => 8,
+            CallerKind::Mgmt => 16,
+        }
+    }
+}
+
+/// A set of caller kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Callers(u8);
+
+impl Callers {
+    /// The kinds listed.
+    pub fn of(kinds: &[CallerKind]) -> Self {
+        Self(kinds.iter().fold(0u8, |a, k| a | k.bit()))
+    }
+
+    /// True if `k` may call.
+    pub fn allows(self, k: CallerKind) -> bool {
+        self.0 & k.bit() != 0
+    }
+}
+
+/// Asserted caller context (P6). The receiver binds it to assignment (TD5); TODO(M2): receipts for player-scoped
+/// `client->service` calls (a service child asserts a player only with that player's receipt ≤30 s old).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerContext {
+    /// Kind.
+    pub kind: CallerKind,
+    /// The calling node (bus identity).
+    pub node: NodeId,
+    /// The calling resource, if any.
+    pub resource: Option<String>,
+    /// The acting player, if any.
+    pub player: Option<PlayerId>,
+    /// The acting session, if any.
+    pub session: Option<SessionId>,
+}
+
+/// One call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceCall {
+    /// Idempotency key (stable across retries).
+    pub call_id: CallId,
+    /// Service.
+    pub service: ServiceName,
+    /// Method.
+    pub method: String,
+    /// Activation key.
+    pub key: Vec<u8>,
+    /// Arguments (opaque; the IDL validators run before dispatch at M2).
+    pub args: Vec<u8>,
+    /// Caller.
+    pub caller: CallerContext,
+    /// The partition the sender's map routed to.
+    pub partition: PartitionId,
+    /// The lease epoch the sender's map holds for it (B7).
+    pub lease_epoch: LeaseEpoch,
+    /// Absolute deadline; no turn commits after it.
+    pub deadline: Instant,
+}
+
+/// Why a call failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ServiceError {
+    /// Service not registered on this host.
+    #[error("unknown service")]
+    UnknownService,
+    /// Method not declared.
+    #[error("unknown method")]
+    UnknownMethod,
+    /// Caller kind not allowed for the method.
+    #[error("caller not allowed")]
+    CallerNotAllowed,
+    /// This node does not hold the partition; refresh the map and retry.
+    #[error("not the partition holder")]
+    NotHolder {
+        /// Partition.
+        partition: PartitionId,
+    },
+    /// The sender's lease epoch does not match the held one (B7).
+    #[error("stale lease epoch")]
+    StaleLease,
+    /// The routed partition does not match the key.
+    #[error("partition does not match the key")]
+    WrongPartition,
+    /// The deadline passed; nothing committed.
+    #[error("deadline exceeded")]
+    DeadlineExceeded,
+    /// The key's mailbox is full.
+    #[error("overloaded")]
+    Overloaded,
+    /// The turn panicked; the activation was discarded (I1). The caller retries with the same CallId.
+    #[error("turn faulted")]
+    Faulted,
+    /// Key, method or arguments above their caps.
+    #[error("too large")]
+    TooLarge,
+    /// An application error from the handler (≤256 B).
+    #[error("application error: {0}")]
+    App(String),
+}
+
+impl ServiceError {
+    /// True if the caller should retry (same CallId) until the deadline.
+    pub fn retryable(&self) -> bool {
+        matches!(
+            self,
+            ServiceError::NotHolder { .. }
+                | ServiceError::StaleLease
+                | ServiceError::Overloaded
+                | ServiceError::Faulted
+        )
+    }
+}
+
+/// The result of a call.
+pub type CallResult = Result<Vec<u8>, ServiceError>;
+
+/// A finished call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    /// The call.
+    pub call_id: CallId,
+    /// Its result.
+    pub result: CallResult,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_v7() {
+        let id = CallId::v7(0x0123_4567_89AB, [0xFF; 10]);
+        let b = id.bytes();
+        assert_eq!(&b[..6], &[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB]);
+        assert_eq!(b[6] >> 4, 7);
+        assert_eq!(b[8] >> 6, 0b10);
+        assert_eq!(CallId::parse(b), Some(id));
+        let mut bad = b;
+        bad[6] = 0x40;
+        assert_eq!(CallId::parse(bad), None);
+    }
+
+    #[test]
+    fn callers() {
+        let c = Callers::of(&[CallerKind::Sim, CallerKind::Mgmt]);
+        assert!(c.allows(CallerKind::Sim) && c.allows(CallerKind::Mgmt));
+        assert!(!c.allows(CallerKind::Client));
+        assert!(ServiceError::Faulted.retryable());
+        assert!(!ServiceError::CallerNotAllowed.retryable());
+    }
+}

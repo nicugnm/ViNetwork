@@ -1,12 +1,23 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-services"
+description = "ViNetwork keyed-service host: partition leases, registration, routing, non-reentrant activations (contracts §5.4)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+vn-types = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# stable partition hash: hash(key) mod P must never change across versions or processes (contracts §2.5)
+blake3 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [lints]
 workspace = true

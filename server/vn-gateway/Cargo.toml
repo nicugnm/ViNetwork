@@ -1,12 +1,33 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-gateway"
+description = "ViNetwork gateway: sessions, interest, 20 Hz frames, client-event routing, inbound caps (ADR-0002/0003 rev 4)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[dependencies]
+vn-types = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# A3 decision links (Offer signatures by cell keys) and cell-manager signatures (Resolve, AuthorityRecord)
+ed25519-dalek = { workspace = true }
+sha2 = { workspace = true }
+# normalised input digests (Q2) and the wire-id permutation round function
+blake3 = { workspace = true }
+# 64-bit CSPRNG PATH challenge values (ADR-0002 §D2.5 step 3, RFC 9000 §8.2.1)
+rand = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "gateway"
+harness = false
 
 [lints]
 workspace = true
