@@ -1,12 +1,42 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-net"
+description = "ViNetwork transport: netcode 1.03 handshake + VN-E1/VN-E2, packet AEAD, VNP channels, caps, path validation (ADR-0002)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+
+[features]
+default = ["tokio"]
+# Plain tokio UDP sockets (ADR-0002 §D1 M1 cut). The sans-IO core builds without it.
+tokio = ["dep:tokio"]
+
+[dependencies]
+vn-types = { workspace = true }
+vn-proto = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chacha20poly1305 = { workspace = true }
+rand = { workspace = true }
+tokio = { workspace = true, optional = true, features = ["net", "time", "sync", "rt", "macros"] }
+# Not yet in [workspace.dependencies]; versions and licences checked on crates.io 2026-11-29 (D10):
+# chacha20 0.10.2 (MIT OR Apache-2.0) for HChaCha20 key derivation (netcode 1.03 "Connection Key Derivation");
+# zeroize 1.9.2 (Apache-2.0 OR MIT) wipes key material; subtle 2.6.1 (BSD-3-Clause) for constant-time compares.
+chacha20 = { version = "0.10.2", default-features = false, features = ["xchacha", "zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+subtle = { version = "2.6.1", default-features = false }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+tokio = { workspace = true, features = ["net", "time", "sync", "rt", "rt-multi-thread", "macros"] }
+
+[[bench]]
+name = "net"
+harness = false
 
 [lints]
 workspace = true
