@@ -177,12 +177,13 @@ fn binding_tables_are_frozen_and_errors_protected() {
         refused(function() vn.timers.after = nil end)
         assert(getmetatable(vn) == nil)
         local ok, e = pcall(vn.durableKey)
-        assert(not ok and vn.isError(e) and e.class == "ValidationError", tostring(e))
+        assert(not ok and vn.isError(e) and e.error == "validation", tostring(e))
         assert(table.isfrozen(e) and table.isfrozen(getmetatable(e)))
-        refused(rawset, e, "class", "x")
+        refused(rawset, e, "error", "x")
         refused(function() getmetatable(e).__index = {} end)
+        refused(function() getmetatable(e).__tostring = print end)
         refused(setmetatable, e, {})
-        refused(function() e.class = "x" end)
+        refused(function() e.error = "x" end)
         -- Host functions are not reachable through the module.
         for k, v in pairs(vn) do assert(k ~= "host" and k ~= "internal", k) end
         print("done")
@@ -196,7 +197,9 @@ fn ungranted_capabilities_do_not_resolve() {
         r#"
         local vn = require("@vn/sim")
         assert(vn.kv == nil and vn.http == nil and vn.leases == nil and vn.links == nil and vn.locks == nil)
-        assert(vn.eval == nil)
+        assert(vn.script == nil and vn.plugins == nil and vn.instances == nil and vn.placement == nil)
+        -- The raw host table is never reachable: not through the module, not through a hook.
+        assert(rawget(vn, "host") == nil and vn.prelude == nil)
         print("done")
         "#,
     );
@@ -319,17 +322,17 @@ fn eval_is_gated_text_only_and_pure() {
         "[capabilities]\nrequest = [\"script.eval\"]\n",
         r#"
         local vn = require("@vn/sim")
-        local f = vn.eval("return 1 + 2", "sum")
-        assert(f() == 3)
-        local ok, e = pcall(vn.eval, "\6\3\2\0", "bc")
-        assert(not ok and tostring(e):find("bytecode"), tostring(e))
-        local ok2 = pcall(vn.eval, "return " .. string.rep("(", 300) .. "1" .. string.rep(")", 300), "deep")
-        assert(not ok2, "nesting cap applies to eval")
-        local g = vn.eval("return require('@vn/sim')", "escape")
-        local ok3 = pcall(g)
-        assert(not ok3, "eval'd code gets pure modules only")
-        local p = vn.eval("return require('@vn/shared').isError", "pure")
-        assert(type(p()) == "function")
+        assert(vn.script.eval("sum", "return 1 + 2") == "3")
+        local ok, e = pcall(vn.script.eval, "bc", "\6\3\2\0")
+        assert(not ok and e.error.tag == "syntax" and e.error.val:find("bytecode"), tostring(e))
+        local ok2, e2 = pcall(vn.script.eval, "deep", "return " .. string.rep("(", 300) .. "1" .. string.rep(")", 300))
+        assert(not ok2 and e2.error.tag == "syntax", "nesting cap applies to eval")
+        local ok3, e3 = pcall(vn.script.eval, "escape", "return require('@vn/sim')")
+        assert(not ok3 and e3.error.tag == "runtime", "eval'd code gets pure modules only")
+        assert(vn.script.eval("pure", "return require('@vn/shared').isError ~= nil") == "true")
+        assert(vn.script.eval("nothing", "local x = 1") == nil)
+        local ok4, e4 = pcall(vn.script.eval, "bad name!", "return 1")
+        assert(not ok4, "names are checked")
         print("done")
         "#,
     )
@@ -347,4 +350,117 @@ fn eval_is_gated_text_only_and_pure() {
         "{:#?}",
         h.logs()
     );
+}
+
+#[test]
+fn registrations_and_in_flight_calls_are_capped() {
+    // Registrations and promise-mode waits live on the Rust heap, outside the VM's allocator limit: both are capped.
+    let h = harness();
+    h.load(
+        "probe",
+        "",
+        r#"
+        local vn = require("@vn/sim")
+        local n = 0
+        local ok, e = pcall(function()
+            for i = 1, 20000 do vn.on("player.joined", function() end) n = i end
+        end)
+        assert(not ok and e.error == "budget", tostring(e))
+        print("registrations " .. n)
+        print("done")
+        "#,
+    )
+    .unwrap();
+    h.assert_clean();
+    assert_eq!(h.infos("probe"), ["registrations 10000", "done"]);
+
+    let text = "[resource]\nname = \"ts\"\nversion = \"1.0.0\"\napi = \"1.0\"\n[sides.sim]\nentry = \"main.ts\"\n";
+    let mut req = request(
+        vn_runtime_core::manifest::Manifest::parse(text).unwrap(),
+        &[],
+    );
+    req.bundle = Bundle::new([(
+        "main.luau",
+        r#"
+        local vn = require("@vn/sim")
+        local n = 0
+        local ok, e = pcall(function()
+            for i = 1, 5000 do vn.sleep(1000) n = i end
+        end)
+        assert(not ok and e.error == "budget", tostring(e))
+        print("in flight " .. n)
+        "#,
+    )])
+    .unwrap();
+    h.exec.load(req).unwrap();
+    assert_eq!(h.infos("ts"), ["in flight 1000"]);
+}
+
+#[test]
+fn generated_glue_in_the_bundle_gets_only_this_vms_host_functions() {
+    // A resource's own `gen/<dep>.luau` receives the raw host table: it must hold nothing the module does not
+    // already expose (no ungranted interface, no runtime internals).
+    let h = harness();
+    h.load("dep", "", "").unwrap();
+    h.exec
+        .load(request(
+            manifest("probe", "sim", "[dependencies]\ndep = \"^1\"\n"),
+            &[
+                (
+                    "main.luau",
+                    r#"
+                    local leaked = require("@gen/dep")
+                    local keys = {}
+                    for k in leaked.host do table.insert(keys, k) end
+                    for _, k in keys do
+                        assert(string.find(k, "^vn:") or k == "@sleep" or k == "@call", k)
+                        assert(not string.find(k, "^vn:kv/") and not string.find(k, "^vn:http/")
+                            and not string.find(k, "^vn:runtime/eval") and not string.find(k, "^vn:leases/"), k)
+                    end
+                    assert(table.isfrozen(leaked.host), "the host table is frozen")
+                    assert(not pcall(function() leaked.host["vn:kv/kv#get"] = print end))
+                    assert(table.isfrozen(leaked.prelude), "the prelude is frozen")
+                    print("done")
+                    "#,
+                ),
+                (
+                    "gen/dep.luau",
+                    "return function(host, prelude) return { host = host, prelude = prelude } end",
+                ),
+            ],
+        ))
+        .unwrap();
+    h.assert_clean();
+    assert_eq!(h.infos("probe"), ["done"]);
+}
+
+#[test]
+fn marshalling_never_runs_metamethods() {
+    let h = harness();
+    h.load(
+        "probe",
+        "[capabilities]\nrequest = [\"kv\"]\n",
+        r#"
+        local vn = require("@vn/sim")
+        local hit = false
+        local trap = setmetatable({}, {
+            __index = function() hit = true return string.rep("x", 1e6) end,
+            __len = function() hit = true return 1e9 end,
+            __iter = function() hit = true return next, {} end,
+        })
+        vn.on("resource.start", function()
+            local ok, e = pcall(vn.kv.list, "", trap)   -- an empty options record, read raw
+            assert(not hit, "a metamethod ran during marshalling")
+            local ok2, e2 = pcall(vn.durableKey, trap)  -- an empty list, read raw
+            assert(not hit and ok2)
+            print("done")
+        end)
+        "#,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        h.step(core::time::Duration::from_millis(1));
+    }
+    h.assert_clean();
+    assert_eq!(h.infos("probe"), ["done"]);
 }

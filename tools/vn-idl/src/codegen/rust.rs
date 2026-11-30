@@ -496,6 +496,20 @@ pub const SUPPORT_BIND: &str = r#"
         }
     }
 
+    /// A `result<T, E>` returned by a script handler: the `VnResult` shape `{ ok = true, value }` or
+    /// `{ ok = false, error }`. Returns the field to decode with `Ok`/`Err`.
+    pub fn d_result<'v>(
+        v: &'v Val,
+        cx: &mut Cx,
+    ) -> ::core::result::Result<::core::result::Result<&'v Val, &'v Val>, ValidationError> {
+        let fields = d_record(v, cx, &["ok", "value", "error"])?;
+        match field(fields, "ok") {
+            Val::Bool(true) => Ok(Ok(field(fields, "value"))),
+            Val::Bool(false) => Ok(Err(field(fields, "error"))),
+            other => Err(mismatch(cx, "a result { ok, value | error }", other)),
+        }
+    }
+
     /// Item `i` of a decoded tuple.
     pub fn item(items: &[Val], i: usize) -> &Val {
         items.get(i).unwrap_or(NIL)
@@ -1255,7 +1269,13 @@ impl<'a> Gen<'a> {
                 }
             }
             TypeKind::Record { fields } => {
-                let _ = writeln!(out, "    #[derive(Clone, Debug, PartialEq)]");
+                // Records of options only (`@vn options` records) have an all-`None` default.
+                let all_options = fields.iter().all(|f| matches!(f.ty, Ty::Option { .. }));
+                if all_options {
+                    let _ = writeln!(out, "    #[derive(Clone, Debug, PartialEq, Default)]");
+                } else {
+                    let _ = writeln!(out, "    #[derive(Clone, Debug, PartialEq)]");
+                }
                 let _ = writeln!(out, "    pub struct {name} {{");
                 for f in fields {
                     let mut d = doc_lines(&f.docs);

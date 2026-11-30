@@ -33,6 +33,14 @@ declare class StaleLeaseError extends VnError<"stale-lease"> {}
 declare class NotAuthorityError extends VnError<"not-authority"> {}
 declare class TimeoutError extends VnError<"timeout"> {}
 
+/** The Luau `buffer` library (part of the vn-tsc host contract): bytes for WIT `list<u8>` values (X3). */
+/** @noSelf */
+declare namespace buffer {
+    function fromstring(s: string): Buffer;
+    function tostring(b: Buffer): string;
+    function len(b: Buffer): number;
+}
+
 /** A declared schema record; generated as a constant per record in `@gen/<resource>`. */
 declare interface Schema<T> {
     readonly id: string;

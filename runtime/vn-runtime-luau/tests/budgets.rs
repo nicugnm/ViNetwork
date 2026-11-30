@@ -231,3 +231,81 @@ fn monitor_counts_entries_host_calls_and_memory() {
         "{after:?}"
     );
 }
+
+/// One builtin call that the interrupt cannot stop (a quadratic plain `string.find`, tens of milliseconds against a
+/// 1 ms light deadline).
+const STUCK: &str = r#"
+    local vn = require("@vn/sim")
+    vn.on("player.joined", function()
+        local hay = string.rep("a", 60000)
+        local needle = string.rep("a", 30000) .. "b"
+        string.find(hay, needle, 1, true)
+        print("after the builtin")
+    end)
+"#;
+
+/// T4code-24 / contracts §5.10: an entry that ran far past its deadline inside a builtin is an unenforceable
+/// deadline: a kill strike, a VM restart and an escalation reported to the embedder.
+#[test]
+fn an_entry_stuck_in_a_builtin_escalates() {
+    let h = harness_with(
+        Opts {
+            fuel: None,
+            ..Opts::default()
+        },
+        None,
+    );
+    let hooked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = hooked.clone();
+    h.exec
+        .set_escalation_hook(move |e| seen.borrow_mut().push(e.clone()));
+    h.load("stuck", LIGHT, STUCK).unwrap();
+    let before = h
+        .exec
+        .generation(&rid("stuck"), &vn_runtime_core::side::VmUnit::Sim);
+    join(&h);
+    let esc = h.exec.escalations();
+    assert_eq!(esc.len(), 1, "{esc:?} {:#?}", h.logs());
+    assert_eq!(esc[0].resource.as_str(), "stuck");
+    assert!(
+        esc[0].cpu > esc[0].deadline * vn_runtime_luau::UNENFORCEABLE_FACTOR,
+        "{esc:?}"
+    );
+    assert_eq!(*hooked.borrow(), esc, "the embedder hook saw it");
+    assert_eq!(counters(&h, "stuck").kills, 1, "it counts as a kill strike");
+    let after = h
+        .exec
+        .generation(&rid("stuck"), &vn_runtime_core::side::VmUnit::Sim);
+    assert_ne!(before, after, "the VM was restarted (A6), its heap dropped");
+    assert!(
+        !h.infos("stuck").contains(&"after the builtin".to_owned()),
+        "the entry was stopped right after the builtin returned"
+    );
+}
+
+static OVERRUNS: std::sync::Mutex<Vec<vn_runtime_luau::Overrun>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// T4code-24: while the executor thread is stuck in one builtin, the watchdog thread reports the overrun to the
+/// process hook (the only party that can act then).
+#[test]
+fn the_watchdog_reports_an_entry_still_stuck_past_the_factor() {
+    vn_runtime_luau::set_overrun_hook(|o| {
+        if o.resource == "stuck-hook" {
+            OVERRUNS.lock().unwrap().push(o.clone());
+        }
+    });
+    let h = harness_with(
+        Opts {
+            fuel: None,
+            ..Opts::default()
+        },
+        None,
+    );
+    h.load("stuck-hook", LIGHT, STUCK).unwrap();
+    join(&h);
+    let seen = OVERRUNS.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].unit, "sim");
+    assert!(seen[0].running_for >= seen[0].deadline * vn_runtime_luau::UNENFORCEABLE_FACTOR);
+}

@@ -197,6 +197,11 @@ impl Scheduler {
         }
     }
     /// Delivers a host completion. Unknown or late completions are dropped and counted.
+    /// Whether a task (or a promise) still waits for `pending`.
+    pub fn is_waiting(&self, pending: PendingId) -> bool {
+        self.pending.contains_key(&pending)
+    }
+    /// Delivers a host completion to the task waiting for it (orphans are counted and dropped).
     pub fn complete(&mut self, pending: PendingId, result: Result<Value, VnError>) {
         match self.pending.remove(&pending) {
             Some((vm, task, deadline_key)) => {
@@ -312,6 +317,10 @@ impl Scheduler {
     pub fn is_pending(&self, pending: PendingId) -> bool {
         self.pending.contains_key(&pending)
     }
+    /// The VM whose task waits on `pending`.
+    pub fn waiter(&self, pending: PendingId) -> Option<&VmKey> {
+        self.pending.get(&pending).map(|(vm, _, _)| vm)
+    }
 }
 
 /// A named entity timer (SR7).
@@ -325,6 +334,8 @@ pub struct EntityTimer {
     pub name: String,
     /// The period.
     pub period: Duration,
+    /// Re-armed after each fire (`repeat = true`), or one-shot.
+    pub repeat: bool,
     /// Payload (≤256 B).
     pub payload: Vec<u8>,
     /// Time remaining until the next fire (used while migrating; [`EntityTimers`] stores absolute times).
@@ -349,7 +360,7 @@ type EtKey = (EntityId, ResourceId, String);
 /// The named entity timers of one executor (component-like state that migrates with entities).
 #[derive(Debug, Default)]
 pub struct EntityTimers {
-    timers: BTreeMap<EtKey, (Duration, Duration, Vec<u8>)>,
+    timers: BTreeMap<EtKey, (Duration, Duration, Vec<u8>, bool)>,
     due: BTreeMap<(Duration, EtKey), ()>,
 }
 
@@ -365,6 +376,20 @@ impl EntityTimers {
         resource: &ResourceId,
         name: &str,
         period: Duration,
+        payload: Vec<u8>,
+        now: Duration,
+    ) -> Result<(), VnError> {
+        self.arm(entity, resource, name, period, true, payload, now)
+    }
+    /// Arms (or re-arms) a named timer that fires after `period`, then every `period` if `repeat`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn arm(
+        &mut self,
+        entity: EntityId,
+        resource: &ResourceId,
+        name: &str,
+        period: Duration,
+        repeat: bool,
         payload: Vec<u8>,
         now: Duration,
     ) -> Result<(), VnError> {
@@ -397,7 +422,8 @@ impl EntityTimers {
         }
         self.cancel(entity, resource, name);
         let at = now.saturating_add(period);
-        self.timers.insert(key.clone(), (at, period, payload));
+        self.timers
+            .insert(key.clone(), (at, period, payload, repeat));
         self.due.insert((at, key), ());
         Ok(())
     }
@@ -405,7 +431,7 @@ impl EntityTimers {
     pub fn cancel(&mut self, entity: EntityId, resource: &ResourceId, name: &str) -> bool {
         let key: EtKey = (entity, resource.clone(), name.to_owned());
         match self.timers.remove(&key) {
-            Some((at, _, _)) => {
+            Some((at, _, _, _)) => {
                 self.due.remove(&(at, key));
                 true
             }
@@ -420,6 +446,18 @@ impl EntityTimers {
                 break;
             }
             self.due.remove(&(at, key.clone()));
+            let repeat = self.timers.get(&key).is_some_and(|t| t.3);
+            if !repeat {
+                if let Some(t) = self.timers.remove(&key) {
+                    out.push(EntityTimerFire {
+                        entity: key.0,
+                        resource: key.1,
+                        name: key.2,
+                        payload: t.2,
+                    });
+                }
+                continue;
+            }
             if let Some(t) = self.timers.get_mut(&key) {
                 let next = now.saturating_add(t.1);
                 t.0 = next;
@@ -444,13 +482,14 @@ impl EntityTimers {
             .collect();
         let mut out = Vec::new();
         for k in keys {
-            if let Some((at, period, payload)) = self.timers.remove(&k) {
+            if let Some((at, period, payload, repeat)) = self.timers.remove(&k) {
                 self.due.remove(&(at, k.clone()));
                 out.push(EntityTimer {
                     entity: k.0,
                     resource: k.1,
                     name: k.2,
                     period,
+                    repeat,
                     payload,
                     remaining: at.saturating_sub(now),
                 });
@@ -463,7 +502,8 @@ impl EntityTimers {
         for t in timers {
             let at = now.saturating_add(t.remaining);
             let key: EtKey = (t.entity, t.resource, t.name);
-            self.timers.insert(key.clone(), (at, t.period, t.payload));
+            self.timers
+                .insert(key.clone(), (at, t.period, t.payload, t.repeat));
             self.due.insert((at, key), ());
         }
     }

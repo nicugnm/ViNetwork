@@ -9,36 +9,67 @@ use core::time::Duration;
 use std::rc::Rc;
 
 use common::*;
-use vn_runtime_core::error::VnError;
 use vn_runtime_core::events::HookName;
 use vn_runtime_core::executor::EntryContext;
-use vn_runtime_core::host::{CallerContext, ClusterHost, Completer, Hosts, KvHost, KvOp};
+use vn_runtime_core::host::{CallerContext, Hosts};
+use vn_runtime_core::idl::{HostFuture, Val};
 use vn_runtime_core::side::VmUnit;
 use vn_runtime_core::value::Value;
+use vn_runtime_core::vn_api::kv::kv as vkv;
 use vn_types::EntityId;
 
+/// A KV host that panics on every call (an injected host fault).
 struct PanicKv;
-impl KvHost for PanicKv {
-    fn kv(&self, _ctx: &CallerContext, _op: KvOp, _done: Completer) {
+
+impl vkv::Host<CallerContext> for PanicKv {
+    fn get(
+        &self,
+        _ctx: &CallerContext,
+        _key: vkv::KvKey,
+        _opts: Option<vkv::ReadOpts>,
+    ) -> HostFuture<Result<Option<vkv::Entry>, vkv::KvError>> {
+        panic!("injected host fault (kv)");
+    }
+    fn set(
+        &self,
+        _ctx: &CallerContext,
+        _key: vkv::KvKey,
+        _value: Vec<u8>,
+        _opts: Option<vkv::WriteOpts>,
+    ) -> HostFuture<Result<vkv::KvVersion, vkv::KvError>> {
+        panic!("injected host fault (kv)");
+    }
+    fn delete(
+        &self,
+        _ctx: &CallerContext,
+        _key: vkv::KvKey,
+        _opts: Option<vkv::WriteOpts>,
+    ) -> HostFuture<Result<bool, vkv::KvError>> {
+        panic!("injected host fault (kv)");
+    }
+    fn list(
+        &self,
+        _ctx: &CallerContext,
+        _prefix: vkv::KvKey,
+        _opts: Option<vkv::ListOpts>,
+    ) -> HostFuture<Result<vkv::Page, vkv::KvError>> {
         panic!("injected host fault (kv)");
     }
 }
 
+/// A cluster host that panics on publish.
 struct PanicCluster;
-impl ClusterHost for PanicCluster {
-    fn publish(&self, _ctx: &CallerContext, _topic: &str, _payload: &Value) -> Result<(), VnError> {
+
+impl vn_runtime_core::vn_api::events::cluster::Host<CallerContext> for PanicCluster {
+    fn publish(&self, _ctx: &CallerContext, _schema: String, _payload: Val) {
         panic!("injected host fault (cluster)");
     }
 }
 
 fn faulty() -> Harness {
-    let base = harness();
-    let hosts = Hosts {
-        kv: Some(Rc::new(PanicKv)),
-        cluster: Some(Rc::new(PanicCluster)),
-        net: Some(base.fakes.net.clone()),
-        ..Hosts::default()
-    };
+    let mut hosts = Hosts::default();
+    hosts.api.kv_kv = Some(Rc::new(PanicKv));
+    hosts.api.events_cluster = Some(Rc::new(PanicCluster));
     harness_with(Opts::default(), Some(hosts))
 }
 
@@ -47,13 +78,16 @@ const VICTIM: &str = r#"
     local starts = 0            -- the module sentinel: a fresh heap starts at 0 again
     print("loaded")
     vn.on("resource.start", function() starts += 1 print("starts " .. starts) end)
-    vn.on("entity.arrived", function(p) print("arrived " .. p.entity .. " " .. p.reason) end)
-    vn.timers.on("beat", function(e) print("beat " .. e .. " after " .. starts) end)
+    vn.on("entity.arrived", function(ev) print("arrived " .. ev.entity .. " " .. ev.reason) end)
+    vn.timers.onFired("beat", function(e) print("beat " .. e .. " after " .. starts) end)
     vn.on("player.joined", function()
-        vn.timers.every(11, 100, "beat", "")
+        vn.timers.arm(11, "beat", 100, true, "")
         vn.kv.get("x")
     end)
-    vn.exports.provide("boom", function() vn.cluster.publish("t", {}) return 1 end, { "dependents" })
+    vn.exports.provide("boom", function()
+        vn.cluster.publish({ id = "victim/types.t" }, {})
+        return { ok = true, value = "" }
+    end)
 "#;
 
 const BYSTANDER: &str = r#"
@@ -61,7 +95,7 @@ const BYSTANDER: &str = r#"
     local seen = 0
     vn.on("player.joined", function() seen += 1 print("bystander " .. seen) end)
     vn.on("player.left", function()
-        local ok, e = pcall(function() return require("@gen/victim").boom({}) end)
+        local ok, e = pcall(vn.exports.invoke, "victim", "boom", "")
         print("called boom " .. tostring(ok))
     end)
 "#;

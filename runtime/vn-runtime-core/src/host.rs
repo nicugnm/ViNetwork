@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Host-side interfaces for the primitives the server implements (contracts §5.3 P3-P9, ADR-0004 §d.2).
+//! What the embedding provides to the runtime: the caller context, the host set, clocks, completions and the
+//! entity directory (contracts §5.3 P3-P9, ADR-0004 §d.2, ADR-0006 §5).
 //!
-//! The runtime validates every request *before* it reaches a host (sizes, grants, destination allow-lists, link caps)
-//! and attaches the caller context; the host then applies its own authority checks. Hosts never trust the runtime's
-//! word for anything a receiver must bind (TD5): the receiving host (`store` for KV, the plugin host or service runtime
-//! for calls, `egress` for HTTP) requests fenced-lease admission for the TD5-bound actor (P4), and receipts are
-//! verified outside the script domain (P6).
+//! The primitives' host traits are **generated** from `sdk/api` (`vn_api::<pkg>::<iface>::Host<CallerContext>`, one
+//! trait per interface, implemented by the server and the client core); [`Hosts::api`] holds them. The generated
+//! binding decodes and validates every request *before* it reaches a host, the runtime's guards ([`crate::guard`])
+//! check namespaces, destinations and per-method grants, and the runtime attaches the [`CallerContext`]; the host then
+//! applies its own authority checks. Hosts never trust the runtime's word for anything a receiver must bind (TD5):
+//! the receiving host (`store` for KV, the plugin host or service runtime for calls, `egress` for HTTP) requests
+//! fenced-lease admission for the TD5-bound actor (P4), and receipts are verified outside the script domain (P6).
 //!
-//! Every async host call completes through a [`Completer`]: the host may complete immediately or later, from any
-//! thread; the executor drains completions into the scheduler. Executors hold no secrets and create no sockets (TD3):
-//! these traits are the only way out.
+//! Async functions return a `HostFuture` ([`crate::calls`]; [`crate::calls::oneshot`] bridges callback-style hosts),
+//! completed from any thread. Executors hold no secrets and create no sockets (TD3): these traits are the only way
+//! out.
 
 use core::fmt;
 use core::time::Duration;
@@ -18,17 +21,13 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use vn_types::{
-    EntityId, FencedLease, LeaseKey, NodeId, PlayerId, ResourceId, SessionId, SpaceRef,
-};
+use vn_types::{EntityId, FencedLease, NodeId, PlayerId, ResourceId, SessionId, SpaceRef};
 
 use crate::capability::EffectiveCaps;
 use crate::error::{ErrorKind, VnError};
 use crate::idem::{CallId, IdemKey};
-use crate::limits::{
-    HTTP_BODY_MAX_BYTES, HTTP_MAX_HEADERS, HTTP_URL_MAX_BYTES, KV_KEY_MAX_BYTES, KV_LIST_MAX_LIMIT,
-    KV_VALUE_MAX_BYTES, LEASE_MAX_TTL, LINK_MAX_MEMBERS, LINK_MAX_TTL,
-};
+use crate::idl::ApiHosts;
+use crate::limits::{HTTP_BODY_MAX_BYTES, HTTP_MAX_HEADERS, HTTP_URL_MAX_BYTES};
 use crate::scheduler::PendingId;
 use crate::side::Side;
 use crate::value::Value;
@@ -375,292 +374,6 @@ impl Clock for ManualClock {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
-// P9 KV
-// ------------------------------------------------------------------------------------------------------------------
-
-/// A validated KV key (≤256 B UTF-8, no control characters).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct KvKey(String);
-
-impl KvKey {
-    /// Validates a key.
-    pub fn new(k: &str) -> Result<Self, VnError> {
-        if k.is_empty() || k.len() > KV_KEY_MAX_BYTES || k.chars().any(char::is_control) {
-            return Err(VnError::validation(format!(
-                "kv keys are 1..={KV_KEY_MAX_BYTES} bytes, no control characters"
-            )));
-        }
-        Ok(Self(k.to_owned()))
-    }
-    /// The key.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Options of `kv.set`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct KvSetOpts {
-    /// Compare-and-set on this version.
-    pub if_version: Option<u64>,
-}
-
-/// One KV operation (P9). The namespace is the calling resource's unless `owner` names another resource that
-/// granted `kv:<owner>/<prefix>:r|rw`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KvOp {
-    /// `kv.get(k)` → `{ value, version }` or nil.
-    Get {
-        /// Namespace.
-        owner: ResourceId,
-        /// Key.
-        key: KvKey,
-    },
-    /// `kv.set(k, v, opts)` → `{ version }`.
-    Set {
-        /// Namespace.
-        owner: ResourceId,
-        /// Key.
-        key: KvKey,
-        /// Value bytes (≤16 KB).
-        value: Vec<u8>,
-        /// Options.
-        opts: KvSetOpts,
-    },
-    /// `kv.delete(k)`.
-    Delete {
-        /// Namespace.
-        owner: ResourceId,
-        /// Key.
-        key: KvKey,
-    },
-    /// `kv.list(prefix, { cursor, limit })` → `{ keys, cursor? }`.
-    List {
-        /// Namespace.
-        owner: ResourceId,
-        /// Prefix.
-        prefix: String,
-        /// Resume after this key.
-        cursor: Option<KvKey>,
-        /// Page size (≤1000).
-        limit: u32,
-    },
-}
-
-impl KvOp {
-    /// Validates an op against the caller's grants (own namespace needs `kv`; others need `kv:<owner>/...`).
-    pub fn check(&self, caller: &ResourceId, caps: &EffectiveCaps) -> Result<(), VnError> {
-        let (owner, key, write) = match self {
-            KvOp::Get { owner, key } => (owner, key.as_str(), false),
-            KvOp::Set {
-                owner, key, value, ..
-            } => {
-                if value.len() > KV_VALUE_MAX_BYTES {
-                    return Err(VnError::validation(format!(
-                        "kv values are ≤{KV_VALUE_MAX_BYTES} bytes"
-                    )));
-                }
-                (owner, key.as_str(), true)
-            }
-            KvOp::Delete { owner, key } => (owner, key.as_str(), true),
-            KvOp::List {
-                owner,
-                prefix,
-                limit,
-                ..
-            } => {
-                if *limit == 0 || *limit > KV_LIST_MAX_LIMIT {
-                    return Err(VnError::validation(format!(
-                        "list limit is 1..={KV_LIST_MAX_LIMIT}"
-                    )));
-                }
-                if prefix.len() > KV_KEY_MAX_BYTES {
-                    return Err(VnError::validation("prefix too long"));
-                }
-                (owner, prefix.as_str(), false)
-            }
-        };
-        let ok = if owner == caller {
-            caps.has(&crate::capability::Capability::Kv)
-        } else {
-            caps.allows_foreign_kv(owner, key, write)
-        };
-        if ok {
-            Ok(())
-        } else {
-            Err(VnError::capability(format!("kv on {owner}")))
-        }
-    }
-}
-
-/// P9 KV, implemented by `store` (vn-kv). Fenced writes (`ctx.fence()`) are admitted by the store at the lease
-/// authority, atomically with the write; KV rejects stale epochs.
-pub trait KvHost {
-    /// Runs one op.
-    fn kv(&self, ctx: &CallerContext, op: KvOp, done: Completer);
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// P4 leases
-// ------------------------------------------------------------------------------------------------------------------
-
-/// The holder of a fenced lease: exactly one engagement component (P4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LeaseHolder {
-    /// A scene of the members present in the caller's Space.
-    Scene(Vec<EntityId>),
-    /// One entity with its attachment group.
-    Entity(EntityId),
-}
-
-/// `leases.acquire` options.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcquireOpts {
-    /// Holder.
-    pub holder: LeaseHolder,
-    /// TTL.
-    pub ttl: Duration,
-    /// Cooldown after release or expiry (world-scoped).
-    pub cooldown: Option<Duration>,
-}
-
-impl AcquireOpts {
-    /// Validates the options.
-    pub fn check(&self) -> Result<(), VnError> {
-        if self.ttl.is_zero() || self.ttl > LEASE_MAX_TTL {
-            return Err(VnError::validation("ttlS out of range"));
-        }
-        if let LeaseHolder::Scene(m) = &self.holder
-            && (m.is_empty() || m.len() > LINK_MAX_MEMBERS)
-        {
-            return Err(VnError::validation(format!(
-                "a scene holder has 1..={LINK_MAX_MEMBERS} members"
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// One lease operation (P4).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LeaseOp {
-    /// `leases.acquire(key, opts)` → `Lease{key, epoch}` or `Denied{until}`.
-    Acquire {
-        /// Key under the resource prefix.
-        key: LeaseKey,
-        /// Options.
-        opts: AcquireOpts,
-    },
-    /// `lease.renew()` (fenced).
-    Renew(FencedLease),
-    /// `lease.release()` (fenced).
-    Release(FencedLease),
-    /// `leases.view(key)`.
-    View(LeaseKey),
-}
-
-/// P4, implemented by the lease authority client in the server (the cell manager is the single authority).
-pub trait LeaseHost {
-    /// Runs one op.
-    fn lease(&self, ctx: &CallerContext, op: LeaseOp, done: Completer);
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// P5 links and locks
-// ------------------------------------------------------------------------------------------------------------------
-
-/// A link kind (P5): `scene`, `party`, `interaction` or `custom:<k>`; `attach` and `combat` are framework-only.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LinkKind(String);
-
-impl LinkKind {
-    /// Validates a script-settable kind.
-    pub fn new(s: &str) -> Result<Self, VnError> {
-        let ok = matches!(s, "scene" | "party" | "interaction")
-            || s.strip_prefix("custom:").is_some_and(|k| {
-                !k.is_empty()
-                    && k.len() <= 64
-                    && k.bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-            });
-        if ok {
-            Ok(Self(s.to_owned()))
-        } else if matches!(s, "attach" | "combat") {
-            Err(VnError::denied(format!("{s} links are framework-only")))
-        } else {
-            Err(VnError::validation(format!("unknown link kind {s:?}")))
-        }
-    }
-    /// The kind.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// One link or lock operation (P5).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkOp {
-    /// `links.set(kind, members, { ttlS })`.
-    SetLink {
-        /// Kind.
-        kind: LinkKind,
-        /// Members (≤64).
-        members: Vec<EntityId>,
-        /// TTL (≤2 h).
-        ttl: Duration,
-    },
-    /// `locks.set(e, kind, { ttlS, pauseOffline, restoreOnReconnect })`.
-    SetLock {
-        /// Entity.
-        entity: EntityId,
-        /// Kind.
-        kind: LinkKind,
-        /// TTL.
-        ttl: Duration,
-        /// Pause while the player is offline.
-        pause_offline: bool,
-        /// Restore on reconnect.
-        restore_on_reconnect: bool,
-    },
-}
-
-impl LinkOp {
-    /// Validates caps on members and TTLs.
-    pub fn check(&self) -> Result<(), VnError> {
-        match self {
-            LinkOp::SetLink { members, ttl, .. } => {
-                if members.len() < 2 || members.len() > LINK_MAX_MEMBERS {
-                    return Err(VnError::validation(format!(
-                        "links have 2..={LINK_MAX_MEMBERS} members"
-                    )));
-                }
-                let mut sorted = members.clone();
-                sorted.sort();
-                sorted.dedup();
-                if sorted.len() != members.len() {
-                    return Err(VnError::validation("duplicate members"));
-                }
-                if ttl.is_zero() || *ttl > LINK_MAX_TTL {
-                    return Err(VnError::validation("link ttl is (0, 2 h]"));
-                }
-            }
-            LinkOp::SetLock { ttl, .. } => {
-                if ttl.is_zero() || *ttl > LINK_MAX_TTL {
-                    return Err(VnError::validation("lock ttl is (0, 2 h]"));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-/// P5, implemented by the placer client (per-target rate limits and `links.others` checks are the host's).
-pub trait LinkHost {
-    /// Runs one op.
-    fn link(&self, ctx: &CallerContext, op: LinkOp, done: Completer);
-}
-
-// ------------------------------------------------------------------------------------------------------------------
 // P7 HTTP via egress
 // ------------------------------------------------------------------------------------------------------------------
 
@@ -731,6 +444,68 @@ const FORBIDDEN_HEADERS: &[&str] = &[
     "expect",
 ];
 
+/// Validates an `https://` URL against the caller's destination allow-list: `(host, port, path)`.
+///
+/// Refusals are [`ErrorKind::Capability`] (destination not allowed) or [`ErrorKind::Denied`] (not https, userinfo);
+/// malformed URLs are [`ErrorKind::Validation`].
+pub fn parse_destination(
+    caps: &EffectiveCaps,
+    url: &str,
+) -> Result<(String, u16, String), VnError> {
+    if url.len() > HTTP_URL_MAX_BYTES {
+        return Err(VnError::validation("url too long"));
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| VnError::denied("only https:// URLs are allowed"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (rest.get(..i).unwrap_or(""), rest.get(i..).unwrap_or("/")),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') {
+        return Err(VnError::denied("userinfo in URLs is refused"));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => (
+            h,
+            p.parse::<u16>()
+                .map_err(|_| VnError::validation("bad port"))?,
+        ),
+        None => (authority, 443),
+    };
+    if !caps.allows_http(host, port) {
+        return Err(VnError::capability(format!(
+            "http destination {host}:{port}"
+        )));
+    }
+    if path
+        .bytes()
+        .any(|c| c.is_ascii_control() || c == b' ' || c == b'#')
+    {
+        return Err(VnError::validation("bad path"));
+    }
+    Ok((host.to_owned(), port, path.to_owned()))
+}
+
+/// Validates one request header: a token name, no hop-by-hop or framing header (egress sets those), a value
+/// without CR, LF or NUL.
+pub fn check_header(name: &str, value: &str) -> Result<(), VnError> {
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err(VnError::validation("bad header name"));
+    }
+    if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
+        return Err(VnError::denied(format!("header {name} is set by egress")));
+    }
+    if value.len() > 4096 || value.bytes().any(|c| c == b'\r' || c == b'\n' || c == 0) {
+        return Err(VnError::validation("bad header value"));
+    }
+    Ok(())
+}
+
 impl HttpRequest {
     /// Validates a request from script arguments against the caller's destination allow-list. Only `https://`.
     pub fn build(
@@ -743,64 +518,21 @@ impl HttpRequest {
     ) -> Result<Self, VnError> {
         let method =
             HttpMethod::parse(method).ok_or_else(|| VnError::validation("unsupported method"))?;
-        if url.len() > HTTP_URL_MAX_BYTES {
-            return Err(VnError::validation("url too long"));
-        }
-        let rest = url
-            .strip_prefix("https://")
-            .ok_or_else(|| VnError::denied("only https:// URLs are allowed"))?;
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (rest.get(..i).unwrap_or(""), rest.get(i..).unwrap_or("/")),
-            None => (rest, "/"),
-        };
-        if authority.contains('@') {
-            return Err(VnError::denied("userinfo in URLs is refused"));
-        }
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (
-                h,
-                p.parse::<u16>()
-                    .map_err(|_| VnError::validation("bad port"))?,
-            ),
-            None => (authority, 443),
-        };
-        if !caps.allows_http(host, port) {
-            return Err(VnError::capability(format!(
-                "http destination {host}:{port}"
-            )));
-        }
-        if path
-            .bytes()
-            .any(|c| c.is_ascii_control() || c == b' ' || c == b'#')
-        {
-            return Err(VnError::validation("bad path"));
-        }
+        let (host, port, path) = parse_destination(caps, url)?;
         if headers.len() > HTTP_MAX_HEADERS {
             return Err(VnError::validation("too many headers"));
         }
         for (k, v) in &headers {
-            let lower = k.to_ascii_lowercase();
-            if k.is_empty()
-                || k.len() > 64
-                || !k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            {
-                return Err(VnError::validation("bad header name"));
-            }
-            if FORBIDDEN_HEADERS.contains(&lower.as_str()) {
-                return Err(VnError::denied(format!("header {k} is set by egress")));
-            }
-            if v.len() > 4096 || v.bytes().any(|c| c == b'\r' || c == b'\n' || c == 0) {
-                return Err(VnError::validation("bad header value"));
-            }
+            check_header(k, v)?;
         }
         if body.len() > HTTP_BODY_MAX_BYTES {
             return Err(VnError::validation("body over 1 MB"));
         }
         Ok(Self {
             method,
-            host: host.to_owned(),
+            host,
             port,
-            path: path.to_owned(),
+            path,
             headers,
             body,
             idempotent,
@@ -808,92 +540,9 @@ impl HttpRequest {
     }
 }
 
-/// P7, implemented by `egress` (the only component that opens internet connections, TD3).
-pub trait HttpHost {
-    /// Sends a request; completes with `{ status, headers, body }`.
-    fn fetch(&self, ctx: &CallerContext, req: HttpRequest, done: Completer);
-}
-
 // ------------------------------------------------------------------------------------------------------------------
-// P8 plugins and resource services
+// Natives, entities and the host set
 // ------------------------------------------------------------------------------------------------------------------
-
-/// A plugin method call (P8). Needs `plugin:<plugin>/<service>[#<method>]`; at-least-once under one CallId (SR5).
-#[derive(Debug, Clone, PartialEq)]
-pub struct PluginCall {
-    /// Plugin id.
-    pub plugin: String,
-    /// Service.
-    pub service: String,
-    /// Method.
-    pub method: String,
-    /// Arguments (validated by the plugin host's generated validators).
-    pub args: Value,
-}
-
-impl PluginCall {
-    /// Checks the grant.
-    pub fn check(&self, caps: &EffectiveCaps) -> Result<(), VnError> {
-        if caps.allows_plugin(&self.plugin, &self.service, &self.method) {
-            Ok(())
-        } else {
-            Err(VnError::capability(format!(
-                "plugin:{}/{}#{}",
-                self.plugin, self.service, self.method
-            )))
-        }
-    }
-}
-
-/// P8, implemented by the plugin host (it verifies receipts, checks `receipt-bind` and requests fence admission).
-pub trait PluginHost {
-    /// Calls a plugin method.
-    fn call(&self, ctx: &CallerContext, call: PluginCall, done: Completer);
-}
-
-/// A resource service call (`services.keyed(S, key)`, `services.singleton(S)`): at-least-once, one CallId, the 20 s
-/// deadline, `callers` ACL checked by the service runtime.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ServiceCall {
-    /// Target resource.
-    pub resource: ResourceId,
-    /// Service.
-    pub service: String,
-    /// Method.
-    pub method: String,
-    /// Partition key (keyed services).
-    pub key: Option<Value>,
-    /// Arguments.
-    pub args: Value,
-}
-
-/// Resource services, implemented by the service runtime (vn-services).
-pub trait ServiceHost {
-    /// Calls a service method.
-    fn call(&self, ctx: &CallerContext, call: ServiceCall, done: Completer);
-}
-
-// ------------------------------------------------------------------------------------------------------------------
-// Net and cluster
-// ------------------------------------------------------------------------------------------------------------------
-
-/// Server → client delivery (gateways encode and route; the bus already validated and rate-limited it).
-pub trait NetHost {
-    /// Sends an event to a target.
-    fn emit(
-        &self,
-        ctx: &CallerContext,
-        target: &crate::events::NetTarget,
-        event: &str,
-        payload: &Value,
-    ) -> Result<(), VnError>;
-}
-
-/// `cluster.publish` (at-most-once, rate-limited).
-pub trait ClusterHost {
-    /// Publishes a message.
-    fn publish(&self, ctx: &CallerContext, topic: &str, payload: &Value) -> Result<(), VnError>;
-}
 
 /// Client natives (contracts §5.12, ADR-0006 §7): invoked by name at the adapter safe point. The VM only ever sees
 /// natives that passed the client ceiling for its capabilities ([`crate::ceiling::NativeTable`]); the host gets the
@@ -924,41 +573,43 @@ impl EntityDirectory for NoEntities {
     }
 }
 
-/// Every host a VM may use. A capability that is not granted has no host here, so its API cannot resolve.
+/// Told about script registrations the embedder must route to (state and cluster subscriptions, commands, area
+/// sets, connection hooks, service entries ...). Optional: deliveries work without it (the executor matches
+/// registrations itself), but upstream subscriptions need it.
+pub trait RegistrationSink {
+    /// A VM registered `reg` (decoded and validated by the generated binding) as subscription `id`.
+    fn registered(&self, ctx: &CallerContext, id: u64, reg: &crate::idl::Registration);
+    /// Subscription `id` of `resource` was cancelled (by the script, a VM restart, a reload or an unload).
+    fn cancelled(&self, resource: &ResourceId, id: u64);
+}
+
+/// Every host an executor's VMs may use (the embedding's half of the binding).
+///
+/// - [`Hosts::api`]: one optional host per generated interface (`vn_api::<pkg>::<iface>::Host<CallerContext>`). For
+///   each VM the executor keeps only interfaces its side imports, whose capability the resource holds (explicit
+///   `@vn capability=` interfaces need a grant, ADR-0006 §1 profile) and whose `@unstable` feature its manifest
+///   enables; KV, HTTP, plugins and net get a runtime guard in front ([`crate::guard`]). An interface without a
+///   host is absent from the script module, so its API does not resolve. The runtime-internal interfaces
+///   ([`crate::idl::RUNTIME_INTERFACES`]) are always the runtime's own.
+/// - [`Hosts::natives`]: client natives under the ceiling (`require("@vn/natives")`, until the natives generator of
+///   ADR-0006 §7 lands).
+/// - [`Hosts::registrations`]: optional notification of script registrations.
 #[derive(Clone, Default)]
 pub struct Hosts {
-    /// P9.
-    pub kv: Option<Rc<dyn KvHost>>,
-    /// P4.
-    pub leases: Option<Rc<dyn LeaseHost>>,
-    /// P5.
-    pub links: Option<Rc<dyn LinkHost>>,
-    /// P7.
-    pub http: Option<Rc<dyn HttpHost>>,
-    /// P8.
-    pub plugins: Option<Rc<dyn PluginHost>>,
-    /// Resource services.
-    pub services: Option<Rc<dyn ServiceHost>>,
-    /// Server → client.
-    pub net: Option<Rc<dyn NetHost>>,
-    /// Cluster messages.
-    pub cluster: Option<Rc<dyn ClusterHost>>,
+    /// The generated interfaces the embedder implements.
+    pub api: ApiHosts,
     /// Client natives (client executors only).
     pub natives: Option<Rc<dyn NativeHost>>,
+    /// Registration notifications.
+    pub registrations: Option<Rc<dyn RegistrationSink>>,
 }
 
 impl fmt::Debug for Hosts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Hosts")
-            .field("kv", &self.kv.is_some())
-            .field("leases", &self.leases.is_some())
-            .field("links", &self.links.is_some())
-            .field("http", &self.http.is_some())
-            .field("plugins", &self.plugins.is_some())
-            .field("services", &self.services.is_some())
-            .field("net", &self.net.is_some())
-            .field("cluster", &self.cluster.is_some())
+            .field("api", &self.api)
             .field("natives", &self.natives.is_some())
+            .field("registrations", &self.registrations.is_some())
             .finish()
     }
 }
@@ -975,85 +626,6 @@ pub fn unavailable(what: &str) -> VnError {
 mod tests {
     use super::*;
     use crate::capability::{Capability, HttpDestination};
-
-    #[test]
-    fn kv_ops_check_grants_and_sizes() {
-        let me = ResourceId::new("me").unwrap();
-        let other = ResourceId::new("other").unwrap();
-        let caps = EffectiveCaps::from_caps(
-            Side::Sim,
-            [
-                Capability::Kv,
-                Capability::parse("kv:other/prefs/:r").unwrap(),
-            ],
-        );
-        let k = |s: &str| KvKey::new(s).unwrap();
-        assert!(
-            KvOp::Get {
-                owner: me.clone(),
-                key: k("a")
-            }
-            .check(&me, &caps)
-            .is_ok()
-        );
-        assert!(
-            KvOp::Get {
-                owner: other.clone(),
-                key: k("prefs/x")
-            }
-            .check(&me, &caps)
-            .is_ok()
-        );
-        assert!(
-            KvOp::Get {
-                owner: other.clone(),
-                key: k("secret")
-            }
-            .check(&me, &caps)
-            .is_err()
-        );
-        assert!(
-            KvOp::Delete {
-                owner: other.clone(),
-                key: k("prefs/x")
-            }
-            .check(&me, &caps)
-            .is_err()
-        );
-        assert!(
-            KvOp::Set {
-                owner: me.clone(),
-                key: k("a"),
-                value: vec![0; KV_VALUE_MAX_BYTES + 1],
-                opts: KvSetOpts::default()
-            }
-            .check(&me, &caps)
-            .is_err()
-        );
-        assert!(
-            KvOp::List {
-                owner: me.clone(),
-                prefix: String::new(),
-                cursor: None,
-                limit: 0
-            }
-            .check(&me, &caps)
-            .is_err()
-        );
-        assert!(KvKey::new(&"k".repeat(257)).is_err());
-        assert!(KvKey::new("a\nb").is_err());
-        let none = EffectiveCaps::none(Side::Sim);
-        assert_eq!(
-            KvOp::Get {
-                owner: me.clone(),
-                key: k("a")
-            }
-            .check(&me, &none)
-            .unwrap_err()
-            .kind(),
-            ErrorKind::Capability
-        );
-    }
 
     #[test]
     fn http_requests_are_allow_listed() {
@@ -1111,37 +683,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn link_kinds_and_caps() {
-        assert!(LinkKind::new("scene").is_ok());
-        assert!(LinkKind::new("custom:duel").is_ok());
-        assert_eq!(
-            LinkKind::new("attach").unwrap_err().kind(),
-            ErrorKind::Denied
-        );
-        assert!(LinkKind::new("custom:").is_err());
-        let e = |n| EntityId::new(n).unwrap();
-        let kind = LinkKind::new("party").unwrap();
-        let ok = LinkOp::SetLink {
-            kind: kind.clone(),
-            members: vec![e(1), e(2)],
-            ttl: Duration::from_secs(60),
-        };
-        assert!(ok.check().is_ok());
-        let dup = LinkOp::SetLink {
-            kind: kind.clone(),
-            members: vec![e(1), e(1)],
-            ttl: Duration::from_secs(60),
-        };
-        assert!(dup.check().is_err());
-        let long = LinkOp::SetLink {
-            kind,
-            members: vec![e(1), e(2)],
-            ttl: LINK_MAX_TTL + Duration::from_secs(1),
-        };
-        assert!(long.check().is_err());
     }
 
     #[test]

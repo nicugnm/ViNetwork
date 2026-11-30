@@ -282,4 +282,18 @@ declare module "@vn/client" {
      * Hook `resource.beforeReload` (`vn:runtime/lifecycle#on-before-reload`), since 0.1.0.
      */
     export function on(this: void, hook: "resource.beforeReload", fn: (this: void) => Buffer | undefined): Subscription;
+
+    // ---- prelude helpers
+    /**
+     * Wait `ms` milliseconds on the runtime's scheduler (`0`: the next tick); settles from the job queue (X13).
+     */
+    export function sleep(this: void, ms: number): Promise<void>;
+    /**
+     * Whether `e` is a `VnError` raised by a host call.
+     */
+    export function isError(this: void, e: unknown): e is VnError;
+    /**
+     * The case name of a `VnError` (`"locked"`, `"stale-lease"`, `"timeout"`, ...), else `undefined`.
+     */
+    export function kind(this: void, e: unknown): string | undefined;
 }

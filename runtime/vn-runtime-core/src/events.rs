@@ -59,6 +59,11 @@ pub enum HookName {
     ConnectionWaitlist,
 }
 
+/// Rate and burst of a server → client event whose schema declares none (`@vn net-event dir=sim->client` has no
+/// `rate=`), per (resource, event) on one executor `[INVENTED]`. The wave-2 default of 1/s, burst 1, refused the second
+/// line of any gamemode's chat relay within a second.
+pub const DEFAULT_SERVER_EMIT_RATE: (u32, u32) = (200, 400);
+
 const HOOKS: [(HookName, &str); 16] = [
     (HookName::EntitySpawned, "entity.spawned"),
     (HookName::EntityDespawned, "entity.despawned"),
@@ -153,12 +158,14 @@ pub fn arrived_payload(entity: EntityId, reason: ArrivedReason) -> Value {
 pub enum NetTarget {
     /// One player.
     Player(PlayerId),
-    /// Players in an area set of a Space.
+    /// Players in one area of an area set inside a Space (`emit-area(space, "county", "north")`).
     Area {
         /// The Space.
         space: SpaceRef,
         /// The area set.
         set: String,
+        /// The area of the set.
+        area: String,
     },
     /// Every player of one non-base Space.
     Space(SpaceRef),
@@ -436,15 +443,21 @@ impl EventBus {
             {
                 return Err(VnError::validation("radius must be in (0, 1000] m"));
             }
-            NetTarget::Area { set, .. } if set.is_empty() || set.len() > 128 => {
-                return Err(VnError::validation("bad area set"));
+            NetTarget::Area { set, area, .. }
+                if set.is_empty() || set.len() > 128 || area.is_empty() || area.len() > 64 =>
+            {
+                return Err(VnError::validation("bad area set or area"));
             }
             _ => {}
         }
         schema
             .validate(payload)
             .map_err(|e| VnError::validation(e.to_string()))?;
-        let (rate, burst) = (schema.rate_per_s.max(1), schema.burst.max(1));
+        let (rate, burst) = if schema.rate_per_s == 0 {
+            DEFAULT_SERVER_EMIT_RATE
+        } else {
+            (schema.rate_per_s, schema.burst.max(1))
+        };
         let bucket = self
             .resource_rates
             .entry((sender.clone(), sender.clone(), name.to_owned()))
@@ -453,6 +466,95 @@ impl EventBus {
             return Err(VnError::new(ErrorKind::RateLimited, name.to_owned()));
         }
         Ok(())
+    }
+
+    /// The resource that declares schema `name` for `user`: `user` itself, else the first of its dependencies that
+    /// declares it (schema ids are package-qualified, so a dependency's schemas are reachable by id).
+    pub fn owner_of(
+        &self,
+        user: &ResourceId,
+        user_deps: &BTreeSet<ResourceId>,
+        name: &str,
+    ) -> Option<ResourceId> {
+        if self.schemas.contains_key(&(user.clone(), name.to_owned())) {
+            return Some(user.clone());
+        }
+        user_deps
+            .iter()
+            .find(|d| self.schemas.contains_key(&((*d).clone(), name.to_owned())))
+            .cloned()
+    }
+
+    /// Checks a client → server emit of `sender` (client executors): its own declared `client->*` schema, the payload
+    /// and the schema's rate and burst, so excess is dropped locally (ADR-0006 `net-event`).
+    pub fn check_client_emit(
+        &mut self,
+        sender: &ResourceId,
+        name: &str,
+        payload: &Value,
+        now: Duration,
+    ) -> Result<(), VnError> {
+        let r = (|| {
+            let schema = self
+                .schemas
+                .get(&(sender.clone(), name.to_owned()))
+                .ok_or_else(|| {
+                    VnError::new(ErrorKind::NotFound, format!("no event {sender}:{name}"))
+                })?;
+            if !schema.dir.from_client() {
+                return Err(VnError::denied(format!("{name} is not a client->* event")));
+            }
+            schema
+                .validate(payload)
+                .map_err(|e| VnError::validation(e.to_string()))?;
+            let (rate, burst) = (schema.rate_per_s.max(1), schema.burst.max(1));
+            let bucket = self
+                .resource_rates
+                .entry((sender.clone(), sender.clone(), name.to_owned()))
+                .or_insert_with(|| TokenBucket::new(rate, burst, now));
+            if !bucket.try_take(1, now) {
+                return Err(VnError::new(ErrorKind::RateLimited, name.to_owned()));
+            }
+            Ok(())
+        })();
+        if r.is_err() {
+            self.counters.emit_refused = self.counters.emit_refused.saturating_add(1);
+        }
+        r
+    }
+
+    /// Checks a server → client event arriving at a client executor: a `sim->client`/`service->client` schema the
+    /// resource declares, and a payload that validates against it.
+    pub fn check_server_event(
+        &mut self,
+        owner: &ResourceId,
+        name: &str,
+        payload: &Value,
+    ) -> Result<(), VnError> {
+        let r = (|| {
+            let schema = self
+                .schemas
+                .get(&(owner.clone(), name.to_owned()))
+                .ok_or_else(|| VnError::new(ErrorKind::NotFound, "unknown event"))?;
+            if !matches!(
+                schema.dir,
+                Direction::SimToClient | Direction::ServiceToClient
+            ) {
+                return Err(VnError::denied(format!("{name} is not a *->client event")));
+            }
+            schema
+                .validate(payload)
+                .map_err(|e| VnError::validation(e.to_string()))
+        })();
+        match &r {
+            Ok(()) => {
+                self.counters.client_accepted = self.counters.client_accepted.saturating_add(1);
+            }
+            Err(_) => {
+                self.counters.client_invalid = self.counters.client_invalid.saturating_add(1);
+            }
+        }
+        r
     }
 
     /// Drops a player's rate state (`player.left`).
@@ -579,6 +681,47 @@ mod tests {
         // Another resource cannot send this resource's event.
         assert!(
             bus.check_emit(&rid("other"), Side::Sim, "toast", &pl, &p(1.0), now)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn undeclared_server_emit_rates_allow_a_chat_relay_and_declared_ones_bind() {
+        // `dir=sim->client` without `rate=` (the freeroam chat line): the wave-2 default of 1/s refused the second
+        // line within a second; the default now admits a burst, and a declared rate still binds.
+        let mut bus = EventBus::new();
+        let r = rid("chat");
+        bus.declare(
+            &r,
+            EventSchema::new("line", Direction::SimToClient, 0, 0, 64, ping()).unwrap(),
+        );
+        bus.declare(
+            &r,
+            EventSchema::new("slow", Direction::SimToClient, 1, 2, 64, ping()).unwrap(),
+        );
+        let now = Duration::ZERO;
+        let pl = NetTarget::Player(PlayerId::new(1).unwrap());
+        for i in 0..DEFAULT_SERVER_EMIT_RATE.1 {
+            assert!(
+                bus.check_emit(&r, Side::Sim, "line", &pl, &p(1.0), now)
+                    .is_ok(),
+                "line {i}"
+            );
+        }
+        assert!(
+            bus.check_emit(&r, Side::Sim, "line", &pl, &p(1.0), now)
+                .is_err()
+        );
+        assert!(
+            bus.check_emit(&r, Side::Sim, "slow", &pl, &p(1.0), now)
+                .is_ok()
+        );
+        assert!(
+            bus.check_emit(&r, Side::Sim, "slow", &pl, &p(1.0), now)
+                .is_ok()
+        );
+        assert!(
+            bus.check_emit(&r, Side::Sim, "slow", &pl, &p(1.0), now)
                 .is_err()
         );
     }

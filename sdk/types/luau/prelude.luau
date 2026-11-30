@@ -27,6 +27,7 @@ VnError.__index = VnError
 VnError.__tostring = function(e: any): string
 	return "VnError: " .. tostring(e.message)
 end
+table.freeze(VnError)
 
 -- A thrown host error: `err.error` is the WIT error value (an enum string or a `{ tag, val }` table),
 -- or the runtime's error kind ("validation", "capability", "budget", "timeout", ...).

@@ -15,11 +15,16 @@
 //!   entry is killed every later interrupt fails again, so `pcall` cannot swallow the kill.
 //! - Host functions run under `catch_unwind`; a panic **taints** the VM (A6), and the executor replaces it.
 //!
+//! ## Binding
+//! The script API is the generated glue on a raw host table ([`crate::binding`]); registrations (`on`, `net.on`,
+//! `timers.after`, ...) are kept here and matched against the executor's [`Dispatch`] entries.
+//!
 //! ## Tasks
-//! Every handler runs in its own coroutine (a *task*). Awaiting host calls and `vn.sleep` register a wait with the
-//! executor's scheduler and yield the task; a [`Wake`] resumes it with the delivered result. Only the task's own
-//! coroutine may wait (not a script `coroutine.wrap` inside it), and a task resumed by script code instead of the
-//! scheduler fails.
+//! Every handler runs in its own coroutine (a *task*). In Luau bundles, awaiting host calls and `sleep` register a
+//! wait with the executor's scheduler and yield the task; a [`Wake`] resumes it with the delivered result. Only the
+//! task's own coroutine may wait (not a script `coroutine.wrap` inside it), and a task resumed by script code instead
+//! of the scheduler fails. TypeScript bundles (a `.ts` entry) use *promise mode*: async calls return the prelude's
+//! promises, which a settlement entry resolves from the job queue (`__vn_microtask`, X13).
 
 use core::time::Duration;
 use std::cell::{Cell, RefCell};
@@ -35,24 +40,26 @@ use vn_runtime_core::capability::EffectiveCaps;
 use vn_runtime_core::ceiling::NativeTable;
 use vn_runtime_core::error::{ErrorKind, VnError, truncate_utf8};
 use vn_runtime_core::executor::{
-    Entry, EntryContext, EntryLimits, EntryOutcome, EntryStatus, ExecutorServices, LogLevel,
-    ScriptVm, VmFactory, VmSpec,
+    Dispatch, Entry, EntryContext, EntryLimits, EntryOutcome, EntryStatus, ExecutorServices,
+    LogLevel, ReplyTo, ScriptVm, VmFactory, VmSpec, targets,
 };
+use vn_runtime_core::guard::Raise;
 use vn_runtime_core::host::{Hosts, TraceId};
 use vn_runtime_core::idem::CallId;
+use vn_runtime_core::idl::{ApiHosts, Val, val_to_value, value_to_val};
 use vn_runtime_core::limits::{CLIENT_COMPILE_MAX, ERROR_MESSAGE_MAX_BYTES};
 use vn_runtime_core::manifest::ConfigValue;
 use vn_runtime_core::provenance::EvalPolicy;
-use vn_runtime_core::scheduler::{TaskId, VmKey, Wake, WakeValue};
-use vn_runtime_core::side::Side;
+use vn_runtime_core::scheduler::{TaskId, TimerId, VmKey, Wake, WakeValue};
+use vn_runtime_core::side::{Profile, Side};
 use vn_runtime_core::value::Value;
-use vn_types::{NodeId, ResourceId};
+use vn_types::NodeId;
 
-use crate::marshal;
-use crate::watchdog::{ExpiryFlag, Token, Watchdog};
+use crate::val;
+use crate::watchdog::{ExpiryFlag, OverrunInfo, Token, Watchdog};
 
 /// The message of a CPU kill (scripts see it if they catch it; they cannot stop it).
-pub const KILL_MESSAGE: &str = "BudgetError: the entry ran out of CPU time";
+pub const KILL_MESSAGE: &str = "budget: the entry ran out of CPU time";
 
 /// Globals removed before sandboxing (ADR-0004 §h, F04).
 const REMOVED_GLOBALS: &[&str] = &[
@@ -134,7 +141,7 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
-    fn begin(&self, limits: EntryLimits, fuel_unit: Duration) {
+    fn begin(&self, limits: EntryLimits, fuel_unit: Duration, overrun: Option<Arc<OverrunInfo>>) {
         self.seq.set(self.seq.get().wrapping_add(1));
         self.killed.set(false);
         self.checks.set(0);
@@ -157,8 +164,13 @@ impl Budget {
                 self.fuel.set(None);
                 match (Watchdog::global(), at) {
                     (Some(dog), Some(at)) => {
-                        self.token
-                            .set(Some(dog.register(at, self.flag.clone(), self.seq.get())));
+                        self.token.set(Some(dog.register(
+                            at,
+                            limits.deadline,
+                            self.flag.clone(),
+                            self.seq.get(),
+                            overrun,
+                        )));
                     }
                     (None, at) => self.fallback.set(at),
                     _ => {}
@@ -227,6 +239,29 @@ pub(crate) struct Task {
     pub(crate) waiting: bool,
     pub(crate) delivered: Option<Result<Value, VnError>>,
     pub(crate) sync: bool,
+    /// Where the task's result goes when it finishes (async dispatch functions).
+    pub(crate) reply: Option<ReplyTo>,
+}
+
+/// One registration a script made (decoded and validated by `vn_api::bind::register`).
+pub(crate) struct Reg {
+    /// The dispatch function that delivers to it.
+    pub(crate) target: &'static str,
+    /// The prelude's handler token.
+    pub(crate) token: u32,
+    /// The other registration arguments (filters such as `schema`, `name`).
+    pub(crate) args: Vec<(&'static str, Val)>,
+    /// The VM timer it owns (`timers.after/every`, `entityTimers.tick`).
+    pub(crate) timer: Option<TimerId>,
+    /// Ends after its first delivery (`timers.after`).
+    pub(crate) once: bool,
+}
+
+/// A promise-mode wait: when it wakes, the prelude settles the promise of `pending`.
+pub(crate) struct Settle {
+    pub(crate) pending: u64,
+    pub(crate) ctx: EntryContext,
+    pub(crate) call_id: Option<CallId>,
 }
 
 #[derive(Default)]
@@ -236,8 +271,8 @@ pub(crate) struct Modules {
     pub(crate) loading: BTreeSet<ModulePath>,
     pub(crate) side: Option<Table>,
     pub(crate) shared: Option<Table>,
-    pub(crate) generated: BTreeMap<ResourceId, Table>,
-    pub(crate) plugin: BTreeMap<String, Table>,
+    pub(crate) natives: Option<Table>,
+    pub(crate) generated: BTreeMap<String, Table>,
 }
 
 /// What host functions see.
@@ -245,13 +280,20 @@ pub(crate) struct Shared {
     pub(crate) key: VmKey,
     pub(crate) side: Side,
     pub(crate) node: NodeId,
+    pub(crate) profile: Profile,
     pub(crate) caps: EffectiveCaps,
+    pub(crate) features: BTreeSet<String>,
     pub(crate) eval: Option<EvalPolicy>,
+    /// The embedder's hosts (natives, registration sink); the binding's hosts are [`Shared::api`].
     pub(crate) hosts: Hosts,
+    /// The generated host set of this VM: the executor's filtered and guarded embedder hosts plus the runtime's own.
+    pub(crate) api: RefCell<ApiHosts>,
+    pub(crate) raise: Raise,
     pub(crate) services: Weak<dyn ExecutorServices>,
     pub(crate) config: BTreeMap<String, ConfigValue>,
-    pub(crate) dependencies: BTreeSet<ResourceId>,
+    pub(crate) dependencies: BTreeSet<vn_types::ResourceId>,
     pub(crate) natives: NativeTable,
+    pub(crate) promise_mode: bool,
     pub(crate) tainted: Cell<bool>,
     pub(crate) oom: Cell<bool>,
     pub(crate) budget: Rc<Budget>,
@@ -259,10 +301,17 @@ pub(crate) struct Shared {
     pub(crate) stack: RefCell<Vec<u64>>,
     pub(crate) next_id: Cell<u64>,
     pub(crate) saved: RefCell<Option<Value>>,
-    pub(crate) internal: RefCell<Option<Table>>,
     pub(crate) builtins: RefCell<Option<Table>>,
     pub(crate) errors: RefCell<Vec<String>>,
     pub(crate) modules: RefCell<Modules>,
+    pub(crate) prelude: RefCell<Option<Table>>,
+    pub(crate) dispatch_fn: RefCell<Option<Function>>,
+    pub(crate) settle_fn: RefCell<Option<Function>>,
+    pub(crate) run_fn: RefCell<Option<Function>>,
+    pub(crate) host: RefCell<Option<Table>>,
+    pub(crate) regs: RefCell<BTreeMap<u64, Reg>>,
+    pub(crate) settles: RefCell<BTreeMap<u64, Settle>>,
+    pub(crate) lua: RefCell<Option<mlua::WeakLua>>,
     /// `__vn_microtask` jobs of the running entry (vn-tsc TP3, X13), with the context of the task that queued them.
     pub(crate) microtasks:
         RefCell<std::collections::VecDeque<(Function, EntryContext, Option<CallId>)>>,
@@ -276,7 +325,7 @@ pub(crate) enum TaskEnd {
 }
 
 impl Shared {
-    pub(crate) fn resource(&self) -> &ResourceId {
+    pub(crate) fn resource(&self) -> &vn_types::ResourceId {
         &self.key.resource
     }
 
@@ -292,13 +341,14 @@ impl Shared {
         n
     }
 
-    fn internal_fn(&self, name: &str) -> mlua::Result<Function> {
-        let internal = self
-            .internal
-            .borrow()
-            .clone()
-            .ok_or_else(|| mlua::Error::runtime("the binding is not initialised"))?;
-        internal.raw_get(name)
+    /// Whether the running entry was killed by its CPU deadline.
+    pub(crate) fn budget_killed(&self) -> bool {
+        self.budget.killed.get()
+    }
+
+    /// Time left in the running entry (nested calls, contracts §5.2 propagation).
+    pub(crate) fn remaining(&self) -> Duration {
+        self.budget.remaining()
     }
 
     /// The innermost running task (any coroutine inside it).
@@ -351,19 +401,18 @@ impl Shared {
     }
 
     /// The running task's delivered result (after the scheduler resumed it).
-    pub(crate) fn take_delivered(&self) -> Result<Value, VnError> {
+    pub(crate) fn take_delivered(&self) -> Result<Result<Value, VnError>, VnError> {
         let id = self.running()?;
         let mut tasks = self.tasks.borrow_mut();
         let t = tasks
             .get_mut(&id)
             .ok_or_else(|| VnError::new(ErrorKind::Script, "no task is running"))?;
-        match t.delivered.take() {
-            Some(r) => r,
-            None => Err(VnError::new(
+        t.delivered.take().ok_or_else(|| {
+            VnError::new(
                 ErrorKind::Script,
                 "the task was resumed by script code instead of the scheduler",
-            )),
-        }
+            )
+        })
     }
 
     /// Records a script error of the current entry and logs it (kills are counted by the executor, not logged).
@@ -386,6 +435,7 @@ impl Shared {
     }
 
     /// Creates a task running `func(args...)` and runs it until it yields, returns or fails.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         &self,
         lua: &Lua,
@@ -394,8 +444,13 @@ impl Shared {
         ctx: EntryContext,
         call_id: Option<CallId>,
         sync: bool,
+        reply: Option<ReplyTo>,
     ) -> mlua::Result<TaskEnd> {
-        let run = self.internal_fn("run")?;
+        let run = self
+            .run_fn
+            .borrow()
+            .clone()
+            .ok_or_else(|| mlua::Error::runtime("the binding is not initialised"))?;
         let thread = lua.create_thread(run)?;
         let (call_id, trace) = match self.svc() {
             Ok(svc) => (
@@ -415,12 +470,24 @@ impl Shared {
                 waiting: false,
                 delivered: None,
                 sync,
+                reply,
             },
         );
         let mut all = MultiValue::new();
         all.push_back(mlua::Value::Function(func));
         all.extend(args);
         Ok(self.resume(id, &thread, all))
+    }
+
+    fn finish_task(&self, id: u64, result: Option<&MultiValue>) {
+        let task = self.tasks.borrow_mut().remove(&id);
+        if let Some(reply) = task.and_then(|t| t.reply) {
+            let v = result
+                .and_then(|vals| vals.iter().next().cloned())
+                .and_then(|v| val::from_lua_default(&v).ok())
+                .filter(|v| *v != Val::Nil);
+            reply.send(v);
+        }
     }
 
     fn resume(&self, id: u64, thread: &mlua::Thread, args: MultiValue) -> TaskEnd {
@@ -438,66 +505,132 @@ impl Shared {
                     if waiting && !sync {
                         return TaskEnd::Yielded;
                     }
-                    self.tasks.borrow_mut().remove(&id);
+                    self.finish_task(id, None);
                     self.note_message(
-                        "ScriptError: coroutine.yield outside vn.sleep or an awaited call".into(),
+                        "script: coroutine.yield outside sleep or an awaited call".into(),
                     );
                     TaskEnd::Failed
                 } else {
-                    self.tasks.borrow_mut().remove(&id);
+                    self.finish_task(id, Some(&vals));
                     TaskEnd::Done(vals)
                 }
             }
             Err(e) => {
-                self.tasks.borrow_mut().remove(&id);
+                self.finish_task(id, None);
                 self.note_error(&e);
                 TaskEnd::Failed
             }
         }
     }
 
-    /// Resumes a waiting task with what the scheduler delivered. A task that is gone (VM replaced, failed, closed by
-    /// script) is ignored.
-    pub(crate) fn wake(&self, id: u64, value: Result<Value, VnError>) {
+    /// Resumes a waiting task with what the scheduler delivered, or settles a promise-mode wait. A task that is gone
+    /// (VM replaced, failed, closed by script) is ignored.
+    pub(crate) fn wake(
+        &self,
+        lua: &Lua,
+        id: u64,
+        value: Result<Value, VnError>,
+    ) -> mlua::Result<()> {
+        let settle = self.settles.borrow_mut().remove(&id);
+        if let Some(s) = settle {
+            let f = self
+                .settle_fn
+                .borrow()
+                .clone()
+                .ok_or_else(|| mlua::Error::runtime("the binding is not initialised"))?;
+            let (ok, v) = match vn_runtime_core::calls::decode(value) {
+                vn_runtime_core::calls::Decoded::Finished(ok, v) => {
+                    (ok, val::to_lua(lua, &value_to_val(&v))?)
+                }
+                vn_runtime_core::calls::Decoded::Failed(e) => (
+                    false,
+                    mlua::Value::String(lua.create_string(e.kind().kind_name())?),
+                ),
+            };
+            let mut args = MultiValue::new();
+            #[allow(clippy::cast_precision_loss)]
+            args.push_back(mlua::Value::Number(s.pending as f64));
+            args.push_back(mlua::Value::Boolean(ok));
+            args.push_back(v);
+            self.spawn(lua, f, args, s.ctx, s.call_id, false, None)?;
+            return Ok(());
+        }
         let thread = {
             let mut tasks = self.tasks.borrow_mut();
-            let Some(t) = tasks.get_mut(&id) else { return };
+            let Some(t) = tasks.get_mut(&id) else {
+                return Ok(());
+            };
             if !t.waiting {
-                return;
+                return Ok(());
             }
             t.waiting = false;
             t.delivered = Some(value);
             t.thread.clone()
         };
         if thread.status() != ThreadStatus::Resumable {
-            self.tasks.borrow_mut().remove(&id);
-            return;
+            self.finish_task(id, None);
+            return Ok(());
         }
         let _ = self.resume(id, &thread, MultiValue::new());
+        Ok(())
     }
 
-    /// The handlers registered under (`kind`, `name`).
-    pub(crate) fn handlers(&self, kind: &str, name: &str) -> mlua::Result<Vec<Function>> {
-        let f = self.internal_fn("handlers")?;
-        let list: Table = f.call((kind, name))?;
-        list.sequence_values::<Function>().collect()
+    /// The registrations a delivery reaches, in registration order.
+    fn matching(&self, d: &Dispatch) -> Vec<(u64, u32, bool)> {
+        self.regs
+            .borrow()
+            .iter()
+            .filter(|(id, r)| d.accepts(r.target, **id, &r.args))
+            .map(|(id, r)| (*id, r.token, r.once))
+            .collect()
     }
 
-    /// Runs every handler of (`kind`, `name`) as its own task. Returns the first value of the first handler that
-    /// returned one (synchronous kinds use it).
-    pub(crate) fn run_handlers(
+    /// Runs every handler a delivery reaches as its own task; the first non-`nil` value of a handler that finished.
+    pub(crate) fn dispatch_inline(&self, d: &Dispatch) -> mlua::Result<Option<mlua::Value>> {
+        let Some(lua) = self
+            .lua
+            .borrow()
+            .as_ref()
+            .and_then(mlua::WeakLua::try_upgrade)
+        else {
+            return Ok(None);
+        };
+        self.run_dispatch(&lua, d)
+    }
+
+    pub(crate) fn run_dispatch(
         &self,
         lua: &Lua,
-        kind: &str,
-        name: &str,
-        args: &MultiValue,
-        ctx: &EntryContext,
-        sync: bool,
+        d: &Dispatch,
     ) -> mlua::Result<Option<mlua::Value>> {
+        let regs = self.matching(d);
+        if regs.is_empty() {
+            return Ok(None);
+        }
+        let f = self
+            .dispatch_fn
+            .borrow()
+            .clone()
+            .ok_or_else(|| mlua::Error::runtime("the binding is not initialised"))?;
+        let mut args = MultiValue::new();
+        for a in &d.args {
+            args.push_back(val::to_lua(lua, a)?);
+        }
         let mut first = None;
-        for h in self.handlers(kind, name)? {
-            if let TaskEnd::Done(vals) =
-                self.spawn(lua, h, args.clone(), ctx.clone(), None, sync)?
+        for (i, (id, token, once)) in regs.into_iter().enumerate() {
+            if once {
+                // Remove before running: a handler that re-arms gets a new subscription.
+                self.regs.borrow_mut().remove(&id);
+            }
+            let mut a = MultiValue::new();
+            a.push_back(mlua::Value::Number(f64::from(token)));
+            a.extend(args.clone());
+            let reply = if i == 0 { d.reply.clone() } else { None };
+            let end = self.spawn(lua, f.clone(), a, d.ctx.clone(), None, d.sync, reply)?;
+            if once {
+                crate::binding::release(self, token);
+            }
+            if let TaskEnd::Done(vals) = end
                 && first.is_none()
                 && let Some(v) = vals.into_iter().next()
                 && !v.is_nil()
@@ -517,11 +650,11 @@ impl Shared {
             }
             if mods.loading.contains(path) {
                 return Err(mlua::Error::runtime(format!(
-                    "ScriptError: cyclic require of {path}"
+                    "script: cyclic require of {path}"
                 )));
             }
             mods.compiled.get(path).cloned().ok_or_else(|| {
-                mlua::Error::runtime(format!("NotFoundError: no module {path} in this bundle"))
+                mlua::Error::runtime(format!("not-found: no module {path} in this bundle"))
             })?
         };
         self.modules.borrow_mut().loading.insert(path.clone());
@@ -551,7 +684,7 @@ pub(crate) fn describe(e: &mlua::Error) -> (bool, String) {
         }
     }
     match cur {
-        mlua::Error::MemoryError(m) => (true, format!("BudgetError: {m}")),
+        mlua::Error::MemoryError(m) => (true, format!("budget: {m}")),
         mlua::Error::RuntimeError(m) => {
             let m = m.split("\nstack traceback:").next().unwrap_or(m);
             (m == "not enough memory", m.to_owned())
@@ -573,6 +706,20 @@ pub struct LuauVm {
     entry: ModulePath,
     started: bool,
     opts: LuauOptions,
+    overrun: Arc<OverrunInfo>,
+}
+
+impl Drop for LuauVm {
+    /// A dropped VM (restart, reload, unload) ends every subscription it held: the embedder's registration sink
+    /// learns about each, so upstream routing (state, cluster, commands, area sets) is withdrawn.
+    fn drop(&mut self) {
+        let ids: Vec<u64> = self.sh.regs.borrow().keys().copied().collect();
+        if let Ok(svc) = self.sh.svc() {
+            for id in ids {
+                svc.cancelled(self.sh.resource(), id);
+            }
+        }
+    }
 }
 
 impl core::fmt::Debug for LuauVm {
@@ -612,17 +759,23 @@ impl LuauVm {
             | StdLib::BUFFER
             | StdLib::VECTOR;
         let lua = Lua::new_with(libs, LuaOptions::new()).map_err(lua_err)?;
+        let promise_mode = spec.written_entry.extension() == Some("ts");
         let sh = Rc::new(Shared {
             key: spec.key.clone(),
             side,
             node: spec.node,
+            profile: spec.profile,
             caps: spec.caps.clone(),
+            features: spec.manifest.features.clone(),
             eval: spec.eval.clone(),
             hosts: spec.hosts.clone(),
+            api: RefCell::new(spec.hosts.api.clone()),
+            raise: spec.raise.clone(),
             services: spec.services.clone(),
             config: spec.config.clone(),
             dependencies: spec.dependencies.clone(),
             natives: spec.natives.clone(),
+            promise_mode,
             tainted: Cell::new(false),
             oom: Cell::new(false),
             budget: Rc::new(Budget::default()),
@@ -630,12 +783,20 @@ impl LuauVm {
             stack: RefCell::new(Vec::new()),
             next_id: Cell::new(0),
             saved: RefCell::new(None),
-            internal: RefCell::new(None),
             builtins: RefCell::new(None),
             errors: RefCell::new(Vec::new()),
             modules: RefCell::new(Modules::default()),
+            prelude: RefCell::new(None),
+            dispatch_fn: RefCell::new(None),
+            settle_fn: RefCell::new(None),
+            run_fn: RefCell::new(None),
+            host: RefCell::new(None),
+            regs: RefCell::new(BTreeMap::new()),
+            settles: RefCell::new(BTreeMap::new()),
+            lua: RefCell::new(Some(lua.weak())),
             microtasks: RefCell::new(std::collections::VecDeque::new()),
         });
+        crate::hosts::overlay(&mut sh.api.borrow_mut(), &sh);
         let budget = sh.budget.clone();
         lua.set_interrupt(move |_| {
             if budget.check() {
@@ -646,7 +807,7 @@ impl LuauVm {
         });
         Self::sandbox(&lua, &sh).map_err(lua_err)?;
         lua.set_memory_limit(spec.memory_limit).map_err(lua_err)?;
-        crate::api::install(&lua, &sh).map_err(lua_err)?;
+        crate::binding::install(&lua, &sh).map_err(lua_err)?;
         // Compile every module of this side (in memory, text only).
         let started = Instant::now();
         for path in spec.bundle.paths() {
@@ -656,7 +817,7 @@ impl LuauVm {
             let Some(src) = spec.bundle.source(path) else {
                 continue;
             };
-            let f = crate::api::compile_module(&lua, &sh, path, src.as_bytes())?;
+            let f = crate::binding::compile_module(&lua, &sh, path, src.as_bytes())?;
             sh.modules.borrow_mut().compiled.insert(path.clone(), f);
         }
         if side == Side::Client && started.elapsed() > opts.client_compile_limit {
@@ -671,12 +832,17 @@ impl LuauVm {
                 format!("entry module {} is not in the bundle", spec.entry),
             ));
         }
+        let overrun = Arc::new(OverrunInfo {
+            resource: spec.key.resource.to_string(),
+            unit: spec.key.unit.to_string(),
+        });
         Ok(Self {
             lua,
             sh,
             entry: spec.entry,
             started: false,
             opts: opts.clone(),
+            overrun,
         })
     }
 
@@ -685,8 +851,8 @@ impl LuauVm {
         for name in REMOVED_GLOBALS {
             g.raw_set(*name, mlua::Value::Nil)?;
         }
-        g.raw_set("print", crate::api::print_fn(lua, sh)?)?;
-        g.raw_set("__vn_microtask", crate::api::microtask_fn(lua, sh)?)?;
+        g.raw_set("print", crate::binding::print_fn(lua, sh)?)?;
+        g.raw_set("__vn_microtask", crate::binding::microtask_fn(lua, sh)?)?;
         *sh.builtins.borrow_mut() = Some(g);
         lua.sandbox(true)
     }
@@ -696,20 +862,28 @@ impl LuauVm {
         &self.lua
     }
 
-    fn arg(&self, v: &Value) -> mlua::Result<mlua::Value> {
-        marshal::to_lua(&self.lua, v)
+    /// Runs a synchronous lifecycle dispatch (stop, beforeReload) or an async one (start).
+    fn lifecycle(
+        &self,
+        target: &str,
+        args: Vec<Val>,
+        sync: bool,
+    ) -> mlua::Result<Option<mlua::Value>> {
+        let mut d = Dispatch::new(target, args);
+        d.sync = sync;
+        self.sh.run_dispatch(&self.lua, &d)
     }
 
     fn dispatch(&mut self, entry: Entry) -> mlua::Result<Option<Value>> {
         let sh = self.sh.clone();
         let lua = &self.lua;
         match entry {
-            Entry::Start { saved } => {
+            Entry::Start { saved, reloaded } => {
                 if self.started {
                     return Ok(None);
                 }
                 self.started = true;
-                *sh.saved.borrow_mut() = saved.clone();
+                *sh.saved.borrow_mut() = saved;
                 let path = self.entry.clone();
                 let sh2 = sh.clone();
                 let load = lua.create_function(move |_, ()| sh2.load_module(&path).map(|_| ()))?;
@@ -720,159 +894,75 @@ impl LuauVm {
                     EntryContext::default(),
                     None,
                     true,
+                    None,
                 )? {
                     return Ok(None);
                 }
-                let mut args = MultiValue::new();
-                if let Some(s) = &saved {
-                    args.push_back(self.arg(s)?);
-                }
-                sh.run_handlers(
-                    lua,
-                    "hook",
-                    "resource.start",
-                    &args,
-                    &EntryContext::default(),
-                    false,
-                )?;
+                use vn_api::support::ToVal;
+                let info = vn_api::runtime::lifecycle_dispatch::StartInfo { reloaded }.to_val();
+                self.lifecycle(targets::ON_START, vec![info], false)?;
                 Ok(None)
             }
             Entry::Stop => {
-                sh.run_handlers(
-                    lua,
-                    "hook",
-                    "resource.stop",
-                    &MultiValue::new(),
-                    &EntryContext::default(),
-                    true,
-                )?;
+                self.lifecycle(targets::ON_STOP, Vec::new(), true)?;
                 Ok(None)
             }
             Entry::BeforeReload => {
-                let v = sh.run_handlers(
-                    lua,
-                    "hook",
-                    "resource.beforeReload",
-                    &MultiValue::new(),
-                    &EntryContext::default(),
-                    true,
-                )?;
+                let v = self.lifecycle(targets::ON_BEFORE_RELOAD, Vec::new(), true)?;
                 match v {
-                    Some(v) => match marshal::from_lua_default(&v) {
-                        Ok(v) => Ok(Some(v)),
+                    None => Ok(None),
+                    Some(mlua::Value::String(s)) => Ok(Some(Value::Buffer(s.as_bytes().to_vec()))),
+                    Some(mlua::Value::Buffer(b)) => Ok(Some(Value::Buffer(b.to_vec()))),
+                    Some(other) => {
+                        sh.note_message(format!(
+                            "validation: resource.beforeReload returns a buffer or string, not {}",
+                            other.type_name()
+                        ));
+                        Ok(None)
+                    }
+                }
+            }
+            Entry::Dispatch(d) => {
+                let v = sh.run_dispatch(lua, &d)?;
+                match v {
+                    Some(v) => match val::from_lua_default(&v) {
+                        Ok(v) => Ok(Some(val_to_value(&v))),
                         Err(e) => {
-                            sh.note_message(format!("ValidationError: beforeReload state: {e}"));
+                            sh.note_message(format!("validation: {} result: {e}", d.target));
                             Ok(None)
                         }
                     },
                     None => Ok(None),
                 }
             }
-            Entry::Hook { hook, payload, ctx } => {
-                let mut args = MultiValue::new();
-                args.push_back(self.arg(&payload)?);
-                args.push_back(mlua::Value::Table(crate::api::ctx_table(
-                    lua, &sh, &ctx, None,
-                )?));
-                sh.run_handlers(lua, "hook", hook.as_str(), &args, &ctx, false)?;
-                Ok(None)
-            }
-            Entry::LocalEvent {
-                owner,
-                name,
-                payload,
-            } => {
-                let mut args = MultiValue::new();
-                args.push_back(self.arg(&payload)?);
-                args.push_back(mlua::Value::String(lua.create_string(owner.as_str())?));
-                let key = format!("{owner}:{name}");
-                sh.run_handlers(lua, "event", &key, &args, &EntryContext::default(), false)?;
-                Ok(None)
-            }
-            Entry::NetEvent {
-                name,
-                player,
-                payload,
-                ctx,
-            } => {
-                let ctx = EntryContext {
-                    player: Some(player),
-                    ..ctx
-                };
-                let mut args = MultiValue::new();
-                #[allow(clippy::cast_precision_loss)]
-                args.push_back(mlua::Value::Number(player.get() as f64));
-                args.push_back(self.arg(&payload)?);
-                args.push_back(mlua::Value::Table(crate::api::ctx_table(
-                    lua, &sh, &ctx, None,
-                )?));
-                sh.run_handlers(lua, "net", &name, &args, &ctx, false)?;
-                Ok(None)
-            }
-            Entry::EntityTimer {
-                entity,
-                name,
-                payload,
-            } => {
-                let mut args = MultiValue::new();
-                #[allow(clippy::cast_precision_loss)]
-                args.push_back(mlua::Value::Number(entity.get() as f64));
-                args.push_back(mlua::Value::String(lua.create_string(&payload)?));
-                let ctx = EntryContext {
-                    entity: Some(entity),
-                    ..EntryContext::default()
-                };
-                sh.run_handlers(lua, "timer", &name, &args, &ctx, false)?;
-                Ok(None)
-            }
             Entry::Wake(Wake::Resume { task, value, .. }) => {
                 let delivered = match value {
                     WakeValue::None => Ok(Value::Nil),
                     WakeValue::Completion(r) => r,
                 };
-                sh.wake(task.0, delivered);
+                sh.wake(lua, task.0, delivered)?;
                 Ok(None)
             }
             Entry::Wake(Wake::Timer { timer, .. }) => {
-                let f = sh.internal_fn("timer")?;
-                #[allow(clippy::cast_precision_loss)]
-                let cb: Option<Function> = f.call(timer.0 as f64)?;
-                if let Some(cb) = cb {
-                    sh.spawn(
-                        lua,
-                        cb,
-                        MultiValue::new(),
-                        EntryContext::default(),
-                        None,
-                        false,
-                    )?;
+                let found = sh
+                    .regs
+                    .borrow()
+                    .iter()
+                    .find(|(_, r)| r.timer == Some(timer))
+                    .map(|(id, r)| (*id, r.target));
+                if let Some((id, target)) = found {
+                    let args = if target == "vn:timers/entity-timers-dispatch#on-tick" {
+                        #[allow(clippy::cast_precision_loss)]
+                        let tick = sh.svc().map(|s| s.tick()).unwrap_or(0) as f64;
+                        vec![Val::Num(tick)]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut d = Dispatch::new(target, args);
+                    d.only = Some([id].into_iter().collect());
+                    sh.run_dispatch(lua, &d)?;
                 }
                 Ok(None)
-            }
-            Entry::Export { name, args, caller } => {
-                let handlers = sh.handlers("export", &name)?;
-                let Some(h) = handlers.into_iter().next() else {
-                    sh.note_message(format!("NotFoundError: no export {name}"));
-                    return Ok(None);
-                };
-                let mut a = MultiValue::new();
-                a.push_back(self.arg(&args)?);
-                a.push_back(mlua::Value::String(lua.create_string(caller.as_str())?));
-                match sh.spawn(lua, h, a, EntryContext::default(), None, true)? {
-                    TaskEnd::Done(vals) => {
-                        let v = vals.into_iter().next().unwrap_or(mlua::Value::Nil);
-                        match marshal::from_lua_default(&v) {
-                            Ok(v) => Ok(Some(v)),
-                            Err(e) => {
-                                sh.note_message(format!(
-                                    "ValidationError: export {name} result: {e}"
-                                ));
-                                Ok(None)
-                            }
-                        }
-                    }
-                    TaskEnd::Yielded | TaskEnd::Failed => Ok(None),
-                }
             }
         }
     }
@@ -891,7 +981,7 @@ impl LuauVm {
             let Some((job, ctx, call_id)) = sh.microtasks.borrow_mut().pop_front() else {
                 return Ok(());
             };
-            sh.spawn(&self.lua, job, MultiValue::new(), ctx, call_id, false)?;
+            sh.spawn(&self.lua, job, MultiValue::new(), ctx, call_id, false, None)?;
         }
     }
 }
@@ -912,7 +1002,8 @@ impl ScriptVm for LuauVm {
         }
         sh.errors.borrow_mut().clear();
         sh.oom.set(false);
-        sh.budget.begin(limits, self.opts.fuel_unit);
+        let overrun = (limits.fuel.is_none()).then(|| self.overrun.clone());
+        sh.budget.begin(limits, self.opts.fuel_unit, overrun);
         let started = Instant::now();
         let fuel_mode = limits.fuel.is_some();
         let value = match self.dispatch(entry) {

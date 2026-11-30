@@ -17,6 +17,11 @@ fakes = []
 
 [dependencies]
 vn-types = { workspace = true }
+# The script wire (`wire`: resource list and script events) uses the reliable-message envelope and channel caps.
+vn-proto = { workspace = true }
+serde_json = { workspace = true }
+# The generated host API (ADR-0006 §5): host traits, the VM-independent binding and its validators.
+vn-api = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }

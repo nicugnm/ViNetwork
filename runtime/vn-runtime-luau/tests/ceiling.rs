@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The client ceiling on natives (contracts §5.12, ADR-0004 §h, ADR-0006 §7): `always` classes resolve,
 //! `grantable` ones only with their capability, `never` classes (file system, network, unclassified, ...) never,
-//! and there is no raw invoke by hash. Native names and classes are mock-adapter test data ([INVENTED]; GTA VI
+//! and there is no raw invoke by hash. Natives are the provisional `require("@vn/natives")` module of client VMs
+//! (until the ADR-0006 §7 generator). Native names and classes are mock-adapter test data ([INVENTED]; GTA VI
 //! natives are [UNKNOWN], Q-005).
 
 mod common;
@@ -46,13 +47,15 @@ fn decl(name: &str, class: NativeClass) -> NativeDecl {
 
 const PROBE: &str = r#"
     local vn = require("@vn/client")
+    local natives = require("@vn/natives")
     local out = {}
     for _, n in { "MOCK_GET_TIME", "MOCK_SET_OWNED", "MOCK_WRITE_FILE", "MOCK_OPEN_SOCKET", "MOCK_MYSTERY" } do
-        if vn.natives.has(n) then
-            table.insert(out, n .. "=" .. vn.natives.invoke(n, { 1 }))
+        if natives.has(n) then
+            table.insert(out, n .. "=" .. natives.invoke(n, { 1 }))
         else
-            local ok, e = pcall(vn.natives.invoke, n, {})
-            table.insert(out, n .. ":" .. e.class)
+            local ok, e = pcall(natives.invoke, n, {})
+            assert(not ok and vn.isError(e), tostring(e))
+            table.insert(out, n .. ":" .. e.error)
         end
     end
     print(table.concat(out, " "))
@@ -90,15 +93,15 @@ fn the_ceiling_filters_natives_per_resource() {
     assert_eq!(
         h.infos("hud"),
         [
-            "MOCK_GET_TIME=42 MOCK_SET_OWNED:CapabilityError MOCK_WRITE_FILE:CapabilityError \
-          MOCK_OPEN_SOCKET:CapabilityError MOCK_MYSTERY:CapabilityError"
+            "MOCK_GET_TIME=42 MOCK_SET_OWNED:capability MOCK_WRITE_FILE:capability \
+          MOCK_OPEN_SOCKET:capability MOCK_MYSTERY:capability"
         ]
     );
     assert_eq!(
         h.infos("driver"),
         [
-            "MOCK_GET_TIME=42 MOCK_SET_OWNED=42 MOCK_WRITE_FILE:CapabilityError \
-          MOCK_OPEN_SOCKET:CapabilityError MOCK_MYSTERY:CapabilityError"
+            "MOCK_GET_TIME=42 MOCK_SET_OWNED=42 MOCK_WRITE_FILE:capability \
+          MOCK_OPEN_SOCKET:capability MOCK_MYSTERY:capability"
         ],
         "a grantable class needs its capability; never-classes stay out even for granted resources"
     );
@@ -123,7 +126,11 @@ fn server_sides_have_no_natives() {
             ..Hosts::default()
         }),
     );
-    h.load("sim", "", "print(tostring(require('@vn/sim').natives))")
-        .unwrap();
-    assert_eq!(h.infos("sim"), ["nil"]);
+    h.load(
+        "sim",
+        "",
+        "print(tostring(require('@vn/sim').natives)) print(tostring((pcall(require, '@vn/natives'))))",
+    )
+    .unwrap();
+    assert_eq!(h.infos("sim"), ["nil", "false"]);
 }

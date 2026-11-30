@@ -15,8 +15,13 @@ if a file is stale, and `VN_IDL_BLESS=1 cargo test -p vn-idl --test golden` rewr
 | `api.json` | the language-neutral IR (format 1) | tools |
 | `digests.json` | SHA-256 of every generated file (ADR-0006 §4.8) | bundle manifests, `vn verify` |
 
-The host table contract of the Luau glue: `host["<package>/<interface>#<function>"]` is present
-only when the capability is granted. Functions that return `result<T, E>` return
-`(ok, value_or_error)`. `handler` arguments arrive as prelude tokens and `typed` arguments as
-schema ids. Generated `@gen` and `@plugin` modules call
-`host["@call"](kind, path, key, opts, ...)`.
+The host table contract of the Luau glue (implemented by `runtime/vn-runtime-luau` from
+`rust/vn_api.rs`'s `bind` module): `host["<package>/<interface>#<function>"]` is present only when
+the side imports the interface, the capability is granted and a host provides it. Functions that
+return `result<T, E>` return `(ok, value_or_error)`; `async func`s return a pending id that
+`prelude.await` turns into the value (Luau: the task yields) or a promise (TypeScript bundles,
+`rt.mode = "promise"`); registrations return a subscription (`cancel`, `close`). `handler`
+arguments arrive as prelude tokens and `typed` arguments as schema ids; `host["@sleep"](ms)` is the
+scheduler's sleep. Generated `@gen` and `@plugin` modules call
+`host["@call"](kind, path, key, opts, ...)` (the runtime answers `unavailable` until `vn build`
+passes the callee's schema codec).

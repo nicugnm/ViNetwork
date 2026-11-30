@@ -21,7 +21,7 @@ fn sleeps_resume_in_time_order() {
         vn.on("resource.start", function() vn.sleep(300) print("c") end)
         vn.on("resource.start", function() vn.sleep(100) print("a") end)
         vn.on("resource.start", function() vn.sleep(200) print("b") end)
-        vn.on("resource.start", function() vn.wait() print("tick") end)
+        vn.on("resource.start", function() vn.sleep(0) print("tick") end)
         "#,
     )
     .unwrap();
@@ -68,24 +68,43 @@ fn timers_after_tick_and_cancel() {
         r#"
         local vn = require("@vn/sim")
         local n = 0
-        local id
+        local sub
         vn.timers.after(50, function() print("once") end)
-        id = vn.timers.tick(10, function()
+        sub = vn.timers.tick(10, function(tick)
             n += 1
-            print("tick " .. n)
-            if n == 3 then vn.timers.cancel(id) end
+            print("tick " .. n .. " " .. type(tick))
+            if n == 3 then sub:cancel() end
         end)
         local dropped = vn.timers.after(10, function() print("cancelled timer fired") end)
-        vn.timers.cancel(dropped)
+        dropped:cancel()
+        dropped:close()
         local ok, e = pcall(vn.timers.tick, 1000, function() end)
-        assert(not ok and e.class == "ValidationError")
+        assert(not ok and e.error == "validation", "hz is an IDL u8")
+        local ok2, e2 = pcall(vn.timers.tick, 0, function() end)
+        assert(not ok2 and e2.error == "validation")
+        local ok3, e3 = pcall(vn.timers.every, 0, function() end)
+        assert(not ok3 and e3.error == "validation")
+        local every = 0
+        local evsub
+        evsub = vn.timers.every(200, function() every += 1 if every == 2 then evsub:close() end print("every " .. every) end)
         "#,
     )
     .unwrap();
     for _ in 0..10 {
         h.step(100 * MS);
     }
-    assert_eq!(h.infos("t"), ["once", "tick 1", "tick 2", "tick 3"]);
+    assert_eq!(
+        h.infos("t"),
+        [
+            "once",
+            "tick 1 number",
+            // due at the same 200 ms: the timer armed first fires first
+            "every 1",
+            "tick 2 number",
+            "tick 3 number",
+            "every 2"
+        ]
+    );
     h.assert_clean();
 }
 
@@ -97,30 +116,34 @@ fn entity_timers_fire_by_name_with_payload() {
         "",
         r#"
         local vn = require("@vn/sim")
-        vn.timers.on("heal", function(entity, payload) print("heal " .. entity .. " " .. payload) end)
-        vn.timers.every(5, 100, "heal", "p1")
-        local ok, e = pcall(vn.timers.every, 5, 100, "bad name!", "")
-        assert(not ok and e.class == "ValidationError")
-        local ok2, e2 = pcall(vn.timers.every, 5, 100, "big", string.rep("x", 257))
-        assert(not ok2 and e2.class == "ValidationError", "payload is <= 256 B")
+        vn.timers.onFired("heal", function(entity, payload) print("heal " .. entity .. " " .. buffer.tostring(payload)) end)
+        vn.timers.arm(5, "heal", 100, true, "p1")
+        vn.timers.onFired("once", function(entity) print("once " .. entity) end)
+        vn.timers.arm(6, "once", 100, false, "")
+        local ok, e = pcall(vn.timers.arm, 5, "bad name!", 100, true, "")
+        assert(not ok and e.error == "validation", tostring(e))
+        local ok2, e2 = pcall(vn.timers.arm, 5, "big", 100, true, string.rep("x", 257))
+        assert(not ok2 and e2.error == "validation", "payload is <= 256 B")
+        assert(vn.timers.disarm(9, "nothing") == false)
         "#,
     )
     .unwrap();
     h.assert_clean();
     h.step(100 * MS);
     h.step(100 * MS);
-    assert_eq!(h.infos("e"), ["heal 5 p1", "heal 5 p1"]);
+    assert_eq!(h.infos("e"), ["heal 5 p1", "once 6", "heal 5 p1"]);
     // They migrate with the entity (handoff): taken out here, the next executor gets them.
     let migrated = h
         .exec
         .take_entity_timers(vn_types::EntityId::new(5).unwrap());
     assert_eq!(migrated.len(), 1);
+    assert!(migrated[0].repeat);
     h.step(200 * MS);
-    assert_eq!(h.infos("e").len(), 2);
+    assert_eq!(h.infos("e").len(), 3);
 }
 
 #[test]
-fn spawn_runs_until_the_first_wait() {
+fn handlers_of_one_delivery_run_as_independent_tasks() {
     let h = harness();
     h.load(
         "s",
@@ -128,15 +151,27 @@ fn spawn_runs_until_the_first_wait() {
         r#"
         local vn = require("@vn/sim")
         vn.on("resource.start", function()
-            vn.spawn(function(x) print("spawned " .. x) vn.sleep(10) print("spawned done") end, "arg")
-            print("after spawn")
+            print("first starts")
+            vn.sleep(10)
+            print("first done")
         end)
+        vn.on("resource.start", function() print("second runs while the first waits") end)
         "#,
     )
     .unwrap();
-    assert_eq!(h.infos("s"), ["spawned arg", "after spawn"]);
+    assert_eq!(
+        h.infos("s"),
+        ["first starts", "second runs while the first waits"]
+    );
     h.step(20 * MS);
-    assert_eq!(h.infos("s"), ["spawned arg", "after spawn", "spawned done"]);
+    assert_eq!(
+        h.infos("s"),
+        [
+            "first starts",
+            "second runs while the first waits",
+            "first done"
+        ]
+    );
 }
 
 const KV: &str = "[capabilities]\nrequest = [\"kv\"]\n";
@@ -151,24 +186,26 @@ fn awaited_kv_calls_round_trip() {
         local vn = require("@vn/sim")
         vn.on("resource.start", function()
             local id = vn.callId()
-            local w = vn.kv.set("greeting", "hello")
-            print("set v" .. w.version)
+            local v = vn.kv.set("greeting", "hello")
+            print("set v" .. v)
             assert(vn.callId() == id, "the CallId is stable across awaits")
             local r = vn.kv.get("greeting")
-            print("get " .. r.value .. " v" .. r.version)
+            print("get " .. buffer.tostring(r.value) .. " v" .. r.version)
             local ok, e = pcall(vn.kv.set, "greeting", "x", { ifVersion = 7 })
-            print("cas " .. tostring(ok) .. " " .. e.class)
+            print("cas " .. tostring(ok) .. " " .. vn.kind(e) .. " " .. e.error.val)
             local ok2, e2 = pcall(vn.kv.get, string.rep("k", 300))
-            print("long " .. tostring(ok2) .. " " .. e2.class)
+            print("long " .. tostring(ok2) .. " " .. e2.error)
             local page = vn.kv.list("gree", { limit = 10 })
             print("list " .. #page.keys .. " " .. page.keys[1])
-            local ok3, e3 = pcall(vn.kv.get, "x", "other-resource")
-            print("foreign " .. tostring(ok3) .. " " .. e3.class)
+            local ok3, e3 = pcall(vn.kv.get, "x", { of = "other-resource" })
+            print("foreign " .. tostring(ok3) .. " " .. vn.kind(e3))
+            local ok4, e4 = pcall(vn.kv.list, "", { limit = 5000 })
+            print("limit " .. e4.error)
         end)
         "#,
     )
     .unwrap();
-    for _ in 0..6 {
+    for _ in 0..8 {
         h.step(MS);
     }
     assert_eq!(
@@ -176,11 +213,14 @@ fn awaited_kv_calls_round_trip() {
         [
             "set v1",
             "get hello v1",
-            "cas false ConflictError",
-            "long false ValidationError",
+            "cas false conflict 1",
+            "long false validation",
             "list 1 greeting",
-            "foreign false CapabilityError",
-        ]
+            "foreign false not-permitted",
+            "limit validation",
+        ],
+        "{:#?}",
+        h.logs()
     );
     assert_eq!(
         h.fakes.kv.peek(&rid("k"), "greeting").as_deref(),
@@ -199,10 +239,10 @@ fn deferred_completions_and_the_20_s_deadline() {
         r#"
         local vn = require("@vn/sim")
         vn.on("resource.start", function()
-            local r = vn.kv.set("a", "1")
-            print("a v" .. r.version)
+            local v = vn.kv.set("a", "1")
+            print("a v" .. v)
             local ok, e = pcall(vn.kv.set, "b", "2")
-            print("b " .. tostring(ok) .. " " .. e.class)
+            print("b " .. tostring(ok) .. " " .. e.error)
         end)
         "#,
     )
@@ -212,15 +252,21 @@ fn deferred_completions_and_the_20_s_deadline() {
     h.fakes.kv.deferred.release();
     h.step(MS);
     assert_eq!(h.infos("k"), ["a v1"]);
-    // The second write is never acknowledged: the SR5 deadline wakes the task with TimeoutError.
+    // The second write is never acknowledged: the SR5 deadline wakes the task with a timeout.
     h.step(Duration::from_secs(19));
     assert_eq!(h.infos("k"), ["a v1"]);
+    assert_eq!(h.exec.calls_in_flight(), 1);
     h.step(Duration::from_secs(2));
-    assert_eq!(h.infos("k"), ["a v1", "b false TimeoutError"]);
-    // A late completion is dropped (orphan), never resumes anything.
+    assert_eq!(h.infos("k"), ["a v1", "b false timeout"]);
+    assert_eq!(
+        h.exec.calls_in_flight(),
+        0,
+        "the timed-out host future is cancelled"
+    );
+    // A late completion goes nowhere, never resumes anything.
     h.fakes.kv.deferred.release();
     h.step(MS);
-    assert_eq!(h.exec.scheduler_counters().orphan_completions, 1);
+    assert_eq!(h.infos("k"), ["a v1", "b false timeout"]);
     assert_eq!(h.exec.scheduler_counters().timeouts, 1);
 }
 
@@ -232,9 +278,10 @@ fn exports_are_synchronous_by_value_calls() {
         "",
         r#"
         local vn = require("@vn/sim")
-        vn.exports.provide("slow", function() vn.sleep(10) return 1 end, { "dependents" })
-        vn.exports.provide("fast", function(args, caller) return { sum = args.a + args.b, caller = caller } end,
-            { "dependents" })
+        vn.exports.provide("slow", function() vn.sleep(10) return { ok = true, value = "1" } end)
+        vn.exports.provide("fast", function(caller, args)
+            return { ok = true, value = buffer.tostring(args) .. " from " .. caller }
+        end)
         "#,
     )
     .unwrap();
@@ -243,22 +290,22 @@ fn exports_are_synchronous_by_value_calls() {
         "[dependencies]\nx = \"^1\"\n",
         r#"
         local vn = require("@vn/sim")
-        local x = require("@gen/x")
-        local r = x.fast({ a = 2, b = 3 })
-        print("fast " .. r.sum .. " from " .. r.caller)
-        local ok, e = pcall(x.slow, {})
-        print("slow " .. tostring(ok) .. " " .. e.class)
-        local ok2, e2 = pcall(x.missing, {})
-        print("missing " .. tostring(ok2) .. " " .. e2.class)
+        print("fast " .. buffer.tostring(vn.exports.invoke("x", "fast", "2+3")))
+        local ok, e = pcall(vn.exports.invoke, "x", "slow", "")
+        print("slow " .. tostring(ok) .. " " .. vn.kind(e))
+        local ok2, e2 = pcall(vn.exports.invoke, "x", "missing", "")
+        print("missing " .. tostring(ok2) .. " " .. vn.kind(e2))
         "#,
     )
     .unwrap();
     assert_eq!(
         h.infos("y"),
         [
-            "fast 5 from y",
-            "slow false ScriptError",
-            "missing false NotFoundError"
-        ]
+            "fast 2+3 from y",
+            "slow false other",
+            "missing false not-permitted"
+        ],
+        "{:#?}",
+        h.logs()
     );
 }

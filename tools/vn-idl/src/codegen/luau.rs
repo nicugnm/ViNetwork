@@ -56,6 +56,7 @@ VnError.__index = VnError
 VnError.__tostring = function(e: any): string
 	return "VnError: " .. tostring(e.message)
 end
+table.freeze(VnError)
 
 -- A thrown host error: `err.error` is the WIT error value (an enum string or a `{ tag, val }` table),
 -- or the runtime's error kind ("validation", "capability", "budget", "timeout", ...).
@@ -660,7 +661,10 @@ fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &st
         .collect();
     let call = format!("raw({})", args.join(", "));
     let body = if f.is_async {
-        format!("return prelude.await({}, {call})", names::luau_quote(mode(f)))
+        format!(
+            "return prelude.await({}, {call})",
+            names::luau_quote(mode(f))
+        )
     } else {
         match mode(f) {
             "plain" => format!("return {call}"),
@@ -1026,7 +1030,10 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
         all.extend(params.iter().cloned());
         let raw = format!("host[\"@call\"]({})", all.join(", "));
         let body = if f.is_async {
-            format!("return prelude.await({}, {raw})", names::luau_quote(mode(f)))
+            format!(
+                "return prelude.await({}, {raw})",
+                names::luau_quote(mode(f))
+            )
         } else {
             match mode(f) {
                 "plain" => format!("return {raw}"),

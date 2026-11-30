@@ -14,12 +14,12 @@
   "luau/gen/acme-shop.luau": "sha256:53fbfd4b99484e4655678c195b857e6e99e47763332e15403a9027030de599f3",
   "luau/plugin/acme-bank.d.luau": "sha256:4cf7fc3cd728cc31ccf6097538e2ba792c31b576bf8246311c8532b2401c1d0c",
   "luau/plugin/acme-bank.luau": "sha256:572e47a125bb306892e946f41c59cd446590f3bd4508b61e8b2893535e4af217",
-  "luau/prelude.luau": "sha256:5791ff363571417d1083a4001e46383caaa8a2d5229b42e14c3f16d347d74f35",
+  "luau/prelude.luau": "sha256:5efbed4763fe405bb2c10f1a3f02493edcbb0ef3bbfecb421f79380ec78a7635",
   "rust/gen/acme-heist.rs": "sha256:1dc70191bec10fc411ccac85bbd148a8941ac7f2df78cc45c48521e4bab16911",
   "rust/gen/acme-shop.rs": "sha256:acfea8a05d51b0f48b26a4f2cc907382cf48ffb9398757b7b929489a81052b34",
   "rust/plugin/acme-bank.rs": "sha256:736d14d1dae3902a3a9d6b358b8b732d599265a9e0b05fb26ba7f165eb451154",
   "ts/gen/acme-heist.d.ts": "sha256:7339be074d8998167d49503c9ee1786c0f2e371e75faf06634fb76a8b87a993d",
   "ts/gen/acme-shop.d.ts": "sha256:f91cb1e4392f40294635a441cc4568e755c03c5d365d567787486293fc02ad9c",
-  "ts/lib.vn.d.ts": "sha256:2d0b37a11fea2367867fc51a157899e71db5baeab902beedb6b0b3cfa6dc0b3a",
+  "ts/lib.vn.d.ts": "sha256:58408cc7fc635ecd7b284a49c116337775cece454160b56df7a443ce84cf10f2",
   "ts/plugin/acme-bank.d.ts": "sha256:7594c67c773b66a801ad53b538b21c12514c844a359e3cc5d709f0ba6db97b64"
 }

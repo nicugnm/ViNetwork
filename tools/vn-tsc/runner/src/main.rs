@@ -3,7 +3,7 @@
 //! side, called by `tools/vn-tsc/scripts/test.mjs`).
 //!
 //! ```text
-//! vn-tsc-run --bundle <dir> [--plain] [--interrupts N] [--memory BYTES] <module id>...
+//! vn-tsc-run --bundle <dir> [--plain] [--interrupts N] [--timeout-ms MS] [--memory BYTES] <module id>...
 //! ```
 //!
 //! Each module runs in a fresh VM. Default output: one JSON object per module and line,
@@ -16,8 +16,8 @@ use std::process::ExitCode;
 
 use vn_tsc_runner::{Bundle, Limits, run};
 
-const USAGE: &str =
-    "usage: vn-tsc-run --bundle <dir> [--plain] [--interrupts N] [--memory BYTES] <module id>...";
+const USAGE: &str = "usage: vn-tsc-run --bundle <dir> [--plain] [--interrupts N] [--timeout-ms MS] \
+                     [--memory BYTES] <module id>...";
 
 struct Args {
     bundle: PathBuf,
@@ -40,6 +40,11 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--interrupts" => {
                 let v = argv.next().ok_or("--interrupts needs a value")?;
                 limits.interrupts = v.parse().map_err(|_| format!("bad --interrupts {v:?}"))?;
+            }
+            "--timeout-ms" => {
+                let v = argv.next().ok_or("--timeout-ms needs a value")?;
+                let ms: u64 = v.parse().map_err(|_| format!("bad --timeout-ms {v:?}"))?;
+                limits.wall = std::time::Duration::from_millis(ms);
             }
             "--memory" => {
                 let v = argv.next().ok_or("--memory needs a value")?;

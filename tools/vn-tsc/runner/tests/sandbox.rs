@@ -24,6 +24,7 @@ fn run_with(source: &str, limits: &Limits) -> Outcome {
 fn small() -> Limits {
     Limits {
         interrupts: 200_000,
+        wall: std::time::Duration::from_secs(10),
         memory_bytes: 8 * 1024 * 1024,
         jobs: 1_000,
         output_lines: 100,
@@ -317,4 +318,42 @@ fn from_dir_refuses_symlinks_and_odd_names() {
         Err(BundleError::BadModuleId(_))
     ));
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// T4code-24: interrupts do not fire inside long C builtins, so a budget that only counts interrupts
+/// lets a loop of slow builtins (here a quadratic plain `string.find`, allocation-free) run for
+/// minutes. The run must end on the wall clock with the default limits.
+#[test]
+fn long_builtins_end_on_the_wall_clock() {
+    let start = std::time::Instant::now();
+    let o = run_main(
+        "local hay = string.rep('a', 100000) local needle = string.rep('a', 5000) .. 'b' \
+         while true do string.find(hay, needle, 1, true) end",
+    );
+    let took = start.elapsed();
+    let e = error_of(&o);
+    assert!(e.contains("wall-clock"), "{e}");
+    assert!(took < std::time::Duration::from_secs(20), "took {took:?}");
+}
+
+/// T4code-24: one builtin call that alone outlives the deadline (quadratic plain `find`, tens of
+/// seconds) cannot be interrupted; `run` must still return on time, abandon the thread and keep the
+/// lines written before.
+#[test]
+fn a_single_stuck_builtin_is_abandoned_on_time() {
+    let limits = Limits {
+        wall: std::time::Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let start = std::time::Instant::now();
+    let o = run_with(
+        "out('before') local hay = string.rep('a', 1200000) \
+         local needle = string.rep('a', 600000) .. 'b' string.find(hay, needle, 1, true) out('after')",
+        &limits,
+    );
+    let took = start.elapsed();
+    let e = error_of(&o);
+    assert!(e.contains("abandoned"), "{e}");
+    assert_eq!(o.lines, ["before"]);
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
 }

@@ -1027,6 +1027,21 @@ impl RawManifest {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_host_api_is_the_generated_sdk_train() {
+        // Resources built against sdk/api declare its train (`api = "0.1"`); a host offering another version refuses
+        // every one of them (the wave-2 client host offered 1.4).
+        let mut it = crate::vn_api::TRAIN.split('.');
+        let train =
+            ApiVersion::parse(&format!("{}.{}", it.next().unwrap(), it.next().unwrap())).unwrap();
+        assert_eq!(crate::HOST_API, train);
+        assert!(
+            ApiVersion::parse("0.1")
+                .unwrap()
+                .supported_by(crate::HOST_API)
+        );
+    }
+
     const FULL: &str = r#"
 [resource]
 name = "acme-shop"

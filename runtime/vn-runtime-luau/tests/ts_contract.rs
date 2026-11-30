@@ -12,9 +12,11 @@ use std::rc::Rc;
 use common::*;
 use vn_runtime_core::events::HookName;
 use vn_runtime_core::executor::EntryContext;
-use vn_runtime_core::host::{CallerContext, Completer, Hosts, KvHost, KvOp};
+use vn_runtime_core::host::{CallerContext, Hosts};
+use vn_runtime_core::idl::HostFuture;
 use vn_runtime_core::side::VmUnit;
 use vn_runtime_core::value::Value;
+use vn_runtime_core::vn_api::kv::kv as vkv;
 
 const LUALIB: &str = "local ____lualib = {}\nfunction ____lualib.__TS__ArrayPush(arr, ...) for _, v in { ... } do arr[#arr + 1] = v end return #arr end\nreturn ____lualib\n";
 const FMT: &str = "local ____exports = {}\nfunction ____exports.join(a, b) return a .. \"-\" .. b end\nreturn ____exports\n";
@@ -77,20 +79,47 @@ fn module_ids_and_microtasks_follow_the_vn_tsc_contract() {
 }
 
 struct PanicKv;
-impl KvHost for PanicKv {
-    fn kv(&self, _ctx: &CallerContext, _op: KvOp, _done: Completer) {
+
+impl vkv::Host<CallerContext> for PanicKv {
+    fn get(
+        &self,
+        _ctx: &CallerContext,
+        _key: vkv::KvKey,
+        _opts: Option<vkv::ReadOpts>,
+    ) -> HostFuture<Result<Option<vkv::Entry>, vkv::KvError>> {
+        panic!("injected host fault under TS-shaped code");
+    }
+    fn set(
+        &self,
+        _ctx: &CallerContext,
+        _key: vkv::KvKey,
+        _value: Vec<u8>,
+        _opts: Option<vkv::WriteOpts>,
+    ) -> HostFuture<Result<vkv::KvVersion, vkv::KvError>> {
+        panic!("injected host fault under TS-shaped code");
+    }
+    fn delete(
+        &self,
+        _ctx: &CallerContext,
+        _key: vkv::KvKey,
+        _opts: Option<vkv::WriteOpts>,
+    ) -> HostFuture<Result<bool, vkv::KvError>> {
+        panic!("injected host fault under TS-shaped code");
+    }
+    fn list(
+        &self,
+        _ctx: &CallerContext,
+        _prefix: vkv::KvKey,
+        _opts: Option<vkv::ListOpts>,
+    ) -> HostFuture<Result<vkv::Page, vkv::KvError>> {
         panic!("injected host fault under TS-shaped code");
     }
 }
 
 #[test]
 fn a_host_panic_under_a_ts_job_taints_and_restarts() {
-    let base = harness();
-    let hosts = Hosts {
-        kv: Some(Rc::new(PanicKv)),
-        net: Some(base.fakes.net.clone()),
-        ..Hosts::default()
-    };
+    let mut hosts = Hosts::default();
+    hosts.api.kv_kv = Some(Rc::new(PanicKv));
     let h = harness_with(Opts::default(), Some(hosts));
     h.exec.load(bundle_request("ts")).unwrap();
     h.exec

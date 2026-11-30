@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The executor: one per sim, service or client executor, hosting one VM per (resource, unit) (contracts A6).
 //!
-//! It is VM-agnostic: a [`VmFactory`] creates [`ScriptVm`]s (Luau in `vn-runtime-luau`, fakes in tests) and VMs call
-//! back through [`ExecutorServices`] for everything that crosses a VM boundary (scheduler waits and timers, local
-//! events, exports, entity timers, server → client emits, logs). The executor owns:
+//! It is VM-agnostic: a [`VmFactory`] creates [`ScriptVm`]s (Luau in `vn-runtime-luau`) and VMs call back through
+//! [`ExecutorServices`] for everything that crosses a VM boundary (scheduler waits and timers, async host calls,
+//! local events, exports, entity timers, logs). How an embedder (the server's sim and service executors, the client
+//! core) drives it is documented in [`crate::embed`]. The executor owns:
 //!
 //! - **Loading** (ADR-0004 §g): API version, capability binding per side, the `script.eval` gate (provenance), the
 //!   world-level `script.eval` ⟂ `http` policy, budget registration, dependency order; unload stops dependents first.
+//! - **The binding's host set per VM** (ADR-0006 §5): from [`Hosts::api`], only the interfaces the side's world
+//!   imports, whose capability the resource holds and whose `@unstable` feature its manifest enables, with the
+//!   runtime's guards in front of KV, HTTP, plugins and net ([`crate::guard`]).
+//! - **Deliveries**: hooks, events, timers, exports and service calls reach scripts as [`Entry::Dispatch`] of a
+//!   generated dispatch function to the handlers scripts registered; embedders use the generated `Dispatch` traits on
+//!   a [`Delivery`] ([`Executor::deliver`]).
 //! - **Containment** (ADR-0001 I1): every entry runs under `catch_unwind`; a host-function panic or a panicking VM
 //!   taints the VM.
 //! - **Taint-and-restart** (A6, SR11): when an entry faults, every VM that ran in that entry (nested export and
@@ -16,7 +23,11 @@
 //!   `entity.arrived{reason: "recovered"}` for the executor's entities carrying the resource's components. Entity
 //!   timers, components and records survive. Repeats suspend the resource.
 //! - **Budgets** (contracts §5.10): per-entry deadlines, deferral and throttling of deferrable work, kill strikes,
-//!   memory-pressure victims, the resource monitor.
+//!   memory-pressure victims, the resource monitor, and the **unenforceable-deadline escalation**: an entry that ran
+//!   more than [`UNENFORCEABLE_FACTOR`] times its deadline (stuck in a builtin the interrupt cannot stop, T4code-24)
+//!   counts as a kill, its VM is restarted, and an [`Escalation`] is reported to the embedder, which restarts the
+//!   executor (contracts §5.10). The Luau host also reports entries *still running* past that point from its
+//!   watchdog thread (`vn_runtime_luau::set_overrun_hook`).
 //! - **Hot reload** (contracts §5.6): compile first (a failed compile keeps the old version), `beforeReload` (≤64 KB),
 //!   stop, fresh VM, start with the saved state, batched `entity.arrived{reload}`, held events released (≤500 ms).
 
@@ -27,28 +38,34 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+use vn_api::types::core as vcore;
 use vn_types::{EntityId, NodeId, PlayerId, ResourceId, SessionId, SpaceRef};
 
 use crate::budget::{Admission, BudgetLedger, StrikeVerdict, memory_victim};
 use crate::bundle::{Bundle, ModulePath};
+use crate::calls::{CallOutcome, HostCalls, oneshot};
 use crate::capability::{Approval, Capability, EffectiveCaps, PolicyEntry, check_world_policy};
 use crate::ceiling::{NativeDecl, NativeTable};
 use crate::error::{ErrorKind, VnError, truncate_utf8};
-use crate::events::{ArrivedReason, EventBus, HookName, NetTarget, arrived_payload};
-use crate::exports::{Caller, ExportDecl, ExportRegistry};
+use crate::events::{ArrivedReason, EventBus, HookName, NetTarget};
+use crate::exports::{Caller, CallerAcl, ExportDecl, ExportRegistry};
 use crate::graph;
+use crate::guard::{
+    HttpGuard, KvGuard, NetClientGuard, NetPolicy, NetServerGuard, PluginGuard, Raise,
+};
 use crate::host::{
     Attested, CallerContext, Clock, CompletionQueue, CompletionSink, EntityDirectory, Hosts,
     PendingIds, Receipt, TraceId,
 };
 use crate::idem::{CallId, CallIdGen, TokenBucket};
+use crate::idl::{self, ApiHosts, Deliver, HostFuture, Registration, Val, val_bytes, value_to_val};
 use crate::limits::LOG_LINE_MAX_BYTES;
 use crate::manifest::{ApiVersion, ConfigValue, Manifest};
 use crate::monitor::{MonitorRow, ResourceMonitor};
 use crate::provenance::{EvalPolicy, ProvenanceRecord, PublisherId, check_eval, classify};
 use crate::reload::{EventHold, check_before_reload, check_escalation};
 use crate::scheduler::{
-    EntityTimers, Scheduler, SchedulerCounters, TaskId, TimerId, VmKey, WaitFor, Wake,
+    EntityTimers, PendingId, Scheduler, SchedulerCounters, TaskId, TimerId, VmKey, WaitFor, Wake,
 };
 use crate::schema::EventSchema;
 use crate::side::{Profile, Side, VmUnit};
@@ -69,73 +86,118 @@ pub struct EntryContext {
     pub entity: Option<EntityId>,
     /// The entity's Space.
     pub space: Option<SpaceRef>,
-    /// The gateway receipt of an `@vn attest` event (forwarded on calls).
+    /// The gateway receipt of an `@vn attest` event (forwarded on nested calls, P6).
     pub receipt: Option<Receipt>,
     /// Host-verified attestation (service runtime / plugin host only).
     pub attested: Option<Attested>,
 }
 
+/// Where an async dispatch's first handler result goes ([`Deliver::deliver_async`]).
+#[derive(Clone)]
+pub struct ReplyTo(Rc<RefCell<Option<crate::calls::HostCompleter<Option<Val>>>>>);
+
+impl ReplyTo {
+    fn new(done: crate::calls::HostCompleter<Option<Val>>) -> Self {
+        Self(Rc::new(RefCell::new(Some(done))))
+    }
+    /// Delivers the result (only the first call has an effect).
+    pub fn send(&self, v: Option<Val>) {
+        if let Some(done) = self.0.borrow_mut().take() {
+            done.complete(v);
+        }
+    }
+}
+
+impl core::fmt::Debug for ReplyTo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ReplyTo")
+    }
+}
+
+impl PartialEq for ReplyTo {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// One delivery of a generated dispatch function to the handlers a VM registered for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dispatch {
+    /// The dispatch function, `iface#fn` (`vn:players/players-dispatch#on-joined`).
+    pub target: String,
+    /// Registration arguments a registration must match, by WIT name (`("schema", Str(id))`, `("name", Str(n))`).
+    pub filter: Vec<(String, Val)>,
+    /// Only these subscriptions, if set (embedders that evaluate registration filters themselves).
+    pub only: Option<BTreeSet<u64>>,
+    /// The dispatch function's arguments, in WIT order.
+    pub args: Vec<Val>,
+    /// The acting context of the handler tasks.
+    pub ctx: EntryContext,
+    /// Handlers run synchronously and cannot wait (exports, `resource.stop`, `resource.beforeReload`).
+    pub sync: bool,
+    /// Where the first handler's eventual result goes (async dispatch functions).
+    pub reply: Option<ReplyTo>,
+}
+
+impl Dispatch {
+    /// A delivery of `target` with `args` to every matching registration.
+    pub fn new(target: &str, args: Vec<Val>) -> Self {
+        Self {
+            target: target.to_owned(),
+            filter: Vec::new(),
+            only: None,
+            args,
+            ctx: EntryContext::default(),
+            sync: false,
+            reply: None,
+        }
+    }
+    /// Adds a registration-argument filter.
+    pub fn matching(mut self, arg: &str, v: Val) -> Self {
+        self.filter.push((arg.to_owned(), v));
+        self
+    }
+    /// Sets the acting context.
+    pub fn context(mut self, ctx: EntryContext) -> Self {
+        self.ctx = ctx;
+        self
+    }
+    /// Runs the handlers synchronously.
+    pub fn synchronous(mut self) -> Self {
+        self.sync = true;
+        self
+    }
+    /// Whether a registration of `target` with `args` and subscription `id` receives this delivery.
+    pub fn accepts(&self, target: &str, id: u64, args: &[(&'static str, Val)]) -> bool {
+        target == self.target
+            && self.only.as_ref().is_none_or(|o| o.contains(&id))
+            && self.filter.iter().all(|(k, want)| {
+                args.iter()
+                    .find(|(n, _)| n == k)
+                    .is_some_and(|(_, have)| have == want)
+            })
+    }
+}
+
 /// One entry into a VM.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
-    /// Load the entry module and fire `resource.start` (with the `beforeReload` state on a reload).
+    /// Load the entry module and deliver `resource.start` (`reloaded` after a hot reload or a VM restart; `saved`
+    /// is what the previous version's `resource.beforeReload` returned, readable through `lifecycle.reloadState()`).
     Start {
         /// State saved by the previous version's `resource.beforeReload`.
         saved: Option<Value>,
+        /// Started by a hot reload or a VM restart.
+        reloaded: bool,
     },
-    /// `resource.stop`.
+    /// `resource.stop` (synchronous).
     Stop,
-    /// `resource.beforeReload`: returns the state to hand over.
+    /// `resource.beforeReload` (synchronous): returns the state to hand over (≤64 KB of bytes).
     BeforeReload,
-    /// Any other lifecycle hook.
-    Hook {
-        /// The hook.
-        hook: HookName,
-        /// Its payload.
-        payload: Value,
-        /// Context.
-        ctx: EntryContext,
-    },
-    /// A local event from another resource.
-    LocalEvent {
-        /// Declaring resource.
-        owner: ResourceId,
-        /// Event name.
-        name: String,
-        /// Payload (validated).
-        payload: Value,
-    },
-    /// A client → server event (validated by the bus, not authorized).
-    NetEvent {
-        /// Event name (declared by this resource).
-        name: String,
-        /// Sender.
-        player: PlayerId,
-        /// Payload.
-        payload: Value,
-        /// Context (player, session, receipt).
-        ctx: EntryContext,
-    },
-    /// A named entity timer fired.
-    EntityTimer {
-        /// The entity.
-        entity: EntityId,
-        /// Timer name.
-        name: String,
-        /// Payload.
-        payload: Vec<u8>,
-    },
-    /// A scheduler wake (task resume or VM-local timer).
+    /// A dispatch function delivered to registered handlers.
+    Dispatch(Dispatch),
+    /// A scheduler wake (task resume, VM-local timer, promise settlement).
     Wake(Wake),
-    /// An export call.
-    Export {
-        /// Export name.
-        name: String,
-        /// Arguments.
-        args: Value,
-        /// Calling resource.
-        caller: ResourceId,
-    },
 }
 
 /// Limits of one entry.
@@ -160,6 +222,9 @@ pub enum EntryStatus {
     OutOfMemory,
     /// A host function panicked or the VM faulted: the VM is tainted.
     HostFault(String),
+    /// Ran past [`UNENFORCEABLE_FACTOR`] times its deadline, where the interrupt could not stop it (a long builtin):
+    /// counted as a kill, the VM is restarted and an [`Escalation`] is reported (contracts §5.10).
+    Overran,
 }
 
 /// The result of one entry.
@@ -167,7 +232,7 @@ pub enum EntryStatus {
 pub struct EntryOutcome {
     /// Status.
     pub status: EntryStatus,
-    /// Returned value (exports, `beforeReload`).
+    /// Returned value (exports, `beforeReload`, the first handler's result of a dispatch).
     pub value: Option<Value>,
     /// CPU used (script plus charged host work).
     pub cpu: Duration,
@@ -206,14 +271,18 @@ pub struct VmSpec {
     pub bundle: Bundle,
     /// The Luau entry module.
     pub entry: ModulePath,
+    /// The entry as the manifest writes it (`.ts` entries run their vn-tsc output and use promise-mode async calls).
+    pub written_entry: ModulePath,
     /// Bound capabilities.
     pub caps: EffectiveCaps,
     /// `script.eval` policy, if granted.
     pub eval: Option<EvalPolicy>,
     /// Heap ceiling (the allocator limit).
     pub memory_limit: usize,
-    /// Host primitives (only granted ones are present).
+    /// The embedder's hosts this VM may use, already filtered and guarded ([`Executor`] module docs).
     pub hosts: Hosts,
+    /// The slot guards and runtime hosts raise script errors through.
+    pub raise: Raise,
     /// Back-channel to the executor.
     pub services: Weak<dyn ExecutorServices>,
     /// Effective config values.
@@ -237,13 +306,16 @@ pub trait VmFactory {
 /// Script log levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
-    /// Info.
+    /// Info (also `log.debug` output where the world enables it, prefixed `debug: `).
     Info,
     /// Warning.
     Warn,
     /// Error.
     Error,
 }
+
+/// What a provider's export handler returned: its bytes, or the WIT `call-error` value it raised.
+pub type ExportResult = Result<Vec<u8>, Val>;
 
 /// What VMs may ask of their executor while running.
 pub trait ExecutorServices {
@@ -261,57 +333,54 @@ pub trait ExecutorServices {
     fn pending_ids(&self) -> PendingIds;
     /// Where hosts deliver completions.
     fn completion_sink(&self) -> Arc<dyn CompletionSink>;
+    /// Starts an async host call (the future of a generated `async func`): polled by the executor, its result
+    /// completes `pending`.
+    fn start_call(&self, pending: PendingId, fut: HostFuture<CallOutcome>);
     /// A task waits.
     fn wait(&self, vm: &VmKey, task: TaskId, wait: WaitFor);
     /// Arms a VM-local timer.
     fn arm_timer(&self, vm: &VmKey, timer: TimerId, after: Duration, period: Option<Duration>);
     /// Cancels a VM-local timer.
     fn cancel_timer(&self, vm: &VmKey, timer: TimerId);
-    /// `timers.every(e, ms, name, payload)`.
-    fn entity_timer(
+    /// `entityTimers.arm(e, name, ms, repeat, payload)`.
+    fn arm_entity_timer(
         &self,
         resource: &ResourceId,
         entity: EntityId,
         name: &str,
-        period: Duration,
+        after: Duration,
+        repeat: bool,
         payload: Vec<u8>,
     ) -> Result<(), VnError>;
     /// Cancels an entity timer.
     fn cancel_entity_timer(&self, resource: &ResourceId, entity: EntityId, name: &str) -> bool;
-    /// Registers a local-event listener.
-    fn listen_local(&self, listener: &VmKey, owner: &ResourceId, name: &str)
-    -> Result<(), VnError>;
+    /// Registers a local-event listener for `schema` (declared by the listener or one of its dependencies).
+    fn listen_local(&self, listener: &VmKey, schema: &str) -> Result<(), VnError>;
     /// Emits a local event: delivers to other listening resources now and returns whether the emitter listens
     /// itself (the VM then runs its own handlers inline).
     fn emit_local(
         &self,
         emitter: &VmKey,
-        owner: &ResourceId,
-        name: &str,
+        schema: &str,
         payload: Value,
         remaining: Duration,
     ) -> Result<bool, VnError>;
     /// Declares an export of the calling resource.
     fn declare_export(&self, owner: &VmKey, decl: ExportDecl) -> Result<(), VnError>;
-    /// Calls another resource's export (synchronously, by value).
+    /// Calls another resource's export (synchronously, by value): `Ok(Ok(bytes))`, `Ok(Err(call-error))` raised
+    /// by the provider, or a runtime refusal.
     fn call_export(
         &self,
         caller: &VmKey,
         owner: &ResourceId,
         name: &str,
-        args: Value,
+        args: Vec<u8>,
         remaining: Duration,
-    ) -> Result<Value, VnError>;
-    /// The exports `owner` declares.
-    fn export_names(&self, owner: &ResourceId) -> Vec<String>;
-    /// Server → client emit (validated, rate-limited, then handed to the net host).
-    fn emit_net(
-        &self,
-        ctx: &CallerContext,
-        target: NetTarget,
-        event: &str,
-        payload: Value,
-    ) -> Result<(), VnError>;
+    ) -> Result<ExportResult, VnError>;
+    /// A script registered subscription `id` (forwarded to [`Hosts::registrations`]).
+    fn registered(&self, ctx: &CallerContext, id: u64, reg: &Registration);
+    /// A subscription ended.
+    fn cancelled(&self, resource: &ResourceId, id: u64);
     /// A script log line (rate-limited, truncated).
     fn log(&self, resource: &ResourceId, level: LogLevel, message: &str);
     /// Counts one host call.
@@ -357,7 +426,8 @@ pub struct LoadRequest {
     pub provenance: Option<ProvenanceRecord>,
     /// World-config overrides of `[config]` entries.
     pub config: BTreeMap<String, ConfigValue>,
-    /// Typed events the resource declares (TODO(M2-idl): from its WIT schema).
+    /// Typed events the resource declares (`net-event` records and local events, by schema id; TODO(M2-idl): from
+    /// its WIT schema through `vn build`).
     pub events: Vec<EventSchema>,
 }
 
@@ -424,10 +494,29 @@ pub struct RestartReport {
     pub suspended: bool,
 }
 
+/// An entry ran far past its deadline where the interrupt could not stop it (contracts §5.10 "an unenforceable
+/// deadline escalates to an executor restart"). The executor already restarted the VM and counted a kill; the
+/// embedder decides whether to restart the executor (the script child) — see [`crate::embed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Escalation {
+    /// The resource.
+    pub resource: ResourceId,
+    /// The unit.
+    pub unit: VmUnit,
+    /// The entry's deadline.
+    pub deadline: Duration,
+    /// What it used.
+    pub cpu: Duration,
+}
+
+/// An entry that ran more than this many times its deadline is an unenforceable deadline ([`Escalation`],
+/// `[INVENTED]`: contracts §5.10 says "by a set factor").
+pub const UNENFORCEABLE_FACTOR: u32 = 4;
+
 #[derive(Debug, Clone)]
 enum HeldEvent {
     Net {
-        name: String,
+        schema: String,
         player: PlayerId,
         payload: Value,
         ctx: EntryContext,
@@ -465,10 +554,15 @@ struct State {
     order: Vec<ResourceId>,
     deferred: VecDeque<(VmKey, Entry)>,
     restarts: Vec<RestartReport>,
+    escalations: Vec<Escalation>,
 }
 
 /// Lines of script logs kept for inspection (`[INVENTED]`).
 const LOG_RING: usize = 1000;
+/// Escalations kept for inspection (`[INVENTED]`).
+const ESCALATION_RING: usize = 256;
+
+type EscalationHook = Rc<dyn Fn(&Escalation)>;
 
 struct Core {
     cfg: ExecutorConfig,
@@ -477,6 +571,7 @@ struct Core {
     clock: Rc<dyn Clock>,
     entities: Rc<dyn EntityDirectory>,
     completions: CompletionQueue,
+    calls: HostCalls,
     pending_ids: PendingIds,
     call_ids: RefCell<CallIdGen>,
     traces: Cell<u128>,
@@ -486,10 +581,11 @@ struct Core {
     touched: RefCell<BTreeSet<(ResourceId, VmUnit)>>,
     scope: RefCell<Option<BTreeSet<(ResourceId, VmUnit)>>>,
     depth: Cell<u32>,
+    on_escalation: RefCell<Option<EscalationHook>>,
     me: Weak<Core>,
 }
 
-/// The executor (see the module docs).
+/// The executor (see the module docs and [`crate::embed`]).
 pub struct Executor {
     core: Rc<Core>,
 }
@@ -500,6 +596,31 @@ pub const MAX_CALL_DEPTH: u32 = 16;
 /// CPU deadline of lifecycle entries (start, stop, beforeReload), which run module top-level code
 /// (`[INVENTED]`: the service-executor entry budget of contracts §5.10).
 pub const LIFECYCLE_DEADLINE: Duration = Duration::from_millis(250);
+
+/// Deadline of an embedder's export call ([`Executor::call_export_as`], `[INVENTED]`).
+pub const HOST_EXPORT_DEADLINE: Duration = Duration::from_millis(250);
+
+/// The dispatch functions the executor itself delivers.
+pub mod targets {
+    /// `resource.start`.
+    pub const ON_START: &str = "vn:runtime/lifecycle-dispatch#on-start";
+    /// `resource.stop`.
+    pub const ON_STOP: &str = "vn:runtime/lifecycle-dispatch#on-stop";
+    /// `resource.beforeReload`.
+    pub const ON_BEFORE_RELOAD: &str = "vn:runtime/lifecycle-dispatch#on-before-reload";
+    /// Local events.
+    pub const ON_LOCAL_EVENT: &str = "vn:events/events-dispatch#on-event";
+    /// Client → server events.
+    pub const ON_CLIENT_EVENT: &str = "vn:net/server-dispatch#on-event";
+    /// Server → client events (client executors).
+    pub const ON_SERVER_EVENT: &str = "vn:net/client-dispatch#on-event";
+    /// Export calls.
+    pub const ON_INVOKE: &str = "vn:services/exports-dispatch#on-invoke";
+    /// Entity timer fires.
+    pub const ON_ENTITY_TIMER: &str = "vn:timers/entity-timers-dispatch#on-entity-timer";
+    /// `entity.arrived`.
+    pub const ON_ARRIVED: &str = "vn:entities/entity-dispatch#on-arrived";
+}
 
 impl Executor {
     /// A new executor.
@@ -519,6 +640,7 @@ impl Executor {
             clock,
             entities,
             completions: CompletionQueue::new(),
+            calls: HostCalls::new(),
             pending_ids: PendingIds::new(),
             call_ids: RefCell::new(CallIdGen::new(seed)),
             traces: Cell::new(u128::from(seed)),
@@ -535,11 +657,13 @@ impl Executor {
                 order: Vec::new(),
                 deferred: VecDeque::new(),
                 restarts: Vec::new(),
+                escalations: Vec::new(),
             }),
             resources: RefCell::new(BTreeMap::new()),
             touched: RefCell::new(BTreeSet::new()),
             scope: RefCell::new(None),
             depth: Cell::new(0),
+            on_escalation: RefCell::new(None),
             me: me.clone(),
         });
         Self { core }
@@ -548,6 +672,17 @@ impl Executor {
     /// The executor's side.
     pub fn side(&self) -> Side {
         self.core.cfg.side
+    }
+
+    /// Calls `hook` for every [`Escalation`] (an unenforceable deadline, contracts §5.10), right after the VM was
+    /// restarted. A server script child restarts the executor (exits for its supervisor); see [`crate::embed`].
+    pub fn set_escalation_hook(&self, hook: impl Fn(&Escalation) + 'static) {
+        *self.core.on_escalation.borrow_mut() = Some(Rc::new(hook));
+    }
+
+    /// Escalations so far (oldest first, the last 256).
+    pub fn escalations(&self) -> Vec<Escalation> {
+        self.core.state.borrow().escalations.clone()
     }
 
     /// Loads a world's resources in dependency order, after checking the world-level policy over all of them.
@@ -694,7 +829,14 @@ impl Executor {
         }
         core.state.borrow_mut().order.push(id.clone());
         for slot in created {
-            let out = core.top_level(&slot, Entry::Start { saved: None }, None);
+            let out = core.top_level(
+                &slot,
+                Entry::Start {
+                    saved: None,
+                    reloaded: false,
+                },
+                None,
+            );
             if let EntryStatus::ScriptError(e) | EntryStatus::HostFault(e) = &out.status {
                 core.log(&id, LogLevel::Error, &format!("resource.start failed: {e}"));
             }
@@ -723,29 +865,45 @@ impl Executor {
         Ok(order)
     }
 
-    /// Fires a lifecycle hook on every VM whose side it fires on, in load order.
-    pub fn dispatch_hook(&self, hook: HookName, payload: Value, ctx: EntryContext) {
-        let side = self.core.cfg.side;
-        if !hook.fires_on(side) {
-            return;
-        }
-        for slot in self.core.slots_in_order() {
-            let entry = Entry::Hook {
-                hook,
-                payload: payload.clone(),
-                ctx: ctx.clone(),
-            };
-            let deadline = hook.deadline();
-            self.core.top_level(&slot, entry, deadline);
+    /// A delivery builder: embedders call the generated `Dispatch` traits on it
+    /// (`players_dispatch::Dispatch::on_joined(&exec.deliver().context(ctx), ev)`), see [`Delivery`].
+    pub fn deliver(&self) -> Delivery<'_> {
+        Delivery {
+            exec: self,
+            resource: None,
+            filter: Vec::new(),
+            only: None,
+            ctx: EntryContext::default(),
+            deadline: None,
+            sync: false,
         }
     }
 
-    /// Delivers a client → server event (validated by the bus; held while the resource switches).
+    /// Fires a lifecycle hook (contracts §5.5) on every VM whose side it fires on, in load order. `payload` is the
+    /// hook's typed record (`PlayerJoined`, `EntityArrived`, ... as a marshalled value). Prefer the generated
+    /// `Dispatch` traits on [`Executor::deliver`], which build the record from its Rust type.
+    pub fn dispatch_hook(&self, hook: HookName, payload: Value, ctx: EntryContext) {
+        if !hook.fires_on(self.core.cfg.side) {
+            return;
+        }
+        let Some(target) = idl::hook_target(hook) else {
+            return;
+        };
+        let _ = self
+            .deliver()
+            .context(ctx)
+            .deadline(hook.deadline())
+            .run(target, vec![value_to_val(&payload)]);
+    }
+
+    /// Delivers a client → server event (contracts SR6: validated by the bus against the resource's declared
+    /// `client->*` schema and rate-limited per player, not authorized; held while the resource switches). `schema`
+    /// is the schema id; the handlers get `(player, payload, ctx)` (`vn:net/server-dispatch#on-event`).
     pub fn deliver_client_event(
         &self,
         player: PlayerId,
         owner: &ResourceId,
-        name: &str,
+        schema: &str,
         payload: Value,
         ctx: EntryContext,
     ) -> Result<(), VnError> {
@@ -755,15 +913,15 @@ impl Executor {
             .state
             .borrow_mut()
             .bus
-            .ingest_client(player, owner, name, &payload, now)?;
+            .ingest_client(player, owner, schema, &payload, now)?;
         if route.side != core.cfg.side {
             return Err(VnError::denied(format!(
-                "{name} is handled on {}",
+                "{schema} is handled on {}",
                 route.side
             )));
         }
         let held = HeldEvent::Net {
-            name: name.to_owned(),
+            schema: schema.to_owned(),
             player,
             payload,
             ctx,
@@ -779,6 +937,37 @@ impl Executor {
             }
         }
         core.deliver_held(owner, held);
+        Ok(())
+    }
+
+    /// Delivers a server → client event to a client VM (client executors): the resource must declare `schema` as a
+    /// `sim->client`/`service->client` event and the payload must validate; handlers get `(payload)`
+    /// (`vn:net/client-dispatch#on-event`).
+    pub fn deliver_server_event(
+        &self,
+        owner: &ResourceId,
+        schema: &str,
+        payload: Value,
+    ) -> Result<(), VnError> {
+        let core = &self.core;
+        if core.cfg.side != Side::Client {
+            return Err(VnError::denied("server events are delivered on clients"));
+        }
+        if !core.resources.borrow().contains_key(owner) {
+            return Err(VnError::new(
+                ErrorKind::NotFound,
+                format!("{owner} is not loaded"),
+            ));
+        }
+        core.state
+            .borrow_mut()
+            .bus
+            .check_server_event(owner, schema, &payload)?;
+        let d = Dispatch::new(targets::ON_SERVER_EVENT, vec![value_to_val(&payload)])
+            .matching("schema", Val::str(schema));
+        if let Some(slot) = core.slot(owner, &VmUnit::Client) {
+            core.run_deferrable(&slot.key, Entry::Dispatch(d));
+        }
         Ok(())
     }
 
@@ -799,10 +988,32 @@ impl Executor {
         }
     }
 
-    /// Drains host completions, fires due timers and entity timers.
+    /// Polls async host calls, drains completions, fires due timers and entity timers.
     pub fn pump(&self) {
         let core = &self.core;
         let now = core.clock.mono();
+        let faulted = core.calls.poll(&core.completions);
+        if !faulted.is_empty() {
+            // ADR-0001 I1 / contracts A6: a host future that panicked while polled here (outside any entry) taints
+            // the VM that started the call; it restarts like a VM whose host function panicked during an entry.
+            let keys: Vec<VmKey> = {
+                let st = core.state.borrow();
+                faulted
+                    .iter()
+                    .filter_map(|p| st.scheduler.waiter(*p).cloned())
+                    .collect()
+            };
+            for key in keys {
+                if core.slot_by_key(&key).is_some() {
+                    core.log(
+                        &key.resource,
+                        LogLevel::Error,
+                        "an async host call panicked: VM restarted (A6)",
+                    );
+                    let _ = core.restart(&key.resource, &key.unit);
+                }
+            }
+        }
         let completions = core.completions.drain();
         let wakes = {
             let mut st = core.state.borrow_mut();
@@ -811,6 +1022,11 @@ impl Executor {
             }
             st.scheduler.advance(now)
         };
+        {
+            // Calls whose wait is gone (deadline passed, VM replaced) are cancelled at the host.
+            let st = core.state.borrow();
+            core.calls.retain(|p| st.scheduler.is_waiting(p));
+        }
         for w in wakes {
             core.run_wake(w);
         }
@@ -818,14 +1034,15 @@ impl Executor {
         for f in fires {
             let slot = core.slot(&f.resource, &self.sim_or_side_unit());
             if let Some(slot) = slot {
-                core.run_deferrable(
-                    &slot.key,
-                    Entry::EntityTimer {
-                        entity: f.entity,
-                        name: f.name,
-                        payload: f.payload,
-                    },
-                );
+                #[allow(clippy::cast_precision_loss)]
+                let e = Val::Num(f.entity.get() as f64);
+                let d = Dispatch::new(targets::ON_ENTITY_TIMER, vec![e, Val::Bytes(f.payload)])
+                    .matching("name", Val::Str(f.name))
+                    .context(EntryContext {
+                        entity: Some(f.entity),
+                        ..EntryContext::default()
+                    });
+                core.run_deferrable(&slot.key, Entry::Dispatch(d));
             }
         }
     }
@@ -882,6 +1099,16 @@ impl Executor {
         self.core.slot(id, unit).map(|s| s.key.generation)
     }
 
+    /// Whether a resource is loaded.
+    pub fn is_loaded(&self, id: &ResourceId) -> bool {
+        self.core.resources.borrow().contains_key(id)
+    }
+
+    /// The loaded resources, in load order.
+    pub fn resources(&self) -> Vec<ResourceId> {
+        self.core.state.borrow().order.clone()
+    }
+
     /// Whether a resource is suspended on this executor.
     pub fn is_suspended(&self, id: &ResourceId) -> bool {
         self.core
@@ -912,22 +1139,35 @@ impl Executor {
         self.core.state.borrow().bus.counters()
     }
 
-    /// Calls an export on behalf of the host (tests, `vn admin`), as if from `caller`.
+    /// Async host calls in flight.
+    pub fn calls_in_flight(&self) -> usize {
+        self.core.calls.len()
+    }
+
+    /// Calls an export on behalf of the host (tests, `vn admin`), as if from `caller`, with byte arguments.
     pub fn call_export_as(
         &self,
         caller: &ResourceId,
         owner: &ResourceId,
         name: &str,
-        args: Value,
-    ) -> Result<Value, VnError> {
+        args: Vec<u8>,
+    ) -> Result<ExportResult, VnError> {
         let unit = self.sim_or_side_unit();
         let key = self
             .core
             .slot(caller, &unit)
+            .or_else(|| {
+                self.core
+                    .resources
+                    .borrow()
+                    .get(caller)
+                    .and_then(|l| l.units.values().next().cloned())
+            })
             .map(|s| s.key.clone())
             .ok_or_else(|| VnError::new(ErrorKind::NotFound, "caller not loaded"))?;
-        let deadline = Duration::from_millis(250);
-        let r = self.core.call_export(&key, owner, name, args, deadline);
+        let r = self
+            .core
+            .call_export(&key, owner, name, args, HOST_EXPORT_DEADLINE);
         self.core.after_top_level();
         r
     }
@@ -966,6 +1206,108 @@ impl Executor {
     }
 }
 
+// ------------------------------------------------------------------------------------------------------------------
+// Deliveries
+// ------------------------------------------------------------------------------------------------------------------
+
+/// A scoped delivery of generated dispatch functions (an `rt::Deliver`, so every generated `Dispatch` trait is
+/// implemented for it). Build it with [`Executor::deliver`]; by default it reaches every registration of the
+/// dispatch function in every loaded resource, in load order.
+pub struct Delivery<'a> {
+    exec: &'a Executor,
+    resource: Option<ResourceId>,
+    filter: Vec<(String, Val)>,
+    only: Option<BTreeSet<u64>>,
+    ctx: EntryContext,
+    deadline: Option<Duration>,
+    sync: bool,
+}
+
+impl Delivery<'_> {
+    /// Only this resource's handlers.
+    pub fn to(mut self, resource: &ResourceId) -> Self {
+        self.resource = Some(resource.clone());
+        self
+    }
+    /// Only registrations whose argument `arg` equals `v` (`matching("schema", Val::str(id))`).
+    pub fn matching(mut self, arg: &str, v: Val) -> Self {
+        self.filter.push((arg.to_owned(), v));
+        self
+    }
+    /// Only these subscription ids ([`crate::host::RegistrationSink`]).
+    pub fn subscriptions(mut self, ids: impl IntoIterator<Item = u64>) -> Self {
+        self.only = Some(ids.into_iter().collect());
+        self
+    }
+    /// The acting context (player, session, entity, receipt) of the handler tasks (P6).
+    pub fn context(mut self, ctx: EntryContext) -> Self {
+        self.ctx = ctx;
+        self
+    }
+    /// A tighter deadline than the resource's entry deadline (contracts §5.5: 2 ms for `entity.leaving`).
+    pub fn deadline(mut self, d: Option<Duration>) -> Self {
+        self.deadline = d;
+        self
+    }
+    /// Handlers run synchronously (cannot wait); the first one's return value is the result.
+    pub fn synchronous(mut self) -> Self {
+        self.sync = true;
+        self
+    }
+
+    fn dispatch(&self, target: &str, args: Vec<Val>, reply: Option<ReplyTo>) -> Dispatch {
+        Dispatch {
+            target: target.to_owned(),
+            filter: self.filter.clone(),
+            only: self.only.clone(),
+            args,
+            ctx: self.ctx.clone(),
+            sync: self.sync,
+            reply,
+        }
+    }
+
+    /// Runs `target` with `args` on every matching VM now; the first non-`nil` handler result.
+    pub fn run(&self, target: &str, args: Vec<Val>) -> Option<Val> {
+        let core = &self.exec.core;
+        let mut first = None;
+        for slot in core.slots_for(self.resource.as_ref()) {
+            let out = core.top_level(
+                &slot,
+                Entry::Dispatch(self.dispatch(target, args.clone(), None)),
+                self.deadline,
+            );
+            if first.is_none()
+                && let Some(v) = out.value.filter(|v| *v != Value::Nil)
+            {
+                first = Some(value_to_val(&v));
+            }
+        }
+        first
+    }
+}
+
+impl Deliver for Delivery<'_> {
+    fn deliver(&self, target: &'static str, args: Vec<Val>) -> Option<Val> {
+        self.run(target, args)
+    }
+    fn deliver_async(&self, target: &'static str, args: Vec<Val>) -> HostFuture<Option<Val>> {
+        let (fut, done) = oneshot::<Option<Val>>();
+        let reply = ReplyTo::new(done);
+        let core = &self.exec.core;
+        for slot in core.slots_for(self.resource.as_ref()) {
+            core.top_level(
+                &slot,
+                Entry::Dispatch(self.dispatch(target, args.clone(), Some(reply.clone()))),
+                self.deadline,
+            );
+        }
+        // No handler took the reply: nothing will answer.
+        reply.send(None);
+        fut
+    }
+}
+
 fn is_lifecycle(entry: &Entry) -> bool {
     matches!(
         entry,
@@ -982,9 +1324,45 @@ fn units_for(side: Side, m: &Manifest) -> Vec<VmUnit> {
     }
 }
 
+/// The typed `entity.arrived` record (`vn:entities/entity-dispatch.entity-arrived`).
+pub fn arrived_record(entity: EntityId, reason: ArrivedReason) -> Val {
+    use vn_api::entities::entity_dispatch as ed;
+    use vn_api::support::ToVal;
+    ed::EntityArrived {
+        entity: vcore::EntityId(entity.get()),
+        from: None,
+        reason: match reason {
+            ArrivedReason::Handoff => ed::ArriveReason::Handoff,
+            ArrivedReason::Space => ed::ArriveReason::Space,
+            ArrivedReason::Recovered => ed::ArriveReason::Recovered,
+            ArrivedReason::Reload => ed::ArriveReason::Reload,
+        },
+    }
+    .to_val()
+}
+
+/// The typed `event-context` record of a client event (`vn:net/server.event-context`).
+pub fn event_context_record(ctx: &EntryContext, tick: u64) -> Val {
+    use vn_api::support::ToVal;
+    vn_api::net::server::EventContext {
+        session: vcore::SessionId(ctx.session.map_or(0, |s| s.get())),
+        tick: vcore::Tick(tick),
+        receipt: ctx
+            .receipt
+            .as_ref()
+            .map(|r| vcore::Receipt(r.as_bytes().to_vec())),
+    }
+    .to_val()
+}
+
 impl Core {
     fn services_weak(&self) -> Weak<dyn ExecutorServices> {
         let w: Weak<dyn ExecutorServices> = self.me.clone();
+        w
+    }
+
+    fn policy_weak(&self) -> Weak<dyn NetPolicy> {
+        let w: Weak<dyn NetPolicy> = self.me.clone();
         w
     }
 
@@ -1000,11 +1378,12 @@ impl Core {
             .filter(|s| s.key == *key)
     }
 
-    fn slots_in_order(&self) -> Vec<Rc<Slot>> {
+    fn slots_for(&self, only: Option<&ResourceId>) -> Vec<Rc<Slot>> {
         let order = self.state.borrow().order.clone();
         let res = self.resources.borrow();
         order
             .iter()
+            .filter(|id| only.is_none_or(|o| o == *id))
             .filter_map(|id| res.get(id))
             .filter(|l| !l.suspended)
             .flat_map(|l| l.units.values().cloned())
@@ -1021,7 +1400,8 @@ impl Core {
                 VmUnit::Service(name) => l.manifest.entry(Side::Service, Some(name)),
                 other => l.manifest.entry(other.side(), None),
             }
-            .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("no entry for {unit}")))?;
+            .ok_or_else(|| VnError::new(ErrorKind::NotFound, format!("no entry for {unit}")))?
+            .clone();
             let entry = written
                 .luau_counterpart()
                 .map_err(|e| VnError::validation(e.to_string()))?;
@@ -1033,6 +1413,7 @@ impl Core {
                 .ok_or_else(|| VnError::new(ErrorKind::NotFound, "no budget"))?;
             let generation = self.generation.get().wrapping_add(1);
             self.generation.set(generation);
+            let raise = Raise::new();
             VmSpec {
                 key: VmKey {
                     resource: id.clone(),
@@ -1042,10 +1423,12 @@ impl Core {
                 manifest: l.manifest.clone(),
                 bundle: l.bundle.clone(),
                 entry,
+                written_entry: written,
                 caps: l.caps.clone(),
                 eval: l.eval.clone(),
                 memory_limit: budget.memory_ceiling,
-                hosts: self.hosts_for(&l.caps),
+                hosts: self.hosts_for(unit.side(), &l.manifest, &l.caps, &raise),
+                raise,
                 services: self.services_weak(),
                 config: l.config.clone(),
                 node: self.cfg.node,
@@ -1067,41 +1450,69 @@ impl Core {
         }))
     }
 
-    /// Only granted capabilities get a host (ungranted APIs do not resolve).
-    fn hosts_for(&self, caps: &EffectiveCaps) -> Hosts {
-        let any_plugin = caps.iter().any(|c| matches!(c, Capability::Plugin { .. }));
-        let kv = caps.has(&Capability::Kv)
-            || caps.iter().any(|c| matches!(c, Capability::KvOther { .. }));
+    /// The embedder's hosts one VM may use: only interfaces the side imports, whose capability the resource holds
+    /// and whose `@unstable` feature its manifest enables; guards in front of KV, HTTP, plugins and net. Ungranted
+    /// APIs have no host, so they do not resolve.
+    fn hosts_for(
+        &self,
+        side: Side,
+        manifest: &Manifest,
+        caps: &EffectiveCaps,
+        raise: &Raise,
+    ) -> Hosts {
+        let mut api: ApiHosts = self.hosts.api.clone();
+        for path in vn_api::bind::PROVIDED {
+            let imported = idl::import(side, path).is_some_and(|imp| {
+                imp.unstable
+                    .is_none_or(|feature| manifest.features.contains(feature))
+            });
+            let granted =
+                idl::interface(path).is_some_and(|i| !i.grant || idl::granted(caps, i.capability));
+            if !imported || !granted || idl::RUNTIME_INTERFACES.contains(path) {
+                api.withdraw(path);
+            }
+        }
+        if let Some(inner) = api.kv_kv.take() {
+            api.kv_kv = Some(Rc::new(KvGuard {
+                inner,
+                caps: caps.clone(),
+            }));
+        }
+        if let Some(inner) = api.http_http.take() {
+            api.http_http = Some(Rc::new(HttpGuard {
+                inner,
+                caps: caps.clone(),
+                raise: raise.clone(),
+            }));
+        }
+        if let Some(inner) = api.services_plugins.take() {
+            api.services_plugins = Some(Rc::new(PluginGuard {
+                inner,
+                caps: caps.clone(),
+            }));
+        }
+        if let Some(inner) = api.net_server.take() {
+            api.net_server = Some(Rc::new(NetServerGuard {
+                inner,
+                policy: self.policy_weak(),
+                raise: raise.clone(),
+            }));
+        }
+        if let Some(inner) = api.net_client.take() {
+            api.net_client = Some(Rc::new(NetClientGuard {
+                inner,
+                policy: self.policy_weak(),
+                raise: raise.clone(),
+            }));
+        }
         Hosts {
-            kv: if kv { self.hosts.kv.clone() } else { None },
-            leases: if caps.has(&Capability::Leases) {
-                self.hosts.leases.clone()
-            } else {
-                None
-            },
-            links: if caps.has(&Capability::LinksSet) || caps.has(&Capability::LocksSet) {
-                self.hosts.links.clone()
-            } else {
-                None
-            },
-            http: if caps.has(&Capability::Http) {
-                self.hosts.http.clone()
-            } else {
-                None
-            },
-            plugins: if any_plugin {
-                self.hosts.plugins.clone()
-            } else {
-                None
-            },
-            services: self.hosts.services.clone(),
-            net: self.hosts.net.clone(),
-            cluster: self.hosts.cluster.clone(),
-            natives: if self.cfg.side == Side::Client {
+            api,
+            natives: if side == Side::Client {
                 self.hosts.natives.clone()
             } else {
                 None
             },
+            registrations: self.hosts.registrations.clone(),
         }
     }
 
@@ -1129,7 +1540,8 @@ impl Core {
         }
     }
 
-    /// Runs one entry on a VM: containment, accounting, kill strikes. Used for top-level and nested entries.
+    /// Runs one entry on a VM: containment, accounting, kill strikes, the unenforceable-deadline escalation. Used for
+    /// top-level and nested entries.
     fn run_on(&self, slot: &Rc<Slot>, entry: Entry, limits: EntryLimits) -> EntryOutcome {
         let id = slot.key.resource.clone();
         self.touched
@@ -1164,6 +1576,17 @@ impl Core {
                 out.status = EntryStatus::HostFault("a host function panicked".into());
             }
         }
+        // Contracts §5.10: far past the deadline means the interrupt could not stop the entry (a long builtin):
+        // restart the VM, count a kill, report the escalation. Not in deterministic fuel mode (no real CPU there).
+        let overran = limits.fuel.is_none()
+            && !limits.deadline.is_zero()
+            && out.cpu > limits.deadline.saturating_mul(UNENFORCEABLE_FACTOR)
+            && !matches!(out.status, EntryStatus::HostFault(_));
+        if overran {
+            slot.faulted.set(true);
+            out.status = EntryStatus::Overran;
+            out.value = None;
+        }
         let mem = vm.used_memory();
         drop(vm);
         let session = None;
@@ -1190,6 +1613,36 @@ impl Core {
                 r.kills = r.kills.saturating_add(1);
                 drop(st);
                 self.strike(&id, now);
+                return out;
+            }
+            EntryStatus::Overran => {
+                let r = st.monitor.row(&id);
+                r.kills = r.kills.saturating_add(1);
+                let esc = Escalation {
+                    resource: id.clone(),
+                    unit: slot.key.unit.clone(),
+                    deadline: limits.deadline,
+                    cpu: out.cpu,
+                };
+                if st.escalations.len() >= ESCALATION_RING {
+                    st.escalations.remove(0);
+                }
+                st.escalations.push(esc.clone());
+                drop(st);
+                self.log(
+                    &id,
+                    LogLevel::Error,
+                    &format!(
+                        "unenforceable deadline: an entry ran {} ms against {} ms (escalated)",
+                        out.cpu.as_millis(),
+                        limits.deadline.as_millis()
+                    ),
+                );
+                self.strike(&id, now);
+                let hook = self.on_escalation.borrow().clone();
+                if let Some(hook) = hook {
+                    hook(&esc);
+                }
                 return out;
             }
             EntryStatus::HostFault(_) => {}
@@ -1313,7 +1766,7 @@ impl Core {
 
     fn deliver_held(&self, owner: &ResourceId, ev: HeldEvent) {
         let HeldEvent::Net {
-            name,
+            schema,
             player,
             payload,
             ctx,
@@ -1331,15 +1784,20 @@ impl Core {
         });
         if let Some(slot) = slot {
             let key = slot.key.clone();
-            self.run_deferrable(
-                &key,
-                Entry::NetEvent {
-                    name,
-                    player,
-                    payload,
-                    ctx,
-                },
-            );
+            let ctx = EntryContext {
+                player: Some(player),
+                ..ctx
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let args = vec![
+                Val::Num(player.get() as f64),
+                value_to_val(&payload),
+                event_context_record(&ctx, self.clock.tick()),
+            ];
+            let d = Dispatch::new(targets::ON_CLIENT_EVENT, args)
+                .matching("schema", Val::Str(schema))
+                .context(ctx);
+            self.run_deferrable(&key, Entry::Dispatch(d));
         }
     }
 
@@ -1393,24 +1851,20 @@ impl Core {
         if let Some(l) = self.resources.borrow_mut().get_mut(id) {
             l.units.insert(unit.clone(), slot.clone());
         }
-        self.run_nested_top(&slot, Entry::Start { saved: None });
+        self.run_nested_top(
+            &slot,
+            Entry::Start {
+                saved: None,
+                reloaded: true,
+            },
+        );
         let entities = if unit.side() == Side::Sim {
             self.entities.entities_with_components_of(id)
         } else {
             Vec::new()
         };
         for e in &entities {
-            self.run_nested_top(
-                &slot,
-                Entry::Hook {
-                    hook: HookName::EntityArrived,
-                    payload: arrived_payload(*e, ArrivedReason::Recovered),
-                    ctx: EntryContext {
-                        entity: Some(*e),
-                        ..EntryContext::default()
-                    },
-                },
-            );
+            self.run_nested_top(&slot, arrived_entry(*e, ArrivedReason::Recovered));
         }
         let report = RestartReport {
             resource: id.clone(),
@@ -1564,21 +2018,12 @@ impl Core {
                 &slot,
                 Entry::Start {
                     saved: saved.remove(&u),
+                    reloaded: true,
                 },
             );
             if u.side() == Side::Sim {
                 for e in self.entities.entities_with_components_of(id) {
-                    self.run_nested_top(
-                        &slot,
-                        Entry::Hook {
-                            hook: HookName::EntityArrived,
-                            payload: arrived_payload(e, ArrivedReason::Reload),
-                            ctx: EntryContext {
-                                entity: Some(e),
-                                ..EntryContext::default()
-                            },
-                        },
-                    );
+                    self.run_nested_top(&slot, arrived_entry(e, ArrivedReason::Reload));
                     arrived = arrived.saturating_add(1);
                 }
             }
@@ -1616,6 +2061,57 @@ impl Core {
     }
 }
 
+fn arrived_entry(e: EntityId, reason: ArrivedReason) -> Entry {
+    Entry::Dispatch(
+        Dispatch::new(targets::ON_ARRIVED, vec![arrived_record(e, reason)]).context(EntryContext {
+            entity: Some(e),
+            ..EntryContext::default()
+        }),
+    )
+}
+
+/// Reads a provider's `VnResult<buffer, CallError>` (`{ ok, value | error }`).
+fn export_result(v: &Value) -> Option<ExportResult> {
+    let val = value_to_val(v);
+    match val.get("ok") {
+        Val::Bool(true) => val_bytes(val.get("value")).map(Ok),
+        Val::Bool(false) => Some(Err(val.get("error").clone())),
+        _ => None,
+    }
+}
+
+impl NetPolicy for Core {
+    fn check_emit(
+        &self,
+        ctx: &CallerContext,
+        target: &NetTarget,
+        schema: &str,
+        payload: &Value,
+    ) -> Result<(), VnError> {
+        let now = self.clock.mono();
+        self.state.borrow_mut().bus.check_emit(
+            ctx.resource(),
+            ctx.side(),
+            schema,
+            target,
+            payload,
+            now,
+        )
+    }
+    fn check_client_emit(
+        &self,
+        ctx: &CallerContext,
+        schema: &str,
+        payload: &Value,
+    ) -> Result<(), VnError> {
+        let now = self.clock.mono();
+        self.state
+            .borrow_mut()
+            .bus
+            .check_client_emit(ctx.resource(), schema, payload, now)
+    }
+}
+
 impl ExecutorServices for Core {
     fn now(&self) -> Duration {
         self.clock.mono()
@@ -1641,6 +2137,9 @@ impl ExecutorServices for Core {
     fn completion_sink(&self) -> Arc<dyn CompletionSink> {
         Arc::new(self.completions.clone())
     }
+    fn start_call(&self, pending: PendingId, fut: HostFuture<CallOutcome>) {
+        self.calls.start(pending, fut, &self.completions);
+    }
     fn wait(&self, vm: &VmKey, task: TaskId, wait: WaitFor) {
         let now = self.clock.mono();
         let mut st = self.state.borrow_mut();
@@ -1656,19 +2155,20 @@ impl ExecutorServices for Core {
     fn cancel_timer(&self, vm: &VmKey, timer: TimerId) {
         self.state.borrow_mut().scheduler.cancel_timer(vm, timer);
     }
-    fn entity_timer(
+    fn arm_entity_timer(
         &self,
         resource: &ResourceId,
         entity: EntityId,
         name: &str,
-        period: Duration,
+        after: Duration,
+        repeat: bool,
         payload: Vec<u8>,
     ) -> Result<(), VnError> {
         let now = self.clock.mono();
         self.state
             .borrow_mut()
             .entity_timers
-            .every(entity, resource, name, period, payload, now)
+            .arm(entity, resource, name, after, repeat, payload, now)
     }
     fn cancel_entity_timer(&self, resource: &ResourceId, entity: EntityId, name: &str) -> bool {
         self.state
@@ -1676,25 +2176,30 @@ impl ExecutorServices for Core {
             .entity_timers
             .cancel(entity, resource, name)
     }
-    fn listen_local(
-        &self,
-        listener: &VmKey,
-        owner: &ResourceId,
-        name: &str,
-    ) -> Result<(), VnError> {
+    fn listen_local(&self, listener: &VmKey, schema: &str) -> Result<(), VnError> {
         let (deps, _) = self
             .caller_info(listener)
             .ok_or_else(|| VnError::new(ErrorKind::NotFound, "listener not loaded"))?;
-        self.state
-            .borrow_mut()
+        let mut st = self.state.borrow_mut();
+        let owner = st
             .bus
-            .listen_local(&listener.resource, &deps, owner, name)
+            .owner_of(&listener.resource, &deps, schema)
+            .ok_or_else(|| {
+                VnError::new(
+                    ErrorKind::NotFound,
+                    format!(
+                        "no event {schema} declared by {} or its dependencies",
+                        listener.resource
+                    ),
+                )
+            })?;
+        st.bus
+            .listen_local(&listener.resource, &deps, &owner, schema)
     }
     fn emit_local(
         &self,
         emitter: &VmKey,
-        owner: &ResourceId,
-        name: &str,
+        schema: &str,
         payload: Value,
         remaining: Duration,
     ) -> Result<bool, VnError> {
@@ -1702,14 +2207,23 @@ impl ExecutorServices for Core {
             .caller_info(emitter)
             .ok_or_else(|| VnError::new(ErrorKind::NotFound, "emitter not loaded"))?;
         let now = self.clock.mono();
-        let listeners = self.state.borrow_mut().bus.emit_local(
-            &emitter.resource,
-            &deps,
-            owner,
-            name,
-            &payload,
-            now,
-        )?;
+        let listeners = {
+            let mut st = self.state.borrow_mut();
+            let owner = st
+                .bus
+                .owner_of(&emitter.resource, &deps, schema)
+                .ok_or_else(|| {
+                    VnError::new(
+                        ErrorKind::NotFound,
+                        format!(
+                            "no event {schema} declared by {} or its dependencies",
+                            emitter.resource
+                        ),
+                    )
+                })?;
+            st.bus
+                .emit_local(&emitter.resource, &deps, &owner, schema, &payload, now)?
+        };
         let depth = self.depth.get();
         if depth >= MAX_CALL_DEPTH {
             return Err(VnError::denied("cross-VM call depth exceeded"));
@@ -1728,15 +2242,9 @@ impl ExecutorServices for Core {
                 deadline: self.limits_for(&l, None).deadline.min(remaining),
                 fuel: self.cfg.fuel,
             };
-            let _ = self.run_on(
-                &slot,
-                Entry::LocalEvent {
-                    owner: owner.clone(),
-                    name: name.to_owned(),
-                    payload: payload.clone(),
-                },
-                limits,
-            );
+            let d = Dispatch::new(targets::ON_LOCAL_EVENT, vec![value_to_val(&payload)])
+                .matching("schema", Val::str(schema));
+            let _ = self.run_on(&slot, Entry::Dispatch(d), limits);
             self.depth.set(depth);
         }
         Ok(self_listens)
@@ -1752,9 +2260,9 @@ impl ExecutorServices for Core {
         caller: &VmKey,
         owner: &ResourceId,
         name: &str,
-        args: Value,
+        args: Vec<u8>,
         remaining: Duration,
-    ) -> Result<Value, VnError> {
+    ) -> Result<ExportResult, VnError> {
         if &caller.resource == owner {
             return Err(VnError::denied(
                 "call your own functions directly, not through your exports",
@@ -1807,22 +2315,23 @@ impl ExecutorServices for Core {
             deadline: self.limits_for(owner, None).deadline.min(remaining),
             fuel: self.cfg.fuel,
         };
-        let out = self.run_on(
-            &slot,
-            Entry::Export {
-                name: name.to_owned(),
-                args,
-                caller: caller.resource.clone(),
-            },
-            limits,
-        );
+        let d = Dispatch::new(
+            targets::ON_INVOKE,
+            vec![Val::str(caller.resource.as_str()), Val::Bytes(args)],
+        )
+        .matching("name", Val::str(name))
+        .synchronous();
+        let out = self.run_on(&slot, Entry::Dispatch(d), limits);
         self.depth.set(depth);
         match out.status {
-            EntryStatus::Ok => out
-                .value
-                .ok_or_else(|| VnError::new(ErrorKind::Script, "export returned nothing")),
+            EntryStatus::Ok => out.value.as_ref().and_then(export_result).ok_or_else(|| {
+                VnError::new(
+                    ErrorKind::Script,
+                    format!("{owner}.{name} returned no {{ ok, value | error }} result"),
+                )
+            }),
             EntryStatus::ScriptError(e) => Err(VnError::new(ErrorKind::Script, e)),
-            EntryStatus::Killed => Err(VnError::new(
+            EntryStatus::Killed | EntryStatus::Overran => Err(VnError::new(
                 ErrorKind::Budget,
                 format!("{owner}.{name} ran out of time"),
             )),
@@ -1833,28 +2342,14 @@ impl ExecutorServices for Core {
             EntryStatus::HostFault(e) => Err(VnError::new(ErrorKind::HostFault, e)),
         }
     }
-    fn export_names(&self, owner: &ResourceId) -> Vec<String> {
-        self.state.borrow().exports.names(owner)
+    fn registered(&self, ctx: &CallerContext, id: u64, reg: &Registration) {
+        if let Some(sink) = &self.hosts.registrations {
+            sink.registered(ctx, id, reg);
+        }
     }
-    fn emit_net(
-        &self,
-        ctx: &CallerContext,
-        target: NetTarget,
-        event: &str,
-        payload: Value,
-    ) -> Result<(), VnError> {
-        let now = self.clock.mono();
-        self.state.borrow_mut().bus.check_emit(
-            ctx.resource(),
-            ctx.side(),
-            event,
-            &target,
-            &payload,
-            now,
-        )?;
-        match &self.hosts.net {
-            Some(net) => net.emit(ctx, &target, event, &payload),
-            None => Err(crate::host::unavailable("net")),
+    fn cancelled(&self, resource: &ResourceId, id: u64) {
+        if let Some(sink) = &self.hosts.registrations {
+            sink.cancelled(resource, id);
         }
     }
     fn log(&self, resource: &ResourceId, level: LogLevel, message: &str) {
@@ -1884,5 +2379,16 @@ impl ExecutorServices for Core {
 impl Core {
     fn log(&self, resource: &ResourceId, level: LogLevel, message: &str) {
         ExecutorServices::log(self, resource, level, message);
+    }
+}
+
+/// The default export declaration of `exports.provide(name, fn)`: callable by resources that declare a dependency on
+/// the provider (contracts §5.2: "between resources with a declared dependency"; the callee's WIT `callers=` ACL
+/// replaces it once `vn build` passes resource schemas, TODO(M2-idl)).
+pub fn default_export(name: &str) -> ExportDecl {
+    ExportDecl {
+        interface: "exports".into(),
+        name: name.to_owned(),
+        callers: [CallerAcl::Dependents].into_iter().collect(),
     }
 }

@@ -17,9 +17,18 @@
 //!
 //! It is test tooling, not the production host (`runtime/vn-runtime-luau`), but it treats the bundle
 //! as untrusted: the VM is sandboxed (read-only builtins), has no filesystem, clock, `loadstring`,
-//! `getfenv`/`setfenv`, `print` or `debug`, and runs under an interrupt budget, a memory limit and
-//! queue and output caps, so a hostile or runaway program ends with an error instead of a hang or a
-//! crash (`tests/sandbox.rs`).
+//! `getfenv`/`setfenv`, `print` or `debug`, and runs under an interrupt budget, a wall-clock
+//! deadline, a memory limit and queue and output caps, so a hostile or runaway program ends with an
+//! error instead of a hang or a crash (`tests/sandbox.rs`).
+//!
+//! ## CPU: interrupts and the wall clock (T4code-24)
+//!
+//! Luau calls the interrupt at function calls and loop back-edges, never inside a C builtin, so an
+//! interrupt count is no CPU bound: a loop of slow builtins (`string.find` with a long plain needle,
+//! `string.upper` on megabytes) spends milliseconds per interrupt. Every run therefore also has a
+//! wall-clock deadline ([`Limits::wall`]), checked in the interrupt, and runs on its own thread:
+//! when one builtin call alone outlives the deadline by [`ABANDON_GRACE`], [`run`] stops waiting,
+//! returns an error and abandons the thread, whose next interrupt ends it.
 
 #![cfg_attr(
     not(test),
@@ -36,6 +45,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, LuaOptions, StdLib, Value, VmState};
@@ -50,6 +62,14 @@ pub const MAX_MODULES: usize = 4096;
 pub const MAX_DIR_DEPTH: usize = 32;
 /// Longest module id accepted, in bytes [INVENTED].
 pub const MAX_MODULE_ID_BYTES: usize = 512;
+/// How long [`run`] waits past [`Limits::wall`] for a VM stuck inside one builtin call before it
+/// abandons the run [INVENTED].
+pub const ABANDON_GRACE: Duration = Duration::from_secs(1);
+/// Stack of the thread a run executes on (Luau's C recursion and the compiler need more than the
+/// 2 MiB default of spawned threads) [INVENTED].
+pub const RUN_STACK_BYTES: usize = 16 * 1024 * 1024;
+/// Interrupts between two reads of the clock [INVENTED].
+const CLOCK_EVERY: u64 = 64;
 
 /// Why a bundle could not be assembled.
 #[derive(Debug, thiserror::Error)]
@@ -88,7 +108,15 @@ pub enum RunError {
     #[error("entry module {0:?} is not in the bundle")]
     UnknownEntry(String),
     #[error("Luau setup failed: {0}")]
-    Setup(#[from] mlua::Error),
+    Setup(String),
+    #[error("the run thread could not start: {0}")]
+    Thread(String),
+}
+
+impl From<mlua::Error> for RunError {
+    fn from(e: mlua::Error) -> Self {
+        RunError::Setup(describe(&e))
+    }
 }
 
 /// `true` for ids such as `lualib_bundle` or `cases.numbers`: 1 to 64 dot-separated segments of
@@ -276,7 +304,11 @@ impl Bundle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// Interrupt callbacks (Luau calls them at function calls and loop back-edges, ADR-0004 F04).
+    /// Deterministic, but no CPU bound on its own: see [`Limits::wall`].
     pub interrupts: u64,
+    /// Wall-clock deadline of the whole run (module load and microtasks), checked in the interrupt;
+    /// a single builtin call that outlives it by [`ABANDON_GRACE`] abandons the run (T4code-24).
+    pub wall: Duration,
     /// Bytes the VM may allocate (mlua's allocator limit).
     pub memory_bytes: usize,
     /// Microtask jobs run per entry (and the most that may be pending at once).
@@ -291,6 +323,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             interrupts: 50_000_000,
+            wall: Duration::from_secs(10),
             memory_bytes: 64 * 1024 * 1024,
             jobs: 1_000_000,
             output_lines: 100_000,
@@ -356,24 +389,32 @@ const REMOVED_GLOBALS: [&str; 8] = [
     "debug",
 ];
 
+/// Output lines, shared with the waiting caller so an abandoned run still reports what it wrote.
+type Lines = Arc<Mutex<Vec<String>>>;
+
 struct Host {
     lua: Lua,
     require: Function,
-    lines: Rc<RefCell<Vec<String>>>,
+    lines: Lines,
     queue: Rc<RefCell<VecDeque<Function>>>,
 }
 
 impl Host {
-    fn new(bundle: &Bundle, limits: &Limits) -> Result<Self, RunError> {
+    fn new(
+        bundle: &Bundle,
+        limits: &Limits,
+        lines: Lines,
+        deadline: Instant,
+        abandoned: Arc<AtomicBool>,
+    ) -> Result<Self, RunError> {
         let lua = Lua::new_with(contract_libs(), LuaOptions::default())?;
         let globals = lua.globals();
         for name in REMOVED_GLOBALS {
             globals.raw_set(name, Value::Nil)?;
         }
 
-        let lines = Rc::new(RefCell::new(Vec::new()));
         let out = {
-            let lines = Rc::clone(&lines);
+            let lines = Arc::clone(&lines);
             let max_lines = limits.output_lines;
             let max_bytes = limits.line_bytes;
             lua.create_function(move |_, line: Value| {
@@ -387,7 +428,7 @@ impl Host {
                 if bytes.len() > max_bytes {
                     return Err(runtime(format!("out: line exceeds {max_bytes} bytes")));
                 }
-                let mut lines = lines.borrow_mut();
+                let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
                 if lines.len() >= max_lines {
                     return Err(runtime(format!("out: more than {max_lines} lines")));
                 }
@@ -474,16 +515,25 @@ impl Host {
         {
             let interrupts = Cell::new(0u64);
             let budget = limits.interrupts;
+            let wall = limits.wall;
             lua.set_interrupt(move |_| {
                 let count = interrupts.get().saturating_add(1);
                 interrupts.set(count);
                 if count > budget {
-                    Err(runtime(format!(
+                    return Err(runtime(format!(
                         "CPU budget exhausted ({budget} interrupts)"
-                    )))
-                } else {
-                    Ok(VmState::Continue)
+                    )));
                 }
+                // The interrupt never runs inside a builtin: bound the time between interrupts too.
+                if abandoned.load(Ordering::Acquire)
+                    || (count.is_multiple_of(CLOCK_EVERY) && Instant::now() >= deadline)
+                {
+                    return Err(runtime(format!(
+                        "wall-clock budget exhausted ({} ms)",
+                        wall.as_millis()
+                    )));
+                }
+                Ok(VmState::Continue)
             });
         }
 
@@ -516,7 +566,7 @@ impl Host {
         }
         // Drop queued jobs (they hold VM references) before the VM goes away.
         self.queue.borrow_mut().clear();
-        let lines = std::mem::take(&mut *self.lines.borrow_mut());
+        let lines = std::mem::take(&mut *self.lines.lock().unwrap_or_else(PoisonError::into_inner));
         drop(self.require);
         drop(self.lua);
         Outcome {
@@ -528,12 +578,56 @@ impl Host {
 }
 
 /// Runs `entry` (a module id) of `bundle` in a fresh sandboxed VM, then drains the microtask queue.
+///
+/// The VM runs on its own thread under [`Limits::wall`]. If one builtin call keeps it past the
+/// deadline plus [`ABANDON_GRACE`] (where no interrupt can stop it), the run is abandoned: this
+/// returns an [`Outcome`] with the lines written so far and a wall-clock error, and the thread ends
+/// at its next interrupt.
 pub fn run(bundle: &Bundle, entry: &str, limits: &Limits) -> Result<Outcome, RunError> {
     if bundle.get(entry).is_none() {
         return Err(RunError::UnknownEntry(entry.to_owned()));
     }
-    let host = Host::new(bundle, limits)?;
-    Ok(host.run(entry, limits))
+    let start = Instant::now();
+    let deadline = start.checked_add(limits.wall).unwrap_or(start);
+    let lines: Lines = Arc::new(Mutex::new(Vec::new()));
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<Result<Outcome, RunError>>();
+    let worker = {
+        let bundle = bundle.clone();
+        let entry = entry.to_owned();
+        let limits = limits.clone();
+        let lines = Arc::clone(&lines);
+        let abandoned = Arc::clone(&abandoned);
+        move || {
+            let outcome = Host::new(&bundle, &limits, lines, deadline, abandoned)
+                .map(|host| host.run(&entry, &limits));
+            let _ = tx.send(outcome);
+        }
+    };
+    std::thread::Builder::new()
+        .name("vn-tsc-run".into())
+        .stack_size(RUN_STACK_BYTES)
+        .spawn(worker)
+        .map_err(|e| RunError::Thread(e.to_string()))?;
+    let wait = limits.wall.saturating_add(ABANDON_GRACE);
+    match rx.recv_timeout(wait) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            abandoned.store(true, Ordering::Release);
+            let lines = lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            Ok(Outcome {
+                lines,
+                error: Some(format!(
+                    "wall-clock budget exhausted ({} ms) inside a builtin call; the run was abandoned",
+                    limits.wall.as_millis()
+                )),
+                jobs_run: 0,
+            })
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(RunError::Thread(
+            "the run thread ended without a result".into(),
+        )),
+    }
 }
 
 #[cfg(test)]

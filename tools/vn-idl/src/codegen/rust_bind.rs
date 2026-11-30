@@ -153,6 +153,21 @@ impl<'a> Gen<'a> {
                     self.type_path(cur, r#ref)
                 ),
             },
+            Ty::Result { ok, err } => {
+                let o = ok
+                    .as_ref()
+                    .map_or(format!("{{ let _ = v; {RES}::Ok(()) }}"), |t| {
+                        self.dec(cur, t, "v", payload, d)
+                    });
+                let e = err
+                    .as_ref()
+                    .map_or(format!("{{ let _ = v; {RES}::Ok(()) }}"), |t| {
+                        self.dec(cur, t, "v", false, d)
+                    });
+                format!(
+                    "rt::d_result({src}, cx).and_then(|r| match r {{ {RES}::Ok(v) => {{ cx.enter(\"value\"); let r = {o}; cx.leave(); r.map({RES}::Ok) }} {RES}::Err(v) => {{ cx.enter(\"error\"); let r = {e}; cx.leave(); r.map({RES}::Err) }} }})"
+                )
+            }
             _ => format!(
                 "{RES}::Err(cx.fail(\"type\", ::std::string::String::from(\"this type is not accepted from scripts\")))"
             ),
@@ -160,6 +175,8 @@ impl<'a> Gen<'a> {
     }
 
     /// An `rt::Val` expression encoding the reference expression `x` of type `ty`.
+    // `cur` mirrors `dec` (type paths are emitted from the binding scope either way).
+    #[allow(clippy::only_used_in_recursion)]
     pub(super) fn enc(&self, cur: &str, ty: &Ty, x: &str, payload: bool, depth: u32) -> String {
         if depth > 24 {
             return "rt::Val::Nil".into();
@@ -229,15 +246,25 @@ impl<'a> Gen<'a> {
                 to.push(self.enc(cur, target, "&self.0", false, 0));
             }
             TypeKind::Record { fields } => {
-                let known: Vec<String> = fields.iter().map(|f| lit(&names::camel(&f.name))).collect();
-                from.push(format!("let f = rt::d_record(v, cx, &[{}])?;", known.join(", ")));
+                let known: Vec<String> =
+                    fields.iter().map(|f| lit(&names::camel(&f.name))).collect();
+                from.push(format!(
+                    "let f = rt::d_record(v, cx, &[{}])?;",
+                    known.join(", ")
+                ));
                 let mut inits = Vec::new();
                 for f in fields {
                     inits.push(format!(
                         "{}: {{ cx.enter({}); let r = {}; cx.leave(); r? }},",
                         names::rust_ident(&f.name),
                         lit(&f.name),
-                        self.dec(cur, &f.ty, &format!("rt::field(f, {})", lit(&names::camel(&f.name))), false, 0)
+                        self.dec(
+                            cur,
+                            &f.ty,
+                            &format!("rt::field(f, {})", lit(&names::camel(&f.name))),
+                            false,
+                            0
+                        )
                     ));
                 }
                 from.push(format!("{RES}::Ok({name} {{"));
@@ -268,7 +295,10 @@ impl<'a> Gen<'a> {
                         let case = names::rust_type(&c.name);
                         match &c.ty {
                             None => {
-                                from.push(format!("    {} => {RES}::Ok(Self::{case}),", lit(&c.name)));
+                                from.push(format!(
+                                    "    {} => {RES}::Ok(Self::{case}),",
+                                    lit(&c.name)
+                                ));
                                 to.push(format!(
                                     "    Self::{case} => rt::e_case({}, {OPT}::None),",
                                     lit(&c.name)
@@ -289,7 +319,9 @@ impl<'a> Gen<'a> {
                             }
                         }
                     }
-                    from.push(format!("    other => {RES}::Err(rt::unknown_case(cx, other)),"));
+                    from.push(format!(
+                        "    other => {RES}::Err(rt::unknown_case(cx, other)),"
+                    ));
                     from.push("}".into());
                     to.push("}".into());
                 }
@@ -355,7 +387,13 @@ impl<'a> Gen<'a> {
                     names::rust_ident(&p.name),
                     self.ty_p(cur, &p.ty, is_payload)
                 ));
-                args.push(self.enc(cur, &p.ty, &format!("&{}", names::rust_ident(&p.name)), is_payload, 0));
+                args.push(self.enc(
+                    cur,
+                    &p.ty,
+                    &format!("&{}", names::rust_ident(&p.name)),
+                    is_payload,
+                    0,
+                ));
             }
             let key = fn_key(i, f);
             let call_args = format!("::std::vec![{}]", args.join(", "));
@@ -367,14 +405,21 @@ impl<'a> Gen<'a> {
                         names::rust_ident(&f.name),
                         params.join(", ")
                     );
-                    let _ = writeln!(out, "            let _ = rt::Deliver::deliver(self, {}, {call_args});", lit(&key));
+                    let _ = writeln!(
+                        out,
+                        "            let _ = rt::Deliver::deliver(self, {}, {call_args});",
+                        lit(&key)
+                    );
                     let _ = writeln!(out, "        }}");
                 }
                 r => {
-                    let rty = r.as_ref().map_or("()".to_string(), |t| self.ty_p(cur, t, payload_result(f)));
-                    let decode = r.as_ref().map_or("{ let _ = v; ::core::result::Result::Ok(()) }".to_string(), |t| {
-                        self.dec(cur, t, "&v", payload_result(f), 0)
-                    });
+                    let rty = r
+                        .as_ref()
+                        .map_or("()".to_string(), |t| self.ty_p(cur, t, payload_result(f)));
+                    let decode = r.as_ref().map_or(
+                        "{ let _ = v; ::core::result::Result::Ok(()) }".to_string(),
+                        |t| self.dec(cur, t, "&v", payload_result(f), 0),
+                    );
                     if f.is_async {
                         let _ = writeln!(
                             out,
@@ -382,10 +427,18 @@ impl<'a> Gen<'a> {
                             names::rust_ident(&f.name),
                             params.join(", ")
                         );
-                        let _ = writeln!(out, "            let fut = rt::Deliver::deliver_async(self, {}, {call_args});", lit(&key));
+                        let _ = writeln!(
+                            out,
+                            "            let fut = rt::Deliver::deliver_async(self, {}, {call_args});",
+                            lit(&key)
+                        );
                         let _ = writeln!(out, "            ::std::boxed::Box::pin(async move {{");
                         let _ = writeln!(out, "                let v = fut.await?;");
-                        let _ = writeln!(out, "                let mut cx = rt::Cx::new({}, false);", lit(&key));
+                        let _ = writeln!(
+                            out,
+                            "                let mut cx = rt::Cx::new({}, false);",
+                            lit(&key)
+                        );
                         let _ = writeln!(out, "                let cx = &mut cx;");
                         let _ = writeln!(out, "                ({decode}).ok()");
                         let _ = writeln!(out, "            }})");
@@ -397,8 +450,16 @@ impl<'a> Gen<'a> {
                             names::rust_ident(&f.name),
                             params.join(", ")
                         );
-                        let _ = writeln!(out, "            let v = rt::Deliver::deliver(self, {}, {call_args})?;", lit(&key));
-                        let _ = writeln!(out, "            let mut cx = rt::Cx::new({}, false);", lit(&key));
+                        let _ = writeln!(
+                            out,
+                            "            let v = rt::Deliver::deliver(self, {}, {call_args})?;",
+                            lit(&key)
+                        );
+                        let _ = writeln!(
+                            out,
+                            "            let mut cx = rt::Cx::new({}, false);",
+                            lit(&key)
+                        );
                         let _ = writeln!(out, "            let cx = &mut cx;");
                         let _ = writeln!(out, "            ({decode}).ok()");
                         let _ = writeln!(out, "        }}");
@@ -463,8 +524,12 @@ impl<'a> Gen<'a> {
         };
         match (&f.result, f.is_async) {
             (Some(Ty::Result { ok, err }), is_async) => {
-                let o = ok.as_ref().map_or("rt::Val::Nil".to_string(), |t| self.enc(cur, t, "&v", pres, 0));
-                let e = err.as_ref().map_or("rt::Val::Nil".to_string(), |t| self.enc(cur, t, "&e", false, 0));
+                let o = ok.as_ref().map_or("rt::Val::Nil".to_string(), |t| {
+                    self.enc(cur, t, "&v", pres, 0)
+                });
+                let e = err.as_ref().map_or("rt::Val::Nil".to_string(), |t| {
+                    self.enc(cur, t, "&e", false, 0)
+                });
                 let conv = format!(
                     "match r {{ {RES}::Ok(v) => {{ let _ = &v; {RES}::Ok({o}) }} {RES}::Err(e) => {{ let _ = &e; {RES}::Err({e}) }} }}"
                 );
@@ -547,10 +612,17 @@ impl<'a> Gen<'a> {
             "                hook: {},",
             f.tags
                 .value("hook")
-                .map_or(format!("{OPT}::None"), |h| format!("{OPT}::Some({})", lit(h)))
+                .map_or(format!("{OPT}::None"), |h| format!(
+                    "{OPT}::Some({})",
+                    lit(h)
+                ))
         );
         let _ = writeln!(out, "                handler: {handler_var},");
-        let _ = writeln!(out, "                args: ::std::vec![{}],", rest.join(", "));
+        let _ = writeln!(
+            out,
+            "                args: ::std::vec![{}],",
+            rest.join(", ")
+        );
         let _ = writeln!(out, "            }})");
         let _ = writeln!(out, "        }}");
     }
@@ -579,6 +651,8 @@ impl<'a> Gen<'a> {
 struct Row {
     key: String,
     iface: String,
+    hook: Option<String>,
+    target: Option<String>,
     registration: bool,
     returns_result: bool,
     is_async: bool,
@@ -599,14 +673,21 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
                 continue;
             }
             let modpath = format!("super::{pmod}::{}", names::rust_mod(&i.name));
-            let host_fns: Vec<&Function> = i.functions.iter().filter(|f| !is_registration(f)).collect();
+            let host_fns: Vec<&Function> =
+                i.functions.iter().filter(|f| !is_registration(f)).collect();
             if !host_fns.is_empty() {
-                fields.push((Gen::hosts_field(i), i.path.clone(), format!("{modpath}::Host")));
+                fields.push((
+                    Gen::hosts_field(i),
+                    i.path.clone(),
+                    format!("{modpath}::Host"),
+                ));
             }
             for f in &i.functions {
                 rows.push(Row {
                     key: fn_key(i, f),
                     iface: i.path.clone(),
+                    hook: f.tags.value("hook").map(str::to_owned),
+                    target: is_registration(f).then(|| handler_key(i, f)).flatten(),
                     registration: is_registration(f),
                     returns_result: f.returns_result(),
                     is_async: f.is_async,
@@ -621,39 +702,88 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
         }
     }
     let w = &mut out;
-    let _ = writeln!(w, "/// The VM-independent script binding (ADR-0006 §5): typed host calls and registrations.");
+    let _ = writeln!(
+        w,
+        "/// The VM-independent script binding (ADR-0006 §5): typed host calls and registrations."
+    );
     let _ = writeln!(w, "///");
-    let _ = writeln!(w, "/// A runtime marshals a VM's arguments into [`rt::Val`]s and calls [`call`] (host functions) or");
-    let _ = writeln!(w, "/// [`register`] (functions taking a `handler`); both decode every argument against the IDL type,");
-    let _ = writeln!(w, "/// run the generated `validate_*_args` checks, and only then reach a [`Hosts`] entry.");
+    let _ = writeln!(
+        w,
+        "/// A runtime marshals a VM's arguments into [`rt::Val`]s and calls [`call`] (host functions) or"
+    );
+    let _ = writeln!(
+        w,
+        "/// [`register`] (functions taking a `handler`); both decode every argument against the IDL type,"
+    );
+    let _ = writeln!(
+        w,
+        "/// run the generated `validate_*_args` checks, and only then reach a [`Hosts`] entry."
+    );
     let _ = writeln!(w, "pub mod bind {{");
     let _ = writeln!(w, "    use super::support as rt;");
     let _ = writeln!(w);
     let _ = writeln!(w, "    /// One host function of the API.");
     let _ = writeln!(w, "    #[derive(Clone, Copy, Debug, PartialEq, Eq)]");
     let _ = writeln!(w, "    pub struct FnRow {{");
-    let _ = writeln!(w, "        /// `iface#fn`, the host-table key of the Luau glue.");
+    let _ = writeln!(
+        w,
+        "        /// `iface#fn`, the host-table key of the Luau glue."
+    );
     let _ = writeln!(w, "        pub key: &'static str,");
     let _ = writeln!(w, "        /// The interface path (`package/interface`).");
     let _ = writeln!(w, "        pub iface: &'static str,");
-    let _ = writeln!(w, "        /// It takes a `handler`: [`register`], not [`call`].");
+    let _ = writeln!(
+        w,
+        "        /// The C§5.5 hook name a registration folds into `on(name, fn)`."
+    );
+    let _ = writeln!(w, "        pub hook: {OPT}<&'static str>,");
+    let _ = writeln!(
+        w,
+        "        /// The dispatch function (`iface#fn`) that delivers to a registration's handler."
+    );
+    let _ = writeln!(w, "        pub target: {OPT}<&'static str>,");
+    let _ = writeln!(
+        w,
+        "        /// It takes a `handler`: [`register`], not [`call`]."
+    );
     let _ = writeln!(w, "        pub registration: bool,");
-    let _ = writeln!(w, "        /// It returns `result<T, E>`: the glue expects `(ok, value_or_error)`.");
+    let _ = writeln!(
+        w,
+        "        /// It returns `result<T, E>`: the glue expects `(ok, value_or_error)`."
+    );
     let _ = writeln!(w, "        pub returns_result: bool,");
-    let _ = writeln!(w, "        /// `async func`: [`call`] returns [`rt::Reply::Pending`].");
+    let _ = writeln!(
+        w,
+        "        /// `async func`: [`call`] returns [`rt::Reply::Pending`]."
+    );
     let _ = writeln!(w, "        pub is_async: bool,");
     let _ = writeln!(w, "        /// `@vn errors=value`.");
     let _ = writeln!(w, "        pub errors_as_values: bool,");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
-    let _ = writeln!(w, "    /// Every function of every host (`import`) interface, in declaration order.");
+    let _ = writeln!(
+        w,
+        "    /// Every function of every host (`import`) interface, in declaration order."
+    );
     let _ = writeln!(w, "    pub const FUNCTIONS: &[FnRow] = &[");
     for r in &rows {
         let _ = writeln!(
             w,
-            "        FnRow {{ key: {}, iface: {}, registration: {}, returns_result: {}, is_async: {}, errors_as_values: {} }},",
+            "        FnRow {{ key: {}, iface: {}, hook: {}, target: {}, registration: {}, returns_result: {}, is_async: {}, errors_as_values: {} }},",
             lit(&r.key),
             lit(&r.iface),
+            r.hook
+                .as_deref()
+                .map_or(format!("{OPT}::None"), |h| format!(
+                    "{OPT}::Some({})",
+                    lit(h)
+                )),
+            r.target
+                .as_deref()
+                .map_or(format!("{OPT}::None"), |t| format!(
+                    "{OPT}::Some({})",
+                    lit(t)
+                )),
             r.registration,
             r.returns_result,
             r.is_async,
@@ -663,13 +793,25 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
     let _ = writeln!(w, "    ];");
     let _ = writeln!(w);
     let _ = writeln!(w, "    /// The row of `key`.");
-    let _ = writeln!(w, "    pub fn function(key: &str) -> {OPT}<&'static FnRow> {{");
+    let _ = writeln!(
+        w,
+        "    pub fn function(key: &str) -> {OPT}<&'static FnRow> {{"
+    );
     let _ = writeln!(w, "        FUNCTIONS.iter().find(|r| r.key == key)");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
-    let _ = writeln!(w, "    /// The hosts an embedding provides, one per host interface (`None`: not provided, so the");
-    let _ = writeln!(w, "    /// interface's functions are absent from the scripts' modules). `Ctx` is the runtime's");
-    let _ = writeln!(w, "    /// caller context (`vn_runtime_core::host::CallerContext`).");
+    let _ = writeln!(
+        w,
+        "    /// The hosts an embedding provides, one per host interface (`None`: not provided, so the"
+    );
+    let _ = writeln!(
+        w,
+        "    /// interface's functions are absent from the scripts' modules). `Ctx` is the runtime's"
+    );
+    let _ = writeln!(
+        w,
+        "    /// caller context (`vn_runtime_core::host::CallerContext`)."
+    );
     let _ = writeln!(w, "    pub struct Hosts<Ctx: ?Sized + 'static> {{");
     for (f, path, tr) in &fields {
         let _ = writeln!(w, "        /// `{path}`.");
@@ -677,7 +819,10 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
     }
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
-    let _ = writeln!(w, "    impl<Ctx: ?Sized + 'static> ::core::default::Default for Hosts<Ctx> {{");
+    let _ = writeln!(
+        w,
+        "    impl<Ctx: ?Sized + 'static> ::core::default::Default for Hosts<Ctx> {{"
+    );
     let _ = writeln!(w, "        fn default() -> Self {{");
     let _ = writeln!(w, "            Hosts {{");
     for (f, _, _) in &fields {
@@ -687,7 +832,10 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
     let _ = writeln!(w, "        }}");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
-    let _ = writeln!(w, "    impl<Ctx: ?Sized + 'static> ::core::clone::Clone for Hosts<Ctx> {{");
+    let _ = writeln!(
+        w,
+        "    impl<Ctx: ?Sized + 'static> ::core::clone::Clone for Hosts<Ctx> {{"
+    );
     let _ = writeln!(w, "        fn clone(&self) -> Self {{");
     let _ = writeln!(w, "            Hosts {{");
     for (f, _, _) in &fields {
@@ -697,10 +845,22 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
     let _ = writeln!(w, "        }}");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
-    let _ = writeln!(w, "    impl<Ctx: ?Sized + 'static> ::core::fmt::Debug for Hosts<Ctx> {{");
-    let _ = writeln!(w, "        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{");
-    let _ = writeln!(w, "            let provided: ::std::vec::Vec<&str> = PROVIDED.iter().filter(|i| self.provides(i)).copied().collect();");
-    let _ = writeln!(w, "            f.debug_struct(\"Hosts\").field(\"provided\", &provided).finish()");
+    let _ = writeln!(
+        w,
+        "    impl<Ctx: ?Sized + 'static> ::core::fmt::Debug for Hosts<Ctx> {{"
+    );
+    let _ = writeln!(
+        w,
+        "        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {{"
+    );
+    let _ = writeln!(
+        w,
+        "            let provided: ::std::vec::Vec<&str> = PROVIDED.iter().filter(|i| self.provides(i)).copied().collect();"
+    );
+    let _ = writeln!(
+        w,
+        "            f.debug_struct(\"Hosts\").field(\"provided\", &provided).finish()"
+    );
     let _ = writeln!(w, "        }}");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
@@ -721,19 +881,32 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
     let _ = writeln!(w, "                _ => false,");
     let _ = writeln!(w, "            }}");
     let _ = writeln!(w, "        }}");
-    let _ = writeln!(w, "        /// Removes the host of `iface` (the runtime filters ungranted interfaces this way).");
+    let _ = writeln!(
+        w,
+        "        /// Removes the host of `iface` (the runtime filters ungranted interfaces this way)."
+    );
     let _ = writeln!(w, "        pub fn withdraw(&mut self, iface: &str) {{");
     let _ = writeln!(w, "            match iface {{");
     for (f, path, _) in &fields {
-        let _ = writeln!(w, "                {} => self.{f} = {OPT}::None,", lit(path));
+        let _ = writeln!(
+            w,
+            "                {} => self.{f} = {OPT}::None,",
+            lit(path)
+        );
     }
     let _ = writeln!(w, "                _ => {{}}");
     let _ = writeln!(w, "            }}");
     let _ = writeln!(w, "        }}");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
-    let _ = writeln!(w, "    /// Calls host function `key` with the script's arguments: decodes each against its IDL type,");
-    let _ = writeln!(w, "    /// runs the generated validators (ADR-0006 §8), then calls the typed host.");
+    let _ = writeln!(
+        w,
+        "    /// Calls host function `key` with the script's arguments: decodes each against its IDL type,"
+    );
+    let _ = writeln!(
+        w,
+        "    /// runs the generated validators (ADR-0006 §8), then calls the typed host."
+    );
     let _ = writeln!(w, "    pub fn call<Ctx: ?Sized + 'static>(");
     let _ = writeln!(w, "        hosts: &Hosts<Ctx>,");
     let _ = writeln!(w, "        ctx: &Ctx,");
@@ -744,18 +917,33 @@ pub(super) fn bind_module(gens: &[Gen<'_>]) -> String {
     let _ = writeln!(w, "        let cx = &mut root;");
     let _ = writeln!(w, "        match key {{");
     w.push_str(&super::rust::indent_block(&call_arms, ""));
-    let _ = writeln!(w, "            _ if function(key).is_some_and(|r| r.registration) => {RES}::Err(rt::CallError::Registration),");
-    let _ = writeln!(w, "            _ => {RES}::Err(rt::CallError::Unknown(::std::string::String::from(key))),");
+    let _ = writeln!(
+        w,
+        "            _ if function(key).is_some_and(|r| r.registration) => {RES}::Err(rt::CallError::Registration),"
+    );
+    let _ = writeln!(
+        w,
+        "            _ => {RES}::Err(rt::CallError::Unknown(::std::string::String::from(key))),"
+    );
     let _ = writeln!(w, "        }}");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w);
-    let _ = writeln!(w, "    /// Decodes and validates a registration (a function taking a `handler`).");
-    let _ = writeln!(w, "    pub fn register(key: &str, args: &[rt::Val]) -> {RES}<rt::Registration, rt::CallError> {{");
+    let _ = writeln!(
+        w,
+        "    /// Decodes and validates a registration (a function taking a `handler`)."
+    );
+    let _ = writeln!(
+        w,
+        "    pub fn register(key: &str, args: &[rt::Val]) -> {RES}<rt::Registration, rt::CallError> {{"
+    );
     let _ = writeln!(w, "        let mut root = rt::Cx::new(key, false);");
     let _ = writeln!(w, "        let cx = &mut root;");
     let _ = writeln!(w, "        match key {{");
     w.push_str(&super::rust::indent_block(&reg_arms, ""));
-    let _ = writeln!(w, "            _ => {RES}::Err(rt::CallError::Unknown(::std::string::String::from(key))),");
+    let _ = writeln!(
+        w,
+        "            _ => {RES}::Err(rt::CallError::Unknown(::std::string::String::from(key))),"
+    );
     let _ = writeln!(w, "        }}");
     let _ = writeln!(w, "    }}");
     let _ = writeln!(w, "}}");

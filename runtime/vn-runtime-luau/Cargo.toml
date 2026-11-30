@@ -12,6 +12,8 @@ publish.workspace = true
 [dependencies]
 vn-types = { workspace = true }
 vn-runtime-core = { workspace = true }
+# The generated host API (sdk/types/rust/vn_api.rs): host traits, the binding and its validators (ADR-0006 §5).
+vn-api = { workspace = true }
 # D8 / ADR-0004: Luau is the only dialect; deny.toml bans every other mlua dialect feature.
 mlua = { workspace = true }
 

@@ -439,26 +439,55 @@ fn bind_calls_decode_validate_and_encode() {
         other => panic!("{other:?}"),
     }
     // entity ids are safe ints >= 1: 0, fractions, NaN and strings never reach the host
-    for bad in [Val::Num(0.0), Val::Num(1.5), Val::Num(f64::NAN), Val::str("9")] {
-        let e = bind::call(&h, "res", "vn:entities/entities#position", &[bad.clone()]);
+    for bad in [
+        Val::Num(0.0),
+        Val::Num(1.5),
+        Val::Num(f64::NAN),
+        Val::str("9"),
+    ] {
+        let e = bind::call(
+            &h,
+            "res",
+            "vn:entities/entities#position",
+            std::slice::from_ref(&bad),
+        );
         assert!(matches!(e, Err(CallError::Invalid(_))), "{bad:?}: {e:?}");
     }
     // records: unknown fields and wrong enum cases are refused; `range` is enforced
-    let pos = Val::map([("x", Val::Num(0.0)), ("y", Val::Num(0.0)), ("z", Val::Num(0.0))]);
+    let pos = Val::map([
+        ("x", Val::Num(0.0)),
+        ("y", Val::Num(0.0)),
+        ("z", Val::Num(0.0)),
+    ]);
     let ok = bind::call(
         &h,
         "res",
         "vn:entities/entities#spawn",
-        &[Val::str("ped"), pos.clone(), Val::map([("heading", Val::Num(90.0))])],
+        &[
+            Val::str("ped"),
+            pos.clone(),
+            Val::map([("heading", Val::Num(90.0))]),
+        ],
     );
-    assert!(matches!(ok, Ok(Reply::Result(Ok(Val::Num(n)))) if n == 9.0), "{ok:?}");
+    assert!(
+        matches!(ok, Ok(Reply::Result(Ok(Val::Num(n)))) if n == 9.0),
+        "{ok:?}"
+    );
     for (kind, opts) in [
         (Val::str("tank"), Val::map([])),
         (Val::str("ped"), Val::map([("haeding", Val::Num(1.0))])),
         (Val::str("ped"), Val::map([("heading", Val::Num(361.0))])),
-        (Val::str("ped"), Val::map([("model", Val::str(&"m".repeat(65)))])),
+        (
+            Val::str("ped"),
+            Val::map([("model", Val::str(&"m".repeat(65)))]),
+        ),
     ] {
-        let r = bind::call(&h, "res", "vn:entities/entities#spawn", &[kind, pos.clone(), opts]);
+        let r = bind::call(
+            &h,
+            "res",
+            "vn:entities/entities#spawn",
+            &[kind, pos.clone(), opts],
+        );
         assert!(matches!(r, Err(CallError::Invalid(_))), "{r:?}");
     }
     // absent hosts and unknown functions
@@ -484,13 +513,23 @@ fn bind_registrations_are_decoded_and_validated() {
     assert_eq!(r.handler, 3);
     assert_eq!(r.arg("ms"), &Val::Num(250.0));
     // `@vn param=ms range=0..86400000`
-    assert!(bind::register("vn:timers/timers#after", &[Val::Num(86_400_001.0), Val::Num(1.0)]).is_err());
+    assert!(
+        bind::register(
+            "vn:timers/timers#after",
+            &[Val::Num(86_400_001.0), Val::Num(1.0)]
+        )
+        .is_err()
+    );
     let hook = bind::register("vn:runtime/lifecycle#on-start", &[Val::Num(1.0)]).unwrap();
     assert_eq!(hook.hook, Some("resource.start"));
     assert_eq!(hook.target, "vn:runtime/lifecycle-dispatch#on-start");
     let row = bind::function("vn:kv/kv#get").unwrap();
     assert!(row.is_async && row.returns_result && !row.registration);
-    assert!(bind::FUNCTIONS.iter().any(|r| r.key == "vn:entities/entity-hooks#on-spawned" && r.registration));
+    assert!(
+        bind::FUNCTIONS
+            .iter()
+            .any(|r| r.key == "vn:entities/entity-hooks#on-spawned" && r.registration)
+    );
 }
 
 /// A runtime-side `Deliver` that records deliveries.

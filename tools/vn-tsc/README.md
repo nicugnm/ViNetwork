@@ -32,6 +32,12 @@ refuses a `VN_TSC_HOME` inside it). The build fails when the built toolchain's d
 `build.mjs --update-lock` and commit the new lock. Requirements: Node 22 LTS (`engines`), npm, and cargo for
 the Luau side of `test.mjs` (or `VN_TSC_RUNNER=<path of vn-tsc-run>`).
 
+`vn-tsc-run --bundle <dir> [--plain] [--interrupts N] [--timeout-ms MS] [--memory BYTES] <module id>...` runs
+each module in a fresh sandboxed VM on its own thread. CPU is bounded twice: an interrupt count (deterministic)
+and a wall-clock deadline (default 10 s), because Luau never calls the interrupt inside a C builtin: a loop of
+slow builtins ends on the clock, and a single builtin call that outlives the deadline by 1 s is abandoned with an
+error (T4code-24; `runner/tests/sandbox.rs`).
+
 npm (D10, ADR-0004 §b.6): `.npmrc` sets `ignore-scripts`, exact pins and the lockfile; `package-lock.json`
 pins every package by sha512; `check-licences.mjs` fails on any licence outside the D10 allow-list (the
 `deny.toml` list), any source other than registry.npmjs.org or the vendored tarball, and any install script.
@@ -155,7 +161,10 @@ lualib is `lualib_bundle.luau` (module `lualib_bundle`). Diagnostics are sorted;
 
 ### The vn-tsc host contract (what a Luau host must provide)
 
-`vn-tsc-runner` implements it for tests; `runtime/vn-runtime-luau` must implement it for production:
+`vn-tsc-runner` implements it for tests and `runtime/vn-runtime-luau` for production (there, a `.ts` manifest
+entry selects the generated prelude's promise mode: `async func` host calls and `sleep` return host promises that
+settle from the job queue; `runtime/vn-runtime-luau/tests/ts_runtime.rs` runs vn-tsc output compiled against
+`sdk/types/ts`):
 - `require(id)` resolves module ids from the bundle only (no filesystem), runs each module once as source text
   (bytecode refused), caches its return value (`true` if none) and refuses cycles; `@vn/*`, `@gen/*` and
   `@plugin/*` ids are the host's own modules (vn-tsc leaves them unresolved);

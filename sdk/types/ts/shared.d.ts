@@ -49,4 +49,14 @@ declare module "@vn/shared" {
      * `vn:runtime/ids#durable-key`, since 0.1.0; baseline (`ids`); cost: cheap
      */
     export function durableKey(this: void, parts: readonly string[]): IdemKey;
+
+    // ---- prelude helpers
+    /**
+     * Whether `e` is a `VnError` raised by a host call.
+     */
+    export function isError(this: void, e: unknown): e is VnError;
+    /**
+     * The case name of a `VnError` (`"locked"`, `"stale-lease"`, `"timeout"`, ...), else `undefined`.
+     */
+    export function kind(this: void, e: unknown): string | undefined;
 }

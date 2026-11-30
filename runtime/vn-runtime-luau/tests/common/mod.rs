@@ -10,9 +10,7 @@ use std::rc::Rc;
 use vn_runtime_core::bundle::Bundle;
 use vn_runtime_core::capability::Approval;
 use vn_runtime_core::executor::{Executor, ExecutorConfig, LoadError, LoadRequest, LogLevel};
-use vn_runtime_core::fakes::{
-    FakeEntities, FakeHttp, FakeKv, FakeLeases, FakeLinks, FakeNet, FakePlugins, FakeServices,
-};
+use vn_runtime_core::fakes::ApiFakes;
 use vn_runtime_core::host::{Hosts, ManualClock};
 use vn_runtime_core::manifest::{ApiVersion, Manifest};
 use vn_runtime_core::provenance::PublisherId;
@@ -21,21 +19,10 @@ use vn_runtime_core::side::{Profile, Side};
 use vn_runtime_luau::LuauFactory;
 use vn_types::{NodeId, ResourceId};
 
-pub struct Fakes {
-    pub kv: Rc<FakeKv>,
-    pub leases: Rc<FakeLeases>,
-    pub http: Rc<FakeHttp>,
-    pub plugins: Rc<FakePlugins>,
-    pub services: Rc<FakeServices>,
-    pub links: Rc<FakeLinks>,
-    pub net: Rc<FakeNet>,
-    pub entities: Rc<FakeEntities>,
-}
-
 pub struct Harness {
     pub exec: Executor,
     pub clock: Rc<ManualClock>,
-    pub fakes: Fakes,
+    pub fakes: ApiFakes,
 }
 
 pub fn rid(s: &str) -> ResourceId {
@@ -70,28 +57,8 @@ pub fn harness() -> Harness {
 
 pub fn harness_with(opts: Opts, hosts: Option<Hosts>) -> Harness {
     let clock = Rc::new(ManualClock::new(1_800_000_000_000));
-    let leases = FakeLeases::new();
-    let fakes = Fakes {
-        kv: FakeKv::new(Some(leases.clone())),
-        leases: leases.clone(),
-        http: FakeHttp::new(),
-        plugins: FakePlugins::new(Some(leases)),
-        services: FakeServices::new(),
-        links: FakeLinks::new(),
-        net: FakeNet::new(),
-        entities: FakeEntities::new(),
-    };
-    let hosts = hosts.unwrap_or_else(|| Hosts {
-        kv: Some(fakes.kv.clone()),
-        leases: Some(fakes.leases.clone()),
-        links: Some(fakes.links.clone()),
-        http: Some(fakes.http.clone()),
-        plugins: Some(fakes.plugins.clone()),
-        services: Some(fakes.services.clone()),
-        net: Some(fakes.net.clone()),
-        cluster: None,
-        natives: None,
-    });
+    let fakes = ApiFakes::new();
+    let hosts = hosts.unwrap_or_else(|| fakes.hosts());
     let cfg = ExecutorConfig {
         side: opts.side,
         node: NodeId::new(1),

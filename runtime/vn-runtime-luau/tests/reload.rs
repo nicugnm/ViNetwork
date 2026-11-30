@@ -19,7 +19,7 @@ use vn_types::{EntityId, PlayerId};
 
 fn buy_event() -> EventSchema {
     EventSchema::new(
-        "buy",
+        "shop/types.buy",
         Direction::ClientToSim,
         10,
         20,
@@ -34,23 +34,24 @@ fn buy_event() -> EventSchema {
 
 const V1: &str = r#"
     local vn = require("@vn/sim")
+    local Buy = { id = "shop/types.buy" }
     local count = 0
-    vn.net.on("buy", function(player, msg) count += 1 print("v1 buy " .. msg.item .. " by " .. player) end)
-    vn.on("resource.beforeReload", function() return { count = count } end)
+    vn.net.on(Buy, function(player, msg) count += 1 print("v1 buy " .. msg.item .. " by " .. player) end)
+    vn.on("resource.beforeReload", function() return tostring(count) end)
     vn.timers.after(100, function() print("v1 local timer") end)
-    vn.timers.on("beat", function(e) print("v1 beat " .. e) end)
-    vn.timers.every(7, 200, "beat", "")
+    vn.timers.onFired("beat", function(e) print("v1 beat " .. e) end)
+    vn.timers.arm(7, "beat", 200, true, "")
 "#;
 
 const V2: &str = r#"
     local vn = require("@vn/sim")
-    vn.on("resource.start", function(saved)
-        local s = vn.reloadState()
-        print("v2 start " .. tostring(saved and saved.count) .. " " .. tostring(s and s.count))
+    vn.on("resource.start", function(info)
+        local s = vn.lifecycle.reloadState()
+        print("v2 start " .. tostring(info.reloaded) .. " " .. tostring(s and buffer.tostring(s)))
     end)
-    vn.on("entity.arrived", function(p) print("v2 arrived " .. p.entity .. " " .. p.reason) end)
-    vn.net.on("buy", function(player, msg) print("v2 buy " .. msg.item .. " by " .. player) end)
-    vn.timers.on("beat", function(e) print("v2 beat " .. e) end)
+    vn.on("entity.arrived", function(ev) print("v2 arrived " .. ev.entity .. " " .. ev.reason) end)
+    vn.net.on({ id = "shop/types.buy" }, function(player, msg) print("v2 buy " .. msg.item .. " by " .. player) end)
+    vn.timers.onFired("beat", function(e) print("v2 beat " .. e) end)
 "#;
 
 fn buy(h: &Harness, item: &str) {
@@ -58,7 +59,7 @@ fn buy(h: &Harness, item: &str) {
         .deliver_client_event(
             PlayerId::new(3).unwrap(),
             &rid("shop"),
-            "buy",
+            "shop/types.buy",
             Value::record([("item", Value::str(item))]),
             EntryContext::default(),
         )
@@ -105,7 +106,7 @@ fn reload_carries_state_drops_the_heap_and_keeps_entity_timers() {
         [
             "v1 buy apple by 3",
             "v1 buy pear by 3",
-            "v2 start 2 2",
+            "v2 start true 2",
             "v2 arrived 7 reload",
             "v2 buy plum by 3",
             "v2 beat 7",
@@ -139,7 +140,7 @@ fn events_are_held_during_a_switch_and_old_ones_dropped() {
     let report = reload(&h, V2).unwrap();
     assert_eq!(report.delivered, 1);
     assert_eq!(report.dropped, 1, "events older than 500 ms are dropped");
-    assert_eq!(h.infos("shop"), ["v2 start 0 0", "v2 buy new by 3"]);
+    assert_eq!(h.infos("shop"), ["v2 start true 0", "v2 buy new by 3"]);
 }
 
 #[test]
@@ -158,7 +159,7 @@ fn oversized_before_reload_state_is_not_carried() {
             manifest("shop", "sim", ""),
             Bundle::new([(
                 "main.luau",
-                "print(tostring(require('@vn/sim').reloadState()))",
+                "print(tostring(require('@vn/sim').lifecycle.reloadState()))",
             )])
             .unwrap(),
             vec![],

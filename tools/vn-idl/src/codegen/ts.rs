@@ -51,6 +51,14 @@ declare class StaleLeaseError extends VnError<"stale-lease"> {}
 declare class NotAuthorityError extends VnError<"not-authority"> {}
 declare class TimeoutError extends VnError<"timeout"> {}
 
+/** The Luau `buffer` library (part of the vn-tsc host contract): bytes for WIT `list<u8>` values (X3). */
+/** @noSelf */
+declare namespace buffer {
+    function fromstring(s: string): Buffer;
+    function tostring(b: Buffer): string;
+    function len(b: Buffer): number;
+}
+
 /** A declared schema record; generated as a constant per record in `@gen/<resource>`. */
 declare interface Schema<T> {
     readonly id: string;
@@ -643,6 +651,39 @@ fn side_module(m: &TsMapper<'_>, index: &Index<'_>, side: &SideModel<'_>) -> Str
             let _ = writeln!(out, "    export function on({}): {ret};", params.join(", "));
         }
     }
+    // The prelude members the side glue adds (same as the `.d.luau` module): `sleep` on the runtime's scheduler,
+    // the error helpers.
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    // ---- prelude helpers");
+    if side.imports.iter().any(|i| i.path == "vn:timers/timers") {
+        jsdoc(
+            &mut out,
+            "    ",
+            &["Wait `ms` milliseconds on the runtime's scheduler (`0`: the next tick); settles from the job queue (X13).".to_string()],
+        );
+        let _ = writeln!(
+            out,
+            "    export function sleep(this: void, ms: number): Promise<void>;"
+        );
+    }
+    jsdoc(
+        &mut out,
+        "    ",
+        &["Whether `e` is a `VnError` raised by a host call.".to_string()],
+    );
+    let _ = writeln!(
+        out,
+        "    export function isError(this: void, e: unknown): e is VnError;"
+    );
+    jsdoc(
+        &mut out,
+        "    ",
+        &["The case name of a `VnError` (`\"locked\"`, `\"stale-lease\"`, `\"timeout\"`, ...), else `undefined`.".to_string()],
+    );
+    let _ = writeln!(
+        out,
+        "    export function kind(this: void, e: unknown): string | undefined;"
+    );
     let _ = writeln!(out, "}}");
     out
 }

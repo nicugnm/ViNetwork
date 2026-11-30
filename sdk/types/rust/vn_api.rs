@@ -478,6 +478,20 @@ pub mod support {
         }
     }
 
+    /// A `result<T, E>` returned by a script handler: the `VnResult` shape `{ ok = true, value }` or
+    /// `{ ok = false, error }`. Returns the field to decode with `Ok`/`Err`.
+    pub fn d_result<'v>(
+        v: &'v Val,
+        cx: &mut Cx,
+    ) -> ::core::result::Result<::core::result::Result<&'v Val, &'v Val>, ValidationError> {
+        let fields = d_record(v, cx, &["ok", "value", "error"])?;
+        match field(fields, "ok") {
+            Val::Bool(true) => Ok(Ok(field(fields, "value"))),
+            Val::Bool(false) => Ok(Err(field(fields, "error"))),
+            other => Err(mismatch(cx, "a result { ok, value | error }", other)),
+        }
+    }
+
     /// Item `i` of a decoded tuple.
     pub fn item(items: &[Val], i: usize) -> &Val {
         items.get(i).unwrap_or(NIL)
@@ -2537,7 +2551,7 @@ pub mod entities {
         ///
         /// `vn:entities/entities.spawn-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct SpawnOpts {
             /// Opaque adapter model name.
             /// `@vn max-len=64`
@@ -2911,7 +2925,7 @@ pub mod entities {
         /// Restrict a hook to entities carrying a component.
         ///
         /// `vn:entities/entity-hooks.hook-filter`, since 0.1.0.
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct HookFilter {
             pub component: ::core::option::Option<super::super::types::core::SchemaId>,
         }
@@ -4415,7 +4429,7 @@ pub mod services {
 
         /// `vn:services/call.call-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct CallOpts {
             /// Defaults to the CallId (P3).
             pub idem: ::core::option::Option<super::super::types::core::IdemKey>,
@@ -4642,7 +4656,7 @@ pub mod services {
                 let v = rt::Deliver::deliver(self, "vn:services/exports-dispatch#on-invoke", ::std::vec![rt::Val::Str((&caller).clone()), rt::Val::Bytes((&args).clone())])?;
                 let mut cx = rt::Cx::new("vn:services/exports-dispatch#on-invoke", false);
                 let cx = &mut cx;
-                (::core::result::Result::Err(cx.fail("type", ::std::string::String::from("this type is not accepted from scripts")))).ok()
+                (rt::d_result(&v, cx).and_then(|r| match r { ::core::result::Result::Ok(v) => { cx.enter("value"); let r = rt::d_bytes(v, cx); cx.leave(); r.map(::core::result::Result::Ok) } ::core::result::Result::Err(v) => { cx.enter("error"); let r = <super::call::CallError as rt::FromVal>::from_val(v, cx); cx.leave(); r.map(::core::result::Result::Err) } })).ok()
             }
         }
 
@@ -4854,7 +4868,7 @@ pub mod services {
                     let v = fut.await?;
                     let mut cx = rt::Cx::new("vn:services/services-dispatch#on-call", false);
                     let cx = &mut cx;
-                    (::core::result::Result::Err(cx.fail("type", ::std::string::String::from("this type is not accepted from scripts")))).ok()
+                    (rt::d_result(&v, cx).and_then(|r| match r { ::core::result::Result::Ok(v) => { cx.enter("value"); let r = rt::d_bytes(v, cx); cx.leave(); r.map(::core::result::Result::Ok) } ::core::result::Result::Err(v) => { cx.enter("error"); let r = <super::call::CallError as rt::FromVal>::from_val(v, cx); cx.leave(); r.map(::core::result::Result::Err) } })).ok()
                 })
             }
         }
@@ -5143,7 +5157,7 @@ pub mod mgmt {
 
         /// `vn:mgmt/commands.command-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct CommandOpts {
             /// A world-config permission the invoker must hold; none = everyone on this side.
             /// `@vn max-len=64`
@@ -5463,7 +5477,7 @@ pub mod spatial {
 
         /// `vn:spatial/query.query-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct QueryOpts {
             pub kind: ::core::option::Option<super::super::entities::entities::EntityKind>,
             /// `@vn range=1..256`
@@ -6823,7 +6837,7 @@ pub mod leases {
         /// Exactly one field is set (host-checked), so TS and Luau write `{ scene = members }`.
         ///
         /// `vn:leases/leases.holder`, since 0.1.0.
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct Holder {
             /// <= 64 members present in the caller's Space.
             /// `@vn max-len=64`
@@ -7160,7 +7174,7 @@ pub mod links {
 
         /// `vn:links/links.link-opts`, unstable (feature `vn-layers`).
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct LinkOpts {
             /// `@vn range=1..7200`
             pub ttl_s: ::core::option::Option<u32>,
@@ -7335,7 +7349,7 @@ pub mod links {
 
         /// `vn:links/locks.lock-opts`, unstable (feature `vn-layers`).
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct LockOpts {
             /// `@vn range=1..86400`
             pub ttl_s: ::core::option::Option<u32>,
@@ -7533,7 +7547,7 @@ pub mod links {
 
         /// `vn:links/placement.placement-hint`, unstable (feature `vn-layers`).
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct PlacementHint {
             /// `@vn max-len=16`
             pub affinity: ::core::option::Option<::std::vec::Vec<Affinity>>,
@@ -7632,7 +7646,7 @@ pub mod instances {
 
         /// `vn:instances/instances.instance-opts`, unstable (feature `vn-layers`).
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct InstanceOpts {
             /// A resource-defined label for logs and `vn admin top`.
             /// `@vn max-len=64`
@@ -8115,7 +8129,7 @@ pub mod kv {
         ///
         /// `vn:kv/kv.read-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct ReadOpts {
             pub of: ::core::option::Option<super::super::types::core::ResourceName>,
         }
@@ -8147,7 +8161,7 @@ pub mod kv {
 
         /// `vn:kv/kv.write-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct WriteOpts {
             /// Compare-and-set: write only if the key is at this version (0 = absent).
             pub if_version: ::core::option::Option<KvVersion>,
@@ -8206,7 +8220,7 @@ pub mod kv {
 
         /// `vn:kv/kv.list-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct ListOpts {
             /// `@vn max-len=512`
             pub cursor: ::core::option::Option<::std::string::String>,
@@ -8529,7 +8543,7 @@ pub mod http {
 
         /// `vn:http/http.fetch-opts`, since 0.1.0.
         /// `@vn options`
-        #[derive(Clone, Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq, Default)]
         pub struct FetchOpts {
             pub method: ::core::option::Option<Method>,
             /// `@vn max-len=64`
@@ -8882,6 +8896,10 @@ pub mod bind {
         pub key: &'static str,
         /// The interface path (`package/interface`).
         pub iface: &'static str,
+        /// The C§5.5 hook name a registration folds into `on(name, fn)`.
+        pub hook: ::core::option::Option<&'static str>,
+        /// The dispatch function (`iface#fn`) that delivers to a registration's handler.
+        pub target: ::core::option::Option<&'static str>,
         /// It takes a `handler`: [`register`], not [`call`].
         pub registration: bool,
         /// It returns `result<T, E>`: the glue expects `(ok, value_or_error)`.
@@ -8894,119 +8912,119 @@ pub mod bind {
 
     /// Every function of every host (`import`) interface, in declaration order.
     pub const FUNCTIONS: &[FnRow] = &[
-        FnRow { key: "vn:runtime/log#debug", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/log#info", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/log#warn", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/log#error", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/time#now", iface: "vn:runtime/time", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/time#wall", iface: "vn:runtime/time", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/time#tick", iface: "vn:runtime/time", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/ids#call-id", iface: "vn:runtime/ids", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/ids#durable-key", iface: "vn:runtime/ids", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/config#get", iface: "vn:runtime/config", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/lifecycle#on-start", iface: "vn:runtime/lifecycle", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/lifecycle#on-stop", iface: "vn:runtime/lifecycle", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/lifecycle#on-before-reload", iface: "vn:runtime/lifecycle", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/lifecycle#reload-state", iface: "vn:runtime/lifecycle", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:runtime/eval#eval", iface: "vn:runtime/eval", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:events/events#emit", iface: "vn:events/events", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:events/events#on", iface: "vn:events/events", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:events/cluster#publish", iface: "vn:events/cluster", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:events/cluster#subscribe", iface: "vn:events/cluster", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:net/client#emit", iface: "vn:net/client", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:net/client#on", iface: "vn:net/client", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:net/server#on", iface: "vn:net/server", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:net/server#emit-to", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:net/server#emit-area", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:net/server#emit-space", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:net/server#emit-near", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#spawn", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#despawn", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#exists", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#is-authority", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#kind-of", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#position", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#set-position", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#heading", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#set-heading", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entities#owner", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/components#get", iface: "vn:entities/components", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/components#set", iface: "vn:entities/components", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/components#has", iface: "vn:entities/components", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/components#remove", iface: "vn:entities/components", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entity-hooks#on-spawned", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entity-hooks#on-despawned", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entity-hooks#on-leaving", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entity-hooks#on-arrived", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entity-hooks#on-space-changing", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/entity-hooks#on-space-changed", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/view#exists", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/view#position", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/view#component", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/view#local-player", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:entities/view#local-ped", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:timers/timers#after", iface: "vn:timers/timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:timers/timers#every", iface: "vn:timers/timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:timers/entity-timers#tick", iface: "vn:timers/entity-timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:timers/entity-timers#arm", iface: "vn:timers/entity-timers", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:timers/entity-timers#disarm", iface: "vn:timers/entity-timers", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:timers/entity-timers#on-fired", iface: "vn:timers/entity-timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:state/state#view", iface: "vn:state/state", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:state/state#version", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:state/state#fetch", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:state/state#write", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:state/state#delete", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:state/state#subscribe", iface: "vn:state/state", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:state/client-view#get", iface: "vn:state/client-view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:state/client-view#subscribe", iface: "vn:state/client-view", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:services/exports#invoke", iface: "vn:services/exports", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:services/exports#provide", iface: "vn:services/exports", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:services/services#call", iface: "vn:services/services", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:services/serving#serve", iface: "vn:services/serving", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:services/plugins#call", iface: "vn:services/plugins", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:client/storage#get", iface: "vn:client/storage", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:client/storage#set", iface: "vn:client/storage", registration: false, returns_result: true, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:client/storage#delete", iface: "vn:client/storage", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:mgmt/commands#register", iface: "vn:mgmt/commands", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/query#near", iface: "vn:spatial/query", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/query#in-radius", iface: "vn:spatial/query", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/areas#near", iface: "vn:spatial/areas", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/areas#at", iface: "vn:spatial/areas", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/areas#on-enter", iface: "vn:spatial/areas", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/areas#on-leave", iface: "vn:spatial/areas", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/spaces#base", iface: "vn:spatial/spaces", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/spaces#of", iface: "vn:spatial/spaces", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:spatial/spaces#on-closing", iface: "vn:spatial/spaces", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:connect/connection#on-request", iface: "vn:connect/connection", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:connect/connection#on-waitlist", iface: "vn:connect/connection", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:players/players#is-online", iface: "vn:players/players", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:players/players#ped", iface: "vn:players/players", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:players/players#session", iface: "vn:players/players", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:players/players#on-joined", iface: "vn:players/players", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:players/players#on-left", iface: "vn:players/players", registration: true, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:players/sessions#kick", iface: "vn:players/sessions", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:players/identity#claims", iface: "vn:players/identity", registration: false, returns_result: false, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:players/identity#ip", iface: "vn:players/identity", registration: false, returns_result: false, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:players/identity#account", iface: "vn:players/identity", registration: false, returns_result: false, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:leases/leases#acquire", iface: "vn:leases/leases", registration: false, returns_result: true, is_async: true, errors_as_values: true },
-        FnRow { key: "vn:leases/leases#renew", iface: "vn:leases/leases", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:leases/leases#release", iface: "vn:leases/leases", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:leases/leases#view", iface: "vn:leases/leases", registration: false, returns_result: false, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:links/links#set", iface: "vn:links/links", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:links/links#clear", iface: "vn:links/links", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:links/locks#set", iface: "vn:links/locks", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:links/locks#clear", iface: "vn:links/locks", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:links/placement#hint", iface: "vn:links/placement", registration: false, returns_result: false, is_async: false, errors_as_values: false },
-        FnRow { key: "vn:instances/instances#create", iface: "vn:instances/instances", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:instances/instances#close", iface: "vn:instances/instances", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:instances/move#move", iface: "vn:instances/move", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:instances/move#move-component", iface: "vn:instances/move", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:instances/teleport#teleport", iface: "vn:instances/teleport", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:kv/kv#get", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:kv/kv#set", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:kv/kv#delete", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:kv/kv#list", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
-        FnRow { key: "vn:http/http#fetch", iface: "vn:http/http", registration: false, returns_result: true, is_async: true, errors_as_values: true },
+        FnRow { key: "vn:runtime/log#debug", iface: "vn:runtime/log", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/log#info", iface: "vn:runtime/log", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/log#warn", iface: "vn:runtime/log", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/log#error", iface: "vn:runtime/log", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/time#now", iface: "vn:runtime/time", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/time#wall", iface: "vn:runtime/time", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/time#tick", iface: "vn:runtime/time", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/ids#call-id", iface: "vn:runtime/ids", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/ids#durable-key", iface: "vn:runtime/ids", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/config#get", iface: "vn:runtime/config", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#on-start", iface: "vn:runtime/lifecycle", hook: ::core::option::Option::Some("resource.start"), target: ::core::option::Option::Some("vn:runtime/lifecycle-dispatch#on-start"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#on-stop", iface: "vn:runtime/lifecycle", hook: ::core::option::Option::Some("resource.stop"), target: ::core::option::Option::Some("vn:runtime/lifecycle-dispatch#on-stop"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#on-before-reload", iface: "vn:runtime/lifecycle", hook: ::core::option::Option::Some("resource.beforeReload"), target: ::core::option::Option::Some("vn:runtime/lifecycle-dispatch#on-before-reload"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#reload-state", iface: "vn:runtime/lifecycle", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/eval#eval", iface: "vn:runtime/eval", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/events#emit", iface: "vn:events/events", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/events#on", iface: "vn:events/events", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:events/events-dispatch#on-event"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/cluster#publish", iface: "vn:events/cluster", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/cluster#subscribe", iface: "vn:events/cluster", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:events/cluster-dispatch#on-message"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/client#emit", iface: "vn:net/client", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/client#on", iface: "vn:net/client", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:net/client-dispatch#on-event"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#on", iface: "vn:net/server", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:net/server-dispatch#on-event"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-to", iface: "vn:net/server", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-area", iface: "vn:net/server", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-space", iface: "vn:net/server", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-near", iface: "vn:net/server", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#spawn", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#despawn", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#exists", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#is-authority", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#kind-of", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#position", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#set-position", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#heading", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#set-heading", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#owner", iface: "vn:entities/entities", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#get", iface: "vn:entities/components", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#set", iface: "vn:entities/components", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#has", iface: "vn:entities/components", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#remove", iface: "vn:entities/components", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-spawned", iface: "vn:entities/entity-hooks", hook: ::core::option::Option::Some("entity.spawned"), target: ::core::option::Option::Some("vn:entities/entity-dispatch#on-spawned"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-despawned", iface: "vn:entities/entity-hooks", hook: ::core::option::Option::Some("entity.despawned"), target: ::core::option::Option::Some("vn:entities/entity-dispatch#on-despawned"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-leaving", iface: "vn:entities/entity-hooks", hook: ::core::option::Option::Some("entity.leaving"), target: ::core::option::Option::Some("vn:entities/entity-dispatch#on-leaving"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-arrived", iface: "vn:entities/entity-hooks", hook: ::core::option::Option::Some("entity.arrived"), target: ::core::option::Option::Some("vn:entities/entity-dispatch#on-arrived"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-space-changing", iface: "vn:entities/entity-hooks", hook: ::core::option::Option::Some("entity.spaceChanging"), target: ::core::option::Option::Some("vn:entities/entity-dispatch#on-space-changing"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-space-changed", iface: "vn:entities/entity-hooks", hook: ::core::option::Option::Some("entity.spaceChanged"), target: ::core::option::Option::Some("vn:entities/entity-dispatch#on-space-changed"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#exists", iface: "vn:entities/view", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#position", iface: "vn:entities/view", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#component", iface: "vn:entities/view", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#local-player", iface: "vn:entities/view", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#local-ped", iface: "vn:entities/view", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/timers#after", iface: "vn:timers/timers", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:timers/timers-dispatch#on-timer"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/timers#every", iface: "vn:timers/timers", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:timers/timers-dispatch#on-timer"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#tick", iface: "vn:timers/entity-timers", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:timers/entity-timers-dispatch#on-tick"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#arm", iface: "vn:timers/entity-timers", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#disarm", iface: "vn:timers/entity-timers", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#on-fired", iface: "vn:timers/entity-timers", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:timers/entity-timers-dispatch#on-entity-timer"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/state#view", iface: "vn:state/state", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/state#version", iface: "vn:state/state", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#fetch", iface: "vn:state/state", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#write", iface: "vn:state/state", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#delete", iface: "vn:state/state", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#subscribe", iface: "vn:state/state", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:state/state-dispatch#on-change"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/client-view#get", iface: "vn:state/client-view", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/client-view#subscribe", iface: "vn:state/client-view", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:state/client-view-dispatch#on-change"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/exports#invoke", iface: "vn:services/exports", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/exports#provide", iface: "vn:services/exports", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:services/exports-dispatch#on-invoke"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/services#call", iface: "vn:services/services", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:services/serving#serve", iface: "vn:services/serving", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:services/services-dispatch#on-call"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/plugins#call", iface: "vn:services/plugins", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:client/storage#get", iface: "vn:client/storage", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:client/storage#set", iface: "vn:client/storage", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:client/storage#delete", iface: "vn:client/storage", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:mgmt/commands#register", iface: "vn:mgmt/commands", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:mgmt/commands-dispatch#on-command"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/query#near", iface: "vn:spatial/query", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/query#in-radius", iface: "vn:spatial/query", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#near", iface: "vn:spatial/areas", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#at", iface: "vn:spatial/areas", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#on-enter", iface: "vn:spatial/areas", hook: ::core::option::Option::Some("area.enter"), target: ::core::option::Option::Some("vn:spatial/areas-dispatch#on-enter"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#on-leave", iface: "vn:spatial/areas", hook: ::core::option::Option::Some("area.leave"), target: ::core::option::Option::Some("vn:spatial/areas-dispatch#on-leave"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/spaces#base", iface: "vn:spatial/spaces", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/spaces#of", iface: "vn:spatial/spaces", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/spaces#on-closing", iface: "vn:spatial/spaces", hook: ::core::option::Option::Some("space.closing"), target: ::core::option::Option::Some("vn:spatial/spaces-dispatch#on-closing"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:connect/connection#on-request", iface: "vn:connect/connection", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:connect/hooks#on-request"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:connect/connection#on-waitlist", iface: "vn:connect/connection", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:connect/hooks#on-waitlist"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#is-online", iface: "vn:players/players", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#ped", iface: "vn:players/players", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#session", iface: "vn:players/players", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#on-joined", iface: "vn:players/players", hook: ::core::option::Option::Some("player.joined"), target: ::core::option::Option::Some("vn:players/players-dispatch#on-joined"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#on-left", iface: "vn:players/players", hook: ::core::option::Option::Some("player.left"), target: ::core::option::Option::Some("vn:players/players-dispatch#on-left"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/sessions#kick", iface: "vn:players/sessions", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:players/identity#claims", iface: "vn:players/identity", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:players/identity#ip", iface: "vn:players/identity", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:players/identity#account", iface: "vn:players/identity", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:leases/leases#acquire", iface: "vn:leases/leases", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: true },
+        FnRow { key: "vn:leases/leases#renew", iface: "vn:leases/leases", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:leases/leases#release", iface: "vn:leases/leases", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:leases/leases#view", iface: "vn:leases/leases", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/links#set", iface: "vn:links/links", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/links#clear", iface: "vn:links/links", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/locks#set", iface: "vn:links/locks", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/locks#clear", iface: "vn:links/locks", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/placement#hint", iface: "vn:links/placement", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:instances/instances#create", iface: "vn:instances/instances", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/instances#close", iface: "vn:instances/instances", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/move#move", iface: "vn:instances/move", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/move#move-component", iface: "vn:instances/move", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/teleport#teleport", iface: "vn:instances/teleport", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#get", iface: "vn:kv/kv", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#set", iface: "vn:kv/kv", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#delete", iface: "vn:kv/kv", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#list", iface: "vn:kv/kv", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:http/http#fetch", iface: "vn:http/http", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: true, errors_as_values: true },
     ];
 
     /// The row of `key`.
