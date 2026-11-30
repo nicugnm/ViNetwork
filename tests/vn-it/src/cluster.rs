@@ -379,6 +379,10 @@ pub struct Client {
     pub frozen: bool,
 }
 
+/// How long after an observed transfer a gateway-routed update may still reach the previous holder (5 ticks, about
+/// 167 ms at 30 Hz: the target's AuthorityChanged crossing the bus and the gateway's next step) [INVENTED].
+pub const IN_FLIGHT_TICKS: u64 = 5;
+
 /// Counters of the owner-update path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RouteStats {
@@ -388,8 +392,13 @@ pub struct RouteStats {
     pub direct: u64,
     /// Routed by the gateway.
     pub via_gateway: u64,
-    /// Routed by the gateway to a node hosting no copy of the entity (a misroute).
+    /// Routed by the gateway to a node hosting no copy of the entity, outside a transfer (a misroute).
     pub misrouted: u64,
+    /// Routed by the gateway to a node hosting no copy of the entity while a transfer of that entity was in flight:
+    /// no ACTIVE holder at that moment, or its ACTIVE Cell changed within [`IN_FLIGHT_TICKS`] ticks. The gateway
+    /// learns a transfer from the target's stream, so an owner update sent in that window reaches the old holder
+    /// and is dropped there (owner updates are unreliable, the next one routes correctly); it is not a misroute.
+    pub in_flight: u64,
     /// Buffered by the gateway (gap).
     pub buffered: u64,
     /// Not routable by the gateway.
@@ -456,6 +465,8 @@ pub struct Cluster {
     /// Authority transfers observed (an entity's ACTIVE Cell changed between ticks).
     pub transfers: u64,
     last_cell: HashMap<EntityId, CellId>,
+    /// The tick counter value at each entity's last observed transfer.
+    last_transfer: HashMap<EntityId, u64>,
     /// Wall time of each gateway step, µs (while `timing`).
     pub gateway_us: Histogram,
     last_move: Option<Tick>,
@@ -705,6 +716,7 @@ impl Cluster {
             data_dir,
             transfers: 0,
             last_cell: HashMap::new(),
+            last_transfer: HashMap::new(),
             gateway_us: histogram(),
             last_move: None,
             impair: None,
@@ -925,6 +937,7 @@ impl Cluster {
                     .is_some_and(|prev| prev != *only)
             {
                 self.transfers += 1;
+                self.last_transfer.insert(e, self.ticks);
             }
             if active.len() > 1 && self.duplicates.len() < 1024 {
                 self.duplicates.push(Duplicate {
@@ -935,7 +948,28 @@ impl Cluster {
         }
     }
 
-    /// Exactly one ACTIVE copy of every client entity: `(lost, duplicated)`.
+    /// The census once in-flight transfers settled: `(lost, duplicated)`. An entity without an ACTIVE copy at one
+    /// instant may be mid-handoff (an OFFERING source, a target that has not accepted yet); it is lost only if it
+    /// has no ACTIVE copy at **every** tick over `within` while the cluster keeps running. A duplicate seen at any
+    /// check is reported.
+    pub async fn settled_census(&mut self, within: Duration) -> (Vec<EntityId>, Vec<EntityId>) {
+        let start = Instant::now();
+        let (mut lost, mut dup) = self.census();
+        while !lost.is_empty() && start.elapsed() < within {
+            self.run_for(Duration::from_millis(34), true).await;
+            let (now_lost, now_dup) = self.census();
+            lost.retain(|e| now_lost.contains(e));
+            for d in now_dup {
+                if !dup.contains(&d) {
+                    dup.push(d);
+                }
+            }
+        }
+        (lost, dup)
+    }
+
+    /// Exactly one ACTIVE copy of every client entity at this instant: `(lost, duplicated)`. A transfer in flight
+    /// counts as lost here; final checks use [`Cluster::settled_census`].
     pub fn census(&self) -> (Vec<EntityId>, Vec<EntityId>) {
         let mut lost = Vec::new();
         let mut dup = Vec::new();
@@ -1150,7 +1184,24 @@ impl Cluster {
                                 w.alive && w.w.cells().any(|c| c.entities().contains_key(&u.entity))
                             });
                             if !hosts {
-                                self.routes.misrouted += 1;
+                                let recent = self.last_transfer.get(&u.entity).is_some_and(|t| {
+                                    self.ticks.saturating_sub(*t) <= IN_FLIGHT_TICKS
+                                });
+                                let in_flight = recent
+                                    || !self.workers.values().any(|w| {
+                                        w.alive
+                                            && w.w.cells().any(|c| {
+                                                c.phase() == CellPhase::Active
+                                                    && c.entities()
+                                                        .get(&u.entity)
+                                                        .is_some_and(|h| h.is_active())
+                                            })
+                                    });
+                                if in_flight {
+                                    self.routes.in_flight += 1;
+                                } else {
+                                    self.routes.misrouted += 1;
+                                }
                             }
                         }
                         Routed::Buffered => self.routes.buffered += 1,

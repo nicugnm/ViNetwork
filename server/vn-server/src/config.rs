@@ -5,7 +5,11 @@
 //!
 //! ```text
 //! <world>/world.toml   format 1: [world] id name profile created_unix_ms; [store] partitions; [edge] bind public
-//!                      + optional vn-server sections: [map] (crate::world::MapSpec), [cluster] workers
+//!                      + optional vn-server sections: [map] (crate::world::MapSpec), [cluster] workers,
+//!                      [resources] (crate::resources::ResourcesSection), [front] (crate::front::FrontSection),
+//!                      [identity] (vn_auth::IdentitySection)
+//! <world>/resources/<name>/     built resource bundles (`vn build --out`; crate::resources)
+//! <world>/assets/               the vn-assets store of client bundles (crate::assets)
 //! <world>/data/{raft,store,privacy,backups,plugins}
 //! <world>/secrets/<child>/      (vn_ca::SecretsDir; ca/ holds the intermediate)
 //! <world>/run/mgmt/mgmt.sock    (vn_mgmt::default_socket_path)
@@ -81,6 +85,15 @@ pub struct WorldFile {
     /// `[cluster]` (vn-server).
     #[serde(default)]
     pub cluster: ClusterSection,
+    /// `[resources]` (vn-server).
+    #[serde(default)]
+    pub resources: crate::resources::ResourcesSection,
+    /// `[front]` (vn-server): the HTTPS `/join` front (`crate::front`).
+    #[serde(default)]
+    pub front: crate::front::FrontSection,
+    /// `[identity]`: the identity providers (`vn_auth::IdentitySection`).
+    #[serde(default)]
+    pub identity: Option<vn_auth::IdentitySection>,
 }
 
 /// `[world]`.
@@ -187,6 +200,12 @@ pub struct RunConfig {
     pub dev_tokens: bool,
     /// Run every role in this process over the in-process bus (dev only; contracts §3.2 "MAY run as one process").
     pub single_process: bool,
+    /// `[resources]`: which built bundles under `resources/` run, their approvals and config.
+    pub resources: crate::resources::ResourcesSection,
+    /// `[front] bind`: the HTTPS `/join` front (`crate::front`), if configured.
+    pub front_bind: Option<SocketAddr>,
+    /// `[identity]` (default: device-key on).
+    pub identity: vn_auth::IdentitySection,
 }
 
 impl RunConfig {
@@ -339,6 +358,21 @@ pub fn dev_world_id(world_dir: &Path) -> Result<WorldId, ConfigError> {
 /// the map defaults.
 pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError> {
     let file = read_world_file(world_dir)?;
+    let resources = file
+        .as_ref()
+        .map(|f| f.resources.clone())
+        .unwrap_or_default();
+    let identity = file
+        .as_ref()
+        .and_then(|f| f.identity.clone())
+        .unwrap_or_default();
+    let front_bind = match file.as_ref().map(|f| f.front.bind.trim()) {
+        None | Some("") => None,
+        Some(b) => Some(
+            b.parse::<SocketAddr>()
+                .map_err(|e| ConfigError::Invalid(format!("front.bind {b:?}: {e}")))?,
+        ),
+    };
     let (world, name, file_profile, partitions, bind, map, workers) = match &file {
         Some(f) => (
             parse_world_id(&f.world.id)?,
@@ -384,6 +418,15 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
             "the dev profile binds loopback only; {edge_bind} needs --lan (contracts §3.2)"
         )));
     }
+    if let Some(f) = front_bind
+        && profile == Profile::Dev
+        && !f.ip().is_loopback()
+        && !o.lan
+    {
+        return Err(ConfigError::Invalid(format!(
+            "the dev profile binds loopback only; front.bind {f} needs --lan (contracts §3.2)"
+        )));
+    }
     if o.dev_tokens && profile == Profile::Production && !edge_bind.ip().is_loopback() {
         return Err(ConfigError::Invalid(
             "--dev-tokens needs a loopback edge bind (a world with dev tokens is never public)"
@@ -411,6 +454,9 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
         workers: o.workers.unwrap_or(workers),
         dev_tokens: profile == Profile::Dev || o.dev_tokens,
         single_process,
+        resources,
+        front_bind,
+        identity,
     })
 }
 

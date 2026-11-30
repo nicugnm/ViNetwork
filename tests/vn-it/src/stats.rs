@@ -63,3 +63,12 @@ impl Rss {
 pub const fn optimized() -> bool {
     !cfg!(debug_assertions)
 }
+
+/// The command of the dedicated serial release step for the timing-sensitive perf gates (also
+/// `sh tests/ci/exit-suites.sh perf`, which adds the release-binary runs: 200 bots through `vn-server` and `vn admin
+/// reload`). Perf gates (the tick p99 gate, honest movement under 200-client load and on S11 links, reload < 1 s) are
+/// release-build numbers and must not run under parallel debug load, where a stalled harness loop fails them for
+/// reasons a deployment does not have (T4code-17). They carry
+/// `#[cfg_attr(debug_assertions, ignore = "timing-sensitive perf gate: ...")]`, so a debug `cargo test` lists them as
+/// `ignored`, never as passed; run explicitly (`--ignored`) they still assert the gate.
+pub const PERF_STEP: &str = "cargo test --release -p vn-it --test m1_tick_p99 --test m1_edge_chaos --test m2_runtime -- --test-threads 1";

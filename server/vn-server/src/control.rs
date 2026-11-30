@@ -38,6 +38,10 @@ pub const MAX_CHILD_ROWS: usize = 256;
 pub const MAX_CHILD_NAME: usize = 32;
 /// Most NodeIds in one [`Msg::Deny`].
 pub const MAX_DENY: usize = 4096;
+/// Largest resource name in a reload request (`vn_types::ResourceId` is at most 64 bytes).
+pub const MAX_RELOAD_ONLY: usize = 64;
+/// Largest reload outcome (JSON, [`crate::scripts::ReloadReport`] or `vn_mgmt::backend::ReloadOutcome`).
+pub const MAX_RELOAD_OUTCOME: usize = 16 * 1024;
 
 /// One row of the supervisor's child table, as the `mgmt` child receives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +166,21 @@ pub enum Msg {
     },
     /// (test hook, `--seed-abort`) abort the process while handling the next attributed input (ADR-0001 I3).
     SeedAbort,
+    /// (to `edge`, `sim-N`) re-read `<world>/resources/` and apply what changed (dev hot reload, contracts §5.6);
+    /// `only`: one resource name, empty for every changed one. Answered by [`Msg::Reloaded`].
+    Reload {
+        /// Request id (echoed by the answer).
+        req: u32,
+        /// Resource name or empty (≤ [`MAX_RELOAD_ONLY`] bytes).
+        only: Vec<u8>,
+    },
+    /// (to `mgmt`) the answer to its [`Msg::ReloadRequest`]: a `vn_mgmt::backend::ReloadOutcome` (JSON).
+    ReloadResult {
+        /// The request.
+        req: u32,
+        /// JSON (≤ [`MAX_RELOAD_OUTCOME`] bytes).
+        outcome: Vec<u8>,
+    },
     // --- child → supervisor -------------------------------------------------------------------------------
     /// The child's CSR for `node`.
     Csr {
@@ -222,6 +241,25 @@ pub enum Msg {
         /// Wrapping sum of the same hashes.
         census_sum: u64,
     },
+    /// (from `sim-N`) the sim executor's script counters (fixed-format; the supervisor's run summary, M2).
+    ScriptStats {
+        /// `player.joined` deliveries.
+        joined: u64,
+        /// Client events delivered to handlers.
+        events_in: u64,
+        /// Client events refused.
+        events_refused: u64,
+        /// Server events sent (per session).
+        events_out: u64,
+        /// Server events dropped.
+        events_dropped: u64,
+        /// Entities scripts spawned.
+        spawned: u64,
+        /// Script component writes.
+        component_writes: u64,
+        /// Unenforceable-deadline escalations.
+        escalations: u64,
+    },
     /// (from `edge`) the client listener: bound (`ok`) or the bind failed.
     Listening {
         /// Bound.
@@ -239,6 +277,20 @@ pub enum Msg {
         entity: u64,
         /// The Cell (held by `node` at its exit).
         cell: u32,
+    },
+    /// (from `mgmt`) `vn admin reload`: reload the world's resources in every child that runs them.
+    ReloadRequest {
+        /// Request id (echoed by [`Msg::ReloadResult`]).
+        req: u32,
+        /// Resource name or empty (≤ [`MAX_RELOAD_ONLY`] bytes).
+        only: Vec<u8>,
+    },
+    /// (from `edge`, `sim-N`) the answer to [`Msg::Reload`]: a [`crate::scripts::ReloadReport`] (JSON).
+    Reloaded {
+        /// The request.
+        req: u32,
+        /// JSON (≤ [`MAX_RELOAD_OUTCOME`] bytes).
+        outcome: Vec<u8>,
     },
     /// A request failed.
     Failed {
@@ -396,7 +448,10 @@ impl Msg {
                 let n = rows.len().min(MAX_CHILD_ROWS);
                 o.extend_from_slice(&u16::try_from(n).unwrap_or(0).to_le_bytes());
                 for r in rows.iter().take(n) {
-                    let name = r.name.get(..r.name.len().min(MAX_CHILD_NAME)).unwrap_or_default();
+                    let name = r
+                        .name
+                        .get(..r.name.len().min(MAX_CHILD_NAME))
+                        .unwrap_or_default();
                     o.push(u8::try_from(name.len()).unwrap_or(0));
                     o.extend_from_slice(name);
                     o.push(r.kind);
@@ -419,6 +474,44 @@ impl Msg {
                 o.push(*reason);
             }
             Msg::SeedAbort => o.push(13),
+            Msg::Reload { req, only } => {
+                o.push(14);
+                u32le(&mut o, *req);
+                put_bytes(
+                    &mut o,
+                    only.get(..only.len().min(MAX_RELOAD_ONLY))
+                        .unwrap_or_default(),
+                );
+            }
+            Msg::ReloadResult { req, outcome } => {
+                o.push(15);
+                u32le(&mut o, *req);
+                put_bytes(
+                    &mut o,
+                    outcome
+                        .get(..outcome.len().min(MAX_RELOAD_OUTCOME))
+                        .unwrap_or_default(),
+                );
+            }
+            Msg::ReloadRequest { req, only } => {
+                o.push(25);
+                u32le(&mut o, *req);
+                put_bytes(
+                    &mut o,
+                    only.get(..only.len().min(MAX_RELOAD_ONLY))
+                        .unwrap_or_default(),
+                );
+            }
+            Msg::Reloaded { req, outcome } => {
+                o.push(26);
+                u32le(&mut o, *req);
+                put_bytes(
+                    &mut o,
+                    outcome
+                        .get(..outcome.len().min(MAX_RELOAD_OUTCOME))
+                        .unwrap_or_default(),
+                );
+            }
             Msg::Csr { node, der } => {
                 o.push(16);
                 u32le(&mut o, *node);
@@ -475,6 +568,30 @@ impl Msg {
                     u32le(&mut o, *v);
                 }
                 for v in [avatars, cell_changes, overruns, census_xor, census_sum] {
+                    u64le(&mut o, *v);
+                }
+            }
+            Msg::ScriptStats {
+                joined,
+                events_in,
+                events_refused,
+                events_out,
+                events_dropped,
+                spawned,
+                component_writes,
+                escalations,
+            } => {
+                o.push(27);
+                for v in [
+                    joined,
+                    events_in,
+                    events_refused,
+                    events_out,
+                    events_dropped,
+                    spawned,
+                    component_writes,
+                    escalations,
+                ] {
                     u64le(&mut o, *v);
                 }
             }
@@ -571,6 +688,14 @@ impl Msg {
                 reason: r.u8()?,
             },
             13 => Msg::SeedAbort,
+            14 => Msg::Reload {
+                req: r.u32()?,
+                only: r.bytes(MAX_RELOAD_ONLY)?,
+            },
+            15 => Msg::ReloadResult {
+                req: r.u32()?,
+                outcome: r.bytes(MAX_RELOAD_OUTCOME)?,
+            },
             16 => Msg::Csr {
                 node: r.u32()?,
                 der: r.bytes(MAX_BYTES)?,
@@ -615,6 +740,24 @@ impl Msg {
                 session: r.u64()?,
                 entity: r.u64()?,
                 cell: r.u32()?,
+            },
+            27 => Msg::ScriptStats {
+                joined: r.u64()?,
+                events_in: r.u64()?,
+                events_refused: r.u64()?,
+                events_out: r.u64()?,
+                events_dropped: r.u64()?,
+                spawned: r.u64()?,
+                component_writes: r.u64()?,
+                escalations: r.u64()?,
+            },
+            25 => Msg::ReloadRequest {
+                req: r.u32()?,
+                only: r.bytes(MAX_RELOAD_ONLY)?,
+            },
+            26 => Msg::Reloaded {
+                req: r.u32()?,
+                outcome: r.bytes(MAX_RELOAD_OUTCOME)?,
             },
             _ => return Err(Malformed("unknown type")),
         };
@@ -801,6 +944,36 @@ mod tests {
                 reason: 1,
             },
             Msg::SeedAbort,
+            Msg::Reload {
+                req: 5,
+                only: b"example-freeroam-luau".to_vec(),
+            },
+            Msg::Reload {
+                req: 6,
+                only: Vec::new(),
+            },
+            Msg::ReloadResult {
+                req: 7,
+                outcome: b"{}".to_vec(),
+            },
+            Msg::ReloadRequest {
+                req: 8,
+                only: Vec::new(),
+            },
+            Msg::Reloaded {
+                req: 9,
+                outcome: b"{\"reloaded\":[]}".to_vec(),
+            },
+            Msg::ScriptStats {
+                joined: 1,
+                events_in: 2,
+                events_refused: 3,
+                events_out: 4,
+                events_dropped: 5,
+                spawned: 6,
+                component_writes: 7,
+                escalations: 8,
+            },
             Msg::Csr {
                 node: 3,
                 der: vec![1],
@@ -854,6 +1027,31 @@ mod tests {
     }
 
     #[test]
+    fn reload_messages_refuse_oversized_names_and_outcomes() {
+        // A hand-built Reload (type 14) whose name exceeds MAX_RELOAD_ONLY.
+        let mut b = vec![14u8];
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&u32::try_from(MAX_RELOAD_ONLY + 1).unwrap().to_le_bytes());
+        b.extend(std::iter::repeat_n(b'a', MAX_RELOAD_ONLY + 1));
+        assert!(Msg::decode(&b).is_err());
+        // Reloaded (type 26) above MAX_RELOAD_OUTCOME.
+        let mut b = vec![26u8];
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&u32::try_from(MAX_RELOAD_OUTCOME + 1).unwrap().to_le_bytes());
+        b.extend(std::iter::repeat_n(b'{', MAX_RELOAD_OUTCOME + 1));
+        assert!(Msg::decode(&b).is_err());
+        // The encoder never writes more than the decoder accepts.
+        let m = Msg::Reloaded {
+            req: 1,
+            outcome: vec![b'x'; MAX_RELOAD_OUTCOME + 10],
+        };
+        match Msg::decode(&m.encode()).unwrap() {
+            Msg::Reloaded { outcome, .. } => assert_eq!(outcome.len(), MAX_RELOAD_OUTCOME),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
     fn decoder_is_total_on_prefixes_and_flips() {
         for m in all() {
             let b = m.encode();
@@ -879,7 +1077,10 @@ mod tests {
         assert!(Msg::decode(&huge).is_err());
         // Row and deny counts above the caps are refused before anything is read.
         assert!(Msg::decode(&[10, 0xFF, 0xFF]).is_err(), "too many rows");
-        assert!(Msg::decode(&[11, 0xFF, 0xFF]).is_err(), "deny list too long");
+        assert!(
+            Msg::decode(&[11, 0xFF, 0xFF]).is_err(),
+            "deny list too long"
+        );
         assert!(Msg::decode(&[10, 1, 0, 33]).is_err(), "child name too long");
     }
 

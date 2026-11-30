@@ -258,6 +258,37 @@ impl CellWorker {
             .is_some_and(|c| c.despawn(entity, now))
     }
 
+    /// Edits the record of an entity this worker has authority over (the sim executor's synchronous writes: position,
+    /// heading, script components; contracts §5.1 `sim`, SR4). Only an ACTIVE entity of an ACTIVE, non-draining Cell
+    /// whose record is not poisoned can be written; OFFERING entities, ghosts and RECOVERING Cells refuse (`None`),
+    /// as do non-finite kinematics left by `f` (the edit is rolled back). The next Cell step publishes the change on
+    /// the stream and the next checkpoint carries it.
+    pub fn edit_record<R>(
+        &mut self,
+        entity: EntityId,
+        f: impl FnOnce(&mut vn_repl::EntityRecord) -> R,
+    ) -> Option<R> {
+        let poisoned = self.book.is_poisoned(entity);
+        let c = self
+            .cells
+            .values_mut()
+            .find(|c| c.phase() == CellPhase::Active && c.entities().contains_key(&entity))?;
+        if c.is_draining() || poisoned {
+            return None;
+        }
+        let h = c.hosted_mut(entity)?;
+        if !matches!(h.state, crate::cell::EntityState::Active) {
+            return None;
+        }
+        let before = h.record.clone();
+        let r = f(&mut h.record);
+        if !h.record.kin.is_finite() || h.record.id != before.id {
+            h.record = before;
+            return None;
+        }
+        Some(r)
+    }
+
     /// The hosted ACTIVE Cell holding `entity` (ACTIVE or OFFERING), for routing owner updates from a gateway's
     /// `ClientBatch` (which names the entity, not the Cell).
     pub fn cell_hosting(&self, entity: EntityId) -> Option<CellId> {
@@ -268,7 +299,7 @@ impl CellWorker {
     }
 
     /// Answers the cell manager's `AuthorityQuery{e}` (ADR-0003 §D7 forwarding chain): `Holder{epoch}` from the
-    /// Cell holding it ACTIVE, `Offering{k, Y, sig}` from a Cell that offered it to Y and has no Accept yet (the
+    /// Cell holding it ACTIVE (`HolderVia{epoch, link}` when it arrived by an Offer), `Offering{k, Y, sig}` from a Cell that offered it to Y and has no Accept yet (the
     /// target may already hold it at *k* + 1: T4code-9), else `Moved{k+1, Y, sig}` from a forwarding or accepted
     /// outgoing RTJ entry, with the answering Cell's fencing token. `None`: no Cell here knows it.
     pub fn answer_query(
@@ -288,8 +319,15 @@ impl CellWorker {
                         to: of.offer.header.target,
                         link: of.offer,
                     },
-                    crate::cell::EntityState::Active => AnswerKind::Holder {
-                        epoch: h.record.authority_epoch,
+                    crate::cell::EntityState::Active => match h.inbound {
+                        // The evidence it arrived by, so a chain broken at a fenced Cell can still be corroborated.
+                        vn_repl::InboundLink::Offer(link) => AnswerKind::HolderVia {
+                            epoch: h.record.authority_epoch,
+                            link,
+                        },
+                        _ => AnswerKind::Holder {
+                            epoch: h.record.authority_epoch,
+                        },
                     },
                 };
                 return Some((c.token(), answer));
@@ -395,13 +433,23 @@ impl CellWorker {
                 tracing::info!(node = %self.node, cell = %g.cell, lease = %g.lease_epoch, mode = ?g.mode, "lease granted");
                 None
             }
-            Message::LeaseRevoke { cell, lease_epoch } => {
-                if self
+            Message::LeaseRevoke {
+                cell,
+                lease_epoch,
+                drain,
+            } => {
+                let current = self
                     .cells
                     .get(&cell)
-                    .is_some_and(|c| c.token().lease_epoch <= lease_epoch)
-                {
-                    // TODO(M3): planned migration ships a snapshot and queued input (ADR-0003 §D3).
+                    .is_some_and(|c| c.token().lease_epoch <= lease_epoch);
+                if current && drain {
+                    // Planned migration (T4code-12): a final checkpoint, then the lease is surrendered and the cell
+                    // manager re-grants the Cell (Recover) to the target. TODO(M3): ship a snapshot and queued input
+                    // directly to the target (ADR-0003 §D3) instead of through the store.
+                    if let Some(c) = self.cells.get_mut(&cell) {
+                        c.begin_drain();
+                    }
+                } else if current {
                     self.cells.remove(&cell);
                 }
                 None
@@ -537,6 +585,18 @@ impl CellWorker {
                     out.extend(cell_out);
                     if cell.self_fenced {
                         tracing::warn!(cell = %id, "dropping self-fenced Cell");
+                    } else if cell.drained {
+                        tracing::info!(cell = %id, lease = %token.lease_epoch, "drained: final checkpoint durable, lease surrendered");
+                        out.push(Envelope {
+                            from: Endpoint::Worker(self.node),
+                            to: Endpoint::CellManager,
+                            lease: Some(token),
+                            body: Message::LeaseSurrender {
+                                cell: id,
+                                lease_epoch: token.lease_epoch,
+                                planned: true,
+                            },
+                        });
                     } else {
                         self.cells.insert(id, cell);
                     }
@@ -587,6 +647,7 @@ impl CellWorker {
                         body: Message::LeaseSurrender {
                             cell: id,
                             lease_epoch: token.lease_epoch,
+                            planned: false,
                         },
                     });
                 }

@@ -707,6 +707,31 @@ pub fn sample_messages() -> Vec<BusMessage> {
             payload: bytes(64, 8),
         }
         .into(),
+        Correction {
+            session: sid(5),
+            entity: eid(9),
+            ownership_epoch: OwnershipEpoch::new(3),
+            owner_seq: 0xFFFE,
+            kin: sample_kin(),
+        }
+        .into(),
+        OwnershipGrant {
+            session: sid(5),
+            entity: eid(9),
+            epoch: OwnershipEpoch::new(4),
+        }
+        .into(),
+        OwnershipRevoke {
+            session: sid(5),
+            entity: eid(9),
+            epoch: OwnershipEpoch::new(5),
+        }
+        .into(),
+        Kick {
+            session: sid(6),
+            reason: BoundedString::new("V8.vel".to_owned()).unwrap_or_default(),
+        }
+        .into(),
         CheckpointWrite {
             batch: sample_batch(token),
         }

@@ -139,6 +139,10 @@ pub enum Message {
         session: SessionId,
         /// The entity.
         entity: EntityId,
+        /// The ownership epoch the correction applies to.
+        ownership_epoch: OwnershipEpoch,
+        /// The last owner sequence the authority applied.
+        owner_seq: u16,
         /// The authoritative state.
         kin: Kinematics,
     },
@@ -246,12 +250,14 @@ pub enum Message {
         /// The reports.
         reports: Vec<LiveReport>,
     },
-    /// A FAULTED Cell surrenders its lease at once (ADR-0003 §D7).
+    /// A FAULTED Cell surrenders its lease at once (ADR-0003 §D7); a drained one after its final checkpoint.
     LeaseSurrender {
         /// The Cell.
         cell: CellId,
         /// Its lease epoch.
         lease_epoch: LeaseEpoch,
+        /// A planned release after a drain (`ReleaseReason::Released`), not a fault.
+        planned: bool,
     },
     /// Ask for a new EntityId block.
     IdBlockRequest {
@@ -270,6 +276,8 @@ pub enum Message {
         cell: CellId,
         /// The revoked epoch.
         lease_epoch: LeaseEpoch,
+        /// Planned (migration or drain): checkpoint, then surrender. Otherwise the Cell is dropped at once.
+        drain: bool,
     },
     /// Partition-map delta: the current lease of a Cell (or none).
     LeaseInfo {

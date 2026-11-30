@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-it"
-description = "ViNetwork M1 exit-criteria integration, chaos and soak tests (contracts §6 M1 row): a cluster of one on the real vn-bus, a bus-side test gateway, tick histograms, store latency, RTJ chaos and process-level child tests against vn-server"
+description = "ViNetwork M1 and M2 exit-criteria integration, chaos, soak and conformance tests (contracts §6 M1 and M2 rows): a cluster of one on the real vn-bus, a bus-side test gateway, tick histograms, store latency, RTJ chaos, process-level tests against the vn-server binary, the scripting runtime and the I5 sandbox gate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -30,11 +30,25 @@ tempfile = { workspace = true }
 tracing = { workspace = true }
 # Optional log capture in tests (`VN_IT_LOG=<filter>`), MIT, already a workspace dependency.
 tracing-subscriber = { workspace = true }
+# Process-level tests against the real binary: the census hash, the death-table RTOs and the checkpoint interval
+# come from vn-server's library (not a workspace dependency entry); summaries are JSON; the management client
+# reads child states (`status`); the mock map drives the vn-bot fleets.
+vn-server = { path = "../../server/vn-server" }
+vn-mgmt = { workspace = true }
+vn-mockworld = { workspace = true }
+serde_json = { workspace = true }
+# M2 runtime criteria (A6, reload, the example gamemode): the real executor and Luau host, public API only.
+vn-runtime-core = { workspace = true, features = ["fakes"] }
+vn-runtime-luau = { workspace = true }
+# The host API version the client core's executor uses (the only production embedder so far).
+vn-client-core = { workspace = true }
+
+# The no-Landlock wrapper (src/bin/vn-it-no-landlock.rs): a seccomp filter through seccompiler's safe API.
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-# The management client: the process-level tests read child states (`status`) from a running vn-server.
-vn-mgmt = { workspace = true }
 
 [lints]
 workspace = true

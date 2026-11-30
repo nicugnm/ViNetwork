@@ -76,8 +76,9 @@ pub struct RunArgs {
     /// Write a JSON summary (tick statistics, counters) here at exit.
     #[arg(long)]
     stats_out: Option<PathBuf>,
-    /// Test hook (child layout only): abort CHILD (e.g. `sim-0`) inside its next owner update, SECS seconds after
-    /// every child is ready. The crash ring attributes the abort; `cm` quarantines the session (ADR-0001 I3).
+    /// Test hook (child layout only): abort CHILD (e.g. `sim-0`, or `sim` for the cell worker hosting the most
+    /// entities) inside its next owner update, SECS seconds after every child is ready. The crash ring attributes
+    /// the abort; `cm` quarantines the session (ADR-0001 I3).
     #[arg(long, value_name = "CHILD@SECS")]
     seed_abort: Option<String>,
 }
@@ -167,7 +168,8 @@ fn run(a: RunArgs) -> Result<(), RunError> {
         None => None,
         Some(_) if cfg.single_process => {
             return Err(RunError::Usage(
-                "--seed-abort needs the child layout (--children or the production profile)".to_owned(),
+                "--seed-abort needs the child layout (--children or the production profile)"
+                    .to_owned(),
             ));
         }
         Some(s) => Some(crate::supervisor::parse_seed_abort(s).map_err(RunError::Usage)?),
@@ -254,14 +256,15 @@ fn run_single(
             c.token_key_path.display(),
             c.world.get()
         );
-        let mut report = tokio::time::interval(Duration::from_secs(10));
-        report.tick().await;
+        // The entity census every second, the same line as the supervisor's in the child layout.
+        let mut census = tokio::time::interval(Duration::from_secs(1));
+        census.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let stop = wait_for_stop(duration);
         tokio::pin!(stop);
         loop {
             tokio::select! {
                 _ = &mut stop => break,
-                _ = report.tick() => {}
+                _ = census.tick() => crate::dev::log_census(&c.workers),
             }
         }
         let summary = crate::summary::Summary::of_dev(&c);

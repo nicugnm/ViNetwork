@@ -335,8 +335,14 @@ fn epoch_inflation_is_a_gap_and_the_record_refutes_it() {
     let rec = w.record(ent(), 0, 1, verdict.fetch.unwrap());
     let verdict = v.on_record(&w, &rec, Tick::new(11));
     assert_eq!(verdict.outcome, Outcome::Gap);
-    assert!(verdict.event.is_none(), "a possibly raced record raises nothing");
-    assert!(v.verified(ent()).is_none(), "nothing verified on a stale record");
+    assert!(
+        verdict.event.is_none(),
+        "a possibly raced record raises nothing"
+    );
+    assert!(
+        v.verified(ent()).is_none(),
+        "nothing verified on a stale record"
+    );
     // The refetch's answer still names the old holder: the claim is refuted.
     let rec = w.record(ent(), 0, 1, verdict.fetch.expect("refetched at once"));
     let verdict = v.on_record(&w, &rec, Tick::new(12));
@@ -808,11 +814,21 @@ fn a_record_racing_an_honest_handoff_is_refetched_without_an_event() {
     // The raced record: the source at epoch 0.
     let verdict = v.on_record(&w, &w.record(ent(), 0, 1, f), Tick::new(201));
     assert_eq!(verdict.outcome, Outcome::Gap);
-    assert!(verdict.event.is_none(), "no A3.refuted against the honest target");
+    assert!(
+        verdict.event.is_none(),
+        "no A3.refuted against the honest target"
+    );
     // The refetch's answer after the Accept: the target at epoch 1.
-    let verdict = v.on_record(&w, &w.record(ent(), 1, 2, verdict.fetch.unwrap()), Tick::new(202));
+    let verdict = v.on_record(
+        &w,
+        &w.record(ent(), 1, 2, verdict.fetch.unwrap()),
+        Tick::new(202),
+    );
     assert_eq!(verdict.outcome, Outcome::Accepted);
     assert!(verdict.event.is_none());
     let r = v.verified(ent()).unwrap();
-    assert_eq!((r.epoch, r.holder.cell), (AuthorityEpoch::new(1), CellId::new(2)));
+    assert_eq!(
+        (r.epoch, r.holder.cell),
+        (AuthorityEpoch::new(1), CellId::new(2))
+    );
 }

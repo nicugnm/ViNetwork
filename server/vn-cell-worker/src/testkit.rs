@@ -418,6 +418,8 @@ pub struct FakeGateway {
     pub corrections: Vec<(SessionId, EntityId)>,
     /// Ownership revocations received.
     pub revocations: Vec<(SessionId, EntityId)>,
+    /// Ownership grants received (session, entity, epoch).
+    pub grants: Vec<(SessionId, EntityId, OwnershipEpoch)>,
     /// Kicks received.
     pub kicks: Vec<(SessionId, &'static str)>,
     /// Keyframes received.
@@ -524,6 +526,10 @@ pub struct Sim {
     /// Owner clients.
     pub clients: Vec<SimClient>,
     bus: VecDeque<Envelope>,
+    /// While true, owner updates are held back (a stalled gateway or server); released together when it turns false
+    /// (the burst a stall delivers in one tick).
+    pub hold_owner_updates: bool,
+    held: Vec<Envelope>,
     rng: Rng,
     sim: SimConfig,
     bounds: (f32, f32, f32, f32),
@@ -568,12 +574,15 @@ impl Sim {
                 events: Vec::new(),
                 corrections: Vec::new(),
                 revocations: Vec::new(),
+                grants: Vec::new(),
                 kicks: Vec::new(),
                 keyframes: 0,
                 resyncs: 0,
             },
             clients: Vec::new(),
             bus: VecDeque::new(),
+            hold_owner_updates: false,
+            held: Vec::new(),
             rng: Rng::new(sim.seed),
             sim,
             bounds,
@@ -837,7 +846,9 @@ impl Sim {
                     }
                 }
             }
-            Message::LeaseSurrender { cell, lease_epoch } => {
+            Message::LeaseSurrender {
+                cell, lease_epoch, ..
+            } => {
                 if self
                     .cm
                     .leases
@@ -1151,6 +1162,7 @@ impl Sim {
                 session,
                 entity,
                 kin,
+                ..
             } => {
                 self.gateway.corrections.push((session, entity));
                 if let Some(c) = self.clients.iter_mut().find(|c| c.session == session) {
@@ -1167,9 +1179,17 @@ impl Sim {
                     c.active = false;
                 }
             }
-            Message::OwnershipGrant { session, epoch, .. } => {
+            Message::OwnershipGrant {
+                session,
+                entity,
+                epoch,
+            } => {
+                self.gateway.grants.push((session, entity, epoch));
+                let kicked = self.gateway.kicks.iter().any(|(s, _)| *s == session);
                 if let Some(c) = self.clients.iter_mut().find(|c| c.session == session) {
                     c.ownership = epoch;
+                    // A re-grant (the ladder's hold ended) resumes a well-behaved client; a kicked one stays off.
+                    c.active = !kicked;
                 }
             }
             Message::Kick { session, reason } => {
@@ -1201,8 +1221,10 @@ impl Sim {
             if turn_now {
                 c.target_vel = Vec3::new(angle.cos() * speed, angle.sin() * speed, 0.0);
             }
-            // Turn away from the world edge well before reaching it.
-            let margin = 20.0;
+            // Turn away from the world edge well before reaching it: beyond the stopping distance at the bounded
+            // acceleration, so no body is stopped by the clamp below (that would be a reported velocity its motion
+            // contradicts, a V8.vel failure of the client's own making).
+            let margin = (speed * speed / (2.0 * CLIENT_ACCEL) + 5.0).max(20.0);
             if (c.pos.x < x0 + margin && c.target_vel.x < 0.0)
                 || (c.pos.x > x1 - margin && c.target_vel.x > 0.0)
             {
@@ -1247,12 +1269,17 @@ impl Sim {
             // The gateway routes to the holder (oracle routing: the gateway's own view is tested separately).
             let holders = self.holders(u.entity);
             if let Some((_, cell, _)) = holders.first().copied() {
-                self.bus.push_back(Envelope {
+                let env = Envelope {
                     from: Endpoint::Gateway(GATEWAY),
                     to: Endpoint::Cell(cell),
                     lease: None,
                     body: Message::Owner(u),
-                });
+                };
+                if self.hold_owner_updates {
+                    self.held.push(env);
+                } else {
+                    self.bus.push_back(env);
+                }
             }
         }
         let _ = now;
@@ -1283,7 +1310,11 @@ impl Sim {
     /// Runs one tick of the whole cluster.
     pub fn step(&mut self) {
         let now = self.now;
-        // 1. Deliver everything sent last tick.
+        // 1. Deliver everything sent last tick (and a released burst of held owner updates).
+        if !self.hold_owner_updates && !self.held.is_empty() {
+            let held = std::mem::take(&mut self.held);
+            self.bus.extend(held);
+        }
         let pending: Vec<Envelope> = self.bus.drain(..).collect();
         for env in pending {
             let Some(dest) = self.route(env.to) else {

@@ -31,9 +31,17 @@
 //!   a Correction, at most once per 500 ms correction round trip `[INVENTED]`. Otherwise one glitch becomes five
 //!   failures, and repeated snap-backs poison the server's velocity estimate.
 //! - A **Correction** carries the last accepted position and the **server-derived** velocity (V8: v_d is the
-//!   server's truth), so a well-behaved client re-converges instead of locking out.
-//! - Owner updates an OFFERING source **forwards** are validated on the source's receive tick, and an **Offer**
-//!   carries the source's movement clock and derived-velocity window, so a handoff does not look like slow motion.
+//!   server's truth), so a well-behaved client re-converges instead of locking out. It names the ownership epoch and
+//!   the last applied `owner_seq`, and reaches the client through the session's gateway (bus `Correction`).
+//! - Movement Δt comes from the owner's **send clock** (`owner_seq` at the client's rate, bounded by server time:
+//!   `vn_repl::movement::SendClock`), never from the server receive tick, so a late tick or a burst delivered after
+//!   a stall is not charged to the client (T4code-10, T4secu-2). A target continues the source's clock at handoff.
+//! - **Revocation is temporary** `[INVENTED]` reading of "revoke": ownership the ladder revoked is held server-side
+//!   for [`cell::REGRANT_AFTER`] (2 s), then re-granted to the same session at the next ownership epoch with a
+//!   Correction; a kicked session or a quarantined entity is not re-granted.
+//! - A **planned migration** (`CellLeaseRevoke{Migration|Drain}`, the cell manager's rebalancing) drains the Cell: no
+//!   owner updates, Offers or handoffs, a final checkpoint, then the lease is released and the Cell is re-granted
+//!   elsewhere, which restores it from that checkpoint through the A4 sweep.
 //! - **C4 reports** include incoming RTJ entries naming the fenced Cell (`LiveState::Passed`) and RTJ entries of
 //!   entities named by its last batch; `CellFenced` carries that `named` list `[INVENTED field]`.
 //! - A target acknowledges an arrival (`ArrivalCheckpointed`) when its committed batch holds the entity as a record
@@ -69,7 +77,8 @@ pub mod worker;
 pub mod testkit;
 
 pub use bus_binding::{
-    BindingConfig, BindingStats, CertKeyRing, PlayerDirectory, SessionTable, WorkerBinding,
+    BindingConfig, BindingStats, CertKeyRing, ClientScriptEvent, MAX_CLIENT_EVENTS,
+    PlayerDirectory, SessionTable, WorkerBinding,
 };
 pub use cell::{Cell, CellPhase, EntityState, Ghost, Hosted};
 pub use config::WorkerConfig;

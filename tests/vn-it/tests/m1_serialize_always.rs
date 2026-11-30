@@ -75,6 +75,9 @@ async fn scenario(mode: Mode) -> Paths {
             }
         }
     }
+    // The final census once in-flight handoffs settled: a client may be mid-transfer at the last tick (wave-3: an
+    // instantaneous census counted an OFFERING entity as lost in 1 of 8 release runs).
+    let (lost, dup) = c.settled_census(Duration::from_secs(2)).await;
     let bus = c.bus_totals();
     let kinds: Vec<TransportKind> = c
         .nodes
@@ -126,8 +129,10 @@ async fn scenario(mode: Mode) -> Paths {
     assert!(written >= 8, "checkpoints written {written}");
     assert!(g.stats.deltas > 0 && g.stats.keyframes >= 4 && c.routes.via_gateway > 0);
     assert!(c.duplicates.is_empty(), "{:?}", c.duplicates);
-    let (lost, dup) = c.census();
-    assert!(lost.is_empty() && dup.is_empty());
+    assert!(
+        lost.is_empty() && dup.is_empty(),
+        "lost {lost:?} dup {dup:?}"
+    );
     assert_eq!(c.routes.misrouted, 0);
     assert_eq!(c.routes.corrections, 0, "honest movement was rejected");
     assert!(c.live_bus_events().is_empty());

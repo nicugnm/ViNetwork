@@ -249,7 +249,11 @@ mod tests {
         assert!(!b.is_drifting(N));
         // 182 ppm: within bounds.
         let vs = beats(&mut b, t, 29, 26, 6_000, 182);
-        assert!(vs.iter().filter_map(|v| v.drift_ppm).any(|p| (p - 182.0).abs() < 2.0));
+        assert!(
+            vs.iter()
+                .filter_map(|v| v.drift_ppm)
+                .any(|p| (p - 182.0).abs() < 2.0)
+        );
         assert!(!b.is_drifting(N));
     }
 

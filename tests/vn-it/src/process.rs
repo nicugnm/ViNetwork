@@ -20,6 +20,17 @@ pub fn bot_binary() -> Result<PathBuf, String> {
     binary("vn-bot", "VN_BOT_BIN")
 }
 
+/// The `vn` developer CLI (`cargo build -p vn-cli`), located like [`server_binary`] (`$VN_BIN` overrides).
+pub fn vn_binary() -> Result<PathBuf, String> {
+    binary("vn", "VN_BIN")
+}
+
+/// The headless mock client (`cargo build -p vn-mock-client`), located like [`server_binary`]
+/// (`$VN_MOCK_CLIENT_BIN` overrides).
+pub fn mock_client_binary() -> Result<PathBuf, String> {
+    binary("vn-mock-client", "VN_MOCK_CLIENT_BIN")
+}
+
 fn binary(name: &str, var: &str) -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var(var) {
         let p = PathBuf::from(p);

@@ -48,6 +48,39 @@ impl BitWriter {
         }
     }
 
+    /// [`BitWriter::new`] with room for `capacity` bytes reserved up front (at most `max_bytes`): one allocation
+    /// for a writer whose final size is known roughly (snapshot chunks, records).
+    pub fn with_capacity(max_bytes: usize, capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity.min(max_bytes)),
+            bit_len: 0,
+            max_bytes,
+        }
+    }
+
+    /// Drops everything after the first `bits` bits (no-op if fewer were written): a caller that wrote a record
+    /// speculatively rolls it back. Padding bits of the last byte are cleared, so later writes stay exact.
+    pub fn truncate(&mut self, bits: u64) {
+        if bits >= self.bit_len {
+            return;
+        }
+        self.bit_len = bits;
+        let keep = usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX);
+        self.buf.truncate(keep);
+        let used = (bits % 8) as u32;
+        if used > 0
+            && let Some(last) = self.buf.last_mut()
+        {
+            *last &= (1u8 << used).wrapping_sub(1);
+        }
+    }
+
+    /// Clears the writer, keeping its allocation.
+    pub fn clear(&mut self) {
+        self.buf.clear();
+        self.bit_len = 0;
+    }
+
     /// Bits written so far.
     pub fn bit_len(&self) -> u64 {
         self.bit_len
@@ -71,27 +104,23 @@ impl BitWriter {
                 max: self.max_bytes,
             });
         }
+        if bits == 0 {
+            return Ok(());
+        }
         if self.buf.len() < bytes_needed {
             self.buf.resize(bytes_needed, 0);
         }
-        let mut remaining = bits;
-        let mut v = value;
-        let mut pos = self.bit_len;
-        while remaining > 0 {
-            let byte_idx = usize::try_from(pos / 8).map_err(|_| BitError::Capacity {
-                max: self.max_bytes,
-            })?;
-            let bit_off = (pos % 8) as u32;
-            // bit_off < 8, so the subtraction cannot wrap.
-            let take = 8u32.wrapping_sub(bit_off).min(remaining);
-            let mask: u64 = (1u64 << take).wrapping_sub(1);
-            let chunk = (v & mask) as u8;
-            if let Some(b) = self.buf.get_mut(byte_idx) {
-                *b |= chunk << bit_off;
+        // One shift and at most 9 byte ORs (value < 2^64, offset < 8: 72 bits): the bits above `bit_len` in the
+        // last byte are always zero (`truncate` keeps that invariant).
+        let start = usize::try_from(self.bit_len / 8).map_err(|_| BitError::Capacity {
+            max: self.max_bytes,
+        })?;
+        let off = (self.bit_len % 8) as u32;
+        let le = (u128::from(value) << off).to_le_bytes();
+        if let Some(dst) = self.buf.get_mut(start..bytes_needed) {
+            for (d, b) in dst.iter_mut().zip(le.iter()) {
+                *d |= *b;
             }
-            v = v.checked_shr(take).unwrap_or(0);
-            remaining = remaining.saturating_sub(take);
-            pos = pos.saturating_add(u64::from(take));
         }
         self.bit_len = new_len;
         Ok(())
@@ -173,23 +202,33 @@ impl<'a> BitReader<'a> {
                 needed: bits.saturating_sub(u32::try_from(rem).unwrap_or(u32::MAX)),
             });
         }
-        let mut out: u64 = 0;
-        let mut got: u32 = 0;
-        while got < bits {
-            let byte_idx =
-                usize::try_from(self.pos / 8).map_err(|_| BitError::Eof { needed: bits })?;
-            let bit_off = (self.pos % 8) as u32;
-            // bit_off < 8 and got < bits inside the loop.
-            let take = 8u32.wrapping_sub(bit_off).min(bits.wrapping_sub(got));
-            let byte = *self.buf.get(byte_idx).ok_or(BitError::Eof {
-                needed: bits.saturating_sub(got),
-            })?;
-            let mask: u64 = (1u64 << take).wrapping_sub(1);
-            let chunk = (u64::from(byte) >> bit_off) & mask;
-            out |= chunk << got;
-            got = got.saturating_add(take);
-            self.pos = self.pos.saturating_add(u64::from(take));
+        if bits == 0 {
+            return Ok(0);
         }
+        // Gather the ≤ 9 bytes the field spans into one word, then shift and mask.
+        let start = usize::try_from(self.pos / 8).map_err(|_| BitError::Eof { needed: bits })?;
+        let end_bit = self.pos.saturating_add(u64::from(bits));
+        let end =
+            usize::try_from(end_bit.div_ceil(8)).map_err(|_| BitError::Eof { needed: bits })?;
+        let src = self
+            .buf
+            .get(start..end)
+            .ok_or(BitError::Eof { needed: bits })?;
+        let mut word = [0u8; 16];
+        for (d, b) in word.iter_mut().zip(src.iter()) {
+            *d = *b;
+        }
+        let off = (self.pos % 8) as u32;
+        let v = u128::from_le_bytes(word) >> off;
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits).wrapping_sub(1)
+        };
+        // Truncation to the low 64 bits is the point: the mask keeps exactly `bits` of them.
+        #[allow(clippy::cast_possible_truncation)]
+        let out = (v as u64) & mask;
+        self.pos = end_bit;
         Ok(out)
     }
 
@@ -282,6 +321,57 @@ mod tests {
                 prop_assert_eq!(r.read(bits).unwrap(), v);
             }
             prop_assert!(r.finish().is_ok());
+        }
+
+        /// The word-wide writer and reader are bit-exact with the reference layout (LSB-first, little-endian bytes,
+        /// one bit at a time), so the wire format did not change when they replaced the per-byte loops.
+        #[test]
+        fn prop_layout_matches_the_bitwise_reference(fields in proptest::collection::vec((any::<u64>(), 0u32..=64), 0..40)) {
+            let mut w = BitWriter::new(1024);
+            let mut reference: Vec<u8> = Vec::new();
+            let mut pos = 0u64;
+            for (v, bits) in &fields {
+                let v = if *bits == 64 { *v } else { v & ((1u64 << bits) - 1) };
+                w.write(v, *bits).unwrap();
+                for i in 0..*bits {
+                    let byte = (pos / 8) as usize;
+                    if reference.len() <= byte {
+                        reference.push(0);
+                    }
+                    reference[byte] |= (((v >> i) & 1) as u8) << (pos % 8);
+                    pos += 1;
+                }
+            }
+            prop_assert_eq!(w.bit_len(), pos);
+            prop_assert_eq!(w.as_bytes(), reference.as_slice());
+            let mut r = BitReader::new(&reference);
+            for (v, bits) in &fields {
+                let v = if *bits == 64 { *v } else { v & ((1u64 << bits) - 1) };
+                prop_assert_eq!(r.read(*bits).unwrap(), v);
+            }
+        }
+
+        /// A speculative write rolled back with `truncate` leaves exactly the bytes of never having written it.
+        #[test]
+        fn prop_truncate_rolls_back_exactly(a in proptest::collection::vec((any::<u64>(), 1u32..=64), 0..10), b in proptest::collection::vec((any::<u64>(), 1u32..=64), 1..10), c in proptest::collection::vec((any::<u64>(), 1u32..=64), 0..10)) {
+            let mask = |v: u64, bits: u32| if bits == 64 { v } else { v & ((1u64 << bits) - 1) };
+            let mut w = BitWriter::new(1024);
+            let mut plain = BitWriter::new(1024);
+            for (v, bits) in &a {
+                w.write(mask(*v, *bits), *bits).unwrap();
+                plain.write(mask(*v, *bits), *bits).unwrap();
+            }
+            let mark = w.bit_len();
+            for (v, bits) in &b {
+                w.write(mask(*v, *bits), *bits).unwrap();
+            }
+            w.truncate(mark);
+            for (v, bits) in &c {
+                w.write(mask(*v, *bits), *bits).unwrap();
+                plain.write(mask(*v, *bits), *bits).unwrap();
+            }
+            prop_assert_eq!(w.bit_len(), plain.bit_len());
+            prop_assert_eq!(w.into_bytes(), plain.into_bytes());
         }
 
         #[test]

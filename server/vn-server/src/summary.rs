@@ -66,6 +66,37 @@ pub struct Summary {
     pub resyncs: u64,
     /// Owner records that did not re-encode.
     pub bad_records: u64,
+    /// Resources and their scripts (M2).
+    pub scripts: ScriptSummary,
+}
+
+/// Resources and scripts over every executor of the run.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ScriptSummary {
+    /// Resources loaded at exit, start order.
+    pub resources: Vec<String>,
+    /// The resources generation at exit (1 = no reload).
+    pub generation: u64,
+    /// `player.joined` deliveries.
+    pub joined: u64,
+    /// Client → server events delivered to handlers.
+    pub events_in: u64,
+    /// Client → server events refused by the executors.
+    pub events_refused: u64,
+    /// Server → client events sent (per session).
+    pub events_out: u64,
+    /// Server → client events dropped.
+    pub events_dropped: u64,
+    /// Entities scripts spawned.
+    pub spawned: u64,
+    /// Script component writes.
+    pub component_writes: u64,
+    /// Client → sim script events the edge relayed.
+    pub edge_events_in: u64,
+    /// Server → client script events the edge queued.
+    pub edge_events_out: u64,
+    /// `ClientDelivery` payloads the edge refused.
+    pub edge_deliveries_refused: u64,
 }
 
 impl Summary {
@@ -112,6 +143,24 @@ impl Summary {
             frames: e.frames.load(Ordering::Relaxed),
             resyncs: e.resyncs.load(Ordering::Relaxed),
             bad_records: e.bad_records.load(Ordering::Relaxed),
+            scripts: {
+                let k = c.scripts.counters();
+                let (generation, res) = c.scripts.current();
+                ScriptSummary {
+                    resources: res.names().iter().map(|n| n.as_str().to_owned()).collect(),
+                    generation,
+                    joined: k.joined.load(Ordering::Relaxed),
+                    events_in: k.events_in.load(Ordering::Relaxed),
+                    events_refused: k.events_refused.load(Ordering::Relaxed),
+                    events_out: k.events_out.load(Ordering::Relaxed),
+                    events_dropped: k.events_dropped.load(Ordering::Relaxed),
+                    spawned: k.spawned.load(Ordering::Relaxed),
+                    component_writes: k.component_writes.load(Ordering::Relaxed),
+                    edge_events_in: e.script_events.load(Ordering::Relaxed),
+                    edge_events_out: e.script_events_out.load(Ordering::Relaxed),
+                    edge_deliveries_refused: e.deliveries_refused.load(Ordering::Relaxed),
+                }
+            },
         }
     }
 
@@ -120,7 +169,7 @@ impl Summary {
         let changes: u64 = self.workers.iter().map(|w| w.cell_changes).sum();
         let avatars: u64 = self.workers.iter().map(|w| w.avatars).sum();
         format!(
-            "ticks {} p50 {} us p99 {} us p99.9 {} us max {} us | sessions {} (gateway {}) avatars {} cell changes {} | cells leased {} | edge in {} out {} drops {} batches {} frames {} resyncs {}",
+            "ticks {} p50 {} us p99 {} us p99.9 {} us max {} us | sessions {} (gateway {}) avatars {} cell changes {} | cells leased {} | edge in {} out {} drops {} batches {} frames {} resyncs {} | scripts {} gen {} joined {} events in {} out {} refused {} spawned {}",
             self.ticks,
             self.tick_p50_us,
             self.tick_p99_us,
@@ -136,7 +185,14 @@ impl Summary {
             self.datagrams[2],
             self.batches,
             self.frames,
-            self.resyncs
+            self.resyncs,
+            self.scripts.resources.len(),
+            self.scripts.generation,
+            self.scripts.joined,
+            self.scripts.events_in,
+            self.scripts.events_out,
+            self.scripts.events_refused,
+            self.scripts.spawned
         )
     }
 

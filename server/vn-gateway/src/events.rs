@@ -143,6 +143,9 @@ pub enum EventReject {
     /// The input digest is on the F-7 drop list.
     #[error("input digest dropped after an attributed fault")]
     Poisoned,
+    /// The payload does not validate against its declared record (P1).
+    #[error("event payload does not match its declared record")]
+    Invalid,
 }
 
 impl EventReject {
@@ -156,6 +159,7 @@ impl EventReject {
             EventReject::Rate => ("net.cap_exceeded", "IDL.rate"),
             EventReject::AttestCap => ("net.cap_exceeded", "§5.11.attest"),
             EventReject::Poisoned => ("flt.quarantine", "F-7.digest"),
+            EventReject::Invalid => ("val.idl_reject", "IDL.validate"),
         }
     }
 }
@@ -179,10 +183,11 @@ pub fn encode_event(type_id: u16, version: SchemaVersion, payload: &[u8]) -> Vec
     v
 }
 
-/// Per-session per-type buckets (bounded by the registry size).
+/// Per-session per-type buckets (bounded by the registry sizes).
 #[derive(Debug, Default, Clone)]
 pub struct SessionEventRates {
     buckets: HashMap<u16, TokenBucket>,
+    script: HashMap<(vn_types::ResourceId, String), TokenBucket>,
 }
 
 impl SessionEventRates {
@@ -193,6 +198,22 @@ impl SessionEventRates {
             .entry(schema.type_id)
             .or_insert_with(|| TokenBucket::full(schema.rate));
         b.try_take(schema.rate, 1.0, now)
+    }
+
+    /// Checks a script event of `(resource, event)` against its declared rate and burst (keys come only from the
+    /// world's [`crate::scripts::ScriptRegistry`], so the map is bounded by it).
+    pub fn admit_script(
+        &mut self,
+        resource: &vn_types::ResourceId,
+        event: &str,
+        rate: Rate,
+        now: Instant,
+    ) -> bool {
+        let b = self
+            .script
+            .entry((resource.clone(), event.to_owned()))
+            .or_insert_with(|| TokenBucket::full(rate));
+        b.try_take(rate, 1.0, now)
     }
 }
 

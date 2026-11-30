@@ -465,13 +465,15 @@ impl MovementValidator {
     ) -> Result<MoveAccepted, MoveRule> {
         let recv = tick_us(now);
         let first = self.clock.is_none();
+        let period = 1_000_000i64
+            .checked_div(i64::from(limits.nominal_up_hz.max(1)))
+            .unwrap_or(1_000_000);
         let clock = self.clock.take().unwrap_or_else(|| {
             // The first owner update starts the clock one period before its receipt; it carries no velocity
             // continuity with the server-side state the entity started from.
             SendClock::new(
                 seq.wrapping_sub(1),
-                self.last_vt
-                    .max(recv.saturating_sub(1_000_000 / i64::from(limits.nominal_up_hz.max(1)))),
+                self.last_vt.max(recv.saturating_sub(period)),
                 limits.nominal_up_hz,
             )
         });
@@ -852,7 +854,10 @@ mod tests {
     /// Runs the simulation through `validate_owner` (`owner = true`) or the receive-tick `validate`; returns the
     /// rejections by rule.
     fn simulate(sim: &Sim, owner: bool) -> Vec<MoveRule> {
-        simulate_at(sim, owner).into_iter().map(|(_, r)| r).collect()
+        simulate_at(sim, owner)
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect()
     }
 
     /// [`simulate`] with the receive time (µs) of each rejection.
@@ -874,7 +879,11 @@ mod tests {
             if rng(&mut r) % 1000 < sim.loss_per_mille {
                 continue;
             }
-            let jitter = if sim.jitter_us > 0 { (rng(&mut r) % (sim.jitter_us as u64)) as i64 } else { 0 };
+            let jitter = if sim.jitter_us > 0 {
+                (rng(&mut r) % (sim.jitter_us as u64)) as i64
+            } else {
+                0
+            };
             let mut at = t + sim.base_us + jitter;
             if let Some((a, b)) = sim.stall
                 && at >= a
@@ -937,7 +946,10 @@ mod tests {
             speed: cruise,
         };
         let by_receive = simulate(&sim, false);
-        assert!(!by_receive.is_empty(), "receive-tick timing charges the stall to the client");
+        assert!(
+            !by_receive.is_empty(),
+            "receive-tick timing charges the stall to the client"
+        );
         let by_send = simulate(&sim, true);
         assert!(by_send.is_empty(), "rejected: {by_send:?}");
     }
@@ -957,7 +969,12 @@ mod tests {
                 speed: shuttle,
             };
             let r = simulate(&sim, true);
-            assert!(r.is_empty(), "loss {loss}‰: {} rejects {:?}", r.len(), &r[..r.len().min(8)]);
+            assert!(
+                r.is_empty(),
+                "loss {loss}‰: {} rejects {:?}",
+                r.len(),
+                &r[..r.len().min(8)]
+            );
         }
     }
 
@@ -983,7 +1000,10 @@ mod tests {
         let r = run(40_000);
         assert!(r.is_empty(), "25 Hz: {r:?}");
         let r = run(50_000);
-        assert!(r.iter().all(|(at, _)| *at < 1_500_000), "20 Hz after the estimate: {r:?}");
+        assert!(
+            r.iter().all(|(at, _)| *at < 1_500_000),
+            "20 Hz after the estimate: {r:?}"
+        );
         assert!(r.len() <= 4, "20 Hz: {r:?}");
     }
 
@@ -1000,10 +1020,19 @@ mod tests {
         for i in 1..=120u64 {
             seq = seq.wrapping_add(3);
             let nx = x + 3.0 * 6.9 / 30.0;
-            match v.validate_owner(&l, Vec3::new(nx, 0.0, 0.0), Vec3::new(20.7, 0.0, 0.0), Tick::new(i), seq) {
+            match v.validate_owner(
+                &l,
+                Vec3::new(nx, 0.0, 0.0),
+                Vec3::new(20.7, 0.0, 0.0),
+                Tick::new(i),
+                seq,
+            ) {
                 Ok(_) => x = nx,
                 Err(rule) => {
-                    assert!(!matches!(rule, MoveRule::Rate | MoveRule::Malformed), "{rule:?}");
+                    assert!(
+                        !matches!(rule, MoveRule::Rate | MoveRule::Malformed),
+                        "{rule:?}"
+                    );
                     first_reject.get_or_insert(i);
                     // Corrected: the cheater continues from the server's position.
                     x = v.position().x;
@@ -1011,10 +1040,17 @@ mod tests {
                 }
             }
         }
-        assert!(first_reject.is_some_and(|i| i <= 45), "caught within 1.5 s: {first_reject:?}");
+        assert!(
+            first_reject.is_some_and(|i| i <= 45),
+            "caught within 1.5 s: {first_reject:?}"
+        );
         // 4 s of real time: at most the path budget per second plus the lead's worth of v_max.
         let bound = 4.0 * l.path_budget() + 7.0 * (SEND_CLOCK_LEAD as f32 / 1e6) + 1.0;
-        assert!(x <= bound, "accepted {x} m, bound {bound} m (attempted {} m)", 120.0 * 3.0 * 6.9 / 30.0);
+        assert!(
+            x <= bound,
+            "accepted {x} m, bound {bound} m (attempted {} m)",
+            120.0 * 3.0 * 6.9 / 30.0
+        );
     }
 
     /// A paused client (2 s without updates, the game froze) resumes without a rejection.
@@ -1025,14 +1061,26 @@ mod tests {
         let mut x = 0.0f32;
         for i in 1..=60u16 {
             x += 10.0 / 30.0;
-            v.validate_owner(&l, Vec3::new(x, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Tick::new(u64::from(i)), i)
-                .unwrap();
+            v.validate_owner(
+                &l,
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 0.0),
+                Tick::new(u64::from(i)),
+                i,
+            )
+            .unwrap();
         }
         // Frozen for 2 s, then the next update (seq + 1) a little further on.
         for (k, i) in (61..=90u16).enumerate() {
             x += 10.0 / 30.0;
             let tick = Tick::new(120 + k as u64);
-            let r = v.validate_owner(&l, Vec3::new(x, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), tick, i);
+            let r = v.validate_owner(
+                &l,
+                Vec3::new(x, 0.0, 0.0),
+                Vec3::new(10.0, 0.0, 0.0),
+                tick,
+                i,
+            );
             assert!(r.is_ok(), "update {i}: {r:?}");
         }
     }
@@ -1042,7 +1090,8 @@ mod tests {
     fn stale_sequences_are_malformed() {
         let l = MovementLimits::for_speed(7.0);
         let mut v = MovementValidator::new(&l, Vec3::ZERO, Tick::new(0));
-        v.validate_owner(&l, Vec3::new(0.2, 0.0, 0.0), Vec3::ZERO, Tick::new(1), 5).unwrap();
+        v.validate_owner(&l, Vec3::new(0.2, 0.0, 0.0), Vec3::ZERO, Tick::new(1), 5)
+            .unwrap();
         assert_eq!(
             v.validate_owner(&l, Vec3::new(0.2, 0.0, 0.0), Vec3::ZERO, Tick::new(2), 5),
             Err(MoveRule::Malformed)
@@ -1051,7 +1100,10 @@ mod tests {
             v.validate_owner(&l, Vec3::new(0.2, 0.0, 0.0), Vec3::ZERO, Tick::new(2), 4),
             Err(MoveRule::Malformed)
         );
-        assert!(v.validate_owner(&l, Vec3::new(0.4, 0.0, 0.0), Vec3::ZERO, Tick::new(2), 6).is_ok());
+        assert!(
+            v.validate_owner(&l, Vec3::new(0.4, 0.0, 0.0), Vec3::ZERO, Tick::new(2), 6)
+                .is_ok()
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Gateway traffic and `auth` session control (ADR-0002 §D3, §D9 rows 1 and 9; contracts T4, T12, P6, §5.11).
 
+use vn_repl::Kinematics;
 use vn_types::{
     BoundedBytes, BoundedString, BoundedVec, Decode, DecodeError, Encode, EncodeError, EntityId,
     NodeId, OwnershipEpoch, PlayerId, Reader, ResourceId, Role, RoleSet, SessionId, Tick,
@@ -8,7 +9,7 @@ use vn_types::{
 };
 
 use super::common::{Digest32, Receipt, Signature};
-use crate::authz::{AUTH, GATEWAY};
+use crate::authz::{AUTH, CELL_WORKER, GATEWAY};
 
 /// Items per `ClientBatch`: ≤256 `[INVENTED]`.
 pub const CLIENT_BATCH_MAX_ITEMS: usize = 256;
@@ -196,6 +197,118 @@ bus_message!(ClientDelivery {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "contracts §5.2 server→client",
+});
+
+// ---- Cell → gateway session control (ADR-0003 §D8 ladder, ADR-0002 §D5 CONTROL) ---------------------------------
+//
+// The authority Cell of an owned entity tells the session's bound gateway what the client must apply: a Correction
+// after a refused movement update, an ownership grant or revocation, or a kick. The header carries the sending
+// Cell's lease (B7), and the gateway acts only if that Cell is the entity's verified holder (A3) and the session is
+// bound to it; it re-encodes each one as the client's CONTROL message (`vn_proto::replctl`, `vn_proto::control`).
+
+wire_struct! {
+    /// `Correction{session, entity, ownership_epoch, owner_seq, kin}`: the authority refused the client's movement
+    /// (ADR-0003 §D8) and pins the owned entity to `kin` (the last accepted position, the server-derived velocity).
+    pub struct Correction {
+        /// The owning session.
+        pub session: SessionId,
+        /// The entity.
+        pub entity: EntityId,
+        /// The ownership epoch the correction applies to.
+        pub ownership_epoch: OwnershipEpoch,
+        /// The last owner sequence the authority applied (the client rebases what it sent after it).
+        pub owner_seq: u16,
+        /// The authoritative state.
+        pub kin: Kinematics,
+    }
+}
+bus_message!(Correction {
+    ty: 0x1203,
+    max: 96,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: GATEWAY,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 §D8 Correction; ADR-0002 §D5 CONTROL 0x0105; the sender is the entity's holder (A3)",
+});
+
+wire_struct! {
+    /// `OwnershipGrant{session, entity, epoch}`: the session simulates the entity from `epoch` on (A5: only the
+    /// authority Cell grants).
+    pub struct OwnershipGrant {
+        /// The new owner.
+        pub session: SessionId,
+        /// The entity.
+        pub entity: EntityId,
+        /// The new ownership epoch.
+        pub epoch: OwnershipEpoch,
+    }
+}
+bus_message!(OwnershipGrant {
+    ty: 0x1204,
+    max: 32,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: GATEWAY,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 §D8; A5; ADR-0002 §D5 CONTROL 0x0103",
+});
+
+wire_struct! {
+    /// `OwnershipRevoke{session, entity, epoch}`: the session stops simulating the entity; `epoch` is the new
+    /// ownership epoch (records of older epochs are refused).
+    pub struct OwnershipRevoke {
+        /// The previous owner.
+        pub session: SessionId,
+        /// The entity.
+        pub entity: EntityId,
+        /// The ownership epoch after the revocation.
+        pub epoch: OwnershipEpoch,
+    }
+}
+bus_message!(OwnershipRevoke {
+    ty: 0x1205,
+    max: 32,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: GATEWAY,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 §D8 ladder (5 failures / 60 s); ADR-0002 §D5 CONTROL 0x0104",
+});
+
+wire_struct! {
+    /// `Kick{session, reason}`: the gateway disconnects the session (ladder: 10 failures / 60 s; Q2 quarantine).
+    pub struct Kick {
+        /// The session.
+        pub session: SessionId,
+        /// The rule that caused it (`validation.toml` rule name or `quarantine`).
+        pub reason: BoundedString<32>,
+    }
+}
+bus_message!(Kick {
+    ty: 0x1206,
+    max: 48,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: GATEWAY,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 §D8 ladder; contracts §5.11; threat model §6",
 });
 
 wire_struct! {

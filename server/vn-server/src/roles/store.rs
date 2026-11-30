@@ -30,7 +30,10 @@ pub fn replica_id(data_dir: &std::path::Path, first: NodeId) -> std::io::Result<
     match std::fs::read_to_string(&p) {
         Ok(s) => {
             let v: u32 = s.trim().parse().map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "data/store/replica.id is not a number")
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "data/store/replica.id is not a number",
+                )
             })?;
             if v == 0 {
                 return Err(std::io::Error::new(
@@ -74,7 +77,8 @@ pub async fn run(
     clock: TickClock,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let replica = replica_id(data_dir, node).map_err(|e| anyhow::anyhow!("store replica id: {e}"))?;
+    let replica =
+        replica_id(data_dir, node).map_err(|e| anyhow::anyhow!("store replica id: {e}"))?;
     tracing::info!(%node, %replica, "store: bus node and stable Raft replica id");
     let mut opts = StoreOptions::new(replica);
     opts.partitions = partitions;
@@ -108,7 +112,9 @@ pub async fn run(
                     tracing::warn!(error = %e, "store shutdown");
                 }
             }
-            Err(_) => tracing::debug!("store still shared at stop; its files close with the process"),
+            Err(_) => {
+                tracing::debug!("store still shared at stop; its files close with the process")
+            }
         }
     });
     Ok(())
@@ -121,11 +127,20 @@ mod tests {
     #[test]
     fn the_replica_id_is_the_first_nodes_and_stays_across_restarts() {
         let d = tempfile::tempdir().unwrap();
-        assert_eq!(replica_id(d.path(), NodeId::new(7)).unwrap(), NodeId::new(7));
+        assert_eq!(
+            replica_id(d.path(), NodeId::new(7)).unwrap(),
+            NodeId::new(7)
+        );
         // A later spawn has a fresh bus NodeId; the replica id does not change.
-        assert_eq!(replica_id(d.path(), NodeId::new(19)).unwrap(), NodeId::new(7));
+        assert_eq!(
+            replica_id(d.path(), NodeId::new(19)).unwrap(),
+            NodeId::new(7)
+        );
         std::fs::write(d.path().join("store").join(REPLICA_FILE), "x\n").unwrap();
-        assert!(replica_id(d.path(), NodeId::new(19)).is_err(), "a corrupt file is an error, not a reset");
+        assert!(
+            replica_id(d.path(), NodeId::new(19)).is_err(),
+            "a corrupt file is an error, not a reset"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -100,6 +100,19 @@ pub fn children_of(parent: u32) -> Vec<(u32, String)> {
     v
 }
 
+/// True if some UDP socket on this host is bound to local `port` (`/proc/net/udp`, `/proc/net/udp6`).
+pub fn udp_port_bound(port: u16) -> bool {
+    let want = format!(":{port:04X}");
+    ["/proc/net/udp", "/proc/net/udp6"].iter().any(|f| {
+        std::fs::read_to_string(f).is_ok_and(|t| {
+            t.lines()
+                .skip(1)
+                .filter_map(|l| l.split_whitespace().nth(1))
+                .any(|local| local.ends_with(&want))
+        })
+    })
+}
+
 /// True while `pid` exists and is not a zombie.
 pub fn alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
@@ -149,13 +162,17 @@ fn field(line: &str, key: &str) -> Option<String> {
     Some(rest.split_whitespace().next()?.to_owned())
 }
 
-/// A supervised `vn-server run --profile dev --children` with its stderr captured.
+/// A `vn-server run --profile dev` with its stderr captured: the child layout (`--children`, a supervisor) or the
+/// one-process dev layout.
 pub struct Server {
     pub child: Child,
     pub pid: u32,
+    /// Where clients connect (loopback, also for a `0.0.0.0` bind).
     pub addr: SocketAddr,
     pub dir: PathBuf,
     pub stats: PathBuf,
+    /// The child layout (a supervisor and its children).
+    pub children: bool,
     log: Arc<Mutex<String>>,
 }
 
@@ -165,19 +182,26 @@ const LOG_CAP: usize = 32 << 20;
 impl Server {
     /// Starts the child layout in `dir` (a world directory) on `addr`; `extra` are more `run` arguments.
     pub fn start(dir: &Path, addr: SocketAddr, duration_s: u32, extra: &[&str]) -> Server {
+        Self::start_layout(dir, addr, duration_s, true, extra)
+    }
+
+    /// Starts the child layout (`children`) or the one-process dev layout in `dir` bound to `addr`.
+    pub fn start_layout(
+        dir: &Path,
+        addr: SocketAddr,
+        duration_s: u32,
+        children: bool,
+        extra: &[&str],
+    ) -> Server {
         let stats = dir.with_extension(format!("stats-{}.json", rand_suffix()));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vn-server"))
-            .args(["--log", "info,vn_server::census=debug"])
-            .args([
-                "run",
-                "--profile",
-                "dev",
-                "--children",
-                "--workers",
-                "2",
-                "--duration",
-                &duration_s.to_string(),
-            ])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vn-server"));
+        cmd.args(["--log", "info,vn_server::census=debug"])
+            .args(["run", "--profile", "dev", "--workers", "2", "--duration"])
+            .arg(duration_s.to_string());
+        if children {
+            cmd.arg("--children");
+        }
+        let mut child = cmd
             .arg("--data-dir")
             .arg(dir)
             .arg("--bind")
@@ -192,15 +216,23 @@ impl Server {
             .unwrap();
         let pid = child.id();
         let log = Arc::new(Mutex::new(String::new()));
+        // The whole log is also kept for post-mortems (the tempdir goes with the test).
+        let keep = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("vn-server-{pid}.log"));
+        eprintln!("vn-server pid {pid}: full log in {}", keep.display());
         {
             let mut err = child.stderr.take().unwrap();
             let log = log.clone();
+            let mut file = std::fs::File::create(&keep).ok();
             std::thread::spawn(move || {
                 let mut b = [0u8; 16384];
                 loop {
                     let n = err.read(&mut b).unwrap_or(0);
                     if n == 0 {
                         break;
+                    }
+                    if let Some(f) = file.as_mut() {
+                        use std::io::Write;
+                        let _ = f.write_all(&b[..n]);
                     }
                     let mut s = log.lock().unwrap();
                     s.push_str(&String::from_utf8_lossy(&b[..n]));
@@ -215,12 +247,18 @@ impl Server {
                 }
             });
         }
+        let addr = if addr.ip().is_unspecified() {
+            SocketAddr::from(([127, 0, 0, 1], addr.port()))
+        } else {
+            addr
+        };
         Server {
             child,
             pid,
             addr,
             dir: dir.to_path_buf(),
             stats,
+            children,
             log,
         }
     }
@@ -242,17 +280,44 @@ impl Server {
         self.log().matches(pat).count()
     }
 
-    /// Waits for "every child ready" and both workers; panics with the log otherwise.
+    /// Waits for "every child ready" and both workers (child layout), or the banner and a census from both
+    /// workers (dev layout); panics with the log otherwise.
     pub fn wait_ready(&self, limit: Duration) {
         let ok = wait_for(limit, || {
-            self.log().contains("every child ready")
-                && children_of(self.pid)
-                    .iter()
-                    .filter(|(_, c)| c.contains("--kind sim"))
-                    .count()
-                    == 2
+            if self.children {
+                self.log().contains("every child ready")
+                    && children_of(self.pid)
+                        .iter()
+                        .filter(|(_, c)| c.contains("--kind sim"))
+                        .count()
+                        == 2
+            } else {
+                self.log().contains("(one process, in-process bus")
+                    && self.census().is_some_and(|c| c.workers == 2)
+            }
         });
         assert!(ok.is_some(), "the world did not start:\n{}", self.tail(80));
+    }
+
+    /// The exit status if the server already exited.
+    pub fn try_exit(&mut self) -> Option<Option<i32>> {
+        self.child.try_wait().ok().flatten().map(|s| s.code())
+    }
+
+    /// `vn admin status` over the management socket.
+    pub fn status(&self) -> vn_mgmt::backend::StatusReport {
+        let path = vn_mgmt::default_socket_path(&self.dir);
+        let mut c = vn_mgmt::MgmtClient::connect(&path, Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("mgmt connect {}: {e}", path.display()));
+        c.status().unwrap()
+    }
+
+    /// The census avatars-spawned counters summed over workers (process lifetimes).
+    pub fn avatars_spawned(c: &Census) -> u64 {
+        c.per_worker
+            .split(',')
+            .filter_map(|w| w.split_once('/')?.1.parse::<u64>().ok())
+            .sum()
     }
 
     /// The world id from the banner.
@@ -283,56 +348,103 @@ impl Server {
             .map(|(p, _)| p)
     }
 
-    /// The last census line, if any.
-    pub fn census(&self) -> Option<Census> {
-        let l = self.log();
-        let line = l
+    /// Every census line so far, oldest first.
+    pub fn censuses(&self) -> Vec<Census> {
+        self.log()
             .lines()
-            .rev()
-            .find(|x| x.contains("vn_server::census") && x.contains(" entities="))?;
-        Some(Census {
-            entities: field(line, "entities")?.parse().ok()?,
-            xor: field(line, "xor")?.parse().ok()?,
-            sum: field(line, "sum")?.parse().ok()?,
-            workers: field(line, "workers")?.parse().ok()?,
-            per_worker: field(line, "per_worker").unwrap_or_default(),
-        })
+            .filter(|x| x.contains("vn_server::census") && x.contains(" entities="))
+            .filter_map(|line| {
+                Some(Census {
+                    entities: field(line, "entities")?.parse().ok()?,
+                    xor: field(line, "xor")?.parse().ok()?,
+                    sum: field(line, "sum")?.parse().ok()?,
+                    workers: field(line, "workers")?.parse().ok()?,
+                    per_worker: field(line, "per_worker").unwrap_or_default(),
+                })
+            })
+            .collect()
     }
 
-    /// Waits until two census lines in a row show `entities` entities from both workers with the same set.
+    /// The last census line, if any.
+    pub fn census(&self) -> Option<Census> {
+        self.censuses().pop()
+    }
+
+    /// How many census lines were logged so far (a mark for [`Server::census_restored`]).
+    pub fn census_mark(&self) -> usize {
+        self.censuses().len()
+    }
+
+    /// Waits until the last two census lines show `entities` entities from both workers with the same set.
     pub fn stable_census(&self, entities: u64, limit: Duration) -> Census {
-        let mut prev: Option<Census> = None;
         let mut got = None;
         let ok = wait_for(limit, || {
-            let Some(c) = self.census() else {
+            let v = self.censuses();
+            let [.., a, b] = v.as_slice() else {
                 return false;
             };
-            if prev.as_ref() == Some(&c) {
-                return false; // the same line again: wait for the next one
-            }
-            let stable = c.entities == entities
-                && c.workers == 2
-                && prev.as_ref().is_some_and(|p| p.same_set(&c));
-            prev = Some(c.clone());
+            let stable =
+                b.entities == entities && b.workers == 2 && a.workers == 2 && a.same_set(b);
             if stable {
-                got = Some(c);
+                got = Some(b.clone());
             }
             stable
         });
         assert!(
             ok.is_some(),
-            "no stable census of {entities} entities (last {prev:?}):\n{}",
+            "no stable census of {entities} entities (last {:?}):\n{}",
+            self.census(),
             self.tail(60)
         );
         got.unwrap()
     }
 
-    /// Waits until the census shows exactly `want`'s set again from both workers; returns how long it took.
-    pub fn census_back(&self, want: &Census, limit: Duration) -> Option<Duration> {
+    /// After census line `mark` (taken just before a kill at `t0`): waits for a line that no longer shows `want`'s
+    /// set (the loss), then for one from both workers that shows exactly that set again. Returns the time from `t0`
+    /// to the restored line, `None` if it did not come back within `limit`.
+    pub fn census_restored(
+        &self,
+        want: &Census,
+        mark: usize,
+        t0: Instant,
+        limit: Duration,
+    ) -> Option<Duration> {
+        self.census_matches(want, mark, true, t0, limit)
+    }
+
+    /// Like [`Server::census_restored`]; `need_loss = false` accepts a matching line without a loss before it (a
+    /// fresh process whose first census may already show the restored set).
+    pub fn census_matches(
+        &self,
+        want: &Census,
+        mark: usize,
+        need_loss: bool,
+        t0: Instant,
+        limit: Duration,
+    ) -> Option<Duration> {
+        let mut lost = !need_loss;
         wait_for(limit, || {
-            self.census()
-                .is_some_and(|c| c.workers == 2 && c.same_set(want))
+            for c in self.censuses().iter().skip(mark) {
+                if !lost {
+                    lost = !(c.workers == 2 && c.same_set(want));
+                } else if c.workers == 2 && c.same_set(want) {
+                    return true;
+                }
+            }
+            false
         })
+        .map(|_| t0.elapsed())
+    }
+
+    /// Waits until `n` census lines after `mark` exist; returns them.
+    pub fn censuses_after(&self, mark: usize, n: usize, limit: Duration) -> Vec<Census> {
+        let ok = wait_for(limit, || self.censuses().len() >= mark + n);
+        assert!(
+            ok.is_some(),
+            "no {n} census lines after the mark:\n{}",
+            self.tail(60)
+        );
+        self.censuses().into_iter().skip(mark).collect()
     }
 
     /// Stops the supervisor (SIGTERM), waits for it and checks no child outlives it. Returns its exit code and
@@ -343,7 +455,10 @@ impl Server {
         let st = self.child.wait().unwrap();
         std::thread::sleep(Duration::from_secs(1));
         let left: Vec<u32> = all.iter().copied().filter(|p| alive(*p)).collect();
-        assert!(left.is_empty(), "orphans after the supervisor exited: {left:?}");
+        assert!(
+            left.is_empty(),
+            "orphans after the supervisor exited: {left:?}"
+        );
         let text = std::fs::read_to_string(&self.stats)
             .unwrap_or_else(|_| panic!("no --stats-out summary:\n{}", self.tail(80)));
         (st.code(), serde_json::from_str(&text).unwrap())
@@ -363,6 +478,52 @@ fn rand_suffix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// Runs `bots` clients in the background (sessions `first..first+bots`) for `secs` seconds.
+pub fn bots_in_background(
+    s: &Server,
+    first_session: u64,
+    bots: usize,
+    secs: f64,
+) -> std::thread::JoinHandle<VnNetReport> {
+    let (addr, key, world) = (s.addr, s.key(), s.world_id());
+    std::thread::spawn(move || fleet(addr, key, world, first_session, bots, Scenario::Walk, secs))
+}
+
+/// The `ca` issuance logs of a world (contracts §3.1: append-only, hash-chained): every record, in file order.
+pub fn issuance_records(dir: &Path) -> Vec<serde_json::Value> {
+    let ca = dir.join("secrets").join("ca");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&ca)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("issuance-"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut v = Vec::new();
+    for f in files {
+        let text = std::fs::read_to_string(&f).unwrap();
+        let mut prev = "0".repeat(64);
+        for line in text.lines() {
+            let r: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("{}: not JSON ({e}): {line}", f.display()));
+            assert_eq!(
+                r["prev"].as_str(),
+                Some(prev.as_str()),
+                "{}: chain broken at {line}",
+                f.display()
+            );
+            prev = r["hash"].as_str().unwrap_or_default().to_owned();
+            v.push(r);
+        }
+    }
+    v
 }
 
 /// The recovery rows of a summary: `(child, rto_ms, target_ms, cascade)`.

@@ -72,6 +72,8 @@ pub enum CloseReason {
     UserData,
     /// The gateway is shutting down or draining.
     Shutdown,
+    /// The authority Cell's movement ladder kicked the session (ADR-0003 §D8: 10 failures per 60 s).
+    Validation,
 }
 
 impl CloseReason {
@@ -91,6 +93,7 @@ impl CloseReason {
             CloseReason::Backlog => 11,
             CloseReason::UserData => 12,
             CloseReason::Shutdown => 13,
+            CloseReason::Validation => 14,
         }
     }
 
@@ -107,7 +110,7 @@ impl CloseReason {
             | CloseReason::Full
             | CloseReason::Duplicate => KickReason::SessionRefused,
             CloseReason::Quarantine | CloseReason::Panic => KickReason::Quarantined,
-            CloseReason::ClientGone => KickReason::Kicked,
+            CloseReason::ClientGone | CloseReason::Validation => KickReason::Kicked,
             CloseReason::Shutdown => KickReason::Shutdown,
         }
     }

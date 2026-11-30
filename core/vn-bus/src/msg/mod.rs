@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | `0x10xx` | authority transfer, fetch, Resolve, fencing, RTJ | [`authority`] |
 //! | `0x11xx` | entity streams: Spawn, Ghost, Despawn, CellDelta, RESYNC, damage, claims, `e.send` | [`entity`] |
-//! | `0x12xx` | gateway data: ClientBatch, ClientDelivery | [`session`] |
+//! | `0x12xx` | gateway data: ClientBatch, ClientDelivery; Cell → gateway Correction, OwnershipGrant/Revoke, Kick | [`session`] |
 //! | `0x13xx` | checkpoints | [`store`] |
 //! | `0x14xx` | resource service and plugin calls | [`service`] |
 //! | `0x1Fxx` | link: ping, generic error | [`system`] |
@@ -162,7 +162,7 @@ catalogue! {
     Spawn, Ghost, GhostDrop, Despawn, CellDelta, Resync, CellSubscribe, CellUnsubscribe, DamageIntent,
     AreaDamageIntent, ClaimQuery, ClaimAnswer, EntityMessage,
     // gateway data
-    ClientBatch, ClientDelivery,
+    ClientBatch, ClientDelivery, Correction, OwnershipGrant, OwnershipRevoke, Kick,
     // checkpoints
     CheckpointWrite, CheckpointWriteResult, CheckpointRecover, CheckpointRecovered, CheckpointLatest,
     CheckpointLatestResult,

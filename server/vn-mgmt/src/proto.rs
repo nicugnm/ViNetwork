@@ -7,12 +7,13 @@
 //! ← {"v":1,"id":7,"ok":false,"error":{"code":"not_found","message":"no such session"}}\n
 //! ```
 //!
-//! Commands (M1): `status`, `top` (resource monitor), `sessions`, `kick`, `leases`, `partitions`. Every request
+//! Commands (M1): `status`, `top` (resource monitor), `sessions`, `kick`, `leases`, `partitions`; (M2) `reload`
+//! (dev hot reload of the world's resources, contracts §5.6; audited). Every request
 //! line is bounded ([`MAX_REQUEST_LINE`]), nesting is bounded ([`MAX_DEPTH`], ADR-0001 §4 I0), unknown fields and
 //! commands are refused, and parsing never panics (threat model FZ-26). The schema version `v` follows B1: readers
 //! accept the current version and the previous one.
 //!
-//! TODO(M2): `resources start|stop|reload`, placement powers (force-move, spectate, freeze; audited), DoS deny
+//! TODO(M2): `resources start|stop`, placement powers (force-move, spectate, freeze; audited), DoS deny
 //! lists, backups, config reload, logs, `store|kv|privacy|stop` (contracts §5.18, ADR-0008 hand-off 1).
 //! TODO(M5): the network management API with accounts, RBAC and step-up (ADR-0007, RES-15).
 
@@ -78,6 +79,11 @@ pub enum Command {
     },
     /// Keyed-service partition inspection.
     Partitions,
+    /// Re-read the world's resources from disk and hot-reload what changed (contracts §5.6; audited).
+    Reload {
+        /// Only this resource (validated name); `None` = every changed resource.
+        resource: Option<vn_types::ResourceId>,
+    },
 }
 
 impl Command {
@@ -90,12 +96,13 @@ impl Command {
             Command::Kick { .. } => "kick",
             Command::Leases { .. } => "leases",
             Command::Partitions => "partitions",
+            Command::Reload { .. } => "reload",
         }
     }
 
     /// True if the command changes state (audited).
     pub const fn is_mutating(&self) -> bool {
-        matches!(self, Command::Kick { .. })
+        matches!(self, Command::Kick { .. } | Command::Reload { .. })
     }
 }
 
@@ -263,6 +270,13 @@ struct LeaseArgs {
 #[serde(deny_unknown_fields)]
 struct NoArgs {}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReloadArgs {
+    #[serde(default)]
+    resource: Option<String>,
+}
+
 fn args<T: for<'de> Deserialize<'de>>(id: u64, v: Value) -> Result<T, ParseError> {
     let v = if v.is_null() {
         Value::Object(serde_json::Map::new())
@@ -341,6 +355,16 @@ pub fn parse_request(line: &str) -> Result<(u64, Command), ParseError> {
             args::<NoArgs>(id, req.args)?;
             Command::Partitions
         }
+        "reload" => {
+            let a: ReloadArgs = args(id, req.args)?;
+            let resource = match a.resource {
+                None => None,
+                Some(r) => Some(vn_types::ResourceId::new(&r).map_err(|_| {
+                    perr(ErrorCode::BadArgs, id, "resource must be a resource name")
+                })?),
+            };
+            Command::Reload { resource }
+        }
         _ => return Err(perr(ErrorCode::UnknownCommand, id, "unknown command")),
     };
     Ok((id, cmd))
@@ -394,6 +418,26 @@ mod tests {
             }
         );
         assert!(k.is_mutating());
+        let (_, r) =
+            parse_request(r#"{"v":1,"id":8,"cmd":"reload","args":{"resource":"acme-app"}}"#)
+                .unwrap();
+        assert_eq!(
+            r,
+            Command::Reload {
+                resource: Some(vn_types::ResourceId::new("acme-app").unwrap())
+            }
+        );
+        assert!(r.is_mutating(), "reloads are audited");
+        assert_eq!(
+            parse_request(r#"{"v":1,"id":9,"cmd":"reload"}"#),
+            Ok((9, Command::Reload { resource: None }))
+        );
+        assert_eq!(
+            parse_request(r#"{"v":1,"id":10,"cmd":"reload","args":{"resource":"../x"}}"#)
+                .unwrap_err()
+                .code,
+            ErrorCode::BadArgs
+        );
         assert_eq!(
             parse_request(r#"{"v":1,"id":5,"cmd":"leases","args":{"cell":3}}"#),
             Ok((

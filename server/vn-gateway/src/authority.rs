@@ -264,11 +264,19 @@ pub struct Verified {
     pub epoch: AuthorityEpoch,
     /// Holder Cell.
     pub holder: CellId,
+    /// The holder's lease epoch when it was verified (an Offer from it must be signed under this lease: T4code-4).
+    pub holder_lease: LeaseEpoch,
     /// Last verified position.
     pub position: Vec3,
     /// Tick of that position.
     pub tick: Tick,
 }
+
+/// Records older than the pending claim treated as stale (refetched without an event) before such a record counts as
+/// refuting the claim `[INVENTED]`: a fetch can race an honest handoff (the cell manager walked the chain before the
+/// source saw the Accept), so the first stale answer is retried; a Byzantine claimant is still refuted after that
+/// (the same rule as `vn_repl::AuthorityView::on_record`, T4code-9).
+pub const STALE_RECORD_RETRIES: u8 = 1;
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -281,6 +289,11 @@ struct Entry {
     fetch_sent: Option<Instant>,
     fetch_backoff: Duration,
     last_update: Instant,
+    /// Records older than the claim answered since it (refetched, no event).
+    stale_records: u8,
+    /// The pending claim came with an invalid link or Resolve (already a security event): a record is accepted at
+    /// once, never treated as a raced handoff.
+    claim_violated: bool,
 }
 
 /// Outcome of an `AuthorityChanged` or Spawn.
@@ -308,6 +321,8 @@ pub enum RecordOutcome {
     },
     /// Refused (not an answer to our fetch, bad signature, stale holder lease).
     Refused(&'static str),
+    /// Older than the pending claim and possibly raced with an honest handoff: refetched, no event (T4code-9).
+    Stale,
 }
 
 /// Tunables (`[INVENTED]` defaults from ADR-0003 §D6 and ADR-0002 §D9).
@@ -410,6 +425,8 @@ impl AuthorityView {
             fetch_sent: None,
             fetch_backoff: self.cfg.fetch_retry,
             last_update: now,
+            stale_records: 0,
+            claim_violated: false,
         })
     }
 
@@ -446,6 +463,7 @@ impl AuthorityView {
         e.verified = false;
         if claim.is_some() {
             e.claim = claim;
+            e.claim_violated = false;
         }
         if pos.is_some() {
             e.claim_pos = pos;
@@ -521,10 +539,11 @@ impl AuthorityView {
                 && verifier.resolve_valid(&r);
             if !ok {
                 self.gap(msg.entity, claim, now);
+                self.mark_violated(msg.entity);
                 return ChangeOutcome::Violation("A3.resolve");
             }
             self.remember_decision(r.decision);
-            self.accept(msg, now);
+            self.accept(msg, sender.lease_epoch, now);
             return ChangeOutcome::Accepted;
         }
         let Some(last) = last else {
@@ -548,6 +567,14 @@ impl AuthorityView {
         let in_bounds = partition
             .get(sender.cell)
             .is_some_and(|c| c.bounds.dilate(h).contains(msg.position));
+        if let AuthorityLink::Offer(l) = msg.link
+            && l.source_lease_epoch != last.holder_lease
+        {
+            // T4code-4: the Offer must be signed under the lease of the holder we verified. Another lease epoch of
+            // the same Cell is a re-grant we have not seen (not an attack, just unknown to us): a gap.
+            self.gap_at(msg.entity, claim, claim_pos, now);
+            return ChangeOutcome::Gap;
+        }
         let (link_ok, continuous) = match msg.link {
             AuthorityLink::Offer(l) => (verifier.offer_link_valid(msg, &l), true),
             AuthorityLink::Decision(d) => (verifier.decision_valid(d), false),
@@ -555,6 +582,7 @@ impl AuthorityView {
         };
         if !link_ok {
             self.gap(msg.entity, claim, now);
+            self.mark_violated(msg.entity);
             return ChangeOutcome::Violation("A3.link");
         }
         let reachable = if continuous {
@@ -570,16 +598,23 @@ impl AuthorityView {
             self.gap_at(msg.entity, claim, claim_pos, now);
             return ChangeOutcome::Gap;
         }
-        self.accept(msg, now);
+        self.accept(msg, sender.lease_epoch, now);
         ChangeOutcome::Accepted
     }
 
-    fn accept(&mut self, msg: &AuthorityChanged, now: Instant) {
+    fn mark_violated(&mut self, entity: EntityId) {
+        if let Some(e) = self.entries.get_mut(&entity) {
+            e.claim_violated = true;
+        }
+    }
+
+    fn accept(&mut self, msg: &AuthorityChanged, holder_lease: LeaseEpoch, now: Instant) {
         let retry = self.cfg.fetch_retry;
         let e = self.entry(msg.entity, now);
         e.last = Some(Verified {
             epoch: msg.epoch,
             holder: msg.holder,
+            holder_lease,
             position: msg.position,
             tick: msg.tick,
         });
@@ -589,6 +624,8 @@ impl AuthorityView {
         e.fetch_sent = None;
         e.fetch_backoff = retry;
         e.last_update = now;
+        e.stale_records = 0;
+        e.claim_violated = false;
     }
 
     /// A Spawn (or keyframe entry) from `sender` for `entity` at `epoch`. Known entities follow the
@@ -642,7 +679,7 @@ impl AuthorityView {
                 tick,
                 link: AuthorityLink::Decision(DecisionId(0)),
             };
-            self.accept(&msg, now);
+            self.accept(&msg, sender.lease_epoch, now);
             return ChangeOutcome::Accepted;
         }
         self.gap_at(
@@ -679,6 +716,21 @@ impl AuthorityView {
             return RecordOutcome::Refused("A3.record_stale_lease");
         }
         let claim = e.claim;
+        // T4code-9: a record older than the claim may have raced an honest handoff (the chain walk reached the source
+        // before its Accept): stale, so refetch without an event, a bounded number of times.
+        if let Some((claimant, epoch)) = claim
+            && claimant != rec.holder
+            && epoch > rec.epoch
+            && !e.claim_violated
+            && e.stale_records < STALE_RECORD_RETRIES
+        {
+            if let Some(e) = self.entries.get_mut(&rec.entity) {
+                e.fetch_sent = None;
+                e.stale_records = e.stale_records.saturating_add(1);
+            }
+            self.try_fetch(rec.entity, now);
+            return RecordOutcome::Stale;
+        }
         let confirmed_claim = claim.is_some_and(|(c, _)| c == rec.holder);
         let (position, tick) = match (confirmed_claim, e.claim_pos, e.last) {
             (true, Some(p), _) => p,
@@ -706,7 +758,7 @@ impl AuthorityView {
             tick,
             link: AuthorityLink::Decision(DecisionId(0)),
         };
-        self.accept(&msg, now);
+        self.accept(&msg, rec.holder_lease_epoch, now);
         match claim {
             Some((claimant, epoch)) if claimant != rec.holder && epoch >= rec.epoch => {
                 RecordOutcome::AcceptedRefuting { claimant }
@@ -928,7 +980,8 @@ pub(crate) mod tests {
         );
         assert!(v.holder(e).is_none(), "unknown, not captured");
         assert_eq!(v.take_fetches().len(), 1, "gap fetched");
-        // The cell manager answers with the true holder; the claim is refuted.
+        // The cell manager answers with the true holder; the claim is refuted (a claim with an invalid link is
+        // never mistaken for a raced handoff: the record is accepted at once).
         assert_eq!(
             v.on_record(&record(&w, e, 1, 1), &p, &w.verifier, t),
             RecordOutcome::AcceptedRefuting {
@@ -936,6 +989,59 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(v.holder(e).unwrap().holder, CellId::new(1));
+    }
+
+    /// T4code-4: an Offer link signed under another lease epoch of the previous holder's Cell than the one we
+    /// verified is not continuous: a gap (fetched), never accepted on the +1 path.
+    #[test]
+    fn an_offer_under_another_source_lease_is_a_gap() {
+        let w = world();
+        let p = grid(4, 256.0);
+        let t = Instant::now();
+        let mut v = AuthorityView::new(AuthorityConfig::default());
+        let e = eid(9);
+        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
+        assert_eq!(v.holder(e).unwrap().holder_lease, LeaseEpoch::new(1));
+        let mut c = signed_change(&w, e, 2, 1, 5, Vec3::new(260.0, 100.0, 0.0), 2);
+        if let AuthorityLink::Offer(l) = &mut c.link {
+            l.source_lease_epoch = LeaseEpoch::new(2);
+        }
+        assert_eq!(
+            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
+            ChangeOutcome::Gap
+        );
+        assert!(v.holder(e).is_none(), "not captured");
+    }
+
+    /// T4code-9 at the gateway: a fetch that races an honest handoff answers with the source at *k*; that is not a
+    /// refutation of the target's claim at *k* + 1. The refetch's answer (the target) is accepted without an event.
+    #[test]
+    fn a_record_racing_an_honest_handoff_raises_nothing() {
+        let w = world();
+        let p = grid(4, 256.0);
+        let t = Instant::now();
+        let mut v = AuthorityView::new(AuthorityConfig::default());
+        let e = eid(10);
+        v.set_interested(e, true, t);
+        let _ = v.take_fetches();
+        // The target's claim at epoch 2 arrives before we know the entity: a gap.
+        let c = signed_change(&w, e, 2, 1, 5, Vec3::new(260.0, 100.0, 0.0), 2);
+        assert_eq!(
+            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
+            ChangeOutcome::Gap
+        );
+        // The raced record names the source at epoch 1.
+        assert_eq!(
+            v.on_record(&record(&w, e, 1, 1), &p, &w.verifier, t),
+            RecordOutcome::Stale
+        );
+        assert_eq!(v.take_fetches().len(), 1, "refetched");
+        // After the Accept the cm answers with the target at epoch 2: accepted, no refutation.
+        assert_eq!(
+            v.on_record(&record(&w, e, 2, 5), &p, &w.verifier, t),
+            RecordOutcome::Accepted
+        );
+        assert_eq!(v.holder(e).unwrap().holder, CellId::new(5));
     }
 
     #[test]

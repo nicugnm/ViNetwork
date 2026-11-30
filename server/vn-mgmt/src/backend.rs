@@ -124,6 +124,27 @@ pub struct SessionInfo {
     pub since_ms: u64,
 }
 
+/// Result of `reload` (contracts §5.6 hot reload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadOutcome {
+    /// The resources generation now running.
+    pub generation: u64,
+    /// Resources whose bundle changed (reloaded), started or stopped.
+    pub reloaded: Vec<String>,
+    /// Started (new on disk).
+    pub started: Vec<String>,
+    /// Stopped (gone from disk).
+    pub stopped: Vec<String>,
+    /// Executors that applied the new generation within the wait.
+    pub applied: u32,
+    /// Executors expected to apply it.
+    pub executors: u32,
+    /// Milliseconds from the request to the last executor applying it (`None` if one did not within the wait).
+    pub took_ms: Option<u64>,
+    /// Per-resource refusals (a failed compile keeps the running version).
+    pub errors: Vec<String>,
+}
+
 /// Result of `kick`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KickOutcome {
@@ -221,4 +242,11 @@ pub trait MgmtBackend: Send + Sync {
     fn leases(&self, cell: Option<CellId>) -> BoxFuture<'_, Result<LeaseReport, BackendError>>;
     /// `partitions`.
     fn partitions(&self) -> BoxFuture<'_, Result<PartitionReport, BackendError>>;
+    /// `reload` (the caller audits it). Backends without resources answer `Unsupported`.
+    fn reload(
+        &self,
+        _resource: Option<vn_types::ResourceId>,
+    ) -> BoxFuture<'_, Result<ReloadOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
 }

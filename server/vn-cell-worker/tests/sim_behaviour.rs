@@ -51,6 +51,102 @@ fn speed_cheat_is_corrected_then_revoked_and_honest_clients_are_untouched() {
     assert!(sim.violations.is_empty(), "{:?}", sim.violations);
 }
 
+/// T4secu-2 regression: revocation is temporary. A client revoked by the ladder (here after a burst of bad updates)
+/// that then behaves is re-granted after the hold at a higher ownership epoch, with a Correction it resumes from,
+/// and its updates are applied again. Before the fix the Cell set `owner = None` for good and nothing re-granted it.
+#[test]
+fn a_revoked_client_is_regranted_after_the_hold_and_moves_again() {
+    let mut sim = Sim::new(SimConfig {
+        seed: 5,
+        ..SimConfig::default()
+    });
+    sim.run(30 * 3);
+    let (session, entity) = (sim.clients[0].session, sim.clients[0].entity);
+    sim.clients[0].cheat_extra_m = 0.6;
+    let mut revoked_at = None;
+    for _ in 0..30 * 10 {
+        sim.run(1);
+        if sim.gateway.revocations.iter().any(|(s, _)| *s == session) {
+            revoked_at = Some(sim.gateway.corrections.len());
+            break;
+        }
+    }
+    assert!(
+        revoked_at.is_some(),
+        "the ladder revoked the cheating burst"
+    );
+    let epoch_revoked = sim.clients[0].ownership;
+    // The client stops cheating; the Cell holds the entity for REGRANT_AFTER, then gives it back.
+    sim.clients[0].cheat_extra_m = 0.0;
+    let corrections_before = sim.gateway.corrections.len();
+    let grants_before = sim.gateway.grants.len();
+    sim.run(30 * 3);
+    let grant = sim.gateway.grants[grants_before..]
+        .iter()
+        .find(|(s, e, _)| *s == session && *e == entity)
+        .copied();
+    let (_, _, epoch) = grant.expect("ownership re-granted after the hold");
+    assert!(
+        epoch.get() > epoch_revoked.get(),
+        "re-granted at a later epoch"
+    );
+    assert!(
+        sim.gateway.corrections.len() > corrections_before,
+        "the re-grant carries a Correction to resume from"
+    );
+    assert!(
+        sim.clients[0].active,
+        "the client simulates its entity again"
+    );
+    assert!(sim.gateway.kicks.is_empty());
+    // Its updates are applied again: the authoritative position follows the client.
+    let before = sim.clients[0].pos;
+    sim.run(30 * 2);
+    let rec = sim
+        .workers
+        .values()
+        .flat_map(|w| w.cells())
+        .filter_map(|c| c.entities().get(&entity))
+        .find(|h| h.is_active())
+        .map(|h| h.record.clone())
+        .expect("hosted");
+    assert_eq!(rec.owner, Some(session));
+    assert!(
+        rec.kin.pos.distance_squared(before) > 1.0,
+        "the entity moves with its owner again"
+    );
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// T4code-10/T4secu-2 regression at the Cell: a 300 ms stall that delivers every driver's updates as one burst
+/// charges nothing to the clients (Δt comes from the owner's send sequence, bounded by server time). Before the fix
+/// the receive-tick Δt read the burst as instant motion and the ladder revoked honest drivers.
+#[test]
+fn a_stall_burst_rejects_no_honest_driver() {
+    let mut sim = Sim::new(SimConfig {
+        seed: 11,
+        speed: 25.0,
+        turn_every: 60,
+        ..SimConfig::default()
+    });
+    sim.run(30 * 4);
+    for _ in 0..3 {
+        sim.hold_owner_updates = true;
+        sim.run(9);
+        sim.hold_owner_updates = false;
+        sim.run(30 * 3);
+    }
+    let rejects = sim.events_of(&["val.move_reject", "val.ownership_revoked"]);
+    assert!(
+        rejects.is_empty(),
+        "{} honest rejects: {:?}",
+        rejects.len(),
+        &rejects[..rejects.len().min(6)]
+    );
+    assert!(sim.gateway.revocations.is_empty());
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
 #[test]
 fn teleport_is_rejected_and_not_applied() {
     let mut sim = Sim::new(SimConfig {

@@ -272,6 +272,11 @@ fn world() -> PartitionMap {
 
 impl Cluster {
     async fn new(mode: Mode) -> Self {
+        Self::build(mode, false, 2).await
+    }
+
+    /// A cluster with `workers` cell workers; with `auto_place` the cell manager places (and rebalances) Cells.
+    async fn build(mode: Mode, auto_place: bool, workers: usize) -> Self {
         let map = world();
         assert_eq!(map.cells().count(), 2, "two Cells");
         let mut pki = (mode == Mode::Uds).then(Pki::new);
@@ -364,7 +369,7 @@ impl Cluster {
             cm_nb.bus.clone(),
             CmBusConfig {
                 store: Some(store_node),
-                auto_place: false,
+                auto_place,
                 ..CmBusConfig::default()
             },
         );
@@ -421,8 +426,9 @@ impl Cluster {
             clients: Vec::new(),
             duplicates: Vec::new(),
         };
-        c.add_worker().await;
-        c.add_worker().await;
+        for _ in 0..workers {
+            c.add_worker().await;
+        }
         c
     }
 
@@ -1056,6 +1062,208 @@ async fn reported_exit(mode: Mode) {
         .await;
     assert!(all, "the deny list did not reach every bus");
     c.shutdown().await;
+}
+
+/// The Cells `node` hosts ACTIVE.
+fn active_cells(c: &Cluster, node: NodeId) -> Vec<CellId> {
+    c.workers[&node]
+        .w
+        .cells()
+        .filter(|x| x.phase() == CellPhase::Active)
+        .map(|x| x.id())
+        .collect()
+}
+
+/// T4code-12 regression: Cells are redistributed when workers join. One worker starts alone and takes both Cells;
+/// a second one joins later. Before the fix `place()` never moved a held Cell, so the second worker stayed idle for
+/// the whole run. Now the cell manager migrates one Cell (drain: final checkpoint, release, sweep, Recover grant to
+/// the new worker), and every entity keeps its EntityId, exactly once, with its owner.
+async fn workers_joining_later_get_cells(mode: Mode) {
+    let mut c = Cluster::build(mode, true, 1).await;
+    let a = c.worker_nodes()[0];
+    wait_live(&mut c, &[a]).await;
+    assert!(
+        c.run_until(Duration::from_secs(10), false, |c| active_cells(c, a).len()
+            == 2)
+            .await,
+        "the only worker never got both Cells"
+    );
+    c.spawn_clients(C1, 3, 40.0, 0.0).await;
+    c.spawn_clients(C2, 3, 200.0, 0.0).await;
+    let before: Vec<(EntityId, SessionId)> =
+        c.clients.iter().map(|x| (x.entity, x.session)).collect();
+    // Let the Cells checkpoint once with their entities.
+    c.run_until(Duration::from_secs(2), false, |_| false).await;
+
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    let balanced = c
+        .run_until(Duration::from_secs(25), false, |c| {
+            active_cells(c, a).len() == 1
+                && active_cells(c, b).len() == 1
+                && c.cm_bus.migrations().is_empty()
+                && c.cm_bus.owed_cells().is_empty()
+                && {
+                    let (lost, dup) = c.census();
+                    lost.is_empty() && dup.is_empty()
+                }
+        })
+        .await;
+    assert!(
+        balanced,
+        "not redistributed: a {:?}, b {:?}, census {:?}",
+        active_cells(&c, a),
+        active_cells(&c, b),
+        c.census()
+    );
+    assert!(c.duplicates.is_empty(), "{:?}", c.duplicates);
+    // The same entities, each hosted once, still owned by their sessions.
+    for (e, session) in before {
+        let h = c.holders(e);
+        assert_eq!(h.iter().filter(|(_, _, a)| *a).count(), 1, "{e:?}: {h:?}");
+        let (node, cell, _) = h.into_iter().find(|(_, _, a)| *a).unwrap();
+        let rec = &c.workers[&node].w.cell(cell).unwrap().entities()[&e].record;
+        assert_eq!(rec.owner, Some(session), "{e:?} kept its owner");
+    }
+    assert_eq!(
+        c.security_events(),
+        0,
+        "no security event on a planned migration"
+    );
+    c.shutdown().await;
+}
+
+/// T4code-10: the ladder's messages reach the gateway over the bus. A gateway node (the session's bound gateway)
+/// is linked to the worker and the cell manager; the Cell's `OwnershipGrant` at spawn and its `Correction` after a
+/// refused (teleporting) owner update arrive as catalogue messages carrying the Cell's lease, accepted by the
+/// gateway's bus against its map mirror. Before the fix the worker binding counted them as unmapped and dropped them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_ladder_messages_reach_the_gateway_over_the_bus() {
+    let mut c = Cluster::new(Mode::InProc).await;
+    let a = c.worker_nodes()[0];
+    wait_live(&mut c, &[a]).await;
+    // The gateway: a bus node whose lease view is the partition map it receives from the cell manager.
+    let mirror = Arc::new(MapMirror::new());
+    let gw = node_bus(
+        Mode::InProc,
+        &mut c.pki,
+        GATEWAY,
+        RoleSet::single(Role::Gateway),
+        AuthzViews {
+            leases: mirror.clone(),
+            sessions: Arc::new(DenyAll),
+            assignment: Arc::new(DenyAll),
+        },
+        None,
+    );
+    connect(&gw, &c.nodes[&c.cm_node]).await;
+    connect(&gw, &c.nodes[&a]).await;
+    let mut inbox = gw.bus.take_inbox().unwrap();
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| c.workers[&a]
+            .w
+            .cell(C1)
+            .is_some_and(|x| x.phase() == CellPhase::Active))
+            .await
+    );
+    let token = c.workers[&a].w.cell(C1).unwrap().token();
+    // Wait until the gateway's map knows C1's lease, then spawn an owned entity (the grant goes to the gateway).
+    let start = Instant::now();
+    while mirror
+        .cell(C1)
+        .is_none_or(|m| m.lease_epoch != token.lease_epoch)
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "no map at the gateway"
+        );
+        if let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(50), inbox.recv()).await
+            && let vn_bus::BusMessage::PartitionMapDelta(d) = &m.message
+        {
+            let _ = mirror.apply(d);
+            gw.bus.lease_view_changed();
+        }
+    }
+    c.spawn_clients(C1, 1, 40.0, 0.0).await;
+    c.run_until(Duration::from_millis(300), false, |_| false)
+        .await;
+    // A teleport: refused by the single-update rule, answered with a Correction.
+    let cl = &mut c.clients[0];
+    cl.seq = cl.seq.wrapping_add(1);
+    let u = OwnerUpdate {
+        session: cl.session,
+        player: cl.player,
+        gateway: GATEWAY,
+        entity: cl.entity,
+        ownership_epoch: cl.ownership,
+        owner_seq: cl.seq,
+        kin: Kinematics {
+            pos: Vec3::new(120.0, cl.pos.y, 0.0),
+            ..Kinematics::default()
+        },
+    };
+    let _ = c.workers.get_mut(&a).unwrap().w.deliver(Envelope {
+        from: Endpoint::Gateway(GATEWAY),
+        to: Endpoint::Cell(C1),
+        lease: None,
+        body: Message::Owner(u),
+    });
+    let entity = c.clients[0].entity;
+    let (mut granted, mut corrected) = (false, false);
+    let start = Instant::now();
+    while !(granted && corrected) && start.elapsed() < Duration::from_secs(5) {
+        c.run_until(TICK, false, |_| false).await;
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(5), inbox.recv()).await {
+            match &m.message {
+                vn_bus::BusMessage::PartitionMapDelta(d) => {
+                    let _ = mirror.apply(d);
+                    gw.bus.lease_view_changed();
+                }
+                vn_bus::BusMessage::OwnershipGrant(g) if g.entity == entity => {
+                    assert_eq!(
+                        m.header.lease,
+                        Some(token),
+                        "the grant carries the Cell's lease"
+                    );
+                    granted = true;
+                }
+                vn_bus::BusMessage::Correction(k) if k.entity == entity => {
+                    assert_eq!(
+                        m.header.lease,
+                        Some(token),
+                        "the Correction carries the Cell's lease"
+                    );
+                    assert!(
+                        (k.kin.pos.x - 40.0).abs() < 1.0,
+                        "pinned to the accepted state: {:?}",
+                        k.kin
+                    );
+                    corrected = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(granted, "no OwnershipGrant reached the gateway");
+    assert!(corrected, "no Correction reached the gateway");
+    assert_eq!(
+        gw.sink.events().len(),
+        0,
+        "the gateway's bus refused nothing"
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_workers_joining_later_get_cells() {
+    workers_joining_later_get_cells(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_workers_joining_later_get_cells() {
+    workers_joining_later_get_cells(Mode::Uds).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

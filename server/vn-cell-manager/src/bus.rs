@@ -6,15 +6,16 @@
 //! |---|---|
 //! | `NodeHeartbeat` (request) | renews the node's leases (§5.4), B8 clock sample ([`crate::clocks`]), `HeartbeatAck` |
 //! | `EntityIdBlockRequest` (request) | grants a block (high-water mark durable first), answers it and broadcasts an `EntityIdBlockNotice` to every worker, gateway, store and services link (receivers need other nodes' grants for unseen-id checks, A3/C6) |
-//! | `AuthorityFetch` (request) | the A3 gap answer: a chain walk with `AuthorityQuery` over `Holder`/`Moved` answers from the receiver's anchor (or the entity's creator), ≤8 hops, each `Moved` link's signature checked against the lease history; answered with a cm-signed `AuthorityRecord` |
+//! | `AuthorityFetch` (request) | the A3 gap answer: a chain walk with `AuthorityQuery` over `Holder`/`Moved`/`Offering` answers from the receiver's anchor (or the entity's creator), ≤8 hops, each `Moved`/`Offering` link's signature checked against the lease history; an OFFERING source's target is asked too, so a record never names the source at *k* when the target already holds *k* + 1 (T4code-9); answered with a cm-signed `AuthorityRecord` |
 //! | `RtjReturn` | C4 reports of a pending sweep; every signed Offer and Resolve a report relies on is verified first (A4: never a bare report) |
-//! | `CellLeaseRelease` | a FAULTED Cell surrendered its lease: released at once and swept |
+//! | `CellLeaseRelease` | a FAULTED Cell surrendered its lease, or a drained one released it (planned migration): released at once and swept; the sweep's batches are fetched concurrently and, if the store does not answer, the Cells stay fenced and the sweep is retried (T4code-5) |
 //! | `AuthorityEscalate` | counted and traced; the target's fate is settled by the sweep if it is fenced (`TODO(M2)`: live-target arbitration) |
 //!
 //! | Outbound | When |
 //! |---|---|
 //! | `PartitionMapDelta` (full map, `base_version = 0`) | on every published map change and to every new link |
-//! | `CellLeaseGrant` | to the holder after each grant (placement: least-loaded live worker) |
+//! | `CellLeaseGrant` | to the holder after each grant (placement: least-loaded live worker, once no worker joined for `place_settle`; a migrated Cell goes to its target) |
+//! | `CellLeaseRevoke{Migration}` | rebalancing (T4code-12): when live workers' Cell counts differ by ≥ 2, one Cell of the most loaded is drained and re-granted to the least loaded, one migration at a time |
 //! | `CellFenced{X, lease_epoch, named}` | when X's holder expired (nodes expiring together are fenced in **one** sweep, rule (d)) or X surrendered its lease; `named` = X's last committed batch (from the store) |
 //! | `SweepResult` | the A4 sweep's Drop, ReleaseCopy and Activate (with a freshly logged and signed Resolve) per Cell; a fenced Cell's actions wait for its replacement's grant, and every replacement gets one (possibly empty), so it leaves RECOVERING |
 //!
@@ -30,9 +31,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use vn_bus::msg::{
     Aabb, AnswerKind, AuthorityEscalate, AuthorityQuery, BusErrorCode, CELL_FENCED_NAMED_MAX,
-    CellFenced, CellLeaseGrant, CellLeaseRelease, CheckpointBatch, CheckpointLatest,
-    EntityIdBlockGrant, EntityIdBlockNotice, GrantMode, HeartbeatAck, MapChange, PartitionMapDelta,
-    SWEEP_RESULT_MAX_ACTIONS, SweepResult,
+    CellFenced, CellLeaseGrant, CellLeaseRelease, CellLeaseRevoke, CheckpointBatch,
+    CheckpointLatest, EntityIdBlockGrant, EntityIdBlockNotice, GrantMode, HeartbeatAck, MapChange,
+    PartitionMapDelta, ReleaseReason, RevokeReason, SWEEP_RESULT_MAX_ACTIONS, SweepResult,
 };
 use vn_bus::{
     AssignmentView, Bus, BusMessage, Inbound, Inbox, LeaseHolder, LeaseView, Link, LinkId,
@@ -162,6 +163,16 @@ pub struct CmBusConfig {
     /// Grant vacant Cells to live workers automatically (least loaded first). Fenced Cells are always re-granted
     /// (Recover) once their holder may no longer act (§5.4: ≥6 s after its last acknowledged heartbeat).
     pub auto_place: bool,
+    /// Vacant Cells are placed only once no new worker has joined for this long (T4code-12: workers start one
+    /// after another, and the first must not take every Cell). `[INVENTED]` 1 s.
+    pub place_settle: Duration,
+    /// Rebalance by planned migration when live workers' Cell counts differ by ≥ 2 (a worker joined later, or came
+    /// back after a crash). One migration at a time (T4code-12).
+    pub rebalance: bool,
+    /// Smallest interval between two migrations. `[INVENTED]` 2 s.
+    pub rebalance_every: Duration,
+    /// A holder that has not surrendered a migrating Cell after this long keeps it. `[INVENTED]` 10 s.
+    pub migration_timeout: Duration,
 }
 
 impl Default for CmBusConfig {
@@ -176,6 +187,10 @@ impl Default for CmBusConfig {
             max_fetches: 256,
             max_inflight: 1024,
             auto_place: true,
+            place_settle: Duration::from_secs(1),
+            rebalance: true,
+            rebalance_every: Duration::from_secs(2),
+            migration_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -215,6 +230,8 @@ pub struct CmBusStats {
     pub maps_sent: AtomicU64,
     /// Sweeps postponed because the store did not answer `CheckpointLatest` (retried; the Cells stay fenced).
     pub sweep_retries: AtomicU64,
+    /// Planned migrations started (rebalancing, T4code-12).
+    pub migrations: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -231,6 +248,17 @@ const LEASE_HISTORY: usize = 16;
 const MAX_SWEEPS: usize = 256;
 /// Most reports one sweep keeps `[INVENTED]` (≥ the entities of the fenced Cells).
 const MAX_SWEEP_REPORTS: usize = 1 << 20;
+/// Most live workers asked to corroborate a broken fetch chain `[INVENTED]`.
+const MAX_CORROBORATION: usize = 64;
+
+/// Where a broken fetch chain is corroborated from (the holder's inbound Offer must chain from it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainFrom {
+    /// The Cell the last verified `Moved` link named: the inbound Offer's source is that Cell.
+    Cell(CellId),
+    /// The creator node the walk started at: the inbound Offer was signed under a lease that node held.
+    Node(NodeId),
+}
 /// Delay before a sweep whose batches the store did not return is retried `[INVENTED]`.
 const SWEEP_RETRY_AFTER: Duration = Duration::from_millis(500);
 
@@ -275,6 +303,12 @@ struct State {
     max_seen: BTreeMap<EntityId, AuthorityEpoch>,
     /// Sweeps waiting for the store (T4code-5): retried at the instant given.
     sweep_retry: Vec<(BTreeMap<CellId, LeaseEpoch>, Instant)>,
+    /// Workers seen live, and when the last new one joined (placement settles after it).
+    workers_seen: BTreeSet<NodeId>,
+    last_join: Option<Instant>,
+    /// Planned migrations: Cell → (target worker, the lease being drained, started).
+    migrations: BTreeMap<CellId, (NodeId, LeaseEpoch, Instant)>,
+    last_migration: Option<Instant>,
 }
 
 impl State {
@@ -646,7 +680,11 @@ impl CmBus {
                 };
                 tokio::spawn(async move {
                     let _permit = permit;
-                    tracing::warn!(cell = %token.cell, node = node.get(), ?reason, "cell lease surrendered");
+                    if reason == ReleaseReason::Released {
+                        tracing::info!(cell = %token.cell, node = node.get(), "cell lease released (drained)");
+                    } else {
+                        tracing::warn!(cell = %token.cell, node = node.get(), ?reason, "cell lease surrendered");
+                    }
                     if self.cm.release_cell(token).await.is_ok() {
                         Arc::clone(&self)
                             .start_sweep(BTreeMap::from([(token.cell, token.lease_epoch)]));
@@ -741,7 +779,11 @@ impl CmBus {
             return;
         };
         let mut ok = Vec::with_capacity(reports.len());
-        let fenced_cells = st.sweeps.get(i).map(|s| s.fenced.clone()).unwrap_or_default();
+        let fenced_cells = st
+            .sweeps
+            .get(i)
+            .map(|s| s.fenced.clone())
+            .unwrap_or_default();
         for r in reports {
             if self.report_ok(node, &st, &fenced_cells, &r) {
                 ok.push(r);
@@ -1146,7 +1188,104 @@ impl CmBus {
         self.retry_sweeps();
         self.finish_sweeps();
         self.place().await;
+        self.rebalance().await;
         self.deliver_owed().await;
+    }
+
+    /// Planned migration to even out live workers' Cell counts (T4code-12: Cells are redistributed when workers
+    /// join). When the most and the least loaded live workers differ by ≥ 2 Cells and nothing is being placed, swept
+    /// or migrated, the most loaded one is asked to drain one Cell (`CellLeaseRevoke{Migration}`): it writes a final
+    /// checkpoint and releases the lease; the sweep that follows re-grants the Cell (Recover) to the least loaded
+    /// worker, which restores it from that checkpoint. One migration at a time, at most one per `rebalance_every`.
+    async fn rebalance(&self) {
+        // Part of automatic placement: a cm whose Cells are placed by hand never moves them.
+        if !self.cfg.rebalance || !self.cfg.auto_place {
+            return;
+        }
+        let now = Instant::now();
+        let workers = self.live_workers();
+        let pick = {
+            let mut st = self.st();
+            let timeout = self.cfg.migration_timeout;
+            st.migrations.retain(|cell, (_, _, at)| {
+                let keep = now.saturating_duration_since(*at) < timeout;
+                if !keep {
+                    tracing::warn!(cell = %cell, "migration not completed in time; the holder keeps the Cell");
+                }
+                keep
+            });
+            let busy = !st.migrations.is_empty()
+                || !st.sweeps.is_empty()
+                || !st.sweeping.is_empty()
+                || !st.to_recover.is_empty()
+                || st
+                    .last_migration
+                    .is_some_and(|t| now.saturating_duration_since(t) < self.cfg.rebalance_every);
+            let settled = st
+                .last_join
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.cfg.place_settle);
+            if busy || !settled || workers.len() < 2 {
+                return;
+            }
+            let pick = self.cm.read(|s| {
+                let mut held: BTreeMap<NodeId, Vec<(CellId, LeaseEpoch)>> =
+                    workers.iter().map(|w| (*w, Vec::new())).collect();
+                for (c, l) in s.cells() {
+                    if l.state == LeaseState::Vacant {
+                        // Placement first.
+                        return None;
+                    }
+                    if l.state.is_held()
+                        && let Some(h) = l.holder
+                        && let Some(v) = held.get_mut(&h)
+                    {
+                        v.push((*c, l.lease_epoch));
+                    }
+                }
+                let (from, cells) = held.iter().max_by_key(|(n, v)| (v.len(), **n))?;
+                let (to, few) = held.iter().min_by_key(|(n, v)| (v.len(), **n))?;
+                if cells.len() < few.len().saturating_add(2) {
+                    return None;
+                }
+                cells.last().map(|(c, e)| (*from, *to, *c, *e))
+            });
+            if let Some((_, to, cell, epoch)) = pick {
+                st.migrations.insert(cell, (to, epoch, now));
+                st.last_migration = Some(now);
+            }
+            pick
+        };
+        let Some((from, to, cell, lease_epoch)) = pick else {
+            return;
+        };
+        let revoke = CellLeaseRevoke {
+            cell,
+            lease_epoch,
+            reason: RevokeReason::Migration,
+        };
+        let sent = match self.bus.link_to(from) {
+            Some(l) => l
+                .send(&revoke, vn_bus::SendMeta::at(self.cm.now_tick()))
+                .await
+                .is_ok(),
+            None => false,
+        };
+        if sent {
+            bump(&self.stats.migrations);
+            tracing::info!(cell = %cell, from = from.get(), to = to.get(), lease = %lease_epoch, "rebalancing: migrating a Cell");
+        } else {
+            self.st().migrations.remove(&cell);
+            tracing::warn!(cell = %cell, from = from.get(), "rebalancing: revoke not sent");
+        }
+    }
+
+    /// Cells with a planned migration in flight and their targets.
+    pub fn migrations(&self) -> Vec<(CellId, NodeId)> {
+        self.st()
+            .migrations
+            .iter()
+            .map(|(c, (n, _, _))| (*c, *n))
+            .collect()
     }
 
     /// Re-runs sweeps whose batches the store did not return (their Cells are still in `sweeping`).
@@ -1187,6 +1326,24 @@ impl CmBus {
         if workers.is_empty() {
             return;
         }
+        let now = Instant::now();
+        let (settled, targets) = {
+            let mut st = self.st();
+            for w in &workers {
+                if st.workers_seen.insert(*w) {
+                    st.last_join = Some(now);
+                }
+            }
+            let settled = st
+                .last_join
+                .is_some_and(|t| now.saturating_duration_since(t) >= self.cfg.place_settle);
+            let targets: BTreeMap<CellId, NodeId> = st
+                .migrations
+                .iter()
+                .map(|(c, (n, _, _))| (*c, *n))
+                .collect();
+            (settled, targets)
+        };
         let (todo, mut load): (Vec<(CellId, GrantMode)>, BTreeMap<NodeId, usize>) = {
             let st = self.st();
             self.cm.read(|s| {
@@ -1202,7 +1359,7 @@ impl CmBus {
                         continue;
                     }
                     if l.state == LeaseState::Vacant {
-                        if self.cfg.auto_place {
+                        if self.cfg.auto_place && settled {
                             todo.push((*c, GrantMode::Fresh));
                         }
                     } else if st.to_recover.contains(c) && !st.sweeping.iter().any(|(x, _)| x == c)
@@ -1214,13 +1371,23 @@ impl CmBus {
             })
         };
         for (cell, mode) in todo {
-            let Some(node) = load.iter().min_by_key(|(n, l)| (**l, **n)).map(|(n, _)| *n) else {
+            // A migrated Cell goes to its target if that worker is still live; anything else to the least loaded.
+            let target = targets
+                .get(&cell)
+                .copied()
+                .filter(|t| mode == GrantMode::Recover && load.contains_key(t));
+            let Some(node) =
+                target.or_else(|| load.iter().min_by_key(|(n, l)| (**l, **n)).map(|(n, _)| *n))
+            else {
                 return;
             };
             match self.grant(cell, node, mode).await {
                 Ok(_) => {
                     if let Some(l) = load.get_mut(&node) {
                         *l = l.saturating_add(1);
+                    }
+                    if mode == GrantMode::Recover {
+                        self.st().migrations.remove(&cell);
                     }
                 }
                 Err(CmError::NotYetReassignable { .. }) => {}
@@ -1364,28 +1531,32 @@ impl CmBus {
     /// would count the target's claim as refuted (T4code-9).
     pub async fn walk(&self, f: &AuthorityFetch) -> Result<AuthorityRecordBody, FetchError> {
         let e = f.entity;
+        let creator = self.cm.read(|s| s.id_block_of(e)).map(|b| b.node);
         let (mut node, mut need) = match f.anchor {
             Some((k, c)) => (self.held_by(c).ok_or(FetchError::NoStart)?, Some(k)),
-            None => (
-                self.cm
-                    .read(|s| s.id_block_of(e))
-                    .map(|b| b.node)
-                    .ok_or(FetchError::NoStart)?,
-                None,
-            ),
+            None => (creator.ok_or(FetchError::NoStart)?, None),
         };
         // The OFFERING source this hop follows, if any: the record falls back to it.
         let mut offering: Option<(AuthorityEpoch, CellLeaseToken)> = None;
+        // Where a broken chain is corroborated from: the Cell the last verified `Moved` link named, or (before any
+        // hop) the creator node when the walk started there.
+        let mut moved_to: Option<ChainFrom> = match f.anchor {
+            None => creator.map(ChainFrom::Node),
+            Some(_) => None,
+        };
         for _ in 0..self.cfg.max_hops.max(1) {
             let answer = match self.query(node, e).await {
                 Ok(a) => a,
                 // The target of an Offer does not answer: the source still holds the entity.
                 Err(_) if offering.is_some() => break,
+                Err(FetchError::NoAnswer) if moved_to.is_some() => {
+                    return self.corroborate(f, moved_to, need, Some(node)).await;
+                }
                 Err(err) => return Err(err),
             };
             let (answer, token) = answer;
             match answer {
-                AnswerKind::Holder { epoch } => {
+                AnswerKind::Holder { epoch } | AnswerKind::HolderVia { epoch, .. } => {
                     if need.is_some_and(|k| epoch < k) {
                         if offering.is_some() {
                             break;
@@ -1409,8 +1580,13 @@ impl CmBus {
                         return Err(FetchError::BadLink);
                     }
                     offering = None;
-                    node = self.held_by(to).ok_or(FetchError::Broken)?;
+                    moved_to = Some(ChainFrom::Cell(to));
                     need = Some(epoch);
+                    match self.held_by(to) {
+                        Some(n) => node = n,
+                        // The Cell it moved to is fenced or vacant: its forwarding entries are gone.
+                        None => return self.corroborate(f, moved_to, need, None).await,
+                    }
                 }
                 AnswerKind::Offering { epoch, to, link } => {
                     // (A target that is itself OFFERING onwards accepted first; its own Offer is followed the same
@@ -1442,7 +1618,9 @@ impl CmBus {
                     if offering.is_some() {
                         break;
                     }
-                    return Err(FetchError::Broken);
+                    // A replacement of a fenced Cell does not know entities that left the old lease before its
+                    // last checkpoint: corroborate the holder from the live Cells instead of refusing for ever.
+                    return self.corroborate(f, moved_to, need, Some(node)).await;
                 }
             }
         }
@@ -1450,6 +1628,64 @@ impl CmBus {
             Some((epoch, token)) => Ok(self.record_body(f, epoch, token)),
             None => Err(FetchError::TooLong),
         }
+    }
+
+    /// A chain broken at `from` (the Cell the last verified `Moved` link named, now fenced, vacant or a replacement
+    /// that never knew the entity; or the creator node the walk started at, now dead): every live worker
+    /// (≤ [`MAX_CORROBORATION`], except `skip`) is asked, and only a `HolderVia{k, link}` whose inbound Offer chains
+    /// from `from` (its source is that Cell, or a lease that node held per the lease history; the signature verifies
+    /// against the lease history; epoch ≥ the chain's) counts. Exactly one such holder answers the fetch; none, or two
+    /// that disagree, is `Broken` (the receiver retries). No weaker than the walk itself, which trusts a hop's
+    /// `Holder`; before this, an entity that left a Cell before that Cell's last checkpoint could never re-enter its
+    /// replacement (every Offer refused for want of a verified record).
+    async fn corroborate(
+        &self,
+        f: &AuthorityFetch,
+        from: Option<ChainFrom>,
+        need: Option<AuthorityEpoch>,
+        skip: Option<NodeId>,
+    ) -> Result<AuthorityRecordBody, FetchError> {
+        let Some(from) = from else {
+            return Err(FetchError::Broken);
+        };
+        let e = f.entity;
+        let nodes: Vec<NodeId> = self
+            .live_workers()
+            .into_iter()
+            .filter(|n| Some(*n) != skip)
+            .take(MAX_CORROBORATION)
+            .collect();
+        let answers = futures_util::future::join_all(nodes.iter().map(|n| self.query(*n, e))).await;
+        let mut found: Option<(AuthorityEpoch, CellLeaseToken)> = None;
+        for (answer, token) in answers.into_iter().flatten() {
+            let AnswerKind::HolderVia { epoch, link } = answer else {
+                continue;
+            };
+            let h = link.header;
+            let from_ok = match from {
+                ChainFrom::Cell(c) => h.source.cell == c,
+                ChainFrom::Node(n) => {
+                    self.st().holder_at(h.source.cell, h.source.lease_epoch) == Some(n)
+                }
+            };
+            let chained = h.entity == e
+                && from_ok
+                && h.target == token.cell
+                && h.epoch.pair_successor().ok() == Some(epoch)
+                && need.is_none_or(|k| h.epoch >= k)
+                && self.offer_verifies(&link);
+            if !chained {
+                continue;
+            }
+            if found.is_some_and(|x| x != (epoch, token)) {
+                tracing::warn!(entity = %e, ?from, "two holders corroborate a broken chain; refused");
+                return Err(FetchError::Broken);
+            }
+            found = Some((epoch, token));
+        }
+        let (epoch, token) = found.ok_or(FetchError::Broken)?;
+        tracing::debug!(entity = %e, ?from, holder = %token.cell, epoch = %epoch, "broken chain corroborated by the holder's inbound link");
+        Ok(self.record_body(f, epoch, token))
     }
 
     fn offer_verifies(&self, link: &SignedOffer) -> bool {
@@ -1652,10 +1888,12 @@ mod tests {
             let honest = passed(A, b_offer(&f, e, 3, &f.other_signer));
             assert!(f.cmb.report_ok(f.node, &st, &fenced, &honest));
             // A forged signature (a key that is not B's holder's certificate key).
-            assert!(
-                !f.cmb
-                    .report_ok(f.node, &st, &fenced, &passed(A, b_offer(&f, e, 3, &f.rogue)))
-            );
+            assert!(!f.cmb.report_ok(
+                f.node,
+                &st,
+                &fenced,
+                &passed(A, b_offer(&f, e, 3, &f.rogue))
+            ));
             // A report about a Cell the reporter does not hold.
             assert!(!f.cmb.report_ok(f.other, &st, &fenced, &honest));
             // The Offer's source is not one of the sweep's fenced Cells.
@@ -1749,7 +1987,11 @@ mod tests {
             let fenced = BTreeMap::from([(B, f.b_token.lease_epoch)]);
             f.cmb.st().sweeping.insert((B, f.b_token.lease_epoch));
             Arc::clone(&f.cmb).begin_sweep(fenced.clone()).await;
-            assert_eq!(f.cmb.pending_sweeps(), 0, "no sweep decided without the batch");
+            assert_eq!(
+                f.cmb.pending_sweeps(),
+                0,
+                "no sweep decided without the batch"
+            );
             let st = f.cmb.st();
             assert_eq!(st.sweep_retry.len(), 1, "queued for a retry");
             assert_eq!(st.sweep_retry[0].0, fenced);
@@ -1777,7 +2019,10 @@ mod tests {
                     })],
                 },
             );
-            assert!(f.cmb.bus.link_to(f.node).is_none(), "no link in this fixture");
+            assert!(
+                f.cmb.bus.link_to(f.node).is_none(),
+                "no link in this fixture"
+            );
             f.cmb.deliver_owed().await;
             assert_eq!(f.cmb.owed_cells(), vec![A], "kept owed");
             let st = f.cmb.st();
@@ -1797,8 +2042,7 @@ mod tests {
             // A pending sweep of B awaiting the reporter.
             pending_b_sweep(&f);
             let forged = b_offer(&f, e, 1, &f.rogue);
-            f.cmb
-                .on_reports(f.node, f.b_token, vec![passed(A, forged)]);
+            f.cmb.on_reports(f.node, f.b_token, vec![passed(A, forged)]);
             let st = f.cmb.st();
             assert_eq!(
                 st.sweeps[0].reports.len(),

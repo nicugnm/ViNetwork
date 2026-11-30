@@ -287,6 +287,16 @@ pub enum AnswerKind {
         /// This Cell's signed Offer naming `to`.
         link: SignedOffer,
     },
+    /// `Holder{e, k}` with the evidence it arrived by: this Cell holds the entity ACTIVE at `epoch`, received with the
+    /// signed Offer `link` (its inbound link, naming this Cell). When the chain is broken at a fenced Cell whose
+    /// forwarding entries died with it, the cell manager accepts such an answer only if `link` chains from that Cell
+    /// (its source) and verifies against the lease history (T4code-9 follow-up: re-entry after a target kill).
+    HolderVia {
+        /// The epoch held (*k*).
+        epoch: AuthorityEpoch,
+        /// The inbound Offer (its target is this Cell, its epoch *k* − 1).
+        link: SignedOffer,
+    },
 }
 
 impl vn_types::Encode for AnswerKind {
@@ -309,6 +319,11 @@ impl vn_types::Encode for AnswerKind {
                 to.encode(w)?;
                 link.encode(w)
             }
+            AnswerKind::HolderVia { epoch, link } => {
+                w.write_u8(4)?;
+                epoch.encode(w)?;
+                link.encode(w)
+            }
         }
     }
 }
@@ -327,6 +342,10 @@ impl<'de> vn_types::Decode<'de> for AnswerKind {
             3 => Ok(AnswerKind::Offering {
                 epoch: AuthorityEpoch::decode(r)?,
                 to: CellId::decode(r)?,
+                link: SignedOffer::decode(r)?,
+            }),
+            4 => Ok(AnswerKind::HolderVia {
+                epoch: AuthorityEpoch::decode(r)?,
                 link: SignedOffer::decode(r)?,
             }),
             _ => Err(vn_types::DecodeError::InvalidValue { what: "AnswerKind" }),

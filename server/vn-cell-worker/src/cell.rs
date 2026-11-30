@@ -29,7 +29,7 @@ use vn_repl::{
 use vn_spatial::{Vec2, ghost_targets, handoff_target};
 use vn_types::{
     AuthSpaceId, AuthorityEpoch, BoundedVec, CellId, CellLeaseToken, CheckpointStamp, EntityId,
-    LeaseEpoch, NodeId, SpaceId, Tick, Vec3,
+    LeaseEpoch, NodeId, SessionId, SpaceId, Tick, Vec3,
 };
 
 use crate::config::WorkerConfig;
@@ -49,6 +49,9 @@ const MAX_SUBSCRIBERS: usize = 256;
 const MAX_GHOSTS: usize = 1 << 15;
 /// Movement failures are counted at most once per this window (one Correction round trip). `[INVENTED]` 500 ms.
 const FAILURE_EPISODE: vn_types::TickSpan = vn_types::TickSpan::from_ticks(15);
+/// How long ownership revoked by the movement ladder is held server-side before it is re-granted at the next
+/// ownership epoch with a Correction (T4secu-2: revocation is temporary). `[INVENTED]` 2 s.
+pub const REGRANT_AFTER: vn_types::TickSpan = vn_types::TickSpan::from_secs(2);
 
 /// Everything a Cell step needs from its worker.
 pub(crate) struct TickCtx<'a> {
@@ -117,6 +120,23 @@ pub struct Hosted {
     ghosted_to: BTreeSet<CellId>,
     retry_after: Option<Tick>,
     last_failure: Option<Tick>,
+    /// The last owner sequence the validator accepted (a Correction names it: the client rebases what it sent
+    /// after it).
+    applied_seq: u16,
+    /// Ownership the movement ladder revoked, held until [`REGRANT_AFTER`] has passed.
+    revoked: Option<RevokedHold>,
+}
+
+/// Ownership revoked by the movement ladder (T4secu-2): held server-side, then re-granted to the same session at the
+/// next ownership epoch with a Correction, unless the ladder kicked the session or the entity was quarantined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokedHold {
+    /// The session that lost ownership.
+    pub session: SessionId,
+    /// Its gateway, if known (an entity that arrived revoked by handoff learns it from the next update).
+    pub gateway: Option<NodeId>,
+    /// When ownership was revoked (or the revoked entity arrived here).
+    pub since: Tick,
 }
 
 impl Hosted {
@@ -139,7 +159,13 @@ impl Hosted {
             ghosted_to: BTreeSet::new(),
             retry_after: None,
             last_failure: None,
+            applied_seq: 0,
+            revoked: None,
         }
+    }
+    /// Ownership held after a ladder revocation, if any.
+    pub fn revoked(&self) -> Option<RevokedHold> {
+        self.revoked
     }
     /// The server-derived speed.
     pub fn speed(&self) -> f32 {
@@ -217,6 +243,13 @@ pub struct Cell {
     pending_acks: BTreeMap<EntityId, Vec<CellId>>,
     /// Set when the store says this Cell is fenced (a zombie): the worker drops it.
     pub(crate) self_fenced: bool,
+    /// A planned migration (`CellLeaseRevoke{Migration|Drain}`): no new writes or transfers; a final checkpoint,
+    /// then the lease is surrendered and the cell manager re-grants the Cell elsewhere (T4code-12 rebalancing).
+    draining: bool,
+    /// The final checkpoint of a drain, once sent.
+    drain_stamp: Option<CheckpointStamp>,
+    /// The final checkpoint is durable: the worker surrenders the lease and drops the Cell.
+    pub(crate) drained: bool,
 }
 
 fn v2(p: Vec3) -> Vec2 {
@@ -259,7 +292,24 @@ impl Cell {
             committed: Committed::default(),
             pending_acks: BTreeMap::new(),
             self_fenced: false,
+            draining: false,
+            drain_stamp: None,
+            drained: false,
         }
+    }
+
+    /// Starts a planned drain: the Cell stops applying owner updates, accepting Offers and starting handoffs,
+    /// writes a final checkpoint and, once it is durable, is surrendered ([`Cell::drained`]).
+    pub(crate) fn begin_drain(&mut self) {
+        if !self.draining {
+            tracing::info!(cell = %self.id, lease = %self.lease, "draining for migration");
+        }
+        self.draining = true;
+    }
+
+    /// True while a planned drain runs.
+    pub fn is_draining(&self) -> bool {
+        self.draining
     }
 
     /// The Cell id.
@@ -545,7 +595,7 @@ impl Cell {
     }
 
     fn on_owner(&mut self, u: OwnerUpdate, ctx: &mut TickCtx<'_>) {
-        if self.phase != CellPhase::Active || ctx.book.is_poisoned(u.entity) {
+        if self.phase != CellPhase::Active || self.draining || ctx.book.is_poisoned(u.entity) {
             return;
         }
         let state = self.entities.get(&u.entity).map(|h| h.state.clone());
@@ -588,7 +638,7 @@ impl Cell {
         let from_source = self.entities.get(&u.entity).is_some_and(|h| {
             h.is_active() && matches!(&h.inbound, InboundLink::Offer(o) if o.header.source == src)
         });
-        if from_source && !ctx.book.is_poisoned(u.entity) {
+        if from_source && !self.draining && !ctx.book.is_poisoned(u.entity) {
             // Validate on the source's receive tick: the extra hop must not look like a slower client.
             self.apply_owner(u, received.min(ctx.now), ctx);
         }
@@ -616,13 +666,20 @@ impl Cell {
         }
         h.record.owner_seq = u.owner_seq;
         let gateway = Endpoint::Gateway(u.gateway);
+        let token = CellLeaseToken {
+            cell,
+            lease_epoch: self.lease,
+        };
+        // Δt from the owner's send clock (owner_seq), bounded by server time: server lateness and batching are never
+        // charged to the client (T4code-10, T4secu-2).
         match h
             .mover
-            .validate(&ctx.cfg.movement, u.kin.pos, u.kin.vel, recv)
+            .validate_owner(&ctx.cfg.movement, u.kin.pos, u.kin.vel, recv, u.owner_seq)
         {
             Ok(_) => {
                 h.record.kin = u.kin;
                 h.record.kin_writer = Some(u.session);
+                h.applied_seq = u.owner_seq;
             }
             Err(rule) => {
                 h.mover.reanchor(ctx.now);
@@ -659,6 +716,8 @@ impl Cell {
                 let correction = Message::Correction {
                     session: u.session,
                     entity: u.entity,
+                    ownership_epoch: h.record.ownership_epoch,
+                    owner_seq: h.applied_seq,
                     kin,
                 };
                 // One Correction per episode: the client snaps back once (CONTROL is reliable); repeated snaps
@@ -673,6 +732,11 @@ impl Cell {
                     LadderAction::RevokeOwnership => {
                         h.record.ownership_epoch = h.record.ownership_epoch.wrapping_next();
                         h.record.owner = None;
+                        h.revoked = Some(RevokedHold {
+                            session: u.session,
+                            gateway: Some(u.gateway),
+                            since: ctx.now,
+                        });
                         msgs.push(Message::OwnershipRevoke {
                             session: u.session,
                             entity: u.entity,
@@ -692,6 +756,10 @@ impl Cell {
                         );
                     }
                     LadderAction::Kick => {
+                        // A kicked session is never re-granted here.
+                        h.revoked = None;
+                        h.record.ownership_epoch = h.record.ownership_epoch.wrapping_next();
+                        h.record.owner = None;
                         msgs.push(Message::Kick {
                             session: u.session,
                             reason: rule.as_rule(),
@@ -702,7 +770,7 @@ impl Cell {
                     ctx.out.push(Envelope {
                         from: Endpoint::Cell(cell),
                         to: gateway,
-                        lease: None,
+                        lease: Some(token),
                         body: m,
                     });
                 }
@@ -726,6 +794,11 @@ impl Cell {
                 },
             );
         };
+        if self.draining {
+            // Nothing new arrives in a Cell that is being migrated (its final checkpoint is the sweep's input).
+            refuse(self, ctx);
+            return;
+        }
         if m.record.id != e
             || m.record.authority_epoch != k
             || !m.record.kin.is_finite()
@@ -809,13 +882,22 @@ impl Cell {
         let mut record = m.record;
         record.authority_epoch = next;
         let pos = record.kin.pos;
-        let mover = MovementValidator::new_moving(
+        let mut mover = MovementValidator::new_moving(
             &ctx.cfg.movement,
             pos,
             m.state_tick.min(ctx.now),
             m.v_d,
             &window,
         );
+        if record.owner.is_some() {
+            // The owner's send clock continues from the source's last accepted sequence (no re-anchor at handoff).
+            mover.continue_clock(&ctx.cfg.movement, record.owner_seq);
+        }
+        let arrived_revoked = record
+            .owner
+            .is_none()
+            .then(|| crate::meta::controller_of(&record))
+            .flatten();
         self.view.record_local(
             e,
             VerifiedRecord {
@@ -840,6 +922,16 @@ impl Cell {
         self.rtj.arrived(m.offer, lineage.clone(), ctx.now);
         self.ghosts.remove(&e);
         let mut hosted = Hosted::new(record, InboundLink::Offer(m.offer), lineage, mover);
+        hosted.applied_seq = hosted.record.owner_seq;
+        if let Some(session) = arrived_revoked {
+            // An avatar whose ownership the source's ladder revoked: the hold continues here (its gateway is learnt
+            // from the session's next update or from the stream).
+            hosted.revoked = Some(RevokedHold {
+                session,
+                gateway: None,
+                since: ctx.now,
+            });
+        }
         // The source already knows the new epoch.
         hosted.ghost_told.insert(src.cell, next);
         self.entities.insert(e, hosted);
@@ -1153,6 +1245,9 @@ impl Cell {
         let Some(f) = self.inflight.take_if(|f| f.stamp == stamp) else {
             return;
         };
+        if self.draining && self.drain_stamp == Some(stamp) {
+            self.drained = true;
+        }
         // The checkpoint "has e" as a record, or as our own Offer copy when e passed through before this checkpoint
         // (otherwise the upstream copy and our incoming entry would never be released).
         for (e, epoch) in &f.entities {
@@ -1197,6 +1292,10 @@ impl Cell {
             return;
         }
         self.inflight = None;
+        if self.drain_stamp == Some(stamp) {
+            // The final checkpoint was refused: write another one.
+            self.drain_stamp = None;
+        }
         match reason {
             StoreRefusal::Fenced => {
                 // We are a zombie: a newer lease exists. Self-fence (ADR-0003 §D13 split-brain row).
@@ -1231,7 +1330,9 @@ impl Cell {
                 .checked_since(f.sent)
                 .is_some_and(|d| d >= ctx.cfg.checkpoint_retry)
         });
-        if self.phase != CellPhase::Active || !due || !retry_ok {
+        // A drain writes its final checkpoint at once (after any checkpoint in flight was answered).
+        let drain_due = self.draining && self.drain_stamp.is_none() && self.inflight.is_none();
+        if self.phase != CellPhase::Active || !((due && retry_ok) || drain_due) {
             return;
         }
         let tomb_ttl = ctx.cfg.tombstone_ttl;
@@ -1284,6 +1385,10 @@ impl Cell {
                 .map(|c| (c.record.id, c.record.authority_epoch))
                 .collect(),
         };
+        if self.draining {
+            // The newest checkpoint of a drain is its final one (a retry replaces the stamp).
+            self.drain_stamp = Some(inflight.stamp);
+        }
         self.inflight = Some(inflight);
         self.last_checkpoint = Some(now);
         self.send(
@@ -1304,10 +1409,10 @@ impl Cell {
             return;
         }
         let now = ctx.now;
-        // Entity processing (hooks; scripts from M2), with attribution.
+        // Entity processing (hooks; scripts from M2), with attribution. A draining Cell writes nothing.
         let cell = self.id;
         for (id, h) in self.entities.iter_mut() {
-            if !h.is_active() || ctx.book.is_poisoned(*id) {
+            if !h.is_active() || ctx.book.is_poisoned(*id) || self.draining {
                 continue;
             }
             let writers = h.record.last_writers();
@@ -1315,6 +1420,9 @@ impl Cell {
                 .begin_entity(*id, &writers, input_digest(*id, &h.record.kin));
             ctx.hook.on_entity_tick(cell, &mut h.record, now);
             ctx.slot.end_step();
+        }
+        if !self.draining {
+            self.regrant(ctx);
         }
         // Offer timeouts.
         let mut queries = Vec::new();
@@ -1353,7 +1461,7 @@ impl Cell {
         let map = ctx.view.map();
         let mut offers = Vec::new();
         for (id, h) in &self.entities {
-            if !h.is_active() || h.retry_after.is_some_and(|t| now < t) {
+            if !h.is_active() || self.draining || h.retry_after.is_some_and(|t| now < t) {
                 continue;
             }
             let h_m = ctx.cfg.ghost.hysteresis(f64::from(h.speed()));
@@ -1378,6 +1486,64 @@ impl Cell {
         self.publish_stream(ctx);
         self.rtj.expire(now, ctx.cfg.rtj_retention);
         self.checkpoint(ctx);
+    }
+
+    /// Revocation is temporary (T4secu-2): ownership the movement ladder revoked is re-granted to the same session
+    /// after [`REGRANT_AFTER`], at the next ownership epoch, with a Correction carrying the authoritative state the
+    /// client resumes from (velocity zero: the entity stood still while held). Quarantined entities and entities
+    /// another owner was given meanwhile are not re-granted.
+    fn regrant(&mut self, ctx: &mut TickCtx<'_>) {
+        let now = ctx.now;
+        let token = self.token();
+        let cell = self.id;
+        let mut out = Vec::new();
+        for (id, h) in self.entities.iter_mut() {
+            let Some(r) = h.revoked else { continue };
+            if h.record.owner.is_some() || ctx.book.is_poisoned(*id) {
+                h.revoked = None;
+                continue;
+            }
+            if !h.is_active() || now.checked_since(r.since).is_none_or(|d| d < REGRANT_AFTER) {
+                continue;
+            }
+            h.revoked = None;
+            h.record.kin.vel = Vec3::ZERO;
+            h.record.ownership_epoch = h.record.ownership_epoch.wrapping_next();
+            h.record.owner = Some(r.session);
+            // The client resumes from the corrected state: the next update starts a fresh estimate there.
+            h.mover.reanchor(now);
+            h.last_failure = None;
+            let epoch = h.record.ownership_epoch;
+            tracing::info!(cell = %cell, entity = %id, session = %r.session, epoch = epoch.get(), "ownership re-granted after the ladder's hold");
+            let Some(gw) = r.gateway else { continue };
+            // The grant first: a client applies a Correction only for the epoch it holds.
+            out.push((
+                gw,
+                Message::OwnershipGrant {
+                    session: r.session,
+                    entity: *id,
+                    epoch,
+                },
+            ));
+            out.push((
+                gw,
+                Message::Correction {
+                    session: r.session,
+                    entity: *id,
+                    ownership_epoch: epoch,
+                    owner_seq: h.applied_seq,
+                    kin: h.record.kin,
+                },
+            ));
+        }
+        for (gw, body) in out {
+            ctx.out.push(Envelope {
+                from: Endpoint::Cell(cell),
+                to: Endpoint::Gateway(gw),
+                lease: Some(token),
+                body,
+            });
+        }
     }
 
     fn publish_ghosts(&mut self, ctx: &mut TickCtx<'_>) {

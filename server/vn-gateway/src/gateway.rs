@@ -34,8 +34,8 @@ use vn_proto::Direction;
 use vn_proto::control::{Kick, Profile, RouteTicketMsg, Welcome};
 use vn_proto::netcode::{USER_DATA_BYTES, VnUserData};
 use vn_proto::replctl::{
-    Despawn, OwnershipGrant, OwnershipRevoke, SPAWN_FLAG_OWNED, SPAWN_FLAG_PROXY, SPAWN_FLAG_SELF,
-    Spawn,
+    Correction as CorrectionMsg, Despawn, OwnershipGrant, OwnershipRevoke, SPAWN_FLAG_OWNED,
+    SPAWN_FLAG_PROXY, SPAWN_FLAG_SELF, Spawn,
 };
 use vn_proto::vnp::{Budget, TimeSync, chunk_type};
 use vn_proto::vnr::ROUTE_TICKET_BYTES;
@@ -56,6 +56,7 @@ use crate::frame::{
 use crate::interest::{Candidate, ClientView, InterestConfig, Viewer};
 use crate::mirror::{CellDeltaIn, Mirror};
 use crate::partition::{PartitionUpdate, PartitionView};
+use crate::scripts::{ScriptRegistry, routes_to_sim};
 use crate::security::{AggregatedEvent, SecurityAction, SecurityEvent, SecurityLog, Severity};
 use crate::session::{BindResult, CloseReason, Hello, PendingItem, Session, SessionState};
 use crate::types::{ChannelId, ClientId, speed};
@@ -229,6 +230,16 @@ pub struct GatewayStats {
     pub events_to_cells: u64,
     /// Events routed to services.
     pub events_to_services: u64,
+    /// Script events (`vn_runtime_core::wire` `ScriptEvent`) routed to Cells.
+    pub script_events_in: u64,
+    /// Script events refused (undeclared, invalid, too large, rate).
+    pub script_events_refused: u64,
+    /// Script events queued to clients.
+    pub script_events_out: u64,
+    /// Script events dropped (unknown session, full EVENTS queue).
+    pub script_events_dropped: u64,
+    /// Resource lists sent to clients.
+    pub resource_lists: u64,
     /// Owner updates routed.
     pub owner_updates: u64,
     /// Inputs dropped by caps, schemas or rates.
@@ -245,6 +256,53 @@ pub struct GatewayStats {
     pub snapshots_acked: u64,
     /// Snapshot chunks reported lost.
     pub snapshots_lost: u64,
+    /// Cell session-control messages applied (Correction, OwnershipGrant/Revoke, Kick).
+    pub cell_controls: u64,
+    /// Cell session-control messages refused (the sender is not the entity's verified holder, a stale lease, an
+    /// unknown session, an entity not in view, another ownership epoch).
+    pub cell_controls_refused: u64,
+}
+
+/// A session-control message from an authority Cell (bus `Correction`, `OwnershipGrant`, `OwnershipRevoke`,
+/// `Kick`; ADR-0003 §D8). Applied only if the sending Cell's lease is current and it is the entity's verified holder.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CellControl {
+    /// The authority refused the client's movement and pins the entity to `kin` (CONTROL `Correction`).
+    Correction {
+        /// The owning session.
+        session: SessionId,
+        /// The entity.
+        entity: EntityId,
+        /// The ownership epoch it applies to (must be the one granted to the client).
+        ownership_epoch: OwnershipEpoch,
+        /// The last owner sequence the authority applied.
+        owner_seq: u16,
+        /// The authoritative state.
+        kin: vn_repl::Kinematics,
+    },
+    /// Ownership granted at `epoch` (CONTROL `OwnershipGrant`).
+    OwnershipGrant {
+        /// The new owner.
+        session: SessionId,
+        /// The entity.
+        entity: EntityId,
+        /// The new epoch.
+        epoch: OwnershipEpoch,
+    },
+    /// Ownership revoked (CONTROL `OwnershipRevoke` naming the epoch the client held).
+    OwnershipRevoke {
+        /// The previous owner.
+        session: SessionId,
+        /// The entity.
+        entity: EntityId,
+    },
+    /// Disconnect the session (CONTROL `Kick` first).
+    Kick {
+        /// The session.
+        session: SessionId,
+        /// The rule that caused it (`quarantine` closes as a quarantine).
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -265,6 +323,9 @@ pub struct Gateway {
     mirror: Mirror,
     verifier: Box<dyn AuthorityVerifier + Send>,
     registry: EventRegistry,
+    scripts: ScriptRegistry,
+    /// The sealed `ResourceList` every bound client gets after `Welcome` (and again when it changes).
+    resource_list: Option<Vec<u8>>,
     wire: WireIdPermutation,
     subs: HashMap<CellId, SubState>,
     next_subs: Instant,
@@ -320,6 +381,8 @@ impl Gateway {
             partition: PartitionView::new(),
             verifier,
             registry,
+            scripts: ScriptRegistry::new(),
+            resource_list: None,
             wire: WireIdPermutation::new(wire_key),
             subs: HashMap::new(),
             next_subs: now,
@@ -601,6 +664,11 @@ impl Gateway {
                     profile: self.cfg.profile,
                 };
                 let _ = s.queues.push(ChannelId::Control, control(&welcome));
+                if let Some(list) = &self.resource_list
+                    && s.queues.push(ChannelId::Control, list.clone())
+                {
+                    self.stats.resource_lists = self.stats.resource_lists.saturating_add(1);
+                }
             }
             BindResult::Refused => self.close(conn, CloseReason::BindRefused, now),
             BindResult::Invalid => {
@@ -907,6 +975,16 @@ impl Gateway {
 
     fn dispatch(&mut self, conn: ClientId, channel: ChannelId, msg: &[u8], now: Instant) {
         match channel {
+            ChannelId::Events | ChannelId::ChatUi
+                if msg.get(..2)
+                    == Some(
+                        &vn_runtime_core::wire::types::SCRIPT_EVENT
+                            .get()
+                            .to_le_bytes()[..],
+                    ) =>
+            {
+                self.on_script_event(conn, msg, now)
+            }
             ChannelId::Events | ChannelId::ChatUi => self.on_event(conn, msg, now),
             // OWNER and INPUT arrive as chunks (`on_chunk`); an UNREL_SEQ message here has no meaning.
             ChannelId::OwnerInput => self.reject(conn, EventReject::Truncated, now),
@@ -1003,6 +1081,103 @@ impl Gateway {
                 }));
             }
         }
+    }
+
+    /// A `ScriptEvent` (the provisional script wire, [`crate::scripts`]): declared, sized, validated and rate-limited
+    /// here, then routed to the authority Cell of the session's player entity.
+    fn on_script_event(&mut self, conn: ClientId, msg: &[u8], now: Instant) {
+        let ev = match vn_runtime_core::wire::decode_script_event(
+            msg,
+            vn_proto::channel::MAX_CLIENT_RELIABLE_MESSAGE,
+        ) {
+            Ok(e) => e,
+            Err(_) => return self.refuse_script(conn, EventReject::Truncated, now),
+        };
+        let Some(schema) = self.scripts.get(&ev.resource, &ev.event).cloned() else {
+            return self.refuse_script(conn, EventReject::UnknownType, now);
+        };
+        if !routes_to_sim(&schema) {
+            // `client->service` needs the services child (not started yet).
+            return self.refuse_script(conn, EventReject::UnknownType, now);
+        }
+        // The declared `max-bytes` bounds the IDL encoding; the runtime's validator applies it to the value (its size
+        // estimate) together with the shape, sizes and ranges. The re-encoding here is the bus payload (≤ 16 KB).
+        if schema.validate(&ev.payload).is_err() {
+            return self.refuse_script(conn, EventReject::Invalid, now);
+        }
+        let Ok(payload) = vn_runtime_core::wire::encode_value(
+            &ev.payload,
+            vn_proto::channel::MAX_CLIENT_RELIABLE_MESSAGE,
+        ) else {
+            return self.refuse_script(conn, EventReject::TooLarge, now);
+        };
+        let digest = normalised_digest(
+            InputKind::Event(vn_runtime_core::wire::types::SCRIPT_EVENT.get()),
+            msg,
+        );
+        if self.drop_list.blocks(&digest, now) {
+            return self.refuse_script(conn, EventReject::Poisoned, now);
+        }
+        let Some(s) = self.sessions.get_mut(&conn) else {
+            return;
+        };
+        let rate = Rate::new(f64::from(schema.rate_per_s), f64::from(schema.burst));
+        if !s.rates.admit_script(&ev.resource, &ev.event, rate, now) {
+            return self.refuse_script(conn, EventReject::Rate, now);
+        }
+        self.stats.script_events_in = self.stats.script_events_in.saturating_add(1);
+        self.route_to_player_cell(
+            conn,
+            digest,
+            ItemKind::Script {
+                resource: ev.resource,
+                event: ev.event,
+                payload,
+            },
+            now,
+        );
+    }
+
+    fn refuse_script(&mut self, conn: ClientId, r: EventReject, now: Instant) {
+        self.stats.script_events_refused = self.stats.script_events_refused.saturating_add(1);
+        self.reject(conn, r, now);
+    }
+
+    /// Replaces the declared client → server script events (world load and hot reload).
+    pub fn set_script_events(&mut self, registry: ScriptRegistry) {
+        self.scripts = registry;
+    }
+
+    /// Replaces the sealed `ResourceList` (`vn_runtime_core::wire::seal_resource_list`) and sends it to every bound
+    /// client now; clients that bind later get it after `Welcome`. `None` stops sending one.
+    pub fn set_resource_list(&mut self, list: Option<Vec<u8>>) {
+        if let Some(l) = &list {
+            for s in self.sessions.values_mut() {
+                if matches!(s.state, SessionState::Bound)
+                    && s.queues.push(ChannelId::Control, l.clone())
+                {
+                    self.stats.resource_lists = self.stats.resource_lists.saturating_add(1);
+                }
+            }
+        }
+        self.resource_list = list;
+    }
+
+    /// Queues a sealed server → client `ScriptEvent` (from an executor's `ClientDelivery`) on the session's EVENTS
+    /// channel. False if the session is not bound here or its queue is full.
+    pub fn send_script_event(&mut self, session: SessionId, sealed: &[u8]) -> bool {
+        let ok = self
+            .by_session
+            .get(&session)
+            .and_then(|c| self.sessions.get_mut(c))
+            .filter(|s| matches!(s.state, SessionState::Bound))
+            .is_some_and(|s| s.queues.push(ChannelId::Events, sealed.to_vec()));
+        if ok {
+            self.stats.script_events_out = self.stats.script_events_out.saturating_add(1);
+        } else {
+            self.stats.script_events_dropped = self.stats.script_events_dropped.saturating_add(1);
+        }
+        ok
     }
 
     /// An OWNER chunk: `n` records, each the `vn-proto` OWNER header and a `vn-repl` kinematic keyframe record
@@ -1141,7 +1316,7 @@ impl Gateway {
         let player = s.player;
         match target {
             Some((cell, lease)) => {
-                if matches!(kind, ItemKind::Event { .. }) {
+                if matches!(kind, ItemKind::Event { .. } | ItemKind::Script { .. }) {
                     self.stats.events_to_cells = self.stats.events_to_cells.saturating_add(1);
                 }
                 let _ = self.batches.push(
@@ -1310,7 +1485,7 @@ impl Gateway {
                     now,
                 );
             }
-            RecordOutcome::Refused(_) => {}
+            RecordOutcome::Refused(_) | RecordOutcome::Stale => {}
         }
         // Start reachability from the freshest mirrored state if the holder is the reporting Cell.
         if let Some(m) = self.mirror.get(rec.entity)
@@ -1321,6 +1496,136 @@ impl Gateway {
                 .note_update(rec.entity, m.cell, m.position, m.tick, now);
         }
         self.flush_pending(now);
+    }
+
+    /// A session-control message from the Cell `sender` (ADR-0003 §D8 ladder; bus `0x1203..=0x1206`). The gateway is
+    /// a third party (A3): it applies the message only if the sender's lease is current and the sender is the verified
+    /// holder of the entity it names (for `Kick`: of an entity granted to that session here), and the session is bound
+    /// here. Returns true if applied; refusals are counted, never trusted.
+    pub fn on_cell_control(
+        &mut self,
+        sender: CellLeaseToken,
+        ctl: &CellControl,
+        now: Instant,
+    ) -> bool {
+        let applied = self.cell_control(sender, ctl, now);
+        if applied {
+            self.stats.cell_controls = self.stats.cell_controls.saturating_add(1);
+        } else {
+            self.stats.cell_controls_refused = self.stats.cell_controls_refused.saturating_add(1);
+        }
+        applied
+    }
+
+    fn held_by(&self, entity: EntityId, sender: CellLeaseToken) -> bool {
+        self.authority
+            .holder(entity)
+            .is_some_and(|h| h.holder == sender.cell && h.holder_lease == sender.lease_epoch)
+    }
+
+    fn cell_control(&mut self, sender: CellLeaseToken, ctl: &CellControl, now: Instant) -> bool {
+        if self.partition.lease(sender.cell, sender.lease_epoch)
+            != crate::partition::LeaseCheck::Current
+        {
+            return false;
+        }
+        match ctl {
+            CellControl::OwnershipGrant {
+                session,
+                entity,
+                epoch,
+            } => {
+                if !self.held_by(*entity, sender) || !self.bound_here(*session) {
+                    return false;
+                }
+                self.send_ownership(*session, *entity, Some(*epoch), now);
+                true
+            }
+            CellControl::OwnershipRevoke { session, entity } => {
+                if !self.held_by(*entity, sender) || !self.bound_here(*session) {
+                    return false;
+                }
+                self.send_ownership(*session, *entity, None, now);
+                true
+            }
+            CellControl::Correction {
+                session,
+                entity,
+                ownership_epoch,
+                owner_seq,
+                kin,
+            } => {
+                if !self.held_by(*entity, sender) {
+                    return false;
+                }
+                let Ok(q) = self.cfg.kin_quant.quantize(kin) else {
+                    return false;
+                };
+                let record = canonical_record(&self.cfg.kin_quant, &q);
+                let Ok(record) = vn_types::BoundedBytes::from_slice(&record) else {
+                    return false;
+                };
+                let Some(conn) = self.by_session.get(session).copied() else {
+                    return false;
+                };
+                let Some(s) = self.sessions.get_mut(&conn) else {
+                    return false;
+                };
+                if !matches!(s.state, SessionState::Bound)
+                    || s.granted.get(entity) != Some(ownership_epoch)
+                {
+                    return false;
+                }
+                let Some(slot) = s.view.slot_of(*entity) else {
+                    return false;
+                };
+                let msg = control(&CorrectionMsg {
+                    slot,
+                    ownership_epoch: ownership_epoch.get(),
+                    owner_seq: *owner_seq,
+                    record,
+                });
+                if !s.queues.push(ChannelId::Control, msg) {
+                    self.close(conn, CloseReason::Backlog, now);
+                }
+                true
+            }
+            CellControl::Kick { session, reason } => {
+                let Some(conn) = self.by_session.get(session).copied() else {
+                    return false;
+                };
+                let Some(s) = self.sessions.get(&conn) else {
+                    return false;
+                };
+                let mut entities: Vec<EntityId> = s.granted.keys().copied().collect();
+                entities.extend(s.entity);
+                if !entities.into_iter().any(|e| self.held_by(e, sender)) {
+                    return false;
+                }
+                let player = s.player;
+                let (why, action) = if reason == "quarantine" {
+                    (CloseReason::Quarantine, SecurityAction::Quarantine)
+                } else {
+                    (CloseReason::Validation, SecurityAction::Kick)
+                };
+                self.security(
+                    SecurityEvent::new("val.kick", Severity::High, action, "ADR-0003 §D8")
+                        .session(*session)
+                        .player(player)
+                        .detail(&format!("cell {} rule {reason}", sender.cell.get())),
+                    now,
+                );
+                self.close(conn, why, now);
+                true
+            }
+        }
+    }
+
+    fn bound_here(&self, session: SessionId) -> bool {
+        self.by_session
+            .get(&session)
+            .and_then(|c| self.sessions.get(c))
+            .is_some_and(|s| matches!(s.state, SessionState::Bound))
     }
 
     /// A fault report naming sessions (Q1-Q5): quarantine the ones hosted here and drop the digest (F-7).

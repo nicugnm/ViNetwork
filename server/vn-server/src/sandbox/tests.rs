@@ -507,6 +507,17 @@ mod bpf {
                         ],
                     ),
                 ),
+                (
+                    "socket udp4 IPPROTO_UDP nonblocking",
+                    call(
+                        libc::SYS_socket,
+                        &[
+                            libc::AF_INET as u64,
+                            (libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u64,
+                            libc::IPPROTO_UDP as u64,
+                        ],
+                    ),
+                ),
                 ("bind", call(libc::SYS_bind, &[9, 0x1000, 16])),
                 (
                     "setsockopt SO_RCVBUF",
@@ -832,6 +843,7 @@ mod bpf {
                 ),
             ),
             ("fchmodat", call(libc::SYS_fchmodat, &[0, 0x1000, 0o700])),
+            ("fchmod", call(libc::SYS_fchmod, &[9, 0o600])),
             ("fchownat", call(libc::SYS_fchownat, &[0, 0x1000, 0, 0, 0])),
             ("unlinkat", call(libc::SYS_unlinkat, &[0, 0x1000, 0])),
             (
@@ -916,8 +928,41 @@ mod bpf {
                     &[libc::AF_PACKET as u64, libc::SOCK_DGRAM as u64],
                 ),
             ),
+            (
+                "icmp ping socket",
+                call(
+                    libc::SYS_socket,
+                    &[
+                        libc::AF_INET as u64,
+                        libc::SOCK_DGRAM as u64,
+                        libc::IPPROTO_ICMP as u64,
+                    ],
+                ),
+            ),
+            (
+                "icmpv6 ping socket",
+                call(
+                    libc::SYS_socket,
+                    &[
+                        libc::AF_INET6 as u64,
+                        libc::SOCK_DGRAM as u64,
+                        libc::IPPROTO_ICMPV6 as u64,
+                    ],
+                ),
+            ),
+            (
+                "udplite",
+                call(
+                    libc::SYS_socket,
+                    &[
+                        libc::AF_INET as u64,
+                        libc::SOCK_DGRAM as u64,
+                        libc::IPPROTO_UDPLITE as u64,
+                    ],
+                ),
+            ),
+            // No listening sockets of its own: the dev assets listener is bound and listening before the sandbox.
             ("listen", call(libc::SYS_listen, &[9, 1])),
-            ("accept4", call(libc::SYS_accept4, &[9, 0, 0, 0])),
             (
                 "SO_ATTACH_FILTER",
                 call(
@@ -930,7 +975,13 @@ mod bpf {
                 call(libc::SYS_fchmodat, &[0, 0x1000, 0o644]),
             ),
             ("fchmodat 0", call(libc::SYS_fchmodat, &[0, 0x1000, 0])),
-            ("unlinkat", call(libc::SYS_unlinkat, &[0, 0x1000, 0])),
+            // dev.rs no longer narrows its key file with fchmod (it creates it 0600 with O_EXCL): no mode at all.
+            ("fchmod 0600", call(libc::SYS_fchmod, &[9, 0o600])),
+            ("fchmod 0644", call(libc::SYS_fchmod, &[9, 0o644])),
+            (
+                "fchmod 04700 (setuid)",
+                call(libc::SYS_fchmod, &[9, 0o4700]),
+            ),
             ("linkat", call(libc::SYS_linkat, &[0, 0x1000, 0, 0x2000, 0])),
             (
                 "mmap exec",
@@ -954,6 +1005,21 @@ mod bpf {
         ]);
         for (name, c) in refused {
             assert_eq!(run(&p, &c), EPERM, "edge: {name}");
+        }
+        // M2: the dev assets origin (client bundles over HTTPS) accepts on its pre-bound listener, sets TCP_NODELAY
+        // on accepted connections, and its store removes stale temporary files (Landlock: own directories only).
+        for (name, c) in [
+            ("accept4", call(libc::SYS_accept4, &[9, 0, 0, 0x80000])),
+            (
+                "TCP_NODELAY",
+                call(
+                    libc::SYS_setsockopt,
+                    &[9, libc::IPPROTO_TCP as u64, libc::TCP_NODELAY as u64],
+                ),
+            ),
+            ("unlinkat", call(libc::SYS_unlinkat, &[0, 0x1000, 0])),
+        ] {
+            assert_eq!(run(&p, &c), ALLOW, "edge: {name}");
         }
     }
 
@@ -1152,10 +1218,43 @@ mod kernel {
                     _ => 2,
                 }
             }
+            // The runtime self-test against the wave-2 filter: 0 = it flagged the x32 bypass (Check::X32).
+            "wave2-selftest" => {
+                install_wave2();
+                if self_test_absent_world(ChildKind::Sim) & Check::X32 != 0 {
+                    0
+                } else {
+                    1
+                }
+            }
+            // The runtime self-test against the installed filter of `kind`: 0 = no x32 failure.
+            "selftest" => {
+                install(kind);
+                if self_test_absent_world(kind) & Check::X32 == 0 {
+                    0
+                } else {
+                    1
+                }
+            }
             // The installed allow-list keeps a working process and refuses the escapes (bit per failed probe).
             "live" => live(kind),
             _ => 100,
         }
+    }
+
+    /// [`self_test_with`] against a world and management socket that do not exist (the canary and socket checks
+    /// fail as inconclusive and nothing is touched; only the call probes matter to the callers) and no sibling.
+    fn self_test_absent_world(kind: ChildKind) -> u32 {
+        let absent =
+            std::env::temp_dir().join(format!("vn-selftest-absent-{}", std::process::id()));
+        let ppid = rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get());
+        self_test_with(
+            kind,
+            &absent,
+            &absent.join("mgmt.sock"),
+            u32::try_from(ppid).unwrap_or(1),
+            &[],
+        )
     }
 
     fn live(kind: ChildKind) -> i32 {
@@ -1268,6 +1367,32 @@ mod kernel {
                 Some(0),
                 "{k:?}: x32 probes not refused (bits {:?})",
                 s.code()
+            );
+        }
+    }
+
+    /// T4code-7 / T4secu-5 regression: the wave-2 self-test probed native numbers only and reported a pass while
+    /// x32 calls went through. The self-test must now fail the wave-2 filter (on a kernel with x32 the calls
+    /// succeed; without it they return ENOSYS, not the guard's EPERM: both fail closed) and pass every installed
+    /// filter.
+    #[test]
+    fn the_self_test_fails_the_x32_bypass_of_the_wave2_filter_and_passes_every_installed_filter() {
+        let wave2 = spawn("wave2-selftest");
+        assert_eq!(
+            wave2.code(),
+            Some(0),
+            "self-test under the wave-2 filter did not flag x32 ({:?} / {:?})",
+            wave2.code(),
+            wave2.signal()
+        );
+        for k in ChildKind::START_ORDER {
+            let s = spawn(&format!("selftest:{}", k.name()));
+            assert_eq!(
+                s.code(),
+                Some(0),
+                "{k:?}: self-test flagged x32 under the installed filter ({:?} / {:?})",
+                s.code(),
+                s.signal()
             );
         }
     }

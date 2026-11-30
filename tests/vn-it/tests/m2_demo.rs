@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! M2 scripted demo (contracts §6 M2 row: "example gamemode in both languages on both sides"), at the binary level
+//! and with net events in both directions.
+//!
+//! The non-normative freeroam example in Luau and in TypeScript (`sdk/examples/freeroam-{luau,ts}`) is built by the
+//! real `vn build` into `<world>/resources/` and run by `vn-server run --profile dev` (the one-process layout and
+//! the production child layout). Then:
+//!
+//! - **vn-bot** fleet: real clients (vn-client-core over vn-net) join; every join reaches the examples' sim
+//!   handlers (`player.joined`), which answer each player with a `chat-line` net event (sim → client);
+//! - **vn-mock-client**: the real client core downloads both client sides from the world's assets origin, verifies
+//!   them and runs them; the scripted commands `/say`, `/car 1` and `/respawn` make the client scripts emit
+//!   `chat-say`, `vehicle-request` and `respawn-request` (client → sim, validated at the gateway and in the sim);
+//!   the sim handlers answer (`Respawning in 3 s.`, a vehicle spawned next to the ped), and the client scripts log
+//!   the server's lines.
+//!
+//! What is asserted (the scripts' own observable behaviour, not log noise):
+//!
+//! | Side | Check |
+//! |---|---|
+//! | client (both resources) | the welcome line and the respawn answer reached the client script (`[server] ...`) |
+//! | client core | both resources running, every server event delivered, every scripted command emitted |
+//! | server (`--stats-out`) | joins delivered for every client, client events handled (≥ 3 per resource), 2 vehicles spawned, welcome lines sent to every bot, no event refused |
+//! | server log | no script error or warning |
+//! | hot reload | `vn admin reload` after a sim source change: reloaded on both workers' executors, no refusal; `took_ms` < 1000 on a release `vn-server` (contracts §5.6), printed otherwise |
+//!
+//! `#[ignore]`: needs the `vn`, `vn-server` and `vn-mock-client` binaries (`cargo build -p vn-cli -p vn-server
+//! -p vn-mock-client -p vn-adapter-mock`) and, for TypeScript, Node 22 with a vn-tsc built for the current lock
+//! (`VN_TSC_HOME=<dir> node tools/vn-tsc/scripts/build.mjs`; pass the same `VN_TSC_HOME`). Run:
+//! `cargo test -p vn-it --test m2_demo -- --ignored --nocapture --test-threads 1`.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use vn_it::process::{mock_client_binary, probe, vn_binary};
+use vn_it::server::{Launch, World, free_udp, wait_for};
+
+const EXAMPLES: [(&str, &str); 2] = [
+    ("freeroam-luau", "example-freeroam-luau"),
+    ("freeroam-ts", "example-freeroam-ts"),
+];
+const BOTS: usize = 6;
+
+fn examples_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/examples")
+}
+
+/// `vn build <example> --out <out>` (the checkout is read only, nothing is written into it).
+fn build(example: &str, out: &Path) {
+    build_at(&examples_dir().join(example), out);
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            copy_dir(&p, &to.join(e.file_name()));
+        } else {
+            std::fs::copy(&p, to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// `vn build <dir> --out <out>`.
+fn build_at(dir: &Path, out: &Path) {
+    let example = dir.display();
+    let vn = vn_binary().unwrap_or_else(|e| panic!("BLOCKED: {e}"));
+    let o = Command::new(&vn)
+        .arg("build")
+        .arg(dir)
+        .arg("--out")
+        .arg(out)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "vn build {example}: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+fn num(v: &serde_json::Value, k: &str) -> u64 {
+    v["scripts"][k].as_u64().unwrap_or(0)
+}
+
+/// The `key=value` counter of the client's `scripts:` stats line.
+fn client_stat(out: &str, key: &str) -> u64 {
+    out.lines()
+        .find(|l| l.starts_with("scripts:"))
+        .and_then(|l| {
+            l.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
+        })
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+fn demo(children: bool) {
+    let layout = if children {
+        "child layout"
+    } else {
+        "one process"
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path().join("w");
+    for (example, name) in EXAMPLES {
+        build(example, &world.join("resources").join(name));
+    }
+    let launch = if children {
+        Launch::children(120)
+    } else {
+        Launch::dev(120)
+    };
+    let mut w =
+        World::start(&world, free_udp(), &launch).unwrap_or_else(|e| panic!("BLOCKED: {e}"));
+    w.wait_ready(Duration::from_secs(90))
+        .unwrap_or_else(|e| panic!("FAIL ({layout}): {e}\n{}", w.tail(40)));
+    // Both resources start on both workers' sim executors.
+    let started = wait_for(Duration::from_secs(30), || {
+        w.log().matches("freeroam started").count() >= 4
+    });
+    assert!(
+        started.is_some(),
+        "{layout}: the sim sides did not start on every worker:\n{}",
+        w.tail(60)
+    );
+    // vn-bot: real clients join while the scripted player plays.
+    let bots = w
+        .fleet_in_background(1000, BOTS, 25.0)
+        .unwrap_or_else(|e| panic!("BLOCKED: {e}"));
+    // vn-mock-client: the client sides from the assets origin, driven by script commands.
+    let client = mock_client_binary().unwrap_or_else(|e| panic!("BLOCKED: {e}"));
+    let dev = world.join("run/dev");
+    let key = std::fs::read_to_string(dev.join("assets-manifest.pub"))
+        .unwrap_or_else(|e| panic!("{layout}: no run/dev/assets-manifest.pub: {e}"));
+    let key_file = dev.join("token.key");
+    let ca = dev.join("assets-ca.pem");
+    let world_id = w.world_id().unwrap_or(0).to_string();
+    let addr = w.addr.to_string();
+    let out = probe(
+        &client,
+        &[
+            "--server",
+            &addr,
+            "--token-key-file",
+            key_file.to_str().unwrap(),
+            "--world-id",
+            &world_id,
+            "--session",
+            "7",
+            "--manifest-key",
+            key.trim(),
+            "--assets-ca",
+            ca.to_str().unwrap(),
+            "--scenario",
+            "idle",
+            "--frames",
+            "900",
+            "--expect-scripts",
+            "2",
+            "--expect-script-events",
+            "4",
+            "--script-command",
+            "240:say hello from the demo",
+            "--script-command",
+            "300:car 1",
+            "--script-command",
+            "360:respawn",
+        ],
+        Duration::from_secs(120),
+    );
+    eprintln!(
+        "{layout}: vn-mock-client exit {:?}:\n{}",
+        out.code, out.output
+    );
+    let report = bots.join().unwrap();
+    eprintln!("{layout}: vn-bot fleet: {report:?}");
+    // Hot reload (contracts §5.6): the Luau example's sim source changes and is rebuilt in place; `vn admin reload`
+    // answers once every sim executor applied it.
+    let src = tempfile::tempdir().unwrap();
+    let copy = src.path().join("freeroam-luau");
+    copy_dir(&examples_dir().join("freeroam-luau"), &copy);
+    let entry = copy.join("src/sim/main.luau");
+    let mut text = std::fs::read_to_string(&entry).unwrap();
+    text.push_str("\n-- reload marker\n");
+    std::fs::write(&entry, text).unwrap();
+    build_at(&copy, &world.join("resources/example-freeroam-luau"));
+    let mark = w.log().len();
+    let reload = vn_mgmt::MgmtClient::connect(
+        &vn_mgmt::default_socket_path(&world),
+        Duration::from_secs(5),
+    )
+    .map_err(|e| format!("mgmt connect: {e}"))
+    .and_then(|mut c| {
+        c.call("reload", serde_json::Value::Null)
+            .map_err(|e| format!("reload: {e}"))
+    });
+    let reloaded_lines = wait_for(Duration::from_secs(10), || {
+        w.log_since(mark).matches("freeroam reloaded").count() >= 2
+    });
+    eprintln!("{layout}: vn admin reload -> {reload:?}; reload lines after {reloaded_lines:?}");
+    let log = w.log();
+    let (code, v, orphans) = w.stop();
+    eprintln!(
+        "{layout}: vn-server exit {code:?}; scripts summary {}",
+        v["scripts"]
+    );
+    let script_problems: Vec<&str> = log
+        .lines()
+        .filter(|l| {
+            (l.contains("vn_server::script") || l.contains("vn_server::scripts"))
+                && (l.contains(" ERROR ") || l.contains(" WARN "))
+        })
+        .collect();
+
+    // The client core ran both client sides and delivered every server event to them.
+    assert_eq!(out.code, Some(0), "{layout}: vn-mock-client failed");
+    let text = &out.output;
+    for (_, name) in EXAMPLES {
+        for line in [
+            "[server] Welcome to freeroam.",
+            "[server] Respawning in 3 s.",
+        ] {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains(&format!("script {name}:")) && l.contains(line)),
+                "{layout}: {name}'s client script never logged {line:?}"
+            );
+        }
+    }
+    assert_eq!(client_stat(text, "resources_running"), 2, "{layout}");
+    assert_eq!(client_stat(text, "integrity_failures"), 0, "{layout}");
+    assert_eq!(client_stat(text, "events_undeliverable"), 0, "{layout}");
+    assert!(client_stat(text, "events_delivered") >= 4, "{layout}");
+    // say + car + respawn, from each of the two resources.
+    assert!(client_stat(text, "events_out") >= 6, "{layout}");
+    // The bots joined and stayed.
+    let report = report.unwrap_or_else(|e| panic!("{layout}: vn-bot fleet: {e}"));
+    assert_eq!(report.connected, BOTS, "{layout}: {report:?}");
+    // The server's script counters (every executor of the run).
+    assert_eq!(code, Some(0), "{layout}: vn-server exit");
+    assert!(orphans.is_empty(), "{layout}: orphans {orphans:?}");
+    let sessions = 1 + BOTS as u64;
+    assert!(
+        num(&v, "joined") >= sessions,
+        "{layout}: player.joined for every client: {}",
+        v["scripts"]
+    );
+    assert!(
+        num(&v, "events_in") >= 6,
+        "{layout}: client events handled: {}",
+        v["scripts"]
+    );
+    assert_eq!(num(&v, "events_refused"), 0, "{layout}: {}", v["scripts"]);
+    assert!(
+        num(&v, "spawned") >= 2,
+        "{layout}: one vehicle per resource: {}",
+        v["scripts"]
+    );
+    // A welcome line per session per resource, plus the two respawn answers.
+    assert!(
+        num(&v, "events_out") >= 2 * sessions + 2,
+        "{layout}: server events sent: {}",
+        v["scripts"]
+    );
+    assert!(script_problems.is_empty(), "{layout}: {script_problems:#?}");
+    // The reload reached every sim executor, with no refusal.
+    let v = reload.unwrap_or_else(|e| panic!("{layout}: {e}"));
+    let names: Vec<&str> = v["reloaded"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(names, ["example-freeroam-luau"], "{layout}: {v}");
+    assert_eq!(v["applied"], 2, "{layout}: both workers' executors: {v}");
+    assert_eq!(v["applied"], v["executors"], "{layout}: {v}");
+    assert!(
+        v["errors"].as_array().is_some_and(Vec::is_empty),
+        "{layout}: {v}"
+    );
+    assert!(
+        reloaded_lines.is_some(),
+        "{layout}: no 'freeroam reloaded' on both workers"
+    );
+    let took = v["took_ms"].as_u64().unwrap_or(u64::MAX);
+    let release = vn_it::process::server_binary()
+        .map(|p| p.to_string_lossy().contains("/release/"))
+        .unwrap_or(false);
+    if release {
+        assert!(
+            took < 1000,
+            "{layout}: reload took {took} ms (contracts §5.6: < 1 s)"
+        );
+    }
+    eprintln!(
+        "{layout}: reload took {took} ms ({} vn-server; the < 1 s gate is asserted on release builds)",
+        if release { "release" } else { "debug" }
+    );
+}
+
+#[test]
+#[ignore = "needs the vn, vn-server and vn-mock-client binaries and a vn-tsc for the current lock; run with --ignored"]
+fn scripted_demo_in_one_process_exchanges_net_events_both_ways() {
+    demo(false);
+}
+
+#[test]
+#[ignore = "needs the vn, vn-server and vn-mock-client binaries and a vn-tsc for the current lock; run with --ignored"]
+fn scripted_demo_in_the_child_layout_exchanges_net_events_both_ways() {
+    demo(true);
+}

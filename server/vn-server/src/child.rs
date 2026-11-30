@@ -23,6 +23,7 @@
 //!   when it cannot append) and prunes on a timer (T4secu-14).
 //! - every bus child merges `Deny` NodeIds into its CA peer verifier's deny-list and its bus (B11).
 
+use std::collections::HashMap;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -100,6 +101,9 @@ pub struct ChildSpec {
     /// NodeIds that exited before this child started (deny-listed from the start, B11).
     #[serde(default)]
     pub denied: Vec<u32>,
+    /// `[resources]` of `world.toml` (the edge and the sim children load `<world>/resources/` under it, M2).
+    #[serde(default)]
+    pub resources: crate::resources::ResourcesSection,
 }
 
 /// Per-spawn credentials (the private key was generated here).
@@ -167,6 +171,23 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
         tracing::error!(error = %e, "child directories");
         return ExitCode::from(1);
     }
+    // The edge's dev assets origin (client bundles over HTTPS, M2) listens on TCP, which the edge's Landlock ruleset
+    // refuses to bind: bind it first. Only the dev profile has an origin of its own (`crate::assets`), and only on a
+    // loopback edge: a listener bound here opens before the self-test, which TD4 allows for no public listener.
+    let assets_listener = (kind == ChildKind::Edge
+        && spec.profile == "dev"
+        && !spec.public
+        && a.world_dir.join("resources").is_dir())
+    .then(|| {
+        let ip = spec
+            .edge_bind
+            .parse::<std::net::SocketAddr>()
+            .map_or(std::net::IpAddr::from([127, 0, 0, 1]), |b| b.ip());
+        std::net::TcpListener::bind((ip, 0))
+            .inspect_err(|e| tracing::warn!(error = %e, "assets listener not bound: clients get no resource list"))
+            .ok()
+    })
+    .flatten();
     // Landlock on the main thread before any other thread exists (rulesets are per thread until TSYNC).
     barriers.0 |= sandbox::landlock(kind, &a.world_dir).0;
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -204,6 +225,7 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
         barriers,
         failed,
         ring: std::sync::Mutex::new(ring),
+        assets_listener: std::sync::Mutex::new(assets_listener),
     };
     let (tx, rx) = mpsc::channel::<(Msg, Vec<OwnedFd>)>(256);
     let reader = ctl.clone();
@@ -249,6 +271,8 @@ struct Ctx {
     barriers: Barriers,
     failed: u32,
     ring: std::sync::Mutex<Option<OwnedFd>>,
+    /// The edge's dev assets listener, bound before Landlock closed TCP binds (dev profile with resources).
+    assets_listener: std::sync::Mutex<Option<std::net::TcpListener>>,
 }
 
 impl Ctx {
@@ -278,7 +302,10 @@ type CtlRx = mpsc::Receiver<(Msg, Vec<OwnedFd>)>;
 type Backlog = Vec<(Msg, Vec<OwnedFd>)>;
 
 /// Waits for `Credentials`, handing other messages back.
-async fn credentials(rx: &mut CtlRx, backlog: &mut Backlog) -> anyhow::Result<(Vec<Vec<u8>>, Vec<u8>)> {
+async fn credentials(
+    rx: &mut CtlRx,
+    backlog: &mut Backlog,
+) -> anyhow::Result<(Vec<Vec<u8>>, Vec<u8>)> {
     let deadline = tokio::time::sleep(Duration::from_secs(30));
     tokio::pin!(deadline);
     loop {
@@ -322,8 +349,7 @@ impl BusCtx {
                 }
             }
         }
-        self.bus
-            .deny_nodes(nodes.iter().map(|n| NodeId::new(*n)));
+        self.bus.deny_nodes(nodes.iter().map(|n| NodeId::new(*n)));
     }
 }
 
@@ -444,6 +470,64 @@ fn common(b: Option<&BusCtx>, m: Msg, fds: Vec<OwnedFd>) -> Option<Option<(Msg, 
     }
 }
 
+/// The world's resources for this child (edge, sim-N): `<world>/resources/` under `[resources]` of `world.toml`,
+/// read through the child's read-only Landlock rule. A world without resources runs none (`None`); a bad bundle
+/// is logged and the child runs without scripts rather than failing its start.
+fn open_resources(ctx: &Ctx) -> Option<Arc<crate::scripts::ResourceHub>> {
+    if !ctx.world_dir.join("resources").is_dir() {
+        return None;
+    }
+    match crate::scripts::ResourceHub::open(
+        ctx.world(),
+        &ctx.world_dir,
+        ctx.spec.profile == "dev",
+        ctx.spec.resources.clone(),
+    ) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            tracing::error!(error = %e, "world resources not loaded: this child runs no scripts");
+            None
+        }
+    }
+}
+
+/// Handles [`Msg::Reload`]: reloads `hub` (and waits for this child's executors) in the background and answers
+/// [`Msg::Reloaded`] with the outcome (JSON).
+fn spawn_reload(ctx: &Ctx, hub: Option<&Arc<crate::scripts::ResourceHub>>, req: u32, only: &[u8]) {
+    let sender = ctx.ctl.clone();
+    let hub = hub.cloned();
+    let only = std::str::from_utf8(only)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(vn_types::ResourceId::new);
+    tokio::spawn(async move {
+        let failed = |e: String| vn_mgmt::backend::ReloadOutcome {
+            generation: 0,
+            reloaded: Vec::new(),
+            started: Vec::new(),
+            stopped: Vec::new(),
+            applied: 0,
+            executors: 0,
+            took_ms: None,
+            errors: vec![e],
+        };
+        let outcome = match (hub, only) {
+            (None, _) => failed("this child runs no resources".into()),
+            (_, Some(Err(e))) => failed(format!("resource name: {e}")),
+            (Some(h), only) => {
+                let only = only.and_then(Result::ok);
+                h.reload_and_wait(only.as_ref())
+                    .await
+                    .unwrap_or_else(|e| failed(e.0))
+            }
+        };
+        let outcome = serde_json::to_vec(&outcome).unwrap_or_default();
+        if let Err(e) = sender.send(&Msg::Reloaded { req, outcome }, &[]) {
+            tracing::warn!(error = %e, "reload answer not sent");
+        }
+    });
+}
+
 /// The control loop after start: links, deny-lists, stop, and the role's own messages.
 async fn control_loop(
     ctx: &Ctx,
@@ -525,7 +609,11 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                 if let Msg::Quarantine { session, reason } = m {
                     match vn_types::SessionId::new(session) {
                         Ok(s) => {
-                            tracing::info!(session, reason, "auth: quarantine from the cell manager");
+                            tracing::info!(
+                                session,
+                                reason,
+                                "auth: quarantine from the cell manager"
+                            );
                             crate::roles::auth::quarantine(&bus, &state, s);
                         }
                         Err(_) => tracing::warn!("auth: quarantine of session 0 ignored"),
@@ -548,6 +636,9 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             };
             let (b, seed) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
             let stats = Arc::new(crate::roles::worker::WorkerStats::default());
+            // M2: this child's sim executor runs the world's resources (`crate::scripts::sim`); world-scope state
+            // is per sim child in this layout (`crate::scripts::WorldState`).
+            let hub = open_resources(&ctx);
             let spec = crate::roles::worker::WorkerSpec {
                 node,
                 cm: NodeId::new(ctx.spec.cm),
@@ -555,6 +646,8 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                 world: world.clone(),
                 seed,
                 clock,
+                scripts: hub.clone(),
+                name: format!("sim-{}", ctx.index),
             };
             // The crash ring (ADR-0001 I3) and the seeded-abort switch.
             let ring = ctx
@@ -593,6 +686,7 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             let st = stats.clone();
             let sender = ctx.ctl.clone();
             let mut tstop = stop.clone();
+            let counters = hub.as_ref().map(|h| h.counters());
             tokio::spawn(async move {
                 let mut iv = tokio::time::interval(Duration::from_secs(1));
                 loop {
@@ -601,27 +695,53 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                         _ = tstop.changed() => {}
                     }
                     let _ = sender.send(&tick_stats(&st), &[]);
+                    if let Some(k) = &counters {
+                        let _ = sender.send(&script_stats(k), &[]);
+                    }
                     if *tstop.borrow() {
                         break;
                     }
                 }
             });
             control_loop(&ctx, Some(&b), &mut rx, backlog, |m| {
-                if matches!(m, Msg::SeedAbort) {
-                    tracing::warn!("seeded abort armed (test hook): the next owner update aborts this child");
-                    abort.store(true, Ordering::Relaxed);
+                match m {
+                    Msg::SeedAbort => {
+                        tracing::warn!(
+                            "seeded abort armed (test hook): the next owner update aborts this child"
+                        );
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    Msg::Reload { req, only } => spawn_reload(&ctx, hub.as_ref(), req, &only),
+                    _ => {}
                 }
                 None
             })
             .await;
             let _ = stop_tx.send(true);
             let _ = ctx.ctl.send(&tick_stats(&stats), &[]);
+            if let Some(h) = &hub {
+                let _ = ctx.ctl.send(&script_stats(&h.counters()), &[]);
+            }
             let _ = tokio::task::spawn_blocking(move || worker.join()).await;
         }
     }
     let _ = stop_tx.send(true);
     tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())
+}
+
+fn script_stats(k: &crate::scripts::ScriptCounters) -> Msg {
+    let g = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    Msg::ScriptStats {
+        joined: g(&k.joined),
+        events_in: g(&k.events_in),
+        events_refused: g(&k.events_refused),
+        events_out: g(&k.events_out),
+        events_dropped: g(&k.events_dropped),
+        spawned: g(&k.spawned),
+        component_writes: g(&k.component_writes),
+        escalations: g(&k.escalations),
+    }
 }
 
 fn tick_stats(w: &crate::roles::worker::WorkerStats) -> Msg {
@@ -652,6 +772,63 @@ async fn run_mgmt(
 ) -> anyhow::Result<()> {
     let table = crate::roles::mgmt::ChildTable::default();
     let children = table.clone();
+    // `reload` goes to the supervisor, which asks every child running resources (edge, sim-N) and answers once
+    // they all did (or the wait ended).
+    let reloads: ReloadWaiters = Arc::new(std::sync::Mutex::new((1, HashMap::new())));
+    let reload: crate::roles::mgmt::Reloader = {
+        let reloads = reloads.clone();
+        let sender = ctx.ctl.clone();
+        Arc::new(move |only| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let req = {
+                let mut g = reloads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.1.len() >= MAX_RELOAD_WAITERS {
+                    None
+                } else {
+                    let req = g.0;
+                    g.0 = g.0.wrapping_add(1).max(1);
+                    g.1.insert(req, tx);
+                    Some(req)
+                }
+            };
+            let only = only
+                .map(|r| r.as_str().as_bytes().to_vec())
+                .unwrap_or_default();
+            let sent = req.map(|req| sender.send(&Msg::ReloadRequest { req, only }, &[]));
+            let reloads = reloads.clone();
+            Box::pin(async move {
+                let Some(req) = req else {
+                    return Err("too many reloads in flight".to_owned());
+                };
+                if let Some(Err(e)) = sent {
+                    reloads
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .1
+                        .remove(&req);
+                    return Err(format!("supervisor unreachable: {e}"));
+                }
+                match tokio::time::timeout(crate::scripts::RELOAD_WAIT + Duration::from_secs(5), rx)
+                    .await
+                {
+                    Ok(Ok(json)) => {
+                        serde_json::from_slice::<vn_mgmt::backend::ReloadOutcome>(&json)
+                            .map_err(|e| format!("bad reload answer: {e}"))
+                    }
+                    _ => {
+                        reloads
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .1
+                            .remove(&req);
+                        Err("no reload answer from the supervisor".to_owned())
+                    }
+                }
+            })
+        })
+    };
     let backend = Arc::new(crate::roles::mgmt::LocalBackend::new(
         crate::roles::mgmt::LocalView {
             world: ctx.world(),
@@ -666,6 +843,7 @@ async fn run_mgmt(
             map: None,
             children: Arc::new(move || children.statuses()),
             capacity: 10_000,
+            reload: Some(reload),
         },
     ));
     crate::roles::mgmt::spawn(
@@ -676,14 +854,31 @@ async fn run_mgmt(
     )?;
     ctx.ready(0, 0);
     control_loop(ctx, None, rx, backlog, |m| {
-        if let Msg::Children(rows) = m {
-            table.replace(&rows);
+        match m {
+            Msg::Children(rows) => table.replace(&rows),
+            Msg::ReloadResult { req, outcome } => {
+                let w = reloads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .1
+                    .remove(&req);
+                if let Some(tx) = w {
+                    let _ = tx.send(outcome);
+                }
+            }
+            _ => {}
         }
         None
     })
     .await;
     Ok(())
 }
+
+/// Reloads waiting for the supervisor's answer: (next request id, waiters).
+type ReloadWaiters =
+    Arc<std::sync::Mutex<(u32, HashMap<u32, tokio::sync::oneshot::Sender<Vec<u8>>>)>>;
+/// Most `reload`s in flight at once `[INVENTED]`.
+const MAX_RELOAD_WAITERS: usize = 8;
 
 /// The commands the cm's bus endpoint task receives, in order.
 enum CmCmd {
@@ -759,7 +954,11 @@ async fn run_cm(
             }
             Some(Some((Msg::ChildExited { node, kind }, fds))) => {
                 if cmd_tx
-                    .try_send(CmCmd::Exited(NodeId::new(node), kind, fds.into_iter().next()))
+                    .try_send(CmCmd::Exited(
+                        NodeId::new(node),
+                        kind,
+                        fds.into_iter().next(),
+                    ))
                     .is_err()
                 {
                     tracing::error!(node, "cm: exit queue full; exit not recorded");
@@ -788,11 +987,17 @@ async fn cm_service(
         }
     };
     // No sweep without the store's batches (T4code-1, T4code-5): the endpoint starts once the store is linked.
+    // Never "serve anyway": without the link every sweep would decide without the store's batches and drop the
+    // fenced Cells' entities. The supervisor's `Serve` deadline turns a store that never links into a retried restart.
     let t = std::time::Instant::now();
+    let mut warned = false;
     while bus.link_to(store).is_none() {
-        if t.elapsed() > Duration::from_secs(10) {
-            tracing::error!(%store, "cm: the store's bus link is not up after 10 s; serving anyway");
-            break;
+        if *stop.borrow() {
+            return;
+        }
+        if !warned && t.elapsed() > Duration::from_secs(10) {
+            tracing::error!(%store, "cm: the store's bus link is not up after 10 s; not serving without it");
+            warned = true;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -825,9 +1030,9 @@ async fn on_cm_cmd(
                     Some(a) => {
                         let held = |cell: vn_types::CellId| {
                             cmgr.read(|s| {
-                                s.cells()
-                                    .find(|(c, _)| **c == cell)
-                                    .and_then(|(_, l)| l.state.is_held().then_some(l.holder).flatten())
+                                s.cells().find(|(c, _)| **c == cell).and_then(|(_, l)| {
+                                    l.state.is_held().then_some(l.holder).flatten()
+                                })
                             })
                         };
                         match crate::ring::accept_attribution(&a, node, held) {
@@ -848,7 +1053,9 @@ async fn on_cm_cmd(
                             }
                         }
                     }
-                    None => tracing::info!(%node, records = recs.len(), "crash ring: fault outside attributed input (unattributed, Q3)"),
+                    None => {
+                        tracing::info!(%node, records = recs.len(), "crash ring: fault outside attributed input (unattributed, Q3)")
+                    }
                 }
             }
             Err(e) => tracing::warn!(%node, error = %e, "crash ring not readable"),
@@ -880,7 +1087,9 @@ async fn run_ca(ctx: &Ctx, rx: &mut CtlRx) -> anyhow::Result<()> {
         // under the root every running child trusts. The root key is not kept (dev only).
         let _root = vn_ca::Ca::init_world(world, &secrets, wall())
             .map_err(|e| anyhow::anyhow!("dev CA: {e}"))?;
-        tracing::warn!("dev world without `vn world init`: CA created in secrets/ca (root key discarded)");
+        tracing::warn!(
+            "dev world without `vn world init`: CA created in secrets/ca (root key discarded)"
+        );
     }
     let log = issuance_log_path(ctx);
     let sink = vn_ca::log::FileSink::open(&log)
@@ -984,6 +1193,41 @@ async fn run_edge(
         crate::dev::write_token_key(&key_path, &token_key)?;
     }
     let counters = Arc::new(crate::edge::EdgeCounters::default());
+    // M2: the declared client events and, in the dev profile, the client bundles on this child's assets origin.
+    let hub = open_resources(ctx);
+    let listener = ctx
+        .assets_listener
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let assets = match (&hub, listener) {
+        (Some(h), Some(listener)) => {
+            // A per-boot manifest key: this child cannot read `secrets/assets/` (its trust files are rewritten).
+            let seed: [u8; 32] = rand::random();
+            match crate::assets::AssetsOrigin::start(
+                &ctx.world_dir,
+                &ctx.world_dir.join("run"),
+                listener,
+                &seed,
+                stop.clone(),
+            )
+            .await
+            {
+                Ok(a) => {
+                    let p = a.clone();
+                    if let Err(e) = h.set_publisher(Box::new(move |res| p.publish(res))) {
+                        tracing::error!(error = %e, "client bundles not published");
+                    }
+                    Some(a)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "assets origin not available: clients get no resource list");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let spec = crate::edge::EdgeSpec {
         world: ctx.world(),
         node,
@@ -996,6 +1240,9 @@ async fn run_edge(
         relax_request_rate: bind.ip().is_loopback(),
         up_hz: ctx.spec.up_hz,
         map: world.clone(),
+        scripts: hub.as_ref().map(|h| h.edge()),
+        // No front in the child layout yet (`crate::front`: one-process only until the bus carries /join).
+        recover_token_mac: false,
     };
     let serve = |sock: std::net::UdpSocket| {
         let (spec, bus, mirror, counters, stop) = (
@@ -1047,11 +1294,17 @@ async fn run_edge(
                     }
                 }
             }
+            Some(Some((Msg::Reload { req, only }, _))) => {
+                spawn_reload(ctx, hub.as_ref(), req, &only);
+            }
             Some(Some(_)) => {}
         }
     }
     if ctx.spec.dev_tokens {
         crate::dev::remove_token_key(&key_path, &token_key);
+    }
+    if let Some(a) = &assets {
+        a.remove_files();
     }
     result
 }

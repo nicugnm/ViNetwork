@@ -9,15 +9,13 @@
 //!
 //! Asserted in every condition: 0 duplicate, 0 lost. Reported (not asserted, the tolerated reject rate is not
 //! specified): V8 rejects, Corrections, revocations. The ownership property "an honest client on an S11 link keeps
-//! its avatar" is a separate test, a KNOWN FAILURE in wave 2:
+//! its avatar" is `s11_honest_clients_keep_ownership`, a timing-sensitive perf gate (the serial release step):
 //!
-//! - 30 ms jitter alone: 0 rejects. 2% / 5% loss (with or without jitter) and 5% reordering: hundreds of `V8.vel`
-//!   rejects in 20 s for 12 clients and 5-9 of the 12 lose ownership through the failure ladder.
-//! - The rejects cluster where the body accelerates, mostly at turnarounds below 2 m/s (where the V8 tolerance is
-//!   its 2 m/s floor); at 5 m/s² instead of 15 m/s² there are fewer, all below 2 m/s.
+//! - Wave 2 failed it: 2% / 5% loss and 5% reordering gave hundreds of `V8.vel` rejects in 20 s for 12 clients and
+//!   5-9 of the 12 lost ownership through the failure ladder (Δt came from server receive ticks).
+//! - Wave 3 (T4code-10): Δt from the owner's `owner_seq` send clock, and a revocation is re-granted after 2 s.
 //! - The harness answers each reject like a client answering the server's Correction (snap to the last accepted
-//!   position and velocity; the server-derived velocity the real Correction carries is not observable outside
-//!   the Cell), so part of the count may be correction feedback; the trigger is the loss.
+//!   position and velocity), so part of a reject count may be correction feedback; the trigger is the loss.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::time::Duration;
@@ -85,7 +83,7 @@ async fn condition(label: &str, impair: Option<Impair>) -> Row {
         "{label}: duplicates {:?}",
         c.duplicates
     );
-    let (lost, dup) = c.census();
+    let (lost, dup) = c.settled_census(Duration::from_secs(2)).await;
     assert!(
         lost.is_empty() && dup.is_empty(),
         "{label}: lost {lost:?} dup {dup:?}"
@@ -176,12 +174,14 @@ async fn reorder_five_percent_by_100ms_is_safe() {
     .await;
 }
 
-/// An honest client on an S11 link keeps its avatar. KNOWN FAILURE (wave 2): the V8.vel rule (reported velocity
-/// within max(2 m/s, 25%) of v_d, v_d from receive ticks over a 3-update window) rejects honest updates on lossy
-/// links, mostly at low speed while the body accelerates, and the failure ladder then revokes ownership.
+/// An honest client on an S11 link keeps its avatar: 0 revocations and kicks (ADR-0003 §D8 V8; wave-2 known
+/// failure, fixed by T4code-10). Timing-sensitive: `ignored` in debug builds, run in the serial release perf step.
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timing-sensitive perf gate: release builds only, in the serial perf step (sh tests/ci/exit-suites.sh perf)"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "KNOWN FAILURE (wave 2): V8.vel revokes honest clients on lossy (S11) links; run with --ignored"]
-async fn known_failure_s11_honest_clients_keep_ownership() {
+async fn s11_honest_clients_keep_ownership() {
     let r = condition("S11 2% loss + 30 ms jitter (ownership)", Some(S11_2)).await;
     assert_eq!(
         r.revoked, 0,

@@ -28,6 +28,15 @@ pub enum ItemKind {
         /// Payload.
         payload: Vec<u8>,
     },
+    /// A validated `client->sim` script event of the provisional script wire ([`crate::scripts`]).
+    Script {
+        /// The declaring resource.
+        resource: vn_types::ResourceId,
+        /// The event (its schema id).
+        event: String,
+        /// The payload value, encoded with `vn_runtime_core::wire::encode_value`.
+        payload: Vec<u8>,
+    },
     /// An owner update for an entity the session owns.
     Owner {
         /// Entity.
@@ -55,6 +64,9 @@ impl ItemKind {
     fn bytes(&self) -> usize {
         match self {
             ItemKind::Event { payload, .. } => payload.len().saturating_add(2),
+            ItemKind::Script { event, payload, .. } => {
+                payload.len().saturating_add(event.len()).saturating_add(64)
+            }
             ItemKind::Owner { record, .. } => record.len().saturating_add(14),
             ItemKind::Input { body } | ItemKind::Claim { body } => body.len(),
         }

@@ -1,0 +1,134 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# M1 and M2 exit suites (contracts §6), in the order they must run. Each step can run alone:
+#
+#   sh tests/ci/exit-suites.sh perf     timing-sensitive perf gates: RELEASE build, one test at a time, nothing else
+#                                       running on the host (tick p99 < 15 ms in-process and over UDS, honest clients
+#                                       on S11 links, reload < 1 s in the runtime and through a release vn-server's
+#                                       `vn admin reload`, the 200-bot binary run on a release vn-server)
+#   sh tests/ci/exit-suites.sh m1       the vn-it suite (debug; perf gates are listed as ignored there) and the
+#                                       process tests against the vn-server binary (worker, cm, store and auth kills,
+#                                       ring attribution, supervisor kill, restarts and whole-world power cuts)
+#   sh tests/ci/exit-suites.sh m2       runtime (A6, reload semantics), I5 escape and no-Landlock tests, the example
+#                                       gamemode (runtime and vn-server), the scripted demo in both layouts, the
+#                                       crate-level P9 conformance of vn-kv and the resume-proof negative tests
+#                                       (vn-front over real HTTPS in front of vn-auth)
+#   sh tests/ci/exit-suites.sh fuzz     hostile-client and hostile-world fuzz smoke (cargo-fuzz, nightly)
+#   sh tests/ci/exit-suites.sh tsdiff   the vn-tsc differential suite (Node 22)
+#   sh tests/ci/exit-suites.sh known    the known-failure tests (expected to fail until their NEEDS land)
+#   sh tests/ci/exit-suites.sh all      perf, m1, m2, fuzz, tsdiff (not known)
+#
+# Why perf is separate: the tick gate and the honest-movement checks are release-build numbers. Under parallel
+# debug load the harness's own loop stalls and the tests fail for reasons a deployment does not have (T4code-17),
+# so debug builds list them as `ignored` (cfg_attr(debug_assertions, ignore), never as passed) and only this serial
+# release step gates them.
+#
+# Honours CARGO_TARGET_DIR (binaries are looked up there) and CARGO_BUILD_JOBS; never writes into the checkout
+# (fuzz artifacts and corpora, vn-tsc stages and server logs go under $HOME/.cache/vinetwork or CARGO_TARGET_DIR).
+# Knobs: VN_IT_FUZZ_SECS (fuzz seconds per target, default 60), VN_TSC_HOME (vn-tsc stage for the TypeScript
+# example and the differential suite, default $HOME/.cache/vinetwork/vn-tsc-it). Exit status: 0 only if every step
+# of the selection passed.
+
+set -u
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$here/../.." && pwd)
+cd "$root" || exit 2
+
+target=${CARGO_TARGET_DIR:-$root/target}
+export VN_TSC_HOME="${VN_TSC_HOME:-$HOME/.cache/vinetwork/vn-tsc-it}"
+failed=""
+passed=""
+
+run() {
+    name=$1
+    shift
+    printf '\n==> %s: %s\n' "$name" "$*"
+    if "$@"; then
+        passed="$passed $name"
+    else
+        failed="$failed $name"
+        echo "<== FAILED: $name" >&2
+    fi
+}
+
+perf() {
+    run perf-build cargo build --release -p vn-server -p vn-bot
+    # The reload gate builds the examples with `vn` and runs the client side in vn-mock-client (debug is fine: only
+    # the server's `took_ms` is gated).
+    run perf-build-tools cargo build -p vn-cli -p vn-mock-client -p vn-adapter-mock
+    run perf-vn-tsc tsc_build
+    run perf-vn-it cargo test --release -p vn-it --test m1_tick_p99 --test m1_edge_chaos --test m2_runtime \
+        -- --test-threads 1 --nocapture
+    run perf-binary-200 env VN_SERVER_BIN="$target/release/vn-server" VN_BOT_BIN="$target/release/vn-bot" \
+        cargo test --release -p vn-it --test m1_process -- --ignored --exact binary_dev_200_bots_tick_p99 --nocapture
+    run perf-binary-reload env VN_SERVER_BIN="$target/release/vn-server" VN_BIN="$target/debug/vn" \
+        VN_MOCK_CLIENT_BIN="$target/debug/vn-mock-client" \
+        cargo test --release -p vn-it --test m2_examples -- --ignored --exact \
+        binary_examples_run_on_both_sides_in_vn_server_and_reload_under_one_second --nocapture
+}
+
+m1() {
+    run m1-vn-it cargo test -p vn-it --test m1_edge_chaos --test m1_gap_routing --test m1_quarantine \
+        --test m1_rtj_chaos_bus --test m1_rtj_chaos_sim --test m1_serialize_always --test m1_store_latency \
+        --test m1_tick_p99
+    run m1-build cargo build -p vn-server -p vn-bot
+    run m1-process cargo test -p vn-it --test m1_process -- --ignored --skip known_failure --skip binary_dev_200 \
+        --test-threads 2 --nocapture
+}
+
+tsc_build() {
+    node tools/vn-tsc/scripts/build.mjs --quiet
+}
+
+m2() {
+    run m2-build cargo build -p vn-server -p vn-cli -p vn-mock-client -p vn-adapter-mock
+    run m2-vn-tsc tsc_build
+    run m2-runtime cargo test -p vn-it --test m2_runtime -- --nocapture
+    run m2-vn-it cargo test -p vn-it --test m2_i5_escape --test m2_examples -- --ignored --test-threads 1 --nocapture
+    # The scripted demo (the integrator's test): both examples, vn-bot and vn-mock-client, one-process and child layout.
+    run m2-demo cargo test -p vn-it --test m2_demo -- --ignored --test-threads 1 --nocapture
+    run m2-p9-kv cargo test -p vn-kv --test fairness -- --include-ignored --nocapture
+    # Resume-proof negative test (contracts §6 M2, T5, TMR-6): replays and substitutions a compromised front could
+    # try all fail, over real HTTPS (vn-front) in front of the real vn-auth. Crate level: vn-server does not serve
+    # front yet.
+    run m2-resume-proof cargo test -p vn-front --test https_flow
+    run m2-resume-proof-auth cargo test -p vn-auth --test resume
+    # Listed, not gating: the blocked primitives criteria (P4, P6) fail with BLOCKED until their APIs exist.
+    cargo test -p vn-it --test m2_primitives -- --ignored || echo "m2 primitives: BLOCKED (see the output above)"
+}
+
+fuzz() {
+    if [ ! -d "${VN_FUZZ_CORPUS:-$HOME/.cache/vinetwork/fuzz-corpus-it}" ] && [ -d "$HOME/.cache/vinetwork/fuzz-corpus" ]; then
+        cp -r "$HOME/.cache/vinetwork/fuzz-corpus" "${VN_FUZZ_CORPUS:-$HOME/.cache/vinetwork/fuzz-corpus-it}"
+    fi
+    run fuzz cargo test -p vn-it --test m2_toolchains -- --ignored --test-threads 1 --nocapture fuzz_smoke
+}
+
+tsdiff() {
+    run tsdiff cargo test -p vn-it --test m2_toolchains -- --ignored --nocapture ts_differential
+}
+
+known() {
+    run known cargo test -p vn-it --test m1_process -- --ignored --nocapture known_failure
+}
+
+[ $# -eq 0 ] && set -- all
+for step in "$@"; do
+    case $step in
+        perf) perf ;;
+        m1) m1 ;;
+        m2) m2 ;;
+        fuzz) fuzz ;;
+        tsdiff) tsdiff ;;
+        known) known ;;
+        all) perf; m1; m2; fuzz; tsdiff ;;
+        -h | --help) sed -n '3,30p' "$0"; exit 0 ;;
+        *) echo "exit-suites: unknown step: $step" >&2; exit 2 ;;
+    esac
+done
+printf '\nexit suites: passed:%s\n' "${passed:- none}"
+if [ -n "$failed" ]; then
+    printf 'exit suites: FAILED:%s\n' "$failed" >&2
+    exit 1
+fi

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use vn_types::{SessionId, Tick, WireTick};
 
 use crate::encode::{
-    ChunkBuilder, MAX_SNAPSHOT_CHUNK, SNAPSHOT_HEADER, SnapshotEncoder, kinematics,
+    ChunkBuilder, MAX_SNAPSHOT_CHUNK, RecordError, SNAPSHOT_HEADER, SnapshotEncoder, kinematics,
 };
 use crate::interest::ClientView;
 use crate::mirror::Mirror;
@@ -358,36 +358,41 @@ pub fn build_frame(
             continue;
         };
         let kin = kinematics(m.position, m.velocity, m.heading);
-        let Some(rec) = snap.encode(*e, *slot, &kin, snap_tick) else {
-            f.records_deferred = f.records_deferred.saturating_add(1);
-            continue;
-        };
-        let bits = rec.bits();
-        // Size of everything emitted if this record joins the current chunk (or starts a new one).
-        let fits_current = chunk.fits(bits);
-        let projected = if fits_current {
-            used.saturating_add(chunk.byte_len_with(bits))
-        } else {
-            used.saturating_add(chunk.byte_len())
-                .saturating_add(SNAPSHOT_HEADER)
-                .saturating_add(usize::try_from(bits.div_ceil(8)).unwrap_or(usize::MAX))
-        };
-        if projected > snap_allow {
-            f.records_deferred = f.records_deferred.saturating_add(1);
-            continue;
+        // Records are encoded straight into the chunk and rolled back if the frame has no room for them (no
+        // per-record buffer and no bit copy: the frame-build cost, ADR-0003 §D12).
+        let mut pushed = chunk.push_encoded(snap, *e, *slot, &kin);
+        if pushed == Err(RecordError::Full) && !chunk.is_empty() {
+            // The current chunk is full: the record would start a new one (a new header) if the budget allows.
+            let mut next = ChunkBuilder::new(snap_tick, MAX_SNAPSHOT_CHUNK);
+            match next.push_encoded(snap, *e, *slot, &kin) {
+                Ok(meta)
+                    if used
+                        .saturating_add(chunk.byte_len())
+                        .saturating_add(next.byte_len())
+                        <= snap_allow =>
+                {
+                    let full = std::mem::replace(&mut chunk, next);
+                    used = used.saturating_add(full.byte_len());
+                    flush(full, snap, &mut f);
+                    snap.commit_meta(*e, *slot, snap_tick, &meta);
+                    sent_entities.push(*e);
+                    f.records = f.records.saturating_add(1);
+                    continue;
+                }
+                _ => pushed = Err(RecordError::Full),
+            }
         }
-        if !fits_current {
-            let full =
-                std::mem::replace(&mut chunk, ChunkBuilder::new(snap_tick, MAX_SNAPSHOT_CHUNK));
-            used = used.saturating_add(full.byte_len());
-            flush(full, snap, &mut f);
-        }
-        if chunk.push(*e, &rec) {
-            snap.commit(*e, *slot, snap_tick, &rec);
-            sent_entities.push(*e);
-            f.records = f.records.saturating_add(1);
-        } else {
-            f.records_deferred = f.records_deferred.saturating_add(1);
+        match pushed {
+            Ok(meta) if used.saturating_add(chunk.byte_len()) <= snap_allow => {
+                snap.commit_meta(*e, *slot, snap_tick, &meta);
+                sent_entities.push(*e);
+                f.records = f.records.saturating_add(1);
+            }
+            Ok(meta) => {
+                chunk.pop_encoded(&meta);
+                f.records_deferred = f.records_deferred.saturating_add(1);
+            }
+            Err(_) => f.records_deferred = f.records_deferred.saturating_add(1),
         }
     }
     if !chunk.is_empty() {

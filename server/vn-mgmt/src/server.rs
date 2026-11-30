@@ -502,6 +502,25 @@ async fn dispatch(shared: &Shared, peer: &PeerCredentials, id: u64, cmd: Command
         Command::Partitions => timed(shared, id, b.partitions())
             .await
             .map_or_else(|r| r, |v| to_value(id, v)),
+        Command::Reload { resource } => {
+            let detail = format!("resource={}", resource.as_ref().map_or("*", |r| r.as_str()));
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.reload",
+                action: "reload",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; reload refused");
+                return Response::err(id, ErrorCode::Internal, "audit unavailable; reload refused");
+            }
+            tracing::info!(uid = peer.uid, %detail, "management reload");
+            timed(shared, id, b.reload(resource))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
     }
 }
 

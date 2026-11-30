@@ -247,6 +247,11 @@ pub const fn seccomp_mode(kind: ChildKind) -> SeccompMode {
 /// The canary file name each core child writes into its own directories.
 pub const CANARY: &str = "canary";
 
+/// True for the children that read `<world>/resources/` (read only): the edge and the sim children (M2).
+pub const fn resources_readers(kind: ChildKind) -> bool {
+    matches!(kind, ChildKind::Edge | ChildKind::Sim)
+}
+
 /// Directories (relative to the world) a child may read and write.
 pub fn own_dirs(kind: ChildKind) -> Vec<String> {
     let mut v: Vec<String> = kind.data_dirs().iter().map(|d| (*d).to_owned()).collect();
@@ -360,7 +365,8 @@ mod linux {
     };
 
     use super::{
-        Barriers, Check, SeccompMode, foreign_canaries, own_dirs, seccomp_mode, stat_ppid,
+        Barriers, Check, SeccompMode, foreign_canaries, own_dirs, resources_readers, seccomp_mode,
+        stat_ppid,
     };
     use crate::plan::ChildKind;
     use vn_types::TrustDomain;
@@ -488,6 +494,14 @@ mod linux {
         let mut rw: Vec<std::path::PathBuf> =
             own_dirs(kind).iter().map(|d| world.join(d)).collect();
         rw.retain(|p| p.exists());
+        // The world's built resources, read only (M2): the sim executors load them, the edge declares their client
+        // events and publishes their client bundles. Bundles are operator input, not secrets; every file is still
+        // checked against its record digest when read (`crate::resources`).
+        let ro: Vec<std::path::PathBuf> = resources_readers(kind)
+            .then(|| world.join("resources"))
+            .into_iter()
+            .filter(|p| p.is_dir())
+            .collect();
         let script = kind.domain() == TrustDomain::Script;
         let confined = kind.domain() != TrustDomain::Core;
         let build = || -> Result<landlock::RestrictionStatus, landlock::RulesetError> {
@@ -506,6 +520,10 @@ mod linux {
             }
             r.create()?
                 .add_rules(path_beneath_rules(&rw, AccessFs::from_all(abi)))?
+                .add_rules(path_beneath_rules(
+                    &ro,
+                    AccessFs::ReadFile | AccessFs::ReadDir,
+                ))?
                 .add_rules(path_beneath_rules(
                     ["/dev/null"],
                     AccessFs::ReadFile | AccessFs::WriteFile,
@@ -1011,14 +1029,18 @@ mod linux {
         m.insert(libc::SYS_mmap, no_exec()?);
         m.insert(libc::SYS_mprotect, no_exec()?);
         if kind == ChildKind::Edge {
-            // UDP sockets only.
+            // UDP sockets only: protocol 0 (what tokio / mio pass) or IPPROTO_UDP, never ICMP "ping" datagram
+            // sockets (`SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`) or UDP-Lite.
             let dgram = u(libc::SOCK_DGRAM);
             let mut sock = Vec::new();
             for fam in socket_families(kind) {
-                sock.push(rule(vec![
-                    dw(0, SeccompCmpOp::Eq, fam)?,
-                    dw(1, SeccompCmpOp::MaskedEq(0xf), dgram)?,
-                ])?);
+                for proto in [0, u(libc::IPPROTO_UDP)] {
+                    sock.push(rule(vec![
+                        dw(0, SeccompCmpOp::Eq, fam)?,
+                        dw(1, SeccompCmpOp::MaskedEq(0xf), dgram)?,
+                        dw(2, SeccompCmpOp::Eq, proto)?,
+                    ])?);
+                }
             }
             m.insert(libc::SYS_socket, sock);
             for s in [
@@ -1026,8 +1048,19 @@ mod linux {
                 libc::SYS_connect,
                 libc::SYS_sendmmsg,
                 libc::SYS_recvmmsg,
+                // Connections to the dev assets listener, bound before Landlock (no TCP socket is ever created
+                // here: `socket` above is UDP only, and Landlock refuses TCP binds and connects).
+                libc::SYS_accept4,
+                // The assets store removes its stale temporary files and quarantines bad blobs (Landlock: own
+                // directories only).
+                libc::SYS_unlinkat,
             ] {
                 m.insert(s, Vec::new());
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                m.insert(libc::SYS_accept, Vec::new());
+                m.insert(libc::SYS_unlink, Vec::new());
             }
             let mut opts = Vec::new();
             for (level, name) in [
@@ -1035,6 +1068,7 @@ mod linux {
                 (libc::SOL_SOCKET, libc::SO_SNDBUF),
                 (libc::SOL_SOCKET, libc::SO_REUSEADDR),
                 (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY),
+                (libc::IPPROTO_TCP, libc::TCP_NODELAY),
             ] {
                 opts.push(rule(vec![
                     dw(1, SeccompCmpOp::Eq, u(level))?,
@@ -1048,6 +1082,9 @@ mod linux {
             // `chmod` is not mediated by Landlock at any ABI: only to 0700 (what the dev-key writer sets on its
             // own directory), which cannot widen or break a foreign canary or secret directory.
             m.insert(libc::SYS_fchmodat, any_of(2, &[0o700])?);
+            // No `fchmod`: the dev-key writer creates its temporary file with mode 0600 and `O_EXCL` instead
+            // (dev.rs, T4secu-15). tests/sandbox_selftest.rs boots the real layout, so a writer that starts
+            // calling it again fails there (as it did on 2026-11-30) rather than in production.
             #[cfg(target_arch = "x86_64")]
             {
                 m.insert(libc::SYS_mkdir, Vec::new());

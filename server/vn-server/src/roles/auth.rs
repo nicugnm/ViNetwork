@@ -19,14 +19,16 @@
 //! [`LINGER`] unless the session binds again (through any live gateway; no new avatar). Closed sessions leave the
 //! table, so it never fills up with dead sessions (T4code-21, T4secu-4). Receivers despawn a closed session's avatars.
 //!
-//! **Record versions** `[INVENTED]` (NEEDS network-architect: a field in `SessionRecord`): `version = seq << 2 |
+//! **Record versions** `[INVENTED]` (NEEDS network-architect: a field in `SessionRecord`): `version = seq << 3 |
 //! tag`, where `seq` is monotonic across `auth` restarts (wall-clock microseconds, never below the previous value)
 //! and the tag says what the record asks of receivers ([`tag`]): [`TAG_PLACE`] only on the broadcast of a fresh
 //! bind, so exactly one placement happens per session; replays to new links (a restarted worker) and rebinds carry
 //! [`TAG_REFRESH`] and never place a second avatar (T4code-14).
 //!
-//! **Quarantine** ([`quarantine`]): the session is closed at once (its avatars despawn), its gateway gets
-//! `Evict{Quarantine}`, and its player's binds are refused for the Q2 rejoin delay (1 min × 4^(level−1), cap 4 h,
+//! **Quarantine** ([`quarantine`]): the session is closed at once with [`TAG_QUARANTINED`]; the worker hosting its
+//! avatar kicks it at its gateway (the Cell's `Kick{reason = "quarantine"}`, which the gateway accepts from the
+//! entity's verified holder) and despawns the avatar; the gateway also gets `Evict{Quarantine}` (TODO(edge): not
+//! mapped by the edge yet); and the player's binds are refused for the Q2 rejoin delay (1 min × 4^(level−1), cap 4 h,
 //! `vn_cell_worker::quarantine::rejoin_delay`; the level rises on a repeat within 24 h).
 
 use std::collections::{HashMap, HashSet};
@@ -64,10 +66,20 @@ pub const TAG_REFRESH: u64 = 1;
 pub const TAG_LINGER: u64 = 2;
 /// Version tag: closed.
 pub const TAG_CLOSED: u64 = 3;
+/// Version tag: closed by a quarantine (Q2): the Cell hosting the session's avatar kicks the session at its gateway
+/// before the avatar goes.
+pub const TAG_QUARANTINED: u64 = 4;
+/// Tag bits in a record version.
+const TAG_BITS: u32 = 3;
 
 /// The tag of a record version.
 pub const fn tag(version: u64) -> u64 {
-    version & 3
+    version & ((1 << TAG_BITS) - 1)
+}
+
+/// True if this record closes the session because it was quarantined.
+pub fn is_quarantine(r: &SessionRecord) -> bool {
+    r.state == SessionState::Closed && tag(r.version) == TAG_QUARANTINED
 }
 
 /// True if a receiver should place an avatar for this record (a fresh bind, exactly once per session).
@@ -130,8 +142,12 @@ fn now_us() -> u64 {
 impl Table {
     /// Next record version with `tag` (monotonic within and across restarts).
     fn version(&mut self, tag: u64) -> u64 {
-        self.seq = self.seq.saturating_add(1).max(now_us()).min(u64::MAX >> 2);
-        (self.seq << 2) | (tag & 3)
+        self.seq = self
+            .seq
+            .saturating_add(1)
+            .max(now_us())
+            .min(u64::MAX >> TAG_BITS);
+        (self.seq << TAG_BITS) | (tag & ((1 << TAG_BITS) - 1))
     }
 
     /// Bound sessions now.
@@ -151,7 +167,7 @@ impl Table {
         self.quarantined.get(&player).is_some_and(|q| q.until > now)
     }
 
-    /// The decision for one bind.
+    /// The decision for one bind of a dev token (see the module docs).
     pub fn bind(
         &mut self,
         spec: AuthSpec,
@@ -159,12 +175,26 @@ impl Table {
         gateway: NodeId,
         now: Instant,
     ) -> (BindOutcome, Option<SessionRecord>) {
-        if !spec.dev_tokens {
-            // TODO(M2): /join records via front and the token MAC from vn-net (T4).
-            return (BindOutcome::Invalid { reason: 1 }, None);
-        }
-        let Ok(player) = PlayerId::new(session.get()) else {
-            return (BindOutcome::Invalid { reason: 2 }, None);
+        self.bind_as(spec, session, gateway, None, now)
+    }
+
+    /// The decision for one bind; `verified`: the PlayerId `vn_auth::JoinService` bound the session to after checking
+    /// its token MAC and Hello build against the `/join` record (T4). Without it only dev tokens bind.
+    pub fn bind_as(
+        &mut self,
+        spec: AuthSpec,
+        session: SessionId,
+        gateway: NodeId,
+        verified: Option<PlayerId>,
+        now: Instant,
+    ) -> (BindOutcome, Option<SessionRecord>) {
+        let player = match verified {
+            Some(p) => p,
+            None if !spec.dev_tokens => return (BindOutcome::Invalid { reason: 1 }, None),
+            None => match PlayerId::new(session.get()) {
+                Ok(p) => p,
+                Err(_) => return (BindOutcome::Invalid { reason: 2 }, None),
+            },
         };
         if self.is_quarantined(player, now) {
             tracing::info!(session = %session, player = %player, "auth: bind refused: the player is under a rejoin delay (Q2)");
@@ -260,8 +290,8 @@ impl Table {
             .collect()
     }
 
-    fn close(&mut self, session: SessionId) -> Option<(SessionRecord, NodeId)> {
-        let version = self.version(TAG_CLOSED);
+    fn close(&mut self, session: SessionId, why: u64) -> Option<(SessionRecord, NodeId)> {
+        let version = self.version(why);
         let b = self.sessions.remove(&session)?;
         let rec = Bound {
             state: SessionState::Closed,
@@ -294,7 +324,7 @@ impl Table {
             self.tombstones.pop_front();
         }
         due.into_iter()
-            .filter_map(|s| self.close(s).map(|(r, _)| r))
+            .filter_map(|s| self.close(s, TAG_CLOSED).map(|(r, _)| r))
             .collect()
     }
 
@@ -306,9 +336,11 @@ impl Table {
         now: Instant,
     ) -> Option<(SessionRecord, NodeId, Duration, u32)> {
         let player = self.sessions.get(&session)?.player;
-        let (rec, gateway) = self.close(session)?;
+        let (rec, gateway) = self.close(session, TAG_QUARANTINED)?;
         let level = match self.quarantined.get(&player) {
-            Some(q) if now.saturating_duration_since(q.last) < Q2_DECAY => q.level.saturating_add(1),
+            Some(q) if now.saturating_duration_since(q.last) < Q2_DECAY => {
+                q.level.saturating_add(1)
+            }
             _ => 1,
         };
         let delay = vn_cell_worker::quarantine::rejoin_delay(level).as_duration();
@@ -348,9 +380,21 @@ impl Table {
 #[derive(Debug, Default)]
 pub struct AuthState {
     table: Mutex<Table>,
+    /// `/join` sessions (`crate::front`): binds of sessions this service issued are checked by it (T4).
+    join: std::sync::OnceLock<Arc<vn_auth::JoinService>>,
 }
 
 impl AuthState {
+    /// Checks binds of `/join` sessions with `join` from now on (once; later calls are ignored).
+    pub fn set_join(&self, join: Arc<vn_auth::JoinService>) {
+        let _ = self.join.set(join);
+    }
+
+    /// The join service, if `front` runs.
+    pub fn join(&self) -> Option<&Arc<vn_auth::JoinService>> {
+        self.join.get()
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut Table) -> R) -> R {
         f(&mut self.table.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -420,9 +464,55 @@ pub fn quarantine(bus: &Bus, state: &AuthState, session: SessionId) -> bool {
                 tracing::warn!(session = %session, error = %e, "auth: Evict not sent");
             }
         }
-        None => tracing::warn!(session = %session, %gateway, "auth: no link to the session's gateway for Evict"),
+        None => {
+            tracing::warn!(session = %session, %gateway, "auth: no link to the session's gateway for Evict")
+        }
     }
     true
+}
+
+/// What `JoinService` says about a bind.
+enum JoinVerdict {
+    /// Not a `/join` session (or no front): the dev-token rules apply.
+    NotJoin,
+    /// Checked: the session's player.
+    Player(PlayerId),
+    /// Already bound by JoinService (a retried bind).
+    Again,
+    /// Refused.
+    Refused(BindOutcome),
+}
+
+/// The gateway id `vn_auth` keys sessions by (the gateway's bus NodeId).
+fn gateway_id(n: NodeId) -> vn_auth::GatewayId {
+    vn_auth::GatewayId(n.get())
+}
+
+/// Checks a bind against `JoinService` (T4): the token's private MAC (in the first 16 bytes of
+/// `SessionBind.token_hmac`, `[INVENTED]` encoding until the field is narrowed) and the Hello build must match the
+/// `/join` record.
+fn join_verdict(state: &AuthState, b: &vn_bus::msg::SessionBind, gateway: NodeId) -> JoinVerdict {
+    let Some(j) = state.join() else {
+        return JoinVerdict::NotJoin;
+    };
+    let mut mac = [0u8; 16];
+    if let Some(m) = b.token_hmac.0.get(..16) {
+        mac.copy_from_slice(m);
+    }
+    match j.session_bind(b.session, gateway_id(gateway), &mac, b.build.as_str()) {
+        Ok(g) => JoinVerdict::Player(g.player),
+        // `/join`'s SessionId range is the join service's alone: a dev token can never claim one there.
+        Err(vn_auth::session::BindError::Unknown)
+            if b.session.get() >= crate::front::SESSION_FLOOR =>
+        {
+            JoinVerdict::Refused(BindOutcome::Invalid { reason: 4 })
+        }
+        Err(vn_auth::session::BindError::Unknown) => JoinVerdict::NotJoin,
+        Err(vn_auth::session::BindError::AlreadyBound) => JoinVerdict::Again,
+        Err(vn_auth::session::BindError::Expired) => JoinVerdict::Refused(BindOutcome::Refused),
+        // Mismatch (token MAC or Hello build, T4) and anything newer: a security refusal.
+        Err(_) => JoinVerdict::Refused(BindOutcome::Invalid { reason: 3 }),
+    }
 }
 
 /// Runs `auth` on `bus` until `stop`.
@@ -474,9 +564,17 @@ fn on_inbound(spec: &AuthSpec, bus: &Bus, state: &AuthState, mut inb: Inbound) {
     match &inb.message {
         BusMessage::CertDenyList(d) if peer.has_role(Role::CellManager) => {
             let nodes: Vec<NodeId> = d.nodes.iter().copied().collect();
+            if let Some(j) = state.join() {
+                for n in &nodes {
+                    let _ = j.gateway_lost(gateway_id(*n));
+                }
+            }
             let lingering = state.with(|t| t.gateways_dead(&nodes, Instant::now()));
             if !lingering.is_empty() {
-                tracing::info!(sessions = lingering.len(), "auth: a gateway exited; its sessions linger");
+                tracing::info!(
+                    sessions = lingering.len(),
+                    "auth: a gateway exited; its sessions linger"
+                );
             }
             broadcast(bus, &lingering);
             return;
@@ -494,11 +592,33 @@ fn on_inbound(spec: &AuthSpec, bus: &Bus, state: &AuthState, mut inb: Inbound) {
         return;
     }
     let gateway = peer.node();
-    let (outcome, record) = state.with(|t| t.bind(*spec, b.session, gateway, Instant::now()));
+    let now = Instant::now();
+    let (outcome, record, how) = match join_verdict(state, b, gateway) {
+        JoinVerdict::NotJoin => {
+            let (o, r) = state.with(|t| t.bind(*spec, b.session, gateway, now));
+            (o, r, "dev token")
+        }
+        JoinVerdict::Player(p) => {
+            let (o, r) = state.with(|t| t.bind_as(*spec, b.session, gateway, Some(p), now));
+            (o, r, "/join")
+        }
+        JoinVerdict::Again => {
+            // JoinService already bound it to this gateway: the same answer as before (a retried bind).
+            let o = state.with(|t| match t.get(b.session) {
+                Some(x) if x.gateway == gateway && x.state == SessionState::Active => {
+                    BindOutcome::Bound { player: x.player }
+                }
+                _ => BindOutcome::Refused,
+            });
+            (o, None, "/join")
+        }
+        // JoinService refused it (and wrote the security event when it was one).
+        JoinVerdict::Refused(o) => (o, None, "/join refused"),
+    };
     if let Some(r) = &record {
         broadcast(bus, std::slice::from_ref(r));
-        tracing::info!(session = %r.session, player = %r.player, gateway = %gateway, placement = wants_placement(r), "auth: session bound (dev token)");
-    } else if matches!(outcome, BindOutcome::Invalid { .. }) {
+        tracing::info!(session = %r.session, player = %r.player, gateway = %gateway, placement = wants_placement(r), how, "auth: session bound");
+    } else if matches!(outcome, BindOutcome::Invalid { .. }) && how == "dev token" {
         tracing::warn!(target: "security", r#type = "auth.sessionbind_refused", action = "reject", session = %b.session, gateway = %gateway, "session bind refused");
     }
     let res = SessionBindResult {
@@ -554,10 +674,17 @@ mod tests {
         t.bind(DEV, sid(9), g2, now);
         let lingering = t.gateways_dead(&[g1], now);
         assert_eq!(lingering.len(), 3);
-        assert!(lingering.iter().all(|r| r.state == SessionState::Linger && !wants_placement(r)));
+        assert!(
+            lingering
+                .iter()
+                .all(|r| r.state == SessionState::Linger && !wants_placement(r))
+        );
         // The same deny-list again changes nothing.
         assert!(t.gateways_dead(&[g1], now).is_empty());
-        assert!(t.expire(now + Duration::from_secs(1)).is_empty(), "still lingering");
+        assert!(
+            t.expire(now + Duration::from_secs(1)).is_empty(),
+            "still lingering"
+        );
         let closed = t.expire(now + LINGER + Duration::from_millis(1));
         assert_eq!(closed.len(), 3);
         assert!(closed.iter().all(|r| r.state == SessionState::Closed));
@@ -579,7 +706,10 @@ mod tests {
         assert!(matches!(o, BindOutcome::Bound { .. }));
         let r = r.unwrap();
         assert_eq!((r.gateway, r.state), (g2, SessionState::Active));
-        assert!(!wants_placement(&r), "the lingering avatar is kept: no second placement");
+        assert!(
+            !wants_placement(&r),
+            "the lingering avatar is kept: no second placement"
+        );
         assert!(r.version > first.version);
         // A dead gateway binds nothing new.
         let (o, _) = t.bind(DEV, sid(8), g1, now);
@@ -595,7 +725,11 @@ mod tests {
         t.quarantine(sid(4), now).unwrap();
         let replay = t.replay();
         assert_eq!(replay.len(), 2);
-        assert!(replay.iter().any(|r| r.session == sid(4) && r.state == SessionState::Closed));
+        assert!(
+            replay
+                .iter()
+                .any(|r| r.session == sid(4) && r.state == SessionState::Closed)
+        );
         // A fresh bind of the same session clears its tombstone.
         let later = now + Duration::from_secs(61);
         t.bind(DEV, sid(4), NodeId::new(5), later);
@@ -611,7 +745,10 @@ mod tests {
         let replay = t.replay();
         assert_eq!(replay.len(), 1);
         assert!(!wants_placement(&replay[0]));
-        assert!(replay[0].version > r.version, "receivers that saw the bind apply the replay too");
+        assert!(
+            replay[0].version > r.version,
+            "receivers that saw the bind apply the replay too"
+        );
     }
 
     #[test]
@@ -623,6 +760,19 @@ mod tests {
         let (rec, gw, delay, level) = t.quarantine(sid(11), now).unwrap();
         assert_eq!((rec.state, gw, level), (SessionState::Closed, g, 1));
         assert_eq!(delay, Duration::from_secs(60));
+        // Receivers can tell a quarantine from an ordinary close (the hosting Cell kicks the session).
+        assert!(is_quarantine(&rec), "{rec:?}");
+        assert!(!wants_placement(&rec));
+        let g2 = NodeId::new(6);
+        t.bind(DEV, sid(12), g2, now);
+        t.gateways_dead(&[g2], now);
+        let closed = t.expire(now + LINGER + Duration::from_secs(1));
+        assert_eq!(closed.len(), 1);
+        assert!(
+            !is_quarantine(&closed[0]),
+            "a linger close is not a quarantine"
+        );
+        assert_eq!(tag(closed[0].version), TAG_CLOSED);
         assert!(t.get(sid(11)).is_none());
         // The player cannot rejoin during the delay, with any session of the same player.
         let (o, _) = t.bind(DEV, sid(11), g, now + Duration::from_secs(30));

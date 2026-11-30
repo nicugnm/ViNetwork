@@ -16,8 +16,12 @@
 //! | `CellDelta`, `Resync` (keyframe) | [`stream::StreamDecoder`] → `Gateway::on_cell_delta` |
 //! | `EntityIdBlockNotice` | the verifier's id blocks (A3 unseen-id rule) |
 //!
-//! Not wired yet (no catalogue type, NEEDS in the report): session end to `auth`, `Evict` → kick, `ClientDelivery`,
-//! service events, `Correction` from Cells.
+//! | `Correction`, `OwnershipGrant`, `OwnershipRevoke`, `Kick` (from Cells) | `Gateway::on_cell_control` → CONTROL |
+//! | `ClientDelivery` (EVENTS, from cell workers) | each sealed `ScriptEvent` → `Gateway::send_script_event` (EVENTS) |
+//! | `ItemKind::Script` (client → sim script event) | `ClientItem::Event` in the session's `ClientBatch` |
+//! | [`crate::scripts::EdgeScripts`] (world resources) | `Gateway::set_script_events`, `Gateway::set_resource_list` (CONTROL after `Welcome`, again on reload) |
+//!
+//! Not wired yet (no catalogue type, NEEDS in the report): session end to `auth`, `Evict` → kick, service events.
 
 pub mod stream;
 pub mod verify;
@@ -39,7 +43,9 @@ use vn_gateway::batch::{ClientBatch as GwBatch, ItemKind};
 use vn_gateway::events::EventRegistry;
 use vn_gateway::partition::{CellInfo, PartitionUpdate};
 use vn_gateway::types::Aabb2;
-use vn_gateway::{BindResult, Edge, EdgeConfig, EdgeOutput, Effect, Gateway, GatewayConfig};
+use vn_gateway::{
+    BindResult, CellControl, Edge, EdgeConfig, EdgeOutput, Effect, Gateway, GatewayConfig,
+};
 use vn_net::crypto::Key;
 use vn_net::{RouteConfig, Server, ServerConfig};
 use vn_repl::KinematicQuant;
@@ -49,7 +55,7 @@ use vn_types::{
     WorldId,
 };
 
-use self::stream::{LinkKeys, NeedResync, StreamDecoder, owner_record_to_bus};
+use self::stream::{LeaseHistory, LinkKeys, NeedResync, StreamDecoder, owner_record_to_bus};
 use self::verify::{BusVerifier, SharedAccepted};
 
 /// Interest class granted at bind until `auth` carries one (ADR-0003 §D9 K = 128).
@@ -98,6 +104,61 @@ pub struct EdgeSpec {
     /// The shared world map: where a bound session's avatar will be placed (the edge subscribes that Cell so the
     /// gateway learns the avatar from the stream; `TODO(M2)`: a `PlayerPlaced` message from the placing Cell).
     pub map: Arc<crate::world::World>,
+    /// The world's resources as the gateway needs them (declared client events, the resource list); `None` = no
+    /// scripts (script events are refused, no list is sent).
+    pub scripts: Option<Arc<crate::scripts::EdgeScripts>>,
+    /// Recover each client's connect-token MAC for `SessionBind` (`/join` sessions, T4; see [`TokenMacs`]).
+    pub recover_token_mac: bool,
+}
+
+/// Most connection requests remembered for MAC recovery `[INVENTED]` (≈ 4.4 MB).
+const MAX_CONN_REQUESTS: usize = 4096;
+
+/// The connect token's private MAC for `SessionBind{token_hmac}` (T4), recovered at the edge: vn-net does not
+/// surface it yet (NEEDS), so the edge keeps the last connection request of each source address (bounded, oldest
+/// out) and, when that client's Hello asks for a bind, opens the request's private token with the gateway's keys
+/// and takes the AEAD tag if the token names the binding session. Only successful connections cost a decryption.
+#[derive(Default)]
+pub struct TokenMacs {
+    by_addr: HashMap<SocketAddr, Box<[u8; vn_proto::netcode::CONNECTION_REQUEST_BYTES]>>,
+    order: std::collections::VecDeque<SocketAddr>,
+}
+
+impl TokenMacs {
+    /// Remembers `data` if it is a connection request (prefix byte 0, exact size).
+    pub fn note(&mut self, from: SocketAddr, data: &[u8]) {
+        let Ok(req) = <[u8; vn_proto::netcode::CONNECTION_REQUEST_BYTES]>::try_from(data) else {
+            return;
+        };
+        if req.first() != Some(&0) {
+            return;
+        }
+        if self.by_addr.insert(from, Box::new(req)).is_none() {
+            self.order.push_back(from);
+            while self.order.len() > MAX_CONN_REQUESTS {
+                if let Some(old) = self.order.pop_front() {
+                    self.by_addr.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// The MAC of the token `session` connected with from `from`, if its request is still known and opens.
+    pub fn mac(&mut self, from: SocketAddr, session: SessionId, keys: &[Key]) -> Option<[u8; 16]> {
+        let req = self.by_addr.remove(&from)?;
+        self.order.retain(|a| *a != from);
+        let r =
+            vn_proto::netcode::parse_connection_request(&req[..], vn_proto::PROTOCOL_ID).ok()?;
+        let (private, mac) = vn_net::crypto::open_private_token(
+            keys,
+            r.protocol_id,
+            r.expire_timestamp,
+            r.token_nonce,
+            r.encrypted_private,
+        )
+        .ok()?;
+        (private.client_id == session.get()).then_some(mac)
+    }
 }
 
 /// Live counters for `vn admin` (relaxed atomics).
@@ -123,6 +184,14 @@ pub struct EdgeCounters {
     pub unmapped: AtomicU64,
     /// Sends with no route (no holder, no link) or refused by the bus.
     pub unroutable: AtomicU64,
+    /// Cell session-control messages (Correction, OwnershipGrant/Revoke, Kick) the gateway applied.
+    pub cell_controls: AtomicU64,
+    /// Client → sim script events relayed to Cells.
+    pub script_events: AtomicU64,
+    /// Server → client script events queued for clients.
+    pub script_events_out: AtomicU64,
+    /// `ClientDelivery` payloads refused (not a sealed script event of the named resource, or not EVENTS).
+    pub deliveries_refused: AtomicU64,
 }
 
 fn bump(a: &AtomicU64) {
@@ -158,6 +227,8 @@ pub struct EdgeNode {
     bus: Bus,
     mirror: Arc<MapMirror>,
     decoder: StreamDecoder,
+    /// Lease holders seen in the partition map (Offer signers must have held the source lease: T4code-4).
+    leases: LeaseHistory,
     accepted: SharedAccepted,
     subs: HashMap<CellId, NodeId>,
     presubscribed: HashMap<CellId, Instant>,
@@ -167,6 +238,11 @@ pub struct EdgeNode {
     fetch_id: u64,
     counters: Arc<EdgeCounters>,
     gateway_quant: KinematicQuant,
+    /// The [`crate::scripts::EdgeScripts`] generation applied to the gateway.
+    scripts_generation: u64,
+    /// Connect-token MAC recovery (`spec.recover_token_mac`).
+    macs: TokenMacs,
+    token_keys: Vec<Key>,
 }
 
 impl core::fmt::Debug for EdgeNode {
@@ -225,14 +301,12 @@ pub async fn run(
         wire_key,
         t0,
     );
-    let mut scfg = ServerConfig::new(
-        vn_proto::PROTOCOL_ID,
-        spec.token_keys
-            .iter()
-            .map(|k| Key::from_bytes(*k))
-            .collect(),
-        vec![local],
-    );
+    let token_keys: Vec<Key> = spec
+        .token_keys
+        .iter()
+        .map(|k| Key::from_bytes(*k))
+        .collect();
+    let mut scfg = ServerConfig::new(vn_proto::PROTOCOL_ID, token_keys.clone(), vec![local]);
     scfg.max_clients = spec.max_clients;
     scfg.rng_seed = Some(rand::random());
     scfg.route = Some(RouteConfig {
@@ -248,7 +322,12 @@ pub async fn run(
     let server = Server::new(scfg, t0, unix_secs().saturating_sub(1))
         .map_err(|e| EdgeError::Net(e.to_string()))?;
     let (done_tx, mut done_rx) = mpsc::channel::<Done>(4096);
+    let mut leases = LeaseHistory::new();
+    for (cell, c) in mirror.cells() {
+        leases.note(cell, c.lease_epoch, c.holder);
+    }
     let mut node = EdgeNode {
+        leases,
         edge: Edge::new(gw, server, EdgeConfig::default(), t0),
         decoder: StreamDecoder::new(spec.worker_quant),
         spec,
@@ -263,6 +342,9 @@ pub async fn run(
         fetch_id: 0,
         counters,
         gateway_quant,
+        scripts_generation: 0,
+        macs: TokenMacs::default(),
+        token_keys,
     };
     tracing::info!(addr = %local, node = %node.spec.node, "edge: gateway listening (UDP, vn-net)");
     let mut buf = vec![0u8; 2048];
@@ -311,11 +393,15 @@ pub async fn run(
 impl EdgeNode {
     fn datagram(&mut self, from: SocketAddr, data: &[u8]) {
         bump(&self.counters.datagrams_in);
+        if self.spec.recover_token_mac {
+            self.macs.note(from, data);
+        }
         self.edge.handle_datagram(Instant::now(), from, data);
     }
 
     fn pump(&mut self, socket: &UdpSocket) {
         let now = Instant::now();
+        self.sync_scripts();
         self.edge.update(now);
         if now >= self.next_housekeeping {
             self.next_housekeeping = now + Duration::from_secs(1);
@@ -343,6 +429,53 @@ impl EdgeNode {
 
     fn tick(&self) -> Tick {
         self.edge.gateway().latest_tick()
+    }
+
+    /// Applies a new resources generation (declared client events, the resource list) to the gateway.
+    fn sync_scripts(&mut self) {
+        let Some(sc) = &self.spec.scripts else {
+            return;
+        };
+        let g = sc.generation();
+        if g == self.scripts_generation {
+            return;
+        }
+        self.scripts_generation = g;
+        let (registry, list) = sc.current();
+        tracing::info!(
+            generation = g,
+            declared = registry.len(),
+            list = list.is_some(),
+            "edge: resources generation applied"
+        );
+        let gw = self.edge.gateway_mut();
+        gw.set_script_events(registry);
+        gw.set_resource_list(list);
+    }
+
+    /// `ClientDelivery` from a cell worker: sealed server → client script events for sessions bound here.
+    fn delivery(&mut self, d: vn_bus::msg::ClientDelivery) {
+        let ok = d.channel == vn_bus::msg::ClientChannel::Events
+            && d.resource.as_ref().is_some_and(|r| {
+                vn_runtime_core::wire::decode_script_event(
+                    d.payload.as_slice(),
+                    vn_proto::channel::MAX_SERVER_RELIABLE_MESSAGE,
+                )
+                .is_ok_and(|ev| ev.resource == *r)
+            });
+        if !ok {
+            bump(&self.counters.deliveries_refused);
+            return;
+        }
+        for s in d.sessions.iter() {
+            if self
+                .edge
+                .gateway_mut()
+                .send_script_event(*s, d.payload.as_slice())
+            {
+                bump(&self.counters.script_events_out);
+            }
+        }
     }
 
     fn link_to(&self, node: NodeId) -> Option<vn_bus::Link> {
@@ -448,7 +581,11 @@ impl EdgeNode {
 
     fn effect(&mut self, e: Effect, now: Instant) {
         match e {
-            Effect::SessionBind { session, hello, .. } => self.session_bind(session, &hello),
+            Effect::SessionBind {
+                conn,
+                session,
+                hello,
+            } => self.session_bind(conn, session, &hello),
             Effect::SessionClosed {
                 session, reason, ..
             } => {
@@ -471,7 +608,21 @@ impl EdgeNode {
         let _ = now;
     }
 
-    fn session_bind(&mut self, session: SessionId, hello: &vn_gateway::Hello) {
+    fn session_bind(
+        &mut self,
+        conn: vn_gateway::ClientId,
+        session: SessionId,
+        hello: &vn_gateway::Hello,
+    ) {
+        // T4: the connect token's private MAC (first 16 bytes; zero when unknown, which only dev tokens accept).
+        let mut token_hmac = vn_bus::msg::Digest32::ZERO;
+        if self.spec.recover_token_mac
+            && let Some(addr) = self.edge.transport().client_addr(conn)
+            && let Some(mac) = self.macs.mac(addr, session, &self.token_keys)
+            && let Some(dst) = token_hmac.0.get_mut(..16)
+        {
+            dst.copy_from_slice(&mac);
+        }
         let Some(link) = self.link_to(self.spec.auth) else {
             bump(&self.counters.unroutable);
             let _ = self
@@ -481,9 +632,7 @@ impl EdgeNode {
         };
         let req = SessionBind {
             session,
-            // TODO(M1-edge): vn-net does not surface the connect token's private MAC yet (T4 needs it; dev tokens
-            // carry no /join record, so dev `auth` does not check it).
-            token_hmac: vn_bus::msg::Digest32::ZERO,
+            token_hmac,
             proto_minor: hello.proto_minor,
             features: hello.features,
             build: BoundedString::new(hello.build.to_string()).unwrap_or_default(),
@@ -549,8 +698,27 @@ impl EdgeNode {
                     Ok(payload) => ClientItem::Claim { kind: 0, payload },
                     Err(_) => continue,
                 },
+                ItemKind::Script {
+                    resource,
+                    event,
+                    payload,
+                } => match (BoundedString::new(event), BoundedBytes::new(payload)) {
+                    (Ok(event), Ok(payload)) => {
+                        bump(&self.counters.script_events);
+                        ClientItem::Event {
+                            resource,
+                            event,
+                            payload,
+                            receipt: None,
+                        }
+                    }
+                    _ => {
+                        bump(&self.counters.unmapped);
+                        continue;
+                    }
+                },
                 ItemKind::Event { .. } => {
-                    // TODO(M2): client→sim events need the resource id from the IDL registry.
+                    // TODO(M2): typed 0x3000..0x6FFF events need the vn-idl lock ordinals; scripts use ItemKind::Script.
                     bump(&self.counters.unmapped);
                     continue;
                 }
@@ -640,6 +808,7 @@ impl EdgeNode {
                 let keys = LinkKeys {
                     peers: self.bus.peer_keys(),
                     cm: self.spec.cm,
+                    leases: &self.leases,
                 };
                 let r = {
                     let mut acc = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -651,6 +820,7 @@ impl EdgeNode {
                 let keys = LinkKeys {
                     peers: self.bus.peer_keys(),
                     cm: self.spec.cm,
+                    leases: &self.leases,
                 };
                 let r = {
                     let mut acc = self.accepted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -664,11 +834,56 @@ impl EdgeNode {
                     .unwrap_or_else(PoisonError::into_inner)
                     .block(n.block);
             }
+            BusMessage::Correction(_)
+            | BusMessage::OwnershipGrant(_)
+            | BusMessage::OwnershipRevoke(_)
+            | BusMessage::Kick(_) => self.cell_control(inb.header.lease, inb.message, now),
+            BusMessage::ClientDelivery(d) => self.delivery(d),
             BusMessage::SessionRecord(_) | BusMessage::CertDenyList(_) => {}
             other => {
                 bump(&self.counters.unmapped);
                 tracing::trace!(ty = ?other.message_type(), "edge: inbound message not handled");
             }
+        }
+    }
+
+    /// A Cell's session-control message for a client here (ADR-0003 §D8 ladder): the bus checked that the header's
+    /// lease is the sender's current one (B7); the gateway checks the sender is the entity's verified holder.
+    fn cell_control(
+        &mut self,
+        lease: Option<vn_types::CellLeaseToken>,
+        m: BusMessage,
+        now: Instant,
+    ) {
+        let Some(sender) = lease else {
+            bump(&self.counters.unroutable);
+            return;
+        };
+        let ctl = match m {
+            BusMessage::Correction(c) => CellControl::Correction {
+                session: c.session,
+                entity: c.entity,
+                ownership_epoch: c.ownership_epoch,
+                owner_seq: c.owner_seq,
+                kin: c.kin,
+            },
+            BusMessage::OwnershipGrant(g) => CellControl::OwnershipGrant {
+                session: g.session,
+                entity: g.entity,
+                epoch: g.epoch,
+            },
+            BusMessage::OwnershipRevoke(r) => CellControl::OwnershipRevoke {
+                session: r.session,
+                entity: r.entity,
+            },
+            BusMessage::Kick(k) => CellControl::Kick {
+                session: k.session,
+                reason: k.reason.as_str().to_owned(),
+            },
+            _ => return,
+        };
+        if self.edge.gateway_mut().on_cell_control(sender, &ctl, now) {
+            bump(&self.counters.cell_controls);
         }
     }
 
@@ -707,6 +922,7 @@ impl EdgeNode {
                     lease_epoch,
                     ..
                 } => {
+                    self.leases.note(cell, lease_epoch, holder);
                     let (lo, hi) = (bounds.min(), bounds.max());
                     if let Some(b) = Aabb2::new(lo.x, lo.y, hi.x, hi.y) {
                         upsert.push(CellInfo {
@@ -747,4 +963,98 @@ impl EdgeNode {
 /// The player a dev-token session gets (`[INVENTED]`: dev worlds have no identity directory).
 pub fn dev_player(session: SessionId) -> Option<PlayerId> {
     PlayerId::new(session.get()).ok()
+}
+
+#[cfg(test)]
+mod token_mac_tests {
+    use super::*;
+
+    /// A client's connection request for a loopback dev token of `session` sealed with `key`, and the token's MAC.
+    fn request(
+        key: [u8; 32],
+        session: u64,
+    ) -> ([u8; vn_proto::netcode::CONNECTION_REQUEST_BYTES], [u8; 16]) {
+        let mint = vn_net::DevTokenMint::new(Key::from_bytes(key), vn_types::WorldId::new(7));
+        let addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let unix = unix_secs();
+        let token = mint
+            .mint(
+                SessionId::new(session).unwrap(),
+                &[addr],
+                unix,
+                &mut rand::rng(),
+            )
+            .unwrap();
+        let t = vn_proto::netcode::ConnectToken::decode(&token).unwrap();
+        let req = vn_proto::netcode::write_connection_request(
+            t.protocol_id,
+            t.expire_timestamp,
+            &t.nonce,
+            &t.encrypted_private,
+            &[1; 8],
+        );
+        // The AEAD tag closes the sealed private part.
+        let mut mac = [0u8; 16];
+        mac.copy_from_slice(&t.encrypted_private[t.encrypted_private.len() - 16..]);
+        (req, mac)
+    }
+
+    #[test]
+    fn the_mac_is_recovered_only_for_the_session_its_token_names() {
+        let key: [u8; 32] = rand::random();
+        let keys = vec![Key::from_bytes(key)];
+        let (req, mac) = request(key, 9);
+        let from: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut m = TokenMacs::default();
+        m.note(from, &req);
+        assert_eq!(m.mac(from, SessionId::new(9).unwrap(), &keys), Some(mac));
+        // Taken once.
+        assert_eq!(m.mac(from, SessionId::new(9).unwrap(), &keys), None);
+        // Another session's bind never gets this token's MAC.
+        m.note(from, &req);
+        assert_eq!(m.mac(from, SessionId::new(10).unwrap(), &keys), None);
+        // A key the gateway does not hold opens nothing; garbage and other packets are not kept.
+        m.note(from, &req);
+        assert_eq!(
+            m.mac(
+                from,
+                SessionId::new(9).unwrap(),
+                &[Key::from_bytes(rand::random())]
+            ),
+            None
+        );
+        m.note(from, &req[..100]);
+        let mut wrong_prefix = req;
+        wrong_prefix[0] = 1;
+        m.note(from, &wrong_prefix);
+        assert!(m.by_addr.is_empty());
+    }
+
+    #[test]
+    fn remembered_requests_are_bounded_oldest_out() {
+        let key: [u8; 32] = rand::random();
+        let (req, mac) = request(key, 3);
+        let mut m = TokenMacs::default();
+        let first: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        m.note(first, &req);
+        for p in 0..MAX_CONN_REQUESTS {
+            let a = SocketAddr::from(([127, 0, 1, (p % 250) as u8], 2 + (p / 250) as u16));
+            m.note(a, &req);
+        }
+        assert_eq!(m.by_addr.len(), MAX_CONN_REQUESTS);
+        assert_eq!(m.order.len(), MAX_CONN_REQUESTS);
+        assert_eq!(
+            m.mac(first, SessionId::new(3).unwrap(), &[Key::from_bytes(key)]),
+            None,
+            "the oldest was evicted"
+        );
+        let last = SocketAddr::from((
+            [127, 0, 1, ((MAX_CONN_REQUESTS - 1) % 250) as u8],
+            2 + ((MAX_CONN_REQUESTS - 1) / 250) as u16,
+        ));
+        assert_eq!(
+            m.mac(last, SessionId::new(3).unwrap(), &[Key::from_bytes(key)]),
+            Some(mac)
+        );
+    }
 }

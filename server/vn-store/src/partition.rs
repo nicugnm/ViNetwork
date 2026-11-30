@@ -384,7 +384,10 @@ async fn replica_identity(
         let group = PARTITION_GROUP_BASE.saturating_add(u64::from(p));
         let mut store = LogStore::<StoreConfig>::new(Arc::clone(log), group, tag_key.clone());
         let vote = store.read_vote().await.map_err(|e| {
-            StoreError::Storage(StorageError::Io(std::io::Error::new(e.kind(), e.to_string())))
+            StoreError::Storage(StorageError::Io(std::io::Error::new(
+                e.kind(),
+                e.to_string(),
+            )))
         })?;
         if let Some(v) = vote {
             legacy = Some(*v.leader_id().node_id());

@@ -110,6 +110,8 @@ struct Proc {
     failed: u32,
     started: Instant,
     stats: Option<Msg>,
+    /// The latest `ScriptStats` (sim-N).
+    scripts: Option<Msg>,
     /// Stopped (or killed) by the supervisor: its exit is not a crash.
     expected_exit: bool,
     ring: Option<OwnedFd>,
@@ -190,12 +192,15 @@ pub struct SupervisorSummary {
     pub tick_p99_us: u32,
     /// Longest tick over workers (µs).
     pub tick_max_us: u32,
+    /// Script counters summed over the live sim children (M2; counters restart with a child).
+    pub scripts: crate::summary::ScriptSummary,
 }
 
 /// Test hooks of a supervised run.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// `--seed-abort CHILD@SECS`: arm an abort in CHILD SECS seconds after the world started (I3 exit test).
+    /// `--seed-abort CHILD@SECS`: arm an abort in CHILD (`sim-N`, or `sim`: the cell worker hosting the most
+    /// entities) SECS seconds after the world started (I3 exit test).
     pub seed_abort: Option<(String, Duration)>,
 }
 
@@ -263,6 +268,90 @@ struct Supervisor {
     seeded: bool,
     last_census: Census,
     last_census_log: Instant,
+    /// `vn admin reload`s relayed to the children running resources, waiting for their answers.
+    reloads: Vec<PendingReload>,
+}
+
+/// Most reloads relayed at once `[INVENTED]` (the mgmt child allows 8 in flight).
+const MAX_RELOADS: usize = 8;
+/// Most names and errors in an aggregated reload answer `[INVENTED]`.
+const MAX_RELOAD_ITEMS: usize = 64;
+
+/// A `vn admin reload` the supervisor relayed (mgmt → supervisor → edge and sim-N, contracts §5.6).
+struct PendingReload {
+    /// The mgmt child and its request id.
+    mgmt: ChildId,
+    mgmt_req: u32,
+    /// The id the children echo.
+    req: u32,
+    started: Instant,
+    /// Children asked and not answered yet.
+    waiting: BTreeMap<ChildId, String>,
+    /// Answers: child name, its outcome (`Err`: an answer that did not parse).
+    answers: Vec<(String, Result<vn_mgmt::backend::ReloadOutcome, String>)>,
+}
+
+/// Merges the children's reload answers into the management answer. A child that did not answer, or answered
+/// something unreadable, is an error and leaves `took_ms` unset (the reload is not known to be complete).
+fn merge_reload(
+    answers: &[(String, Result<vn_mgmt::backend::ReloadOutcome, String>)],
+    missing: &[String],
+) -> vn_mgmt::backend::ReloadOutcome {
+    let mut out = vn_mgmt::backend::ReloadOutcome {
+        generation: 0,
+        reloaded: Vec::new(),
+        started: Vec::new(),
+        stopped: Vec::new(),
+        applied: 0,
+        executors: 0,
+        took_ms: Some(0),
+        errors: Vec::new(),
+    };
+    let push = |v: &mut Vec<String>, s: String| {
+        if v.len() < MAX_RELOAD_ITEMS && !v.contains(&s) {
+            v.push(s);
+        }
+    };
+    for (name, a) in answers {
+        match a {
+            Ok(o) => {
+                out.generation = out.generation.max(o.generation);
+                for (to, from) in [
+                    (&mut out.reloaded, &o.reloaded),
+                    (&mut out.started, &o.started),
+                    (&mut out.stopped, &o.stopped),
+                ] {
+                    for r in from.iter().take(MAX_RELOAD_ITEMS) {
+                        push(to, strip(r));
+                    }
+                }
+                out.applied = out.applied.saturating_add(o.applied);
+                out.executors = out.executors.saturating_add(o.executors);
+                out.took_ms = match (out.took_ms, o.took_ms) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+                for e in o.errors.iter().take(MAX_RELOAD_ITEMS) {
+                    push(&mut out.errors, format!("{name}: {}", strip(e)));
+                }
+            }
+            Err(e) => {
+                out.took_ms = None;
+                push(&mut out.errors, format!("{name}: {e}"));
+            }
+        }
+    }
+    for m in missing {
+        out.took_ms = None;
+        push(
+            &mut out.errors,
+            format!("{m}: no answer within the reload wait"),
+        );
+    }
+    for v in [&mut out.reloaded, &mut out.started, &mut out.stopped] {
+        v.sort();
+    }
+    out
 }
 
 fn strip(line: &str) -> String {
@@ -368,6 +457,7 @@ impl Supervisor {
             seeded: false,
             last_census: Census::default(),
             last_census_log: Instant::now(),
+            reloads: Vec::new(),
         })
     }
 
@@ -414,6 +504,7 @@ impl Supervisor {
             public: self.wants_public(),
             up_hz: 30,
             denied: self.denied.clone(),
+            resources: self.cfg.resources.clone(),
         }
     }
 
@@ -582,6 +673,7 @@ impl Supervisor {
                 failed: 0,
                 started: Instant::now(),
                 stats: None,
+                scripts: None,
                 expected_exit: false,
                 ring,
             },
@@ -756,6 +848,11 @@ impl Supervisor {
                     p.stats = Some(m);
                 }
             }
+            m @ Msg::ScriptStats { .. } if kind == ChildKind::Sim => {
+                if let Some(p) = self.procs.get_mut(&id) {
+                    p.scripts = Some(m);
+                }
+            }
             Msg::Listening { ok } if kind == ChildKind::Edge => {
                 if let Some(p) = self.procs.get_mut(&id) {
                     p.listening = ok;
@@ -795,10 +892,109 @@ impl Supervisor {
                     None => tracing::error!(session, "no ready auth to enforce the quarantine"),
                 }
             }
+            Msg::ReloadRequest { req, only } if kind == ChildKind::Mgmt && ready => {
+                self.relay_reload(id, req, only);
+            }
+            Msg::Reloaded { req, outcome } if matches!(kind, ChildKind::Sim | ChildKind::Edge) => {
+                self.on_reloaded(id, req, &outcome);
+            }
             other => {
                 tracing::debug!(child = id, msg = ?other, "unexpected control message");
             }
         }
+    }
+
+    /// `vn admin reload` from the mgmt child: ask every ready child that runs resources (edge, sim-N).
+    fn relay_reload(&mut self, mgmt: ChildId, mgmt_req: u32, only: Vec<u8>) {
+        if self.reloads.len() >= MAX_RELOADS {
+            let o = merge_reload(&[], &["supervisor: too many reloads in flight".to_owned()]);
+            self.answer_reload(mgmt, mgmt_req, &o);
+            return;
+        }
+        let req = self.req();
+        let targets: Vec<(ChildId, String)> = self
+            .procs
+            .iter()
+            .filter(|(_, p)| {
+                matches!(p.kind, ChildKind::Sim | ChildKind::Edge) && p.ready && !p.expected_exit
+            })
+            .map(|(i, p)| (*i, p.name.clone()))
+            .collect();
+        let mut waiting = BTreeMap::new();
+        for (i, name) in targets {
+            if self.send(
+                i,
+                &Msg::Reload {
+                    req,
+                    only: only.clone(),
+                },
+                &[],
+            ) {
+                waiting.insert(i, name);
+            }
+        }
+        tracing::info!(
+            req,
+            children = waiting.len(),
+            "reload relayed to the children running resources"
+        );
+        if waiting.is_empty() {
+            let o = merge_reload(&[], &["no child runs the world's resources".to_owned()]);
+            self.answer_reload(mgmt, mgmt_req, &o);
+            return;
+        }
+        self.reloads.push(PendingReload {
+            mgmt,
+            mgmt_req,
+            req,
+            started: Instant::now(),
+            waiting,
+            answers: Vec::new(),
+        });
+    }
+
+    fn on_reloaded(&mut self, id: ChildId, req: u32, outcome: &[u8]) {
+        let Some(i) = self
+            .reloads
+            .iter()
+            .position(|r| r.req == req && r.waiting.contains_key(&id))
+        else {
+            return tracing::debug!(child = id, req, "late or unknown reload answer dropped");
+        };
+        if let Some(r) = self.reloads.get_mut(i)
+            && let Some(name) = r.waiting.remove(&id)
+        {
+            // Child output is untrusted: parsed (bounded by the decoder), never relayed raw.
+            let parsed = serde_json::from_slice::<vn_mgmt::backend::ReloadOutcome>(outcome)
+                .map_err(|_| "unreadable reload answer".to_owned());
+            r.answers.push((name, parsed));
+        }
+        if self.reloads.get(i).is_some_and(|r| r.waiting.is_empty()) {
+            let r = self.reloads.remove(i);
+            let o = merge_reload(&r.answers, &[]);
+            self.answer_reload(r.mgmt, r.mgmt_req, &o);
+        }
+    }
+
+    /// Reloads whose children did not all answer within the wait are answered with what arrived.
+    fn expire_reloads(&mut self, now: Instant) {
+        let wait = crate::scripts::RELOAD_WAIT + Duration::from_secs(2);
+        let (late, keep): (Vec<PendingReload>, Vec<PendingReload>) =
+            std::mem::take(&mut self.reloads)
+                .into_iter()
+                .partition(|r| now.saturating_duration_since(r.started) >= wait);
+        self.reloads = keep;
+        for r in late {
+            let missing: Vec<String> = r.waiting.values().cloned().collect();
+            let o = merge_reload(&r.answers, &missing);
+            self.answer_reload(r.mgmt, r.mgmt_req, &o);
+        }
+    }
+
+    fn answer_reload(&mut self, mgmt: ChildId, req: u32, o: &vn_mgmt::backend::ReloadOutcome) {
+        let outcome = serde_json::to_vec(o).unwrap_or_default();
+        tracing::info!(req, reloaded = ?o.reloaded, applied = o.applied, executors = o.executors, took_ms = ?o.took_ms, errors = o.errors.len(), "reload answered");
+        self.send(mgmt, &Msg::ReloadResult { req, outcome }, &[]);
     }
 
     /// Handles one event (never runs the death table: exits are queued for the main loop).
@@ -882,7 +1078,13 @@ impl Supervisor {
             .map(|(i, _)| *i)
             .collect();
         for i in bus {
-            self.send(i, &Msg::Deny { nodes: vec![p.node] }, &[]);
+            self.send(
+                i,
+                &Msg::Deny {
+                    nodes: vec![p.node],
+                },
+                &[],
+            );
         }
         self.unreported_cm.push((p.node, p.kind, ring));
         self.unreported_ca.push(p.node);
@@ -1232,19 +1434,28 @@ impl Supervisor {
             let n = q.len();
             self.set_row(&name, kind, 0, ChildState::Failed);
             if kind.domain() == vn_types::TrustDomain::Core {
-                let why = format!("core child {name} crash-loops ({n} crashes in 10 min): world-wide safe mode");
+                let why = format!(
+                    "core child {name} crash-loops ({n} crashes in 10 min): world-wide safe mode"
+                );
                 tracing::error!("{why}");
                 self.fatal = Some(why);
             } else {
-                tracing::error!(kind = kind.name(), exits = n, "scoped safe mode: this child kind is not restarted again (I3 Q6)");
+                tracing::error!(
+                    kind = kind.name(),
+                    exits = n,
+                    "scoped safe mode: this child kind is not restarted again (I3 Q6)"
+                );
                 self.safe_mode.insert(kind);
             }
             self.push_rows();
             return;
         }
         let set = self.restart_set(kind, index);
-        let others: Vec<(ChildKind, u32)> =
-            set.iter().copied().filter(|m| *m != (kind, index)).collect();
+        let others: Vec<(ChildKind, u32)> = set
+            .iter()
+            .copied()
+            .filter(|m| *m != (kind, index))
+            .collect();
         self.stop_set(&others);
         let mut ok = false;
         let mut backoff = RESTART_BACKOFF;
@@ -1256,11 +1467,7 @@ impl Supervisor {
             let partial: Vec<(ChildKind, u32)> = set
                 .iter()
                 .copied()
-                .filter(|(k, i)| {
-                    self.procs
-                        .values()
-                        .any(|p| p.kind == *k && p.index == *i)
-                })
+                .filter(|(k, i)| self.procs.values().any(|p| p.kind == *k && p.index == *i))
                 .collect();
             self.stop_set(&partial);
             match self.start_set(&set) {
@@ -1367,6 +1574,29 @@ impl Supervisor {
         c
     }
 
+    /// The child `--seed-abort` arms: the named ready child, or for `sim` the ready cell worker hosting the most
+    /// entities (none until one hosts any, so the abort lands inside an owner update).
+    fn seed_target(&self, child: &str) -> Option<(ChildId, String)> {
+        let mut live = self
+            .procs
+            .iter()
+            .filter(|(_, p)| p.ready && !p.expected_exit);
+        if child == ChildKind::Sim.name() {
+            live.filter(|(_, p)| p.kind == ChildKind::Sim)
+                .filter_map(|(i, p)| match &p.stats {
+                    Some(Msg::TickStats { entities, .. }) if *entities > 0 => {
+                        Some((*entities, *i, p.name.clone()))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(n, i, _)| (*n, core::cmp::Reverse(*i)))
+                .map(|(_, i, name)| (i, name))
+        } else {
+            live.find(|(_, p)| p.name == child)
+                .map(|(i, p)| (*i, p.name.clone()))
+        }
+    }
+
     /// Main-loop housekeeping: queued exits, the seeded abort, the child table, the census line.
     fn housekeeping(&mut self) {
         while let Some(d) = self.dead.pop_front() {
@@ -1378,19 +1608,16 @@ impl Supervisor {
         if let Some((child, after)) = self.opts.seed_abort.clone()
             && !self.seeded
             && self.started.elapsed() >= after
-            && let Some(id) = self
-                .procs
-                .iter()
-                .find(|(_, p)| p.name == child && p.ready && !p.expected_exit)
-                .map(|(i, _)| *i)
+            && let Some((id, name)) = self.seed_target(&child)
         {
-            tracing::warn!(child = %child, "seeding an abort (--seed-abort)");
+            tracing::warn!(child = %name, "seeding an abort (--seed-abort)");
             self.send(id, &Msg::SeedAbort, &[]);
             self.seeded = true;
         }
         let now = Instant::now();
         self.pending_issue
             .retain(|_, (_, t)| now.saturating_duration_since(*t) < ISSUE_TTL);
+        self.expire_reloads(now);
         self.push_rows();
         if now.saturating_duration_since(self.last_census_log) >= Duration::from_secs(1) {
             self.last_census_log = now;
@@ -1399,8 +1626,12 @@ impl Supervisor {
             // Per worker: name:entities/avatars spawned (tests read this line, `--log …,vn_server::census=debug`).
             let mut per: Vec<String> = Vec::new();
             for p in self.procs.values() {
-                if let (ChildKind::Sim, Some(Msg::TickStats { entities, avatars, .. })) =
-                    (p.kind, &p.stats)
+                if let (
+                    ChildKind::Sim,
+                    Some(Msg::TickStats {
+                        entities, avatars, ..
+                    }),
+                ) = (p.kind, &p.stats)
                 {
                     per.push(format!("{}:{entities}/{avatars}", p.name));
                 }
@@ -1465,6 +1696,26 @@ impl Supervisor {
                 ));
                 s.tick_p99_us = s.tick_p99_us.max(*p99_us);
                 s.tick_max_us = s.tick_max_us.max(*max_us);
+            }
+            if let Some(Msg::ScriptStats {
+                joined,
+                events_in,
+                events_refused,
+                events_out,
+                events_dropped,
+                spawned,
+                component_writes,
+                ..
+            }) = &p.scripts
+            {
+                let k = &mut s.scripts;
+                k.joined = k.joined.saturating_add(*joined);
+                k.events_in = k.events_in.saturating_add(*events_in);
+                k.events_refused = k.events_refused.saturating_add(*events_refused);
+                k.events_out = k.events_out.saturating_add(*events_out);
+                k.events_dropped = k.events_dropped.saturating_add(*events_dropped);
+                k.spawned = k.spawned.saturating_add(*spawned);
+                k.component_writes = k.component_writes.saturating_add(*component_writes);
             }
         }
         s
@@ -1600,7 +1851,16 @@ pub fn run(
 /// The scratch world is a fresh private directory (`mkdtemp`, 0700; T4secu-12), removed afterwards.
 pub fn self_test_command(json: bool) -> ExitCode {
     let r = (|| -> anyhow::Result<SupervisorSummary> {
-        let tmp = tempfile::Builder::new().prefix("vn-selftest-").tempdir()?;
+        // A fresh random name created exclusively (mkdtemp) and 0700 from the start, so no other local user can
+        // pre-create, link or read it (T4secu-12).
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("vn-selftest-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let tmp = builder.tempdir()?;
         let dir = tmp.path().join("w");
         std::fs::create_dir(&dir)?;
         let o = crate::config::Overrides {
@@ -1664,6 +1924,557 @@ mod tests {
         let uni = "é".repeat(MAX_LINE);
         let s = strip(&uni);
         assert!(s.len() <= MAX_LINE + '…'.len_utf8());
+    }
+
+    /// A child the supervisor believes it spawned: a real process (so a SIGKILL is observable) and the child's end of
+    /// its control channel (non-blocking, so a test can see what the supervisor sent).
+    struct Fake {
+        id: ChildId,
+        proc: std::process::Child,
+        theirs: OwnedFd,
+    }
+
+    impl Fake {
+        /// Waits up to 3 s for the process to die of SIGKILL.
+        fn killed(&mut self) -> bool {
+            use std::os::unix::process::ExitStatusExt;
+            for _ in 0..60 {
+                if let Some(st) = self.proc.try_wait().unwrap() {
+                    return st.signal() == Some(9);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        }
+        /// True if the process is still running.
+        fn alive(&mut self) -> bool {
+            self.proc.try_wait().unwrap().is_none()
+        }
+        /// Every message the supervisor sent this child so far.
+        fn sent(&self) -> Vec<Msg> {
+            let mut v = Vec::new();
+            while let Ok((m, _)) = control::recv(self.theirs.as_fd()) {
+                v.push(m);
+            }
+            v
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = self.proc.kill();
+            let _ = self.proc.wait();
+        }
+    }
+
+    fn sup(public: bool) -> (Supervisor, tempfile::TempDir) {
+        let d = tempfile::tempdir().unwrap();
+        let o = crate::config::Overrides {
+            profile: Some(crate::config::Profile::Dev),
+            single_process: Some(false),
+            workers: Some(1),
+            lan: public,
+            bind: Some(
+                if public { "0.0.0.0:0" } else { "127.0.0.1:0" }
+                    .parse()
+                    .unwrap(),
+            ),
+            ..crate::config::Overrides::default()
+        };
+        let cfg = crate::config::resolve(d.path(), &o).unwrap();
+        let s = Supervisor::new(cfg, Options::default(), Arc::new(AtomicBool::new(false))).unwrap();
+        (s, d)
+    }
+
+    fn fake(s: &mut Supervisor, kind: ChildKind, node: u32) -> Fake {
+        let (ours, theirs) = control::pair().unwrap();
+        rustix::fs::fcntl_setfl(&theirs, rustix::fs::OFlags::NONBLOCK).unwrap();
+        let proc = Command::new("sleep").arg("60").spawn().unwrap();
+        let id = s.next_id;
+        s.next_id += 1;
+        s.procs.insert(
+            id,
+            Proc {
+                kind,
+                index: 0,
+                name: kind.name().to_owned(),
+                node,
+                pid: proc.id(),
+                ctl: Sender::new(Arc::new(ours)),
+                inflight: Arc::new(AtomicUsize::new(0)),
+                csr: false,
+                ready: false,
+                listening: false,
+                public_sent: false,
+                serving: false,
+                barriers: Barriers(0),
+                failed: 0,
+                started: Instant::now(),
+                stats: None,
+                scripts: None,
+                expected_exit: false,
+                ring: None,
+            },
+        );
+        Fake { id, proc, theirs }
+    }
+
+    /// Delivers `m` as the control reader thread would.
+    fn ctl(s: &mut Supervisor, f: &Fake, m: Msg) {
+        if let Some(p) = s.procs.get(&f.id) {
+            p.inflight.fetch_add(1, Ordering::AcqRel);
+        }
+        s.handle(Event::Ctl(f.id, m, Vec::new()));
+    }
+
+    fn ready_msg(node: u32) -> Msg {
+        Msg::Ready {
+            node,
+            t0_ms: 0,
+            selftest_failed: 0,
+            barriers: 0,
+        }
+    }
+
+    fn csr(node: u32) -> Msg {
+        Msg::Csr {
+            node,
+            der: vec![1, 2, 3],
+        }
+    }
+
+    #[test]
+    fn a_child_naming_a_foreign_node_id_is_killed_and_never_relabelled() {
+        // T4code-6 / T4secu-6 regression: wave 2 took the NodeId of any `Ready`, so a script child could have
+        // another child's NodeId deny-listed by naming it and exiting.
+        let (mut s, _d) = sup(false);
+        let ca = fake(&mut s, ChildKind::Ca, 0);
+        s.procs.get_mut(&ca.id).unwrap().ready = true;
+        let mut cm = fake(&mut s, ChildKind::Cm, 2);
+        s.procs.get_mut(&cm.id).unwrap().ready = true;
+        // Ready before its CSR (no enrollment yet).
+        let mut early = fake(&mut s, ChildKind::Sim, 7);
+        ctl(&mut s, &early, ready_msg(7));
+        assert!(early.killed(), "Ready before enrollment");
+        // A CSR for another NodeId: killed, and nothing reaches ca.
+        let mut foreign = fake(&mut s, ChildKind::Sim, 8);
+        ctl(&mut s, &foreign, csr(2));
+        assert!(foreign.killed(), "CSR for the cm's NodeId");
+        assert!(
+            ca.sent().is_empty(),
+            "no certificate requested for a foreign NodeId"
+        );
+        // An honest CSR is relayed with the allocated NodeId; the answer reaches only that child.
+        let mut sim = fake(&mut s, ChildKind::Sim, 9);
+        ctl(&mut s, &sim, csr(9));
+        let req = match ca.sent().as_slice() {
+            [Msg::Issue { req, node: 9, .. }] => *req,
+            other => panic!("expected one Issue for node 9, got {other:?}"),
+        };
+        ctl(
+            &mut s,
+            &ca,
+            Msg::Issued {
+                req: req.wrapping_add(1),
+                chain: vec![vec![1]],
+                root: vec![2],
+            },
+        );
+        assert!(
+            sim.sent().is_empty(),
+            "a certificate for another request id is dropped"
+        );
+        ctl(
+            &mut s,
+            &ca,
+            Msg::Issued {
+                req,
+                chain: vec![vec![1]],
+                root: vec![2],
+            },
+        );
+        assert!(matches!(sim.sent().as_slice(), [Msg::Credentials { .. }]));
+        // A second CSR is a violation.
+        let mut twice = fake(&mut s, ChildKind::Sim, 10);
+        ctl(&mut s, &twice, csr(10));
+        ctl(&mut s, &twice, csr(10));
+        assert!(twice.killed(), "a second CSR");
+        // Ready naming the cm's NodeId after an honest CSR: killed, and its recorded NodeId is still its own.
+        ctl(&mut s, &sim, ready_msg(2));
+        assert!(sim.killed(), "Ready for a foreign NodeId");
+        assert_eq!(
+            s.procs.get(&sim.id).map(|p| (p.node, p.ready)),
+            Some((9, false))
+        );
+        // An honest Ready is accepted once; a second one is a violation.
+        let mut ok = fake(&mut s, ChildKind::Sim, 11);
+        ctl(&mut s, &ok, csr(11));
+        ctl(&mut s, &ok, ready_msg(11));
+        assert!(s.procs.get(&ok.id).is_some_and(|p| p.ready && p.node == 11));
+        assert!(ok.alive());
+        ctl(&mut s, &ok, ready_msg(11));
+        assert!(ok.killed(), "a second Ready");
+        // A child outside the bus (mgmt) may only say node 0.
+        let mut mgmt = fake(&mut s, ChildKind::Mgmt, 0);
+        ctl(&mut s, &mgmt, ready_msg(3));
+        assert!(mgmt.killed(), "mgmt naming a NodeId");
+        // cm names its own NodeId once, and never one in use.
+        let mut cm2 = fake(&mut s, ChildKind::Cm, 0);
+        ctl(&mut s, &cm2, csr(11));
+        assert!(cm2.killed(), "cm claiming a NodeId in use");
+        assert!(cm.alive(), "the honest cm is untouched");
+    }
+
+    #[test]
+    fn allocation_answers_are_matched_by_request_id_and_late_ones_are_dropped() {
+        // T4code-16 regression: wave 2 matched NodeAllocated first-in-first-out, so one timed-out waiter made every
+        // later allocation take the previous answer.
+        let (mut s, _d) = sup(false);
+        let cm = fake(&mut s, ChildKind::Cm, 2);
+        s.procs.get_mut(&cm.id).unwrap().ready = true;
+        let sim = fake(&mut s, ChildKind::Sim, 0);
+        // A late answer for a request whose waiter timed out and was removed: dropped.
+        ctl(&mut s, &cm, Msg::NodeAllocated { req: 40, node: 5 });
+        assert!(s.allocs.is_empty());
+        // A waiting request takes only its own answer, and only from cm.
+        s.allocs.insert(41, None);
+        ctl(&mut s, &cm, Msg::NodeAllocated { req: 40, node: 6 });
+        assert_eq!(s.allocs.get(&41), Some(&None));
+        ctl(&mut s, &sim, Msg::NodeAllocated { req: 41, node: 7 });
+        assert_eq!(
+            s.allocs.get(&41),
+            Some(&None),
+            "an allocation from a non-cm child is ignored"
+        );
+        ctl(&mut s, &cm, Msg::NodeAllocated { req: 41, node: 8 });
+        assert_eq!(s.allocs.get(&41), Some(&Some(Some(8))));
+        // Answered once: a duplicate does not overwrite it; a refusal for an answered request changes nothing.
+        ctl(&mut s, &cm, Msg::NodeAllocated { req: 41, node: 9 });
+        assert_eq!(s.allocs.get(&41), Some(&Some(Some(8))));
+        // A CSR waiter whose send to ca failed is never left behind (wave 2 queued it anyway, so the next child got
+        // another child's chain): ca's end of the channel is gone.
+        let mut ca = fake(&mut s, ChildKind::Ca, 0);
+        s.procs.get_mut(&ca.id).unwrap().ready = true;
+        let (closed, _) = control::pair().unwrap();
+        drop(std::mem::replace(&mut ca.theirs, closed));
+        let sim2 = fake(&mut s, ChildKind::Sim, 12);
+        ctl(&mut s, &sim2, csr(12));
+        assert!(s.pending_issue.is_empty(), "the failed relay left a waiter");
+    }
+
+    /// Barriers that pass the TD4 verdict for an edge or script child.
+    fn passing() -> Barriers {
+        Barriers(
+            Barriers::SECCOMP
+                | Barriers::SECCOMP_ARCH_GUARD
+                | Barriers::SECCOMP_ALLOWLIST
+                | Barriers::NO_NEW_PRIVS
+                | Barriers::NON_DUMPABLE
+                | Barriers::LANDLOCK,
+        )
+        .with_landlock_abi(sandbox::MIN_PUBLIC_LANDLOCK_ABI)
+    }
+
+    #[test]
+    fn a_failed_script_self_test_closes_the_public_listener_and_the_edge_stays_down() {
+        // T4code-13 / T4secu-3: the gate runs after every (re)start; a non-core child that failed its self-test
+        // closes the public world, and an edge restart does not reopen it.
+        let (mut s, _d) = sup(true);
+        assert!(s.wants_public());
+        // With every barrier and no failed check the world would be public: only the failed check refuses it below.
+        assert_eq!(
+            sandbox::public_allowed(&[
+                (ChildKind::Edge, passing(), 0),
+                (ChildKind::Sim, passing(), 0)
+            ]),
+            Ok(())
+        );
+        let edge = fake(&mut s, ChildKind::Edge, 4);
+        {
+            let p = s.procs.get_mut(&edge.id).unwrap();
+            p.ready = true;
+            p.public_sent = true;
+            p.listening = true;
+            p.barriers = passing();
+        }
+        let sim = fake(&mut s, ChildKind::Sim, 5);
+        {
+            let p = s.procs.get_mut(&sim.id).unwrap();
+            p.ready = true;
+            p.barriers = passing();
+            p.failed = Check::SOCKET; // the restarted sim could create a socket
+        }
+        s.gate();
+        assert!(s.public_refused.is_some());
+        assert!(s.public_blocked);
+        assert!(
+            edge.sent().iter().any(|m| matches!(m, Msg::Stop)),
+            "the public edge is told to stop"
+        );
+        assert!(s.procs.get(&edge.id).is_some_and(|p| p.expected_exit));
+        // The edge's exit while the world is refused: not restarted, its row failed.
+        let p = s.procs.remove(&edge.id).unwrap();
+        s.on_exit(Dead {
+            p,
+            status: Some(0),
+            detected: Instant::now(),
+        });
+        assert!(
+            !s.procs.values().any(|p| p.kind == ChildKind::Edge),
+            "no new public edge"
+        );
+        assert_eq!(
+            s.rows.get("edge").map(|r| r.state),
+            Some(ChildState::Failed)
+        );
+    }
+
+    #[test]
+    fn exits_of_children_stopped_by_the_supervisor_are_not_crashes() {
+        // T4code-3 / T4secu-1 regression: wave 2 ran every child stopped by a cascade through the death table again,
+        // tripping scoped safe mode within seconds of one cm kill.
+        let (mut s, _d) = sup(false);
+        let mut sim = fake(&mut s, ChildKind::Sim, 6);
+        s.procs.get_mut(&sim.id).unwrap().expected_exit = true;
+        let _ = sim.proc.kill();
+        let _ = sim.proc.wait();
+        s.handle(Event::Exited(sim.id, None));
+        assert!(
+            s.dead.is_empty(),
+            "an expected exit never reaches the death table"
+        );
+        assert!(s.crashes.is_empty());
+        assert!(
+            s.denied.contains(&6),
+            "its NodeId is still deny-listed (B11)"
+        );
+        assert_eq!(
+            s.unreported_cm.len(),
+            1,
+            "and reported to cm once one serves"
+        );
+        // A crash is queued for the main loop, never handled inside the event pump.
+        let mut crash = fake(&mut s, ChildKind::Sim, 7);
+        let _ = crash.proc.kill();
+        let _ = crash.proc.wait();
+        s.handle(Event::Exited(crash.id, None));
+        assert_eq!(s.dead.len(), 1);
+        assert!(
+            s.crashes.is_empty(),
+            "counted only when the main loop handles it"
+        );
+    }
+
+    fn stats(entities: u32) -> Msg {
+        Msg::TickStats {
+            ticks: 1,
+            p50_us: 1,
+            p99_us: 1,
+            p999_us: 1,
+            max_us: 1,
+            entities,
+            avatars: 0,
+            cell_changes: 0,
+            overruns: 0,
+            census_xor: 0,
+            census_sum: 0,
+        }
+    }
+
+    #[test]
+    fn the_seeded_abort_targets_the_named_child_or_the_busiest_worker() {
+        let (mut s, _d) = sup(false);
+        let a = fake(&mut s, ChildKind::Sim, 5);
+        let b = fake(&mut s, ChildKind::Sim, 6);
+        for (f, name) in [(&a, "sim-0"), (&b, "sim-1")] {
+            let p = s.procs.get_mut(&f.id).unwrap();
+            p.ready = true;
+            p.name = name.to_owned();
+        }
+        // No worker hosts anything yet: `sim` waits (an abort outside input processing proves nothing).
+        assert_eq!(s.seed_target("sim"), None);
+        s.procs.get_mut(&a.id).unwrap().stats = Some(stats(3));
+        s.procs.get_mut(&b.id).unwrap().stats = Some(stats(5));
+        assert_eq!(s.seed_target("sim"), Some((b.id, "sim-1".to_owned())));
+        assert_eq!(s.seed_target("sim-0"), Some((a.id, "sim-0".to_owned())));
+        // A child the supervisor is stopping is never armed.
+        s.procs.get_mut(&b.id).unwrap().expected_exit = true;
+        assert_eq!(s.seed_target("sim"), Some((a.id, "sim-0".to_owned())));
+        assert_eq!(s.seed_target("sim-7"), None);
+    }
+
+    fn outcome(
+        reloaded: &[&str],
+        applied: u32,
+        took: Option<u64>,
+    ) -> vn_mgmt::backend::ReloadOutcome {
+        vn_mgmt::backend::ReloadOutcome {
+            generation: 2,
+            reloaded: reloaded.iter().map(|s| (*s).to_owned()).collect(),
+            started: Vec::new(),
+            stopped: Vec::new(),
+            applied,
+            executors: applied,
+            took_ms: took,
+            errors: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_reload_is_relayed_to_every_child_running_resources_and_answered_once_all_did() {
+        let (mut s, _d) = sup(false);
+        let mgmt = fake(&mut s, ChildKind::Mgmt, 0);
+        let edge = fake(&mut s, ChildKind::Edge, 4);
+        let sim0 = fake(&mut s, ChildKind::Sim, 5);
+        let sim1 = fake(&mut s, ChildKind::Sim, 6);
+        let cm = fake(&mut s, ChildKind::Cm, 1);
+        for f in [&mgmt, &edge, &sim0, &sim1, &cm] {
+            s.procs.get_mut(&f.id).unwrap().ready = true;
+        }
+        // Only mgmt may ask.
+        ctl(
+            &mut s,
+            &sim0,
+            Msg::ReloadRequest {
+                req: 1,
+                only: Vec::new(),
+            },
+        );
+        assert!(s.reloads.is_empty() && edge.sent().is_empty());
+        ctl(
+            &mut s,
+            &mgmt,
+            Msg::ReloadRequest {
+                req: 40,
+                only: b"a".to_vec(),
+            },
+        );
+        let req = match edge.sent().as_slice() {
+            [Msg::Reload { req, only }] => {
+                assert_eq!(only, b"a");
+                *req
+            }
+            other => panic!("edge got {other:?}"),
+        };
+        for f in [&sim0, &sim1] {
+            assert!(matches!(f.sent().as_slice(), [Msg::Reload { req: r, .. }] if *r == req));
+        }
+        assert!(cm.sent().is_empty(), "cm runs no resources");
+        let json = |o: &vn_mgmt::backend::ReloadOutcome| serde_json::to_vec(o).unwrap();
+        ctl(
+            &mut s,
+            &edge,
+            Msg::Reloaded {
+                req,
+                outcome: json(&outcome(&["a"], 0, Some(0))),
+            },
+        );
+        ctl(
+            &mut s,
+            &sim0,
+            Msg::Reloaded {
+                req,
+                outcome: json(&outcome(&["a"], 1, Some(40))),
+            },
+        );
+        // An answer from a child that was not asked, or to another request, changes nothing.
+        ctl(
+            &mut s,
+            &cm,
+            Msg::Reloaded {
+                req,
+                outcome: json(&outcome(&["x"], 9, Some(1))),
+            },
+        );
+        ctl(
+            &mut s,
+            &sim1,
+            Msg::Reloaded {
+                req: req + 1,
+                outcome: json(&outcome(&["x"], 9, Some(1))),
+            },
+        );
+        assert!(mgmt.sent().is_empty(), "not every child answered yet");
+        ctl(
+            &mut s,
+            &sim1,
+            Msg::Reloaded {
+                req,
+                outcome: json(&outcome(&["a"], 1, Some(70))),
+            },
+        );
+        let o = match mgmt.sent().as_slice() {
+            [Msg::ReloadResult { req: 40, outcome }] => {
+                serde_json::from_slice::<vn_mgmt::backend::ReloadOutcome>(outcome).unwrap()
+            }
+            other => panic!("mgmt got {other:?}"),
+        };
+        assert_eq!(o.reloaded, ["a"]);
+        assert_eq!((o.applied, o.executors, o.took_ms), (2, 2, Some(70)));
+        assert!(o.errors.is_empty(), "{:?}", o.errors);
+        assert!(s.reloads.is_empty());
+    }
+
+    #[test]
+    fn a_reload_with_a_silent_or_garbled_child_reports_it_and_no_completion_time() {
+        let (mut s, _d) = sup(false);
+        let mgmt = fake(&mut s, ChildKind::Mgmt, 0);
+        let sim0 = fake(&mut s, ChildKind::Sim, 5);
+        let sim1 = fake(&mut s, ChildKind::Sim, 6);
+        for f in [&mgmt, &sim0, &sim1] {
+            s.procs.get_mut(&f.id).unwrap().ready = true;
+        }
+        ctl(
+            &mut s,
+            &mgmt,
+            Msg::ReloadRequest {
+                req: 7,
+                only: Vec::new(),
+            },
+        );
+        let req = match sim0.sent().as_slice() {
+            [Msg::Reload { req, .. }] => *req,
+            other => panic!("{other:?}"),
+        };
+        let _ = sim1.sent();
+        ctl(
+            &mut s,
+            &sim0,
+            Msg::Reloaded {
+                req,
+                outcome: b"{not json".to_vec(),
+            },
+        );
+        assert!(mgmt.sent().is_empty());
+        // sim-1 never answers: the wait ends.
+        let later = Instant::now() + crate::scripts::RELOAD_WAIT + Duration::from_secs(3);
+        s.expire_reloads(later);
+        let o = match mgmt.sent().as_slice() {
+            [Msg::ReloadResult { req: 7, outcome }] => {
+                serde_json::from_slice::<vn_mgmt::backend::ReloadOutcome>(outcome).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(o.took_ms, None, "the reload is not known to be complete");
+        assert_eq!(o.errors.len(), 2, "{:?}", o.errors);
+        assert!(o.errors.iter().any(|e| e.contains("unreadable")));
+        assert!(o.errors.iter().any(|e| e.contains("no answer")));
+        // With nobody running resources the answer comes at once.
+        let (mut s2, _d2) = sup(false);
+        let m2 = fake(&mut s2, ChildKind::Mgmt, 0);
+        s2.procs.get_mut(&m2.id).unwrap().ready = true;
+        ctl(
+            &mut s2,
+            &m2,
+            Msg::ReloadRequest {
+                req: 3,
+                only: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            m2.sent().as_slice(),
+            [Msg::ReloadResult { req: 3, .. }]
+        ));
     }
 
     #[test]

@@ -148,7 +148,7 @@ async fn chaos_run(mode: Mode, seed: u64, forced: Option<Failure>) -> Outcome {
         .await;
     let rto = t_fail.elapsed();
     c.run_for(Duration::from_secs(2), true).await;
-    let (lost, dup) = c.census();
+    let (lost, dup) = c.settled_census(Duration::from_secs(2)).await;
     let st = c.cm_bus.stats();
     let refuted: Vec<_> = c
         .worker_events(&[])
@@ -163,7 +163,7 @@ async fn chaos_run(mode: Mode, seed: u64, forced: Option<Failure>) -> Outcome {
         })
         .collect();
     eprintln!(
-        "{mode:?} seed {seed}: {failure:?} of {victim} ({on_victim} entities on it, {in_flight} in flight) → recovered {recovered} in {rto:?}; transfers {} (after failure {}); sweeps {} resolves {} reports {}/{} refused (known failure); lost {lost:?} dup {dup:?}; duplicates seen {}; A3.refuted {} (known failure); other security {:?}; honest rejects corrected {}",
+        "{mode:?} seed {seed}: {failure:?} of {victim} ({on_victim} entities on it, {in_flight} in flight) → recovered {recovered} in {rto:?}; transfers {} (after failure {}); sweeps {} resolves {} reports {}/{} refused; lost {lost:?} dup {dup:?}; duplicates seen {}; A3.refuted {}; other security {:?}; honest rejects corrected {}",
         c.transfers,
         c.transfers - transfers0,
         st.sweeps_finished.load(Ordering::Relaxed),
@@ -188,10 +188,17 @@ async fn chaos_run(mode: Mode, seed: u64, forced: Option<Failure>) -> Outcome {
         lost.is_empty() && dup.is_empty(),
         "lost {lost:?} dup {dup:?}"
     );
-    // KNOWN FAILURE (wave 2), reported and not asserted here: `CmBus::report_ok` refuses every honest
-    // `LiveState::Passed` report (it checks `offer.header.source.cell == r.cell`, but a Passed offer is the fenced
-    // Cell's Offer *naming* the reporter, so the source is the fenced Cell) and logs each as a cm
-    // `repl.pair_violation`. See `refused_passed_reports_*`.
+    // Wave 2 only reported these two (known failures then): honest C4 reports refused by `CmBus::report_ok`
+    // (T4code-8) and A3.refuted on honest handoffs (T4code-9). Both are fixed in wave 3, so both are asserted.
+    assert_eq!(
+        st.reports_refused.load(Ordering::Relaxed),
+        0,
+        "honest C4 reports refused"
+    );
+    assert!(
+        refuted.is_empty(),
+        "A3.refuted on honest traffic: {refuted:?}"
+    );
     // Reported, not asserted (gray zone, routed to the network architect): `repl.stale_lease` events on live Cells
     // for frames the dead node sent before it was fenced, and bus events on live nodes.
     let bus = c.live_bus_events();
@@ -259,14 +266,12 @@ async fn bus_chaos_many_randomized_runs() {
     );
 }
 
-/// Honest C4 reports must all be accepted (A4: the sweep uses every verified report). KNOWN FAILURE in wave 2:
-/// `CmBus::report_ok` refuses every honest `LiveState::Passed` report (it requires
-/// `offer.header.source.cell == r.cell`, but a Passed offer is the fenced Cell's Offer *naming* the reporter) and
-/// logs each as a cm `repl.pair_violation`. Deterministic reproduction: entities pass C1 → C2 → C3, then the worker
-/// holding C1 exits (reported); C2's incoming RTJ entries from C1 are `Passed` reports.
+/// Honest C4 reports must all be accepted (A4: the sweep uses every verified report). Wave 2 failed this
+/// (T4code-8: `CmBus::report_ok` refused every honest `LiveState::Passed` report and logged each as a cm
+/// `repl.pair_violation`); fixed in wave 3. Deterministic: entities pass C1 → C2 → C3, then the worker holding C1
+/// exits (reported); C2's incoming RTJ entries from C1 are `Passed` reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "KNOWN FAILURE (wave 2): CmBus::report_ok refuses honest Passed reports; run with --ignored"]
-async fn refused_passed_reports_honest_reports_are_all_accepted() {
+async fn honest_passed_reports_are_all_accepted() {
     vn_it::init_log();
     let mut c = Cluster::new(ClusterOptions::new(
         Mode::InProc,
@@ -316,8 +321,8 @@ async fn refused_passed_reports_honest_reports_are_all_accepted() {
             c.holder_node(cells[0]).is_some() && c.cm_bus.pending_sweeps() == 0
         })
         .await;
+    let (lost, dup) = c.settled_census(Duration::from_secs(2)).await;
     let st = c.cm_bus.stats();
-    let (lost, dup) = c.census();
     eprintln!(
         "Passed reproduction: recovered {done}; reports accepted {} refused {}; lost {lost:?} dup {dup:?}",
         st.reports_accepted.load(Ordering::Relaxed),

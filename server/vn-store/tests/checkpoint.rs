@@ -659,7 +659,7 @@ async fn a_restart_under_a_new_node_id_keeps_leading_on_redb() {
             .write_batch(WRITER, &b1, &k.links, now())
             .await
             .unwrap();
-        let r = 0u64;
+        let r = store.replica_id();
         assert_ne!(r, 2, "the voter id is not the per-spawn NodeId");
         store.shutdown().await.unwrap();
         r
@@ -676,7 +676,11 @@ async fn a_restart_under_a_new_node_id_keeps_leading_on_redb() {
         .expect("the store opens without a leader timeout")
         .unwrap();
         assert_eq!(store.node(), NodeId::new(node));
-        assert_eq!(0u64, first_replica, "the replica id is stable");
+        assert_eq!(
+            store.replica_id(),
+            first_replica,
+            "the replica id is stable"
+        );
         let latest = store.latest_batches();
         assert_eq!(latest.len(), 1, "the acknowledged checkpoint survives");
         assert_eq!(*latest[0].stored.batch, expected);

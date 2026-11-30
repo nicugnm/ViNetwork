@@ -125,6 +125,26 @@ pub struct LocalView {
     pub children: ChildrenFn,
     /// Session capacity.
     pub capacity: u32,
+    /// `reload`: whatever runs the world's resources (the dev profile's hub, [`hub_reloader`]; the supervisor in
+    /// the child layout). `None`: `reload` is unsupported.
+    pub reload: Option<Reloader>,
+}
+
+/// Runs `vn admin reload [resource]` and answers when every executor applied it (or the wait ended).
+pub type Reloader = Arc<
+    dyn Fn(
+            Option<vn_types::ResourceId>,
+        ) -> BoxFuture<'static, Result<vn_mgmt::backend::ReloadOutcome, String>>
+        + Send
+        + Sync,
+>;
+
+/// The [`Reloader`] of a process that holds the world's [`crate::scripts::ResourceHub`] itself (dev profile).
+pub fn hub_reloader(hub: Arc<crate::scripts::ResourceHub>) -> Reloader {
+    Arc::new(move |only| {
+        let hub = hub.clone();
+        Box::pin(async move { hub.reload_and_wait(only.as_ref()).await.map_err(|e| e.0) })
+    })
 }
 
 /// The backend.
@@ -308,6 +328,18 @@ impl MgmtBackend for LocalBackend {
             })
         })
     }
+
+    fn reload(
+        &self,
+        resource: Option<vn_types::ResourceId>,
+    ) -> BoxFuture<'_, Result<vn_mgmt::backend::ReloadOutcome, BackendError>> {
+        Box::pin(async move {
+            let Some(reload) = self.view.reload.clone() else {
+                return Err(BackendError::Unsupported);
+            };
+            reload(resource).await.map_err(BackendError::Unavailable)
+        })
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -335,12 +367,18 @@ mod tests {
                 restarts: 2,
             },
         ]);
-        assert!(t.is_child(1234), "a child's pid is refused as a management peer");
+        assert!(
+            t.is_child(1234),
+            "a child's pid is refused as a management peer"
+        );
         assert!(!t.is_child(4321));
         let s = t.statuses();
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].name, "sim-0[31m", "control characters stripped");
-        assert_eq!((s[0].state.as_str(), s[0].pid, s[0].restarts), ("ready", Some(1234), 1));
+        assert_eq!(
+            (s[0].state.as_str(), s[0].pid, s[0].restarts),
+            ("ready", Some(1234), 1)
+        );
         assert_eq!((s[1].state.as_str(), s[1].pid), ("restarting", None));
         assert_eq!(s[1].domain, "core");
         // A new table replaces the old pids.

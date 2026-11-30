@@ -184,7 +184,7 @@ async fn seeded_panic(mode: Mode) {
         })
         .await;
     let restore_time = t_fault.elapsed();
-    let (lost, dup) = c.census();
+    let (lost, dup) = c.settled_census(Duration::from_secs(2)).await;
     eprintln!(
         "{mode:?}: C1 back on {:?} after {restore_time:?}; lost {lost:?} dup {dup:?}; seeded panics fired {}; binding unmapped {:?}",
         c.holder_node(c1),

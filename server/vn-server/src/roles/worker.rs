@@ -7,8 +7,11 @@
 //! ([`crate::world::World::placement`]) spawns the avatar from its EntityId block and grants simulation ownership to
 //! the session at its gateway (A5). The avatar's record names the session as controller, so the gateway marks it as
 //! the client's own. Replays of the record to a restarted worker and rebinds never place again: the avatar is
-//! restored from its checkpoint wherever it walked to (T4code-14). A `Closed` record (linger over, quarantine)
-//! despawns the session's avatars on every worker.
+//! restored from its checkpoint wherever it walked to (T4code-14). A fresh bind of a SessionId that some worker
+//! still hosts an avatar for (only after an `auth` restart, which loses `auth`'s table) despawns that stale avatar
+//! first, so a session never has two. A `Closed` record (linger over, quarantine) despawns the session's avatars on
+//! every worker; for a quarantine (Q2) the Cell hosting the avatar first sends `Kick{reason = "quarantine"}` to the
+//! session's gateway, which disconnects the client (the rejoin delay is `auth`'s).
 //!
 //! **Crash ring** (ADR-0001 I3, [`crate::ring`]): a record is written before every owner update is applied, and at
 //! the start of every tick; `cm` reads it after an abort. `--seed-abort` arms [`RingHook`] to abort the process
@@ -24,8 +27,17 @@
 //!
 //! **Tick time** is measured from the start of the bus poll to the end of the send (poll + simulation + output),
 //! the number the M1 gate (tick p99 < 15 ms) refers to.
+//!
+//! **Scripts** (M2, [`crate::scripts::sim`]): with a [`crate::scripts::ResourceHub`] the worker runs a sim executor
+//! between placement and the Cell step: `player.joined` when this worker places a session's avatar (or, when another
+//! worker holds the placement Cell, when `auth`'s record arrives), `player.left` before a closed session's avatars
+//! go, client events from the binding, timers and async completions; script writes are published by the same tick's
+//! step. The worker is shared with the executor's hosts (`Rc<RefCell<_>>`, one thread), never borrowed across a
+//! script call.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -56,6 +68,18 @@ const MAX_PENDING_PLACEMENTS: usize = 65_536;
 pub const ORPHAN_AFTER: Duration = Duration::from_secs(crate::roles::auth::LINGER.as_secs() + 5);
 /// Orphan candidates remembered (`[INVENTED]`).
 const MAX_ORPHANS: usize = 65_536;
+/// How long a restored avatar of a quarantined session stays after its Cell's first `Kick`, so the gateway can
+/// verify the new holder first (`[INVENTED]`); then the Cell kicks again and the avatar goes.
+const KICK_GRACE: Duration = Duration::from_secs(1);
+
+/// A session `auth` closed, remembered for avatars restored after the close.
+#[derive(Debug, Clone, Copy)]
+struct Closed {
+    at: Instant,
+    gateway: NodeId,
+    quarantine: bool,
+    kicked: Option<Instant>,
+}
 
 /// What a worker needs.
 #[derive(Clone)]
@@ -72,6 +96,10 @@ pub struct WorkerSpec {
     pub seed: [u8; 32],
     /// The world tick clock.
     pub clock: TickClock,
+    /// The world's resources: the worker runs a sim executor when set (M2).
+    pub scripts: Option<Arc<crate::scripts::ResourceHub>>,
+    /// The worker's name (`sim-N`; logs and reload acknowledgements).
+    pub name: String,
 }
 
 impl core::fmt::Debug for WorkerSpec {
@@ -129,7 +157,9 @@ pub struct RingHook {
 
 impl core::fmt::Debug for RingHook {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("RingHook").field("tick", &self.tick).finish_non_exhaustive()
+        f.debug_struct("RingHook")
+            .field("tick", &self.tick)
+            .finish_non_exhaustive()
     }
 }
 
@@ -146,7 +176,14 @@ impl RingHook {
     }
 
     #[cfg(unix)]
-    fn write(&mut self, kind: crate::ring::Kind, session: u64, entity: u64, cell: u32, player: u64) {
+    fn write(
+        &mut self,
+        kind: crate::ring::Kind,
+        session: u64,
+        entity: u64,
+        cell: u32,
+        player: u64,
+    ) {
         if let Some(r) = &mut self.ring {
             r.record(kind, self.tick, session, entity, cell, player);
         }
@@ -167,7 +204,10 @@ pub struct SharedHook(pub Arc<std::sync::Mutex<RingHook>>);
 
 impl SimHook for SharedHook {
     fn on_owner_update(&mut self, cell: CellId, record: &EntityRecord, update: &OwnerUpdate) {
-        let mut h = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         h.in_inputs = true;
         #[cfg(unix)]
         h.write(
@@ -185,7 +225,10 @@ impl SimHook for SharedHook {
     }
 
     fn on_entity_tick(&mut self, cell: CellId, _record: &mut EntityRecord, _now: Tick) {
-        let mut h = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if h.in_inputs {
             h.in_inputs = false;
             #[cfg(unix)]
@@ -212,16 +255,26 @@ pub fn run_blocking(
 ) {
     let world = spec.world.clone();
     let keys = Arc::new(CertKeyRing::new(bus.peer_keys().clone(), spec.cm));
-    let mut w = CellWorker::new(
+    let wc = Rc::new(RefCell::new(CellWorker::new(
         spec.node,
         world.worker_config().clone(),
         world.map().clone(),
         keys,
         Arc::new(Ed25519Signer::from_secret(spec.node, spec.seed)),
-    );
+    )));
     if let Some(h) = &hook {
-        w.set_hook(Box::new(h.clone()));
+        wc.borrow_mut().set_hook(Box::new(h.clone()));
     }
+    let mut scripts = spec.scripts.clone().map(|hub| {
+        crate::scripts::sim::SimScripts::new(
+            &spec.name,
+            spec.node,
+            world.clone(),
+            spec.clock,
+            wc.clone(),
+            hub,
+        )
+    });
     let mut b = match WorkerBinding::new(bus, mirror, BindingConfig::new(spec.cm, spec.store)) {
         Ok(b) => b,
         Err(e) => {
@@ -230,13 +283,18 @@ pub fn run_blocking(
         }
     };
     b.set_clock(spec.clock);
-    b.set_sessions(sessions.clone());
+    // The host, not the binding, applies `auth`'s records to the T12 table (the same table is the bus's session view
+    // and the binding's player directory): the binding would drop a `Closed` record for a session this worker never
+    // knew, which is exactly the tombstone `auth` replays to a restarted worker that then restores the closed
+    // session's avatar from a checkpoint (a quarantined session must still be kicked and its avatar removed).
+    b.set_players(sessions.clone());
     let mut orphans: HashMap<SessionId, Instant> = HashMap::new();
-    let mut closed: HashMap<SessionId, Instant> = HashMap::new();
+    let mut closed: HashMap<SessionId, Closed> = HashMap::new();
     let mut last_orphan_sweep = Instant::now();
     let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut where_: HashMap<EntityId, CellId> = HashMap::new();
     let mut spawned_here: HashSet<EntityId> = HashSet::new();
+    let mut awaiting_join: HashMap<SessionId, (vn_types::PlayerId, Instant)> = HashMap::new();
     tracing::info!(node = %spec.node, "cell worker running (30 Hz)");
     let mut last_report = Instant::now();
     let mut window = stats.ticks.snapshot();
@@ -248,20 +306,61 @@ pub fn run_blocking(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .begin_tick(now);
         }
+        let mut w = wc.borrow_mut();
         b.poll(&mut w, now);
+        let mut joined_now: Vec<(SessionId, vn_types::PlayerId)> = Vec::new();
         for r in b.take_session_records() {
+            let known = {
+                use vn_cell_worker::PlayerDirectory;
+                sessions.player_of(r.session).is_some()
+            };
+            let changed = sessions.apply(&r);
+            // A re-sent record is not news; a close of a session never seen here is (a replayed tombstone).
+            if !changed && !(r.state == SessionState::Closed && !known) {
+                continue;
+            }
+            if let Some(sc) = scripts.as_mut() {
+                match r.state {
+                    SessionState::Active => {
+                        sc.on_session_active(r.session, r.player, r.gateway);
+                        if crate::roles::auth::wants_placement(&r)
+                            && awaiting_join.len() < MAX_PENDING_PLACEMENTS
+                        {
+                            awaiting_join.insert(r.session, (r.player, started));
+                        }
+                    }
+                    SessionState::Closed => {
+                        awaiting_join.remove(&r.session);
+                        // Before the session's avatars go: handlers still find the ped.
+                        drop(w);
+                        sc.left(r.session, r.player, crate::roles::auth::is_quarantine(&r));
+                        w = wc.borrow_mut();
+                    }
+                    SessionState::Linger => {}
+                }
+            }
             match r.state {
-                SessionState::Closed if closed.len() < MAX_ORPHANS => {
-                    closed.insert(r.session, started);
+                SessionState::Closed
+                    if closed.len() < MAX_ORPHANS || closed.contains_key(&r.session) =>
+                {
+                    closed.insert(
+                        r.session,
+                        Closed {
+                            at: started,
+                            gateway: r.gateway,
+                            quarantine: crate::roles::auth::is_quarantine(&r),
+                            kicked: None,
+                        },
+                    );
                 }
                 SessionState::Active => {
                     closed.remove(&r.session);
                 }
                 _ => {}
             }
-            on_record(&mut w, &mut pending, &stats, r, now, started);
+            on_record(&mut w, b.bus(), &mut pending, &stats, r, now, started);
         }
-        place(
+        let placed = place(
             &spec,
             &world,
             &mut w,
@@ -272,6 +371,36 @@ pub fn run_blocking(
             started,
             &mut spawned_here,
         );
+        if scripts.is_some() {
+            // `player.joined` once per session: here when this worker placed the avatar; on the others once the
+            // placement Cell's holder is known to be another worker (their handlers find no hosted ped), or when the
+            // placement timed out.
+            for (session, _) in &placed {
+                awaiting_join.remove(session);
+            }
+            joined_now.extend(placed);
+            awaiting_join.retain(|session, (player, since)| {
+                let holder = world
+                    .cell_at(world.placement(*session))
+                    .and_then(|c| b.mirror().cell(c))
+                    .map(|c| c.holder);
+                let elsewhere = holder.is_some_and(|h| h != spec.node);
+                if elsewhere || started.saturating_duration_since(*since) >= PLACEMENT_TTL {
+                    joined_now.push((*session, *player));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(sc) = scripts.as_mut() {
+            drop(w);
+            for (session, player) in joined_now {
+                sc.joined(session, player);
+            }
+            sc.tick(now, b.take_client_events(), b.bus());
+            w = wc.borrow_mut();
+        }
         let out = w.tick(now);
         b.send_all(out, now);
         let took = started.elapsed();
@@ -311,15 +440,21 @@ pub fn run_blocking(
         stats.entities.store(entities, Ordering::Relaxed);
         stats.census_xor.store(cx, Ordering::Relaxed);
         stats.census_sum.store(cs, Ordering::Relaxed);
+        if scripts.is_none() {
+            // Nobody consumes client events without an executor: keep the binding's queue empty.
+            let _ = b.take_client_events();
+        }
         if last_orphan_sweep.elapsed() >= Duration::from_secs(1) {
             last_orphan_sweep = Instant::now();
-            closed.retain(|_, t| last_orphan_sweep.saturating_duration_since(*t) < ORPHAN_AFTER * 2);
+            closed.retain(|_, c| {
+                last_orphan_sweep.saturating_duration_since(c.at) < ORPHAN_AFTER * 2
+            });
             sweep_orphans(
                 &mut w,
                 b.bus(),
                 &sessions,
                 &mut orphans,
-                &closed,
+                &mut closed,
                 &stats,
                 now,
                 last_orphan_sweep,
@@ -342,6 +477,7 @@ pub fn run_blocking(
             window = snap;
             last_report = Instant::now();
         }
+        drop(w);
         // Sleep to the next tick boundary (a late tick runs at once and counts as an overrun).
         let next = Tick::new(now.get().saturating_add(1));
         let due = spec.clock.start_of(next);
@@ -352,12 +488,14 @@ pub fn run_blocking(
             stats.overruns.fetch_add(1, Ordering::Relaxed);
         }
     }
+    drop(scripts);
     tracing::info!(node = %spec.node, binding = ?b.stats(), "cell worker stopped");
 }
 
 /// One `SessionRecord` from `auth` (already applied to the T12 session table by the binding).
 fn on_record(
     w: &mut CellWorker,
+    bus: &Bus,
     pending: &mut VecDeque<Pending>,
     stats: &WorkerStats,
     r: SessionRecord,
@@ -366,9 +504,19 @@ fn on_record(
 ) {
     match r.state {
         SessionState::Active => {
+            if !crate::roles::auth::wants_placement(&r) {
+                return;
+            }
+            // A fresh bind starts the session from nothing. An avatar this worker still hosts for the same SessionId
+            // belongs to an earlier incarnation `auth` no longer knows (an `auth` restart loses its table): it goes,
+            // so the session ends up with exactly the one avatar placed now, never two (T4code-14).
+            let stale = w.avatars_of(r.session).len();
+            if stale > 0 {
+                tracing::info!(session = %r.session, avatars = stale, "fresh bind of a session that still has an avatar here (auth restarted): the stale avatar is despawned");
+                despawn_avatars(w, stats, r.session, now);
+            }
             // Only a fresh bind places an avatar, exactly once (T4code-14).
-            if crate::roles::auth::wants_placement(&r)
-                && pending.len() < MAX_PENDING_PLACEMENTS
+            if pending.len() < MAX_PENDING_PLACEMENTS
                 && !pending.iter().any(|p| p.record.session == r.session)
             {
                 pending.push_back(Pending {
@@ -379,6 +527,11 @@ fn on_record(
         }
         SessionState::Closed => {
             pending.retain(|p| p.record.session != r.session);
+            if crate::roles::auth::is_quarantine(&r) {
+                // Q2: the Cell hosting the avatar disconnects the session first; the Kick and the despawn leave on
+                // the same link to the gateway, so the gateway still sees this Cell as the holder when it checks.
+                kick(w, bus, r.session, r.gateway, now);
+            }
             despawn_avatars(w, stats, r.session, now);
         }
         SessionState::Linger => {}
@@ -393,7 +546,7 @@ fn sweep_orphans(
     bus: &Bus,
     sessions: &SessionTable,
     orphans: &mut HashMap<SessionId, Instant>,
-    closed: &HashMap<SessionId, Instant>,
+    closed: &mut HashMap<SessionId, Closed>,
     stats: &WorkerStats,
     now: Tick,
     at: Instant,
@@ -414,7 +567,25 @@ fn sweep_orphans(
         }
     }
     orphans.retain(|s, _| controllers.contains(s));
-    for s in controllers.iter().filter(|s| closed.contains_key(s)) {
+    for s in &controllers {
+        let Some(c) = closed.get_mut(s) else {
+            continue;
+        };
+        if c.quarantine {
+            // A quarantined session's avatar restored after the close (its worker aborted): kick the session from
+            // the new holder, give the gateway a moment to verify that holder, kick again, then despawn.
+            match c.kicked {
+                None => {
+                    kick(w, bus, *s, c.gateway, now);
+                    c.kicked = Some(at);
+                    continue;
+                }
+                Some(k) if at.saturating_duration_since(k) < KICK_GRACE => continue,
+                Some(_) => {
+                    kick(w, bus, *s, c.gateway, now);
+                }
+            }
+        }
         tracing::info!(session = %s, "avatar of a closed session (restored after the close): despawned");
         despawn_avatars(w, stats, *s, now);
         orphans.remove(s);
@@ -454,6 +625,42 @@ fn sweep_orphans(
     }
 }
 
+/// Q2 enforcement: every Cell hosting an avatar of `session` sends `Kick{session, "quarantine"}` to its gateway with
+/// the Cell's lease (the gateway accepts it only from the verified holder of one of the session's entities and then
+/// disconnects the session). Returns the kicks sent.
+fn kick(w: &CellWorker, bus: &Bus, session: SessionId, gateway: NodeId, now: Tick) -> usize {
+    let mut cells: Vec<CellId> = w.avatars_of(session).into_iter().map(|(c, _)| c).collect();
+    if cells.is_empty() {
+        return 0;
+    }
+    let Some(link) = bus.link_to(gateway) else {
+        tracing::warn!(session = %session, %gateway, "quarantine: no link to the session's gateway; not kicked");
+        return 0;
+    };
+    cells.sort_unstable();
+    cells.dedup();
+    let mut sent = 0;
+    for cell in cells {
+        let Some(c) = w.cell(cell) else {
+            continue;
+        };
+        let k = vn_bus::msg::Kick {
+            session,
+            reason: vn_types::BoundedString::new("quarantine".to_owned()).unwrap_or_default(),
+        };
+        match link.try_send(&k, vn_bus::SendMeta::at(now).with_lease(c.token())) {
+            Ok(()) => sent += 1,
+            Err(e) => {
+                tracing::warn!(session = %session, %cell, error = %e, "quarantine: Kick not sent")
+            }
+        }
+    }
+    if sent > 0 {
+        tracing::warn!(target: "security", r#type = "flt.quarantine_kick", action = "kick", session = %session, %gateway, cells = sent, "quarantined session kicked at its gateway (Q2)");
+    }
+    sent
+}
+
 fn despawn_avatars(w: &mut CellWorker, stats: &WorkerStats, session: SessionId, now: Tick) {
     for (cell, e) in w.avatars_of(session) {
         if w.despawn(cell, e, now) {
@@ -474,7 +681,8 @@ fn place(
     now: Tick,
     at: Instant,
     spawned_here: &mut HashSet<EntityId>,
-) {
+) -> Vec<(SessionId, vn_types::PlayerId)> {
+    let mut placed = Vec::new();
     let n = pending.len();
     for _ in 0..n {
         let Some(p) = pending.pop_front() else {
@@ -517,6 +725,7 @@ fn place(
             ) {
                 Ok((e, epoch)) => {
                     stats.avatars.fetch_add(1, Ordering::Relaxed);
+                    placed.push((s, p.record.player));
                     if spawned_here.len() < MAX_PENDING_PLACEMENTS {
                         spawned_here.insert(e);
                     }
@@ -542,4 +751,5 @@ fn place(
             }
         }
     }
+    placed
 }

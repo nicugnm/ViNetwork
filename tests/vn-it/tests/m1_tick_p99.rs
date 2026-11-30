@@ -7,9 +7,13 @@
 //! run on the same real bus. The measured tick is one worker's `WorkerBinding::step` (inbound poll + the 30 Hz tick
 //! of every hosted Cell + sends), per worker per tick, over the measurement window after warm-up.
 //!
-//! The gate is evaluated on optimized builds (`cargo test --release -p vn-it --test m1_tick_p99`). In a debug build
-//! the numbers are printed and marked "not gated"; correctness (0 duplicate, 0 lost, 0 misroute, 0 security event)
-//! is asserted in every build.
+//! Timing-sensitive perf gate: it runs only in the dedicated serial release step
+//! (`cargo test --release -p vn-it --test m1_tick_p99 --test m1_edge_chaos --test m2_runtime -- --test-threads 1`, also
+//! `sh tests/ci/exit-suites.sh perf`). In a debug build every test here is `ignored` (T4code-17: a debug build cannot
+//! hold 30 Hz at 200 clients and the harness's clients share the stalled loop, so the run exercised no handoffs and
+//! failed for reasons a deployment does not have), so a debug run never reports the gate as passed. Run explicitly
+//! (`--ignored`) the gate still applies. Correctness (0 duplicate, 0 lost, 0 misroute, 0 security event, 0 honest
+//! reject) is asserted in every run.
 //!
 //! What this is not: the bots here are not `vn-client-core` instances over vn-net. The full client stack (vn-bot →
 //! vn-net UDP → `vn-server`'s gateway → bus → workers) is `m1_process.rs::binary_dev_200_bots_tick_p99`.
@@ -103,6 +107,8 @@ async fn bots_run(mode: Mode, bots: usize, workers: usize, secs: u64, rss_every:
     }
     c.timing = false;
     rss.sample();
+    // Final census once in-flight handoffs settled (the clients keep moving while it is taken).
+    let (lost, dup) = c.settled_census(Duration::from_secs(2)).await;
 
     let h = c.tick_histogram();
     eprintln!("{mode:?}: {}", line("worker tick (all workers)", &h, "µs"));
@@ -160,19 +166,24 @@ async fn bots_run(mode: Mode, bots: usize, workers: usize, secs: u64, rss_every:
         );
     }
 
-    // Correctness in every build (honest movement rejects only in optimized builds: a debug build cannot keep 30 Hz
-    // with this load, and the harness's clients share the stalled loop, which a real client does not).
+    // Correctness, asserted in every build the test runs in (by default only optimized builds run it: a debug build
+    // cannot keep 30 Hz with this load, and the harness's clients share the stalled loop, which a real client does not).
     assert!(
         c.duplicates.is_empty(),
         "duplicate authority: {:?}",
         c.duplicates
     );
-    let (lost, dup) = c.census();
     assert!(
         lost.is_empty() && dup.is_empty(),
         "lost {lost:?} dup {dup:?}"
     );
     assert_eq!(c.routes.misrouted, 0, "misrouted owner updates");
+    assert!(
+        c.routes.in_flight <= c.transfers * vn_it::cluster::IN_FLIGHT_TICKS,
+        "updates routed to an old holder: {} for {} transfers",
+        c.routes.in_flight,
+        c.transfers
+    );
     assert!(c.transfers > transfers0, "the run must exercise handoffs");
     let bus_events = c.live_bus_events();
     assert!(bus_events.is_empty(), "bus security events: {bus_events:?}");
@@ -196,14 +207,12 @@ async fn bots_run(mode: Mode, bots: usize, workers: usize, secs: u64, rss_every:
         })
         .collect();
     eprintln!(
-        "{mode:?}: KNOWN FAILURE (see refuted_* tests): {} repl.pair_violation/A3.refuted events on honest traffic: {refuted:?}",
+        "{mode:?}: {} repl.pair_violation/A3.refuted events on honest traffic (asserted by refuted_*): {refuted:?}",
         refuted.len()
     );
     assert!(other.is_empty(), "worker security events: {other:?}");
 
-    if optimized() {
-        assert!(rejects.is_empty(), "honest movement rejected: {by_rule:?}");
-    }
+    assert!(rejects.is_empty(), "honest movement rejected: {by_rule:?}");
     let p99 = h.quantile(0.99).unwrap_or(u64::MAX);
     c.shutdown().await;
     Run {
@@ -214,25 +223,25 @@ async fn bots_run(mode: Mode, bots: usize, workers: usize, secs: u64, rss_every:
     }
 }
 
+/// The M1 gate, asserted in every build the test runs in (debug builds do not run it unless asked with `--ignored`,
+/// and then the gate still applies: a debug number is not a pass).
 fn gate(label: &str, r: &Run) {
-    if optimized() {
-        eprintln!(
-            "{label}: tick p99 {} µs (gate < {P99_GATE_US} µs, optimized build)",
-            r.p99_us
-        );
-        assert!(
-            r.p99_us < P99_GATE_US,
-            "{label}: tick p99 {} µs ≥ {P99_GATE_US} µs",
-            r.p99_us
-        );
-    } else {
-        eprintln!(
-            "{label}: tick p99 {} µs — NOT GATED (debug build; run with --release for the M1 gate)",
-            r.p99_us
-        );
-    }
+    eprintln!(
+        "{label}: tick p99 {} µs (gate < {P99_GATE_US} µs, {} build)",
+        r.p99_us,
+        if optimized() { "optimized" } else { "DEBUG" }
+    );
+    assert!(
+        r.p99_us < P99_GATE_US,
+        "{label}: tick p99 {} µs ≥ {P99_GATE_US} µs",
+        r.p99_us
+    );
 }
 
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timing-sensitive perf gate: release builds only, in the serial perf step (sh tests/ci/exit-suites.sh perf)"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inproc_200_bots_tick_p99_under_15ms() {
     let bots = env_u64("VN_IT_BOTS").unwrap_or(200) as usize;
@@ -243,6 +252,10 @@ async fn inproc_200_bots_tick_p99_under_15ms() {
 }
 
 #[cfg(unix)]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timing-sensitive perf gate: release builds only, in the serial perf step (sh tests/ci/exit-suites.sh perf)"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uds_200_bots_tick_p99_under_15ms() {
     let bots = env_u64("VN_IT_BOTS").unwrap_or(200) as usize;
@@ -270,12 +283,14 @@ async fn soak_memory_growth_200_bots() {
 }
 
 /// Honest handoff load must raise no security event (contracts A3: "security events only for pair-rule violations,
-/// invalid links, claims an AuthorityRecord refutes and failed Resolves"). KNOWN FAILURE in wave 2: neighbour Cells
-/// raise `repl.pair_violation` / `A3.refuted` when a fetch races a handoff (the still-OFFERING source answers the
-/// cm's `AuthorityQuery` with `Holder{k}` before its Accept arrives; the receiver holds the new holder's claim at
-/// k + 1 and `AuthorityView::on_record` counts `claim.epoch > record.epoch` as a refutation).
+/// invalid links, claims an AuthorityRecord refutes and failed Resolves"). Wave 2 failed this: neighbour Cells raised
+/// `repl.pair_violation` / `A3.refuted` when a fetch raced a handoff. Fixed in wave 3 (T4code-9: an OFFERING source
+/// answers `Offering`, receivers refetch a record older than the pending claim once).
+#[cfg_attr(
+    debug_assertions,
+    ignore = "timing-sensitive perf gate: release builds only, in the serial perf step (sh tests/ci/exit-suites.sh perf)"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "KNOWN FAILURE (wave 2): A3.refuted pair_violation on honest handoffs; run with --ignored"]
 async fn refuted_inproc_honest_handoff_load_raises_no_security_event() {
     let secs = env_u64("VN_IT_TICK_SECS").unwrap_or(30);
     let r = bots_run(Mode::InProc, 200, 3, secs, Duration::from_secs(10)).await;

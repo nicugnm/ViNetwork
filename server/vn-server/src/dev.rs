@@ -58,6 +58,12 @@ pub struct DevCluster {
     pub world_map: Arc<World>,
     /// The edge's partition-map mirror.
     pub map: Arc<MapMirror>,
+    /// The world's resources (sim executors, client bundles, hot reload).
+    pub scripts: Arc<crate::scripts::ResourceHub>,
+    /// The assets origin serving client bundles, if it started.
+    pub assets: Option<Arc<crate::assets::AssetsOrigin>>,
+    /// The `/join` front, if `[front] bind` is set.
+    pub front: Option<crate::front::RunningFront>,
     started: Instant,
 }
 
@@ -111,9 +117,11 @@ fn deny_views(leases: Arc<MapMirror>) -> AuthzViews {
     }
 }
 
-/// Writes the dev connect-token key as hex (0600) where bots and dev clients read it: a fresh temporary name created
-/// exclusively without following links, made 0600 before the key is written, synced, renamed over the key file, and
-/// the directory synced (T4secu-15).
+/// Writes the dev connect-token key as hex (0600) where bots and dev clients read it: a fresh random temporary name
+/// created exclusively (`O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600: a new inode whose mode the umask can only narrow, so
+/// no planted file or link is ever written through and no `fchmod` is needed, which the edge's seccomp allow-list
+/// refuses anyway), synced, renamed over the key file (a planted link at the key's name is replaced, never
+/// followed), and the directory synced (T4secu-15).
 pub fn write_token_key(path: &std::path::Path, key: &[u8; 32]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -134,12 +142,6 @@ pub fn write_token_key(path: &std::path::Path, key: &[u8; 32]) -> std::io::Resul
             o.mode(0o600).custom_flags(libc_nofollow());
         }
         let mut f = o.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // The umask could only have narrowed the mode; make it exactly 0600 before any secret byte is written.
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        }
         let r = writeln!(f, "{}", roles::hex32(key)).and_then(|()| f.sync_all());
         if let Err(e) = r {
             let _ = std::fs::remove_file(&tmp);
@@ -279,6 +281,32 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     }
 
     let (stop, stop_rx) = watch::channel(false);
+    // The world's resources: sim executors in every worker, client bundles on the assets origin (M2).
+    let hub = crate::scripts::ResourceHub::open(
+        cfg.world,
+        &cfg.world_dir,
+        cfg.profile == crate::config::Profile::Dev,
+        cfg.resources.clone(),
+    )?;
+    let assets = match crate::assets::AssetsOrigin::start_dev(
+        &cfg.world_dir,
+        &cfg.run_dir(),
+        SocketAddr::new(cfg.edge_bind.ip(), 0),
+        stop_rx.clone(),
+    )
+    .await
+    {
+        Ok(a) => {
+            let pubr = a.clone();
+            hub.set_publisher(Box::new(move |res| pubr.publish(res)))
+                .map_err(|e| anyhow::anyhow!("publishing client bundles: {e}"))?;
+            Some(a)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "assets origin not available: clients get no resource list");
+            None
+        }
+    };
     let cmbus = cm::run(
         cmgr.clone(),
         cm_bus.bus.clone(),
@@ -315,18 +343,46 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     let socket = edge::bind_udp(cfg.edge_bind)?;
     let addr = socket.local_addr()?;
     let edge_counters = Arc::new(EdgeCounters::default());
+    // The `/join` front (M2, `[front] bind`): `JoinService` with the world's identity providers; the edge accepts
+    // its connect-token key next to the dev key, and `auth` checks its sessions' binds (T4).
+    let front = match cfg.front_bind {
+        Some(bind) => {
+            let f = crate::front::start(crate::front::FrontStart {
+                world_dir: &cfg.world_dir,
+                world: cfg.world,
+                dev: cfg.profile == crate::config::Profile::Dev,
+                bind,
+                identity: &cfg.identity,
+                edge: addr,
+                stop: stop_rx.clone(),
+            })
+            .await?;
+            auth.set_join(f.join.clone());
+            Some(f)
+        }
+        None => None,
+    };
+    let mut token_keys = vec![token_key];
+    if let Some(k) = front
+        .as_ref()
+        .and_then(|f| crate::front::edge_token_key(&f.join))
+    {
+        token_keys.push(k);
+    }
     let spec = EdgeSpec {
         world: cfg.world,
         node: edge_node,
         cm: cm_node,
         auth: auth_node,
-        token_keys: vec![token_key],
+        token_keys,
         dev: true,
         max_clients: 10_000,
         worker_quant: world.worker_config().quant,
         relax_request_rate: addr.ip().is_loopback(),
         map: world.clone(),
         up_hz: 30,
+        scripts: Some(hub.edge()),
+        recover_token_mac: front.is_some(),
     };
     {
         let bus = edge_bus.bus.clone();
@@ -355,6 +411,8 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
             world: world.clone(),
             seed: nb.seed,
             clock,
+            scripts: Some(hub.clone()),
+            name: name.clone(),
         };
         let stop = stop_rx.clone();
         let h = handle.clone();
@@ -379,6 +437,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         map: Some(edge_mirror.clone()),
         children: Arc::new(move || children.clone()),
         capacity: 10_000,
+        reload: Some(roles::mgmt::hub_reloader(hub.clone())),
     }));
     if let Err(e) = roles::mgmt::spawn(
         cfg.mgmt_socket(),
@@ -401,6 +460,9 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         cm: cmbus,
         world_map: world,
         map: edge_mirror,
+        scripts: hub,
+        assets,
+        front,
         started,
     })
 }
@@ -416,6 +478,41 @@ pub fn merged_ticks(workers: &[(String, Arc<WorkerStats>)]) -> Option<Snapshot> 
     Some(s)
 }
 
+/// The entity census over `workers` (the same line the supervisor logs in the child layout, target
+/// `vn_server::census`): hosted entities, the XOR and wrapping sum of their [`roles::worker::census_hash`]es, and
+/// `name:entities/avatars spawned` per worker.
+pub fn census(workers: &[(String, Arc<WorkerStats>)]) -> crate::supervisor::Census {
+    use std::sync::atomic::Ordering;
+    let mut c = crate::supervisor::Census::default();
+    for (_, w) in workers {
+        c.entities = c
+            .entities
+            .saturating_add(w.entities.load(Ordering::Relaxed));
+        c.xor ^= w.census_xor.load(Ordering::Relaxed);
+        c.sum = c.sum.wrapping_add(w.census_sum.load(Ordering::Relaxed));
+        c.workers = c.workers.saturating_add(1);
+    }
+    c
+}
+
+/// Logs [`census`] (debug, target `vn_server::census`; tests and operators read it with
+/// `--log …,vn_server::census=debug`).
+pub fn log_census(workers: &[(String, Arc<WorkerStats>)]) {
+    use std::sync::atomic::Ordering;
+    let c = census(workers);
+    let per: Vec<String> = workers
+        .iter()
+        .map(|(n, w)| {
+            format!(
+                "{n}:{}/{}",
+                w.entities.load(Ordering::Relaxed),
+                w.avatars.load(Ordering::Relaxed)
+            )
+        })
+        .collect();
+    tracing::debug!(target: "vn_server::census", entities = c.entities, xor = c.xor, sum = c.sum, workers = c.workers, per_worker = %per.join(","), "census");
+}
+
 impl DevCluster {
     /// Stops every role, joins the worker threads and removes the dev key file.
     pub fn shutdown(self) {
@@ -424,6 +521,9 @@ impl DevCluster {
             let _ = t.join();
         }
         remove_token_key(&self.token_key_path, &self.token_key);
+        if let Some(a) = &self.assets {
+            a.remove_files();
+        }
     }
 
     /// Uptime.
@@ -434,5 +534,77 @@ impl DevCluster {
     /// Leased Cells and their holders as the edge sees them.
     pub fn leased_cells(&self) -> usize {
         self.map.cells().len()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn the_token_key_is_never_written_through_a_planted_file_or_link() {
+        // T4secu-15 regression: wave 2 wrote through the fixed name `token.tmp` with create+truncate, so a planted
+        // link there received the key and a planted 0644 file kept its mode.
+        let d = tempfile::tempdir().unwrap();
+        let dev = d.path().join("run").join("dev");
+        std::fs::create_dir_all(&dev).unwrap();
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, dev.join("token.tmp")).unwrap();
+        let key_path = dev.join("token.key");
+        let key = [0x5au8; 32];
+        write_token_key(&key_path, &key).unwrap();
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "the planted link was followed"
+        );
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            roles::parse_hex32(&std::fs::read_to_string(&key_path).unwrap()),
+            Some(key)
+        );
+        // A planted world-readable file at the old temporary name, and a link at the key's own name: the key file is
+        // a fresh 0600 inode and the link target is never written.
+        std::fs::remove_file(dev.join("token.tmp")).unwrap();
+        std::fs::write(dev.join("token.tmp"), b"").unwrap();
+        std::fs::set_permissions(
+            dev.join("token.tmp"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+        std::os::unix::fs::symlink(&victim, &key_path).unwrap();
+        write_token_key(&key_path, &[1u8; 32]).unwrap();
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            b"untouched",
+            "the link at the key's name was followed"
+        );
+        let meta = std::fs::symlink_metadata(&key_path).unwrap();
+        assert!(
+            meta.file_type().is_file(),
+            "the key is a regular file, not the planted link"
+        );
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&dev).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // No temporary file is left behind; shutdown removes the key only if it is still ours.
+        let left: Vec<_> = std::fs::read_dir(&dev)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".token."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        remove_token_key(&key_path, &key);
+        assert!(key_path.exists(), "a newer key is not removed");
+        remove_token_key(&key_path, &[1u8; 32]);
+        assert!(!key_path.exists());
     }
 }

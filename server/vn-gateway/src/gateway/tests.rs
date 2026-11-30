@@ -1138,3 +1138,283 @@ fn ownership_grants_follow_spawns_and_owner_changes_and_gate_owner_records() {
     let m = next(&mut h, update(6, Some(None), Some(6)), 800);
     assert!(m.is_empty(), "{m:?}");
 }
+
+/// T4code-10: the Cell's ladder messages reach the client. A Correction from the entity's verified holder goes out
+/// on CONTROL as `replctl::Correction` for the slot and the granted epoch; one from a Cell that does not hold the
+/// entity, or for another ownership epoch, is refused. A revoke and a re-grant from the holder become
+/// `OwnershipRevoke`/`OwnershipGrant`; a Kick from the holder disconnects the session.
+#[test]
+fn cell_session_control_reaches_the_client_only_from_the_holder() {
+    use vn_proto::replctl::{Correction, types as rc};
+    use vn_types::OwnershipEpoch;
+    let mut h = harness();
+    let t = h.t0;
+    h.bind(1, 1, t);
+    h.place(1, 100, 1, Vec3::new(10.0, 10.0, 0.0), t);
+    let t = t + Duration::from_millis(300);
+    h.gw.tick(t);
+    h.gw.poll_frames(t);
+    let _ = h.gw.drain_effects();
+    let slot =
+        h.gw.session(cid(1))
+            .unwrap()
+            .view
+            .slot_of(eid(100))
+            .unwrap();
+    let kin = kinematics(Vec3::new(12.0, 10.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 0);
+    let correction = |epoch: u16| CellControl::Correction {
+        session: sid(1),
+        entity: eid(100),
+        ownership_epoch: OwnershipEpoch::new(epoch),
+        owner_seq: 41,
+        kin,
+    };
+    let corrections = |fx: &[Effect]| -> Vec<Correction> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Send { conn, frame } if *conn == cid(1) => Some(frame.messages.clone()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|(ch, _)| *ch == ChannelId::Control)
+            .filter_map(|(_, m)| {
+                let env = open_envelope(&m).ok()?;
+                (env.ty == rc::CORRECTION).then(|| decode_message::<Correction>(&env).ok())?
+            })
+            .collect()
+    };
+    let flush = |h: &mut H, ms: u64| {
+        let at = t + Duration::from_millis(ms);
+        h.gw.poll_frames(at);
+        h.gw.drain_effects()
+    };
+    // From a Cell that is not the verified holder: refused, nothing sent.
+    let refused = h.gw.stats().cell_controls_refused;
+    assert!(!h.gw.on_cell_control(token(2), &correction(0), t));
+    assert_eq!(h.gw.stats().cell_controls_refused, refused + 1);
+    // For an epoch the client does not hold: refused.
+    assert!(!h.gw.on_cell_control(token(1), &correction(7), t));
+    assert!(corrections(&flush(&mut h, 400)).is_empty());
+    // From the holder at the granted epoch: one CONTROL Correction with the slot, epoch, sequence and state.
+    assert!(h.gw.on_cell_control(token(1), &correction(0), t));
+    let sent = corrections(&flush(&mut h, 500));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        (sent[0].slot, sent[0].ownership_epoch, sent[0].owner_seq),
+        (slot, 0, 41)
+    );
+    let q = h.gw.config().kin_quant;
+    let expected = canonical_record(&q, &q.quantize(&kin).unwrap());
+    assert_eq!(sent[0].record.as_slice(), expected.as_slice());
+
+    // Revoke, then re-grant at a later epoch, from the holder.
+    assert!(h.gw.on_cell_control(
+        token(1),
+        &CellControl::OwnershipRevoke {
+            session: sid(1),
+            entity: eid(100),
+        },
+        t
+    ));
+    let m = replctl_msgs(&flush(&mut h, 600), cid(1));
+    assert_eq!(m, vec![(rc::OWNERSHIP_REVOKE.get(), slot, 0)]);
+    assert!(!h.gw.on_cell_control(
+        token(3),
+        &CellControl::OwnershipGrant {
+            session: sid(1),
+            entity: eid(100),
+            epoch: OwnershipEpoch::new(2),
+        },
+        t
+    ));
+    assert!(h.gw.on_cell_control(
+        token(1),
+        &CellControl::OwnershipGrant {
+            session: sid(1),
+            entity: eid(100),
+            epoch: OwnershipEpoch::new(2),
+        },
+        t
+    ));
+    let m = replctl_msgs(&flush(&mut h, 700), cid(1));
+    assert_eq!(m, vec![(rc::OWNERSHIP_GRANT.get(), slot, 2)]);
+
+    // A Kick from a non-holder is refused; from the holder it disconnects with a security event.
+    let kick = CellControl::Kick {
+        session: sid(1),
+        reason: "V8.vel".to_owned(),
+    };
+    assert!(!h.gw.on_cell_control(token(2), &kick, t));
+    assert!(h.gw.session(cid(1)).is_some());
+    assert!(h.gw.on_cell_control(token(1), &kick, t));
+    let fx = h.gw.drain_effects();
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::Disconnect { conn, .. } if *conn == cid(1))),
+        "{fx:?}"
+    );
+    assert!(h.security_types().contains(&"val.kick"));
+}
+
+#[test]
+fn script_events_are_declared_validated_rate_limited_and_routed_and_the_resource_list_follows_welcome()
+ {
+    use crate::scripts::ScriptRegistry;
+    use vn_runtime_core::schema::{
+        Direction, EventSchema as Declared, Field, FieldType, RecordSchema,
+    };
+    use vn_runtime_core::value::Value;
+    use vn_runtime_core::wire::{self, ResourceEntry, ResourceList, ScriptEvent};
+
+    let res = vn_types::ResourceId::new("acme-app").unwrap();
+    let say = Declared::new(
+        "acme:app/types.say",
+        Direction::ClientToSim,
+        1,
+        2,
+        64,
+        RecordSchema::new(
+            "say",
+            vec![Field::new("text", FieldType::String { max_len: 8 })],
+        ),
+    )
+    .unwrap();
+    let line = Declared::new(
+        "acme:app/types.line",
+        Direction::SimToClient,
+        0,
+        0,
+        64,
+        RecordSchema::new(
+            "line",
+            vec![Field::new("text", FieldType::String { max_len: 8 })],
+        ),
+    )
+    .unwrap();
+    let events = vec![say, line];
+    let mut h = harness();
+    let t = h.t0;
+    h.gw.set_script_events(ScriptRegistry::from_declared([(&res, events.as_slice())]));
+    let list = ResourceList {
+        origin: "https://127.0.0.1:4443".into(),
+        resources: vec![ResourceEntry {
+            name: res.clone(),
+            manifest: [3; 32],
+            approved: vec![],
+        }],
+    };
+    let sealed_list = wire::seal_resource_list(&list).unwrap();
+    h.gw.set_resource_list(Some(sealed_list.clone()));
+    h.bind(1, 1, t);
+    h.place(1, 100, 1, Vec3::new(250.0, 100.0, 0.0), t);
+    let msg = |event: &str, text: &str| {
+        ScriptEvent {
+            resource: res.clone(),
+            event: event.into(),
+            payload: Value::record([("text", Value::str(text))]),
+        }
+        .seal_c2s()
+        .unwrap()
+    };
+    // A declared client->sim event reaches the player's Cell with its encoded payload.
+    h.gw.on_message(
+        cid(1),
+        ChannelId::Events,
+        &msg("acme:app/types.say", "hi"),
+        t,
+    );
+    h.gw.tick(t);
+    let fx = h.gw.drain_effects();
+    let b = H::batches(&fx);
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].cell, CellId::new(1));
+    let ItemKind::Script {
+        resource,
+        event,
+        payload,
+    } = &b[0].items[0].kind
+    else {
+        panic!("{:?}", b[0].items[0].kind);
+    };
+    assert_eq!((resource, event.as_str()), (&res, "acme:app/types.say"));
+    assert_eq!(
+        wire::decode_value(payload).unwrap(),
+        Value::record([("text", Value::str("hi"))])
+    );
+    // Undeclared, the wrong direction, an invalid payload, another resource: refused, nothing routed.
+    for bad in [
+        msg("acme:app/types.nope", "hi"),
+        msg("acme:app/types.line", "hi"),
+        msg("acme:app/types.say", "far too long"),
+        ScriptEvent {
+            resource: vn_types::ResourceId::new("other").unwrap(),
+            event: "acme:app/types.say".into(),
+            payload: Value::record([("text", Value::str("hi"))]),
+        }
+        .seal_c2s()
+        .unwrap(),
+    ] {
+        h.gw.on_message(cid(1), ChannelId::Events, &bad, t);
+    }
+    // Burst 2: the second passes, the third is rate-limited.
+    h.gw.on_message(
+        cid(1),
+        ChannelId::Events,
+        &msg("acme:app/types.say", "a"),
+        t,
+    );
+    h.gw.on_message(
+        cid(1),
+        ChannelId::Events,
+        &msg("acme:app/types.say", "b"),
+        t,
+    );
+    h.gw.tick(t);
+    let fx = h.gw.drain_effects();
+    assert_eq!(
+        H::batches(&fx).iter().map(|b| b.items.len()).sum::<usize>(),
+        1
+    );
+    assert_eq!(h.gw.stats().script_events_in, 2);
+    assert_eq!(h.gw.stats().script_events_refused, 5);
+    let types = h.security_types();
+    assert!(types.contains(&"val.idl_reject"), "{types:?}");
+    assert!(types.contains(&"net.cap_exceeded"), "{types:?}");
+    // Server -> client: the sealed event goes out on EVENTS; the resource list follows Welcome on CONTROL.
+    let down = ScriptEvent {
+        resource: res.clone(),
+        event: "acme:app/types.line".into(),
+        payload: Value::record([("text", Value::str("yo"))]),
+    }
+    .seal_s2c()
+    .unwrap();
+    assert!(h.gw.send_script_event(sid(1), &down));
+    assert!(!h.gw.send_script_event(sid(7), &down), "unknown session");
+    h.gw.poll_frames(t + Duration::from_millis(60));
+    let fx = h.gw.drain_effects();
+    let msgs: Vec<_> = fx
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Send { conn, frame } if *conn == cid(1) => Some(frame.messages.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let control: Vec<_> = msgs
+        .iter()
+        .filter(|(ch, _)| *ch == ChannelId::Control)
+        .collect();
+    // Welcome, then the resource list, then whatever the placement sent (spawn, ownership grant).
+    assert!(control.len() >= 2, "{control:?}");
+    assert_eq!(open_envelope(&control[0].1).unwrap().ty, ctl::WELCOME);
+    assert_eq!(control[1].1, sealed_list);
+    assert_eq!(control.iter().filter(|(_, m)| *m == sealed_list).count(), 1);
+    assert!(
+        msgs.iter()
+            .any(|(ch, m)| *ch == ChannelId::Events && *m == down)
+    );
+    assert_eq!(h.gw.stats().resource_lists, 1);
+    // A new list (hot reload) goes to the bound client at once.
+    h.gw.set_resource_list(Some(sealed_list));
+    assert_eq!(h.gw.stats().resource_lists, 2);
+}

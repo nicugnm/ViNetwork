@@ -176,7 +176,8 @@ impl ChildKind {
             ChildKind::Cm => &["data/raft"],
             ChildKind::Store => &["data/store", "data/privacy", "data/backups"],
             ChildKind::Mgmt => &["run/mgmt"],
-            ChildKind::Edge => &["run/dev"],
+            // `assets/`: the dev assets origin's content-addressed store (client bundles, M2).
+            ChildKind::Edge => &["run/dev", "assets"],
             ChildKind::Ca | ChildKind::Auth | ChildKind::Sim => &[],
         }
     }
@@ -241,7 +242,12 @@ mod tests {
             }
         }
         // auth survives every restart but its own (the session table is its state).
-        for k in [ChildKind::Cm, ChildKind::Store, ChildKind::Edge, ChildKind::Sim] {
+        for k in [
+            ChildKind::Cm,
+            ChildKind::Store,
+            ChildKind::Edge,
+            ChildKind::Sim,
+        ] {
             assert!(!k.restarts_with().contains(&ChildKind::Auth), "{k:?}");
         }
         // A worker or the gateway restarts alone.

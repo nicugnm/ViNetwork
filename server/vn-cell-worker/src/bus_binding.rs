@@ -20,10 +20,10 @@
 //! | `CheckpointWrite` → `CheckpointWritten`/`Refused` | `CheckpointWrite` → `CheckpointWriteResult` (request) | store |
 //! | `CheckpointRecover` → `CheckpointRecovered` | `CheckpointRecover` → `CheckpointRecovered` (request) | store |
 //! | `Owner`, `Subscribe`, `Unsubscribe` | `ClientBatch`, `CellSubscribe`, `CellUnsubscribe` | from gateways |
+//! | `Correction`, `OwnershipGrant`, `OwnershipRevoke`, `Kick` | same names (`0x1203..=0x1206`, with the Cell's lease) | the session's gateway |
 //!
-//! Messages between two Cells of this node loop back locally (no frame). Gateway-bound session messages
-//! (`Correction`, `OwnershipGrant`/`Revoke`, `Kick`) and `Quarantine` have no catalogue type yet: they are counted
-//! in [`BindingStats::unmapped`] and traced (`TODO(M1-edge)`: the edge integration owns their CONTROL encoding).
+//! Messages between two Cells of this node loop back locally (no frame). `Quarantine` has no catalogue type yet: it
+//! is counted in [`BindingStats::unmapped`] and traced (`TODO(M2)`: Q2 enforcement through the cell manager).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -33,9 +33,10 @@ use tokio::sync::mpsc;
 use vn_bus::msg::{
     Accept, AnswerKind, ArrivalCheckpointed, AuthorityAnswer, AuthorityEscalate, AuthorityQuery,
     BusErrorCode, CellFenced, CellLeaseRelease, CellLeaseRevoke, CheckpointRecover,
-    CheckpointWrite, ClientBatch, ClientItem, EntityIdBlockRequest, ForwardedOwner, GhostDrop,
-    Have, MapChange, Query, RefuseReason, Refused, ReleaseReason, SessionRecord, SessionState,
-    SweepResult, WriteOutcome,
+    CheckpointWrite, ClientBatch, ClientItem, Correction as BusCorrection, EntityIdBlockRequest,
+    ForwardedOwner, GhostDrop, Have, Kick as BusKick, MapChange,
+    OwnershipGrant as BusOwnershipGrant, OwnershipRevoke as BusOwnershipRevoke, Query,
+    RefuseReason, Refused, ReleaseReason, SessionRecord, SessionState, SweepResult, WriteOutcome,
 };
 use vn_bus::{
     Bus, BusMessage, Inbound, Inbox, Link, MapMirror, Message as BusMsg, PeerKeys, Request,
@@ -44,7 +45,8 @@ use vn_bus::{
 use vn_repl::{Digest32, ReplEventKind, Signature64};
 use vn_spatial::CellLease;
 use vn_types::{
-    BoundedVec, CellId, CellLeaseToken, NodeId, PlayerId, Role, SessionId, Tick, UnixMillis,
+    BoundedString, BoundedVec, CellId, CellLeaseToken, NodeId, PlayerId, Role, SessionId, Tick,
+    UnixMillis,
 };
 
 use crate::ctx::KeyRing;
@@ -190,6 +192,32 @@ pub struct BindingStats {
     pub inbound_dropped: u64,
     /// Authority queries answered.
     pub queries_answered: u64,
+    /// Client script events queued for the sim executor.
+    pub client_events: u64,
+}
+
+/// Client script events queued for the host between two polls `[INVENTED]`.
+pub const MAX_CLIENT_EVENTS: usize = 8192;
+
+/// One client → server script event for the sim executor (from a `ClientBatch` of the session's bound gateway).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientScriptEvent {
+    /// The session (bound to `gateway`, checked by the bus, T12).
+    pub session: SessionId,
+    /// The session's player.
+    pub player: PlayerId,
+    /// The relaying gateway.
+    pub gateway: NodeId,
+    /// The gateway tick it was accepted at.
+    pub tick: Tick,
+    /// The declaring resource.
+    pub resource: vn_types::ResourceId,
+    /// The event (its schema id).
+    pub event: String,
+    /// The payload as the gateway encoded it (`vn_runtime_core::wire::encode_value`).
+    pub payload: Vec<u8>,
+    /// The gateway's receipt for `@vn attest` events (P6).
+    pub receipt: Option<vn_bus::msg::Receipt>,
 }
 
 /// The production [`KeyRing`]: node keys are the Ed25519 keys of the certificates peers authenticated with
@@ -235,6 +263,7 @@ pub struct WorkerBinding {
     players: Option<Arc<dyn PlayerDirectory>>,
     sessions: Option<Arc<SessionTable>>,
     session_events: VecDeque<SessionRecord>,
+    client_events: VecDeque<ClientScriptEvent>,
     stats: BindingStats,
 }
 
@@ -275,6 +304,7 @@ impl WorkerBinding {
             players: None,
             sessions: None,
             session_events: VecDeque::new(),
+            client_events: VecDeque::new(),
             stats: BindingStats::default(),
         })
     }
@@ -299,6 +329,13 @@ impl WorkerBinding {
     /// Session records received since the last call (the host's session hooks, e.g. avatar placement).
     pub fn take_session_records(&mut self) -> Vec<SessionRecord> {
         self.session_events.drain(..).collect()
+    }
+
+    /// Client → server script events (`ClientItem::Event`) the session's bound gateway relayed since the last call,
+    /// for the sim executor (contracts §5.2: at-most-once; the executor validates them against the resource's
+    /// declared schema again before a handler runs). Bounded by [`MAX_CLIENT_EVENTS`].
+    pub fn take_client_events(&mut self) -> Vec<ClientScriptEvent> {
+        self.client_events.drain(..).collect()
     }
 
     /// The bus.
@@ -429,8 +466,14 @@ impl WorkerBinding {
                 }
             },
             BusMessage::CellLeaseRevoke(CellLeaseRevoke {
-                cell, lease_epoch, ..
-            }) if from_cm => ready.push(cm(Message::LeaseRevoke { cell, lease_epoch })),
+                cell,
+                lease_epoch,
+                reason,
+            }) if from_cm => ready.push(cm(Message::LeaseRevoke {
+                cell,
+                lease_epoch,
+                drain: !matches!(reason, vn_bus::msg::RevokeReason::Fenced),
+            })),
             BusMessage::CellFenced(CellFenced {
                 cell,
                 lease_epoch,
@@ -586,6 +629,34 @@ impl WorkerBinding {
     ) {
         let player = self.players.as_ref().and_then(|p| p.player_of(b.session));
         for item in b.items.iter() {
+            if let ClientItem::Event {
+                resource,
+                event,
+                payload,
+                receipt,
+            } = item
+            {
+                let Some(player) = player else {
+                    self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
+                    continue;
+                };
+                if self.client_events.len() >= MAX_CLIENT_EVENTS {
+                    self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
+                    continue;
+                }
+                self.stats.client_events = self.stats.client_events.saturating_add(1);
+                self.client_events.push_back(ClientScriptEvent {
+                    session: b.session,
+                    player,
+                    gateway,
+                    tick: b.tick,
+                    resource: resource.clone(),
+                    event: event.as_str().to_owned(),
+                    payload: payload.as_slice().to_vec(),
+                    receipt: receipt.as_deref().cloned(),
+                });
+                continue;
+            }
             let ClientItem::OwnerUpdate {
                 entity,
                 ownership_epoch,
@@ -593,7 +664,7 @@ impl WorkerBinding {
                 record,
             } = item
             else {
-                // TODO(M2): client events, claims and input slots go to their executors.
+                // TODO(M2): claims and input slots go to their executors.
                 continue;
             };
             let (Some(player), Some(cell), Ok(kin)) = (
@@ -703,10 +774,53 @@ impl WorkerBinding {
                 Message::Keyframe(k) => {
                     let _ = self.try_send_stream(g, &*k, meta);
                 }
-                Message::Correction { .. } => self.unmapped("Correction"),
-                Message::OwnershipGrant { .. } => self.unmapped("OwnershipGrant"),
-                Message::OwnershipRevoke { .. } => self.unmapped("OwnershipRevoke"),
-                Message::Kick { .. } => self.unmapped("Kick"),
+                Message::Correction {
+                    session,
+                    entity,
+                    ownership_epoch,
+                    owner_seq,
+                    kin,
+                } => {
+                    let m = BusCorrection {
+                        session,
+                        entity,
+                        ownership_epoch,
+                        owner_seq,
+                        kin,
+                    };
+                    self.oneway(Some(g), &m, meta);
+                }
+                Message::OwnershipGrant {
+                    session,
+                    entity,
+                    epoch,
+                } => {
+                    let m = BusOwnershipGrant {
+                        session,
+                        entity,
+                        epoch,
+                    };
+                    self.oneway(Some(g), &m, meta);
+                }
+                Message::OwnershipRevoke {
+                    session,
+                    entity,
+                    epoch,
+                } => {
+                    let m = BusOwnershipRevoke {
+                        session,
+                        entity,
+                        epoch,
+                    };
+                    self.oneway(Some(g), &m, meta);
+                }
+                Message::Kick { session, reason } => {
+                    let m = BusKick {
+                        session,
+                        reason: BoundedString::new(reason.to_owned()).unwrap_or_default(),
+                    };
+                    self.oneway(Some(g), &m, meta);
+                }
                 _ => self.unmapped("gateway message"),
             },
             Endpoint::CellManager => self.send_to_cm(env, meta),
@@ -886,11 +1000,19 @@ impl WorkerBinding {
                     self.oneway(Some(cm), &m, SendMeta::at(meta.tick));
                 }
             }
-            Message::LeaseSurrender { cell, lease_epoch } => {
+            Message::LeaseSurrender {
+                cell,
+                lease_epoch,
+                planned,
+            } => {
                 let m = CellLeaseRelease {
                     cell,
                     lease_epoch,
-                    reason: ReleaseReason::Faulted,
+                    reason: if planned {
+                        ReleaseReason::Released
+                    } else {
+                        ReleaseReason::Faulted
+                    },
                 };
                 self.oneway(
                     Some(cm),

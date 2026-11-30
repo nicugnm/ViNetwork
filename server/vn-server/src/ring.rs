@@ -223,7 +223,15 @@ impl RingWriter {
     }
 
     /// Appends one record (overwriting the oldest slot).
-    pub fn record(&mut self, kind: Kind, tick: u64, session: u64, entity: u64, cell: u32, player: u64) {
+    pub fn record(
+        &mut self,
+        kind: Kind,
+        tick: u64,
+        session: u64,
+        entity: u64,
+        cell: u32,
+        player: u64,
+    ) {
         self.seq = self.seq.wrapping_add(1).max(1);
         let r = Record {
             kind,
@@ -334,7 +342,11 @@ mod tests {
             for bit in 0..8 {
                 let mut c = b;
                 c[i] ^= 1 << bit;
-                assert_ne!(Record::decode(&c), Some(r), "flip {i}:{bit} accepted unchanged");
+                assert_ne!(
+                    Record::decode(&c),
+                    Some(r),
+                    "flip {i}:{bit} accepted unchanged"
+                );
             }
         }
         // Arbitrary images never panic.
@@ -350,7 +362,10 @@ mod tests {
                 .collect();
             assert!(decode(&img).len() <= SLOTS);
         }
-        assert!(Record::decode(&[0u8; RECORD]).is_none(), "an empty slot is no record");
+        assert!(
+            Record::decode(&[0u8; RECORD]).is_none(),
+            "an empty slot is no record"
+        );
     }
 
     #[cfg(target_os = "linux")]

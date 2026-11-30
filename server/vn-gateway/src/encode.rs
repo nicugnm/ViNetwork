@@ -174,8 +174,74 @@ impl SnapshotEncoder {
         })
     }
 
+    /// Encodes `entity` at `slot` for the snapshot of `tick` straight into `w` (the frame's chunk: no per-record
+    /// buffer, no copy). On `Err` the caller rolls `w` back with [`BitWriter::truncate`]; nothing is recorded until
+    /// [`SnapshotEncoder::commit_meta`].
+    pub fn encode_into(
+        &self,
+        w: &mut BitWriter,
+        entity: EntityId,
+        slot: ClientSlot,
+        kin: &Kinematics,
+        tick: Tick,
+    ) -> Result<RecordMeta, RecordError> {
+        let state = self.quant.quantize(kin).map_err(|_| RecordError::Invalid)?;
+        let base = self.entities.get(&entity).filter(|b| b.slot == slot);
+        let keyframe_due = base.is_none_or(|b| {
+            b.last_keyframe.is_none_or(|k| {
+                tick.checked_since(k)
+                    .is_none_or(|d| d.get() >= self.keyframe_ticks)
+            })
+        });
+        let picked = if keyframe_due {
+            None
+        } else {
+            base.and_then(|b| b.ring.pick(tick))
+        };
+        let (age, base_state) = match picked {
+            Some((age, s)) => (age, Some(s)),
+            None => (0, None),
+        };
+        let start = w.bit_len();
+        RecordHeader {
+            slot,
+            baseline_age: age,
+        }
+        .encode(w)
+        .map_err(|_| RecordError::Full)?;
+        encode_kin_delta(w, &self.quant, base_state.as_ref(), &state)
+            .map_err(|_| RecordError::Full)?;
+        Ok(RecordMeta {
+            bits: w.bit_len().saturating_sub(start),
+            state,
+            baseline_age: age,
+        })
+    }
+
+    /// Records that a record encoded by [`SnapshotEncoder::encode_into`] went into the snapshot of `tick`.
+    pub fn commit_meta(
+        &mut self,
+        entity: EntityId,
+        slot: ClientSlot,
+        tick: Tick,
+        rec: &RecordMeta,
+    ) {
+        self.commit_state(entity, slot, tick, rec.state, rec.baseline_age);
+    }
+
     /// Records that `rec` for `entity` went into the snapshot of `tick`.
     pub fn commit(&mut self, entity: EntityId, slot: ClientSlot, tick: Tick, rec: &EncodedRecord) {
+        self.commit_state(entity, slot, tick, rec.state, rec.baseline_age);
+    }
+
+    fn commit_state(
+        &mut self,
+        entity: EntityId,
+        slot: ClientSlot,
+        tick: Tick,
+        state: QuantKin,
+        baseline_age: u8,
+    ) {
         let b = self.entities.entry(entity).or_insert_with(|| Baseline {
             slot,
             ring: BaselineRing::new(),
@@ -187,8 +253,8 @@ impl SnapshotEncoder {
             b.ring.reset();
             b.last_keyframe = None;
         }
-        b.ring.record_sent(tick, rec.state);
-        if rec.baseline_age == 0 {
+        b.ring.record_sent(tick, state);
+        if baseline_age == 0 {
             b.last_keyframe = Some(tick);
         }
     }
@@ -252,6 +318,31 @@ impl SnapshotEncoder {
     }
 }
 
+/// What [`SnapshotEncoder::encode_into`] wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordMeta {
+    /// Bits the record occupies.
+    pub bits: u64,
+    state: QuantKin,
+    baseline_age: u8,
+}
+
+impl RecordMeta {
+    /// `baseline_age` it was encoded with (0 = keyframe).
+    pub fn baseline_age(&self) -> u8 {
+        self.baseline_age
+    }
+}
+
+/// Why a record was not written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordError {
+    /// A non-finite or out-of-range state: never sent.
+    Invalid,
+    /// It does not fit the chunk (byte cap or 255 records): start a new chunk.
+    Full,
+}
+
 /// Packs records into one SNAPSHOT chunk body.
 #[derive(Debug)]
 pub struct ChunkBuilder {
@@ -264,11 +355,46 @@ pub struct ChunkBuilder {
 impl ChunkBuilder {
     /// An empty chunk for `tick` of at most `max` body bytes (header included).
     pub fn new(tick: Tick, max: usize) -> Self {
+        let body = max.saturating_sub(SNAPSHOT_HEADER);
         Self {
             tick,
-            w: BitWriter::new(max.saturating_sub(SNAPSHOT_HEADER)),
+            w: BitWriter::with_capacity(body, body),
             max,
-            entities: Vec::new(),
+            entities: Vec::with_capacity(64),
+        }
+    }
+
+    /// Encodes `entity`'s record straight into the chunk (no intermediate buffer). `Err(Full)` leaves the chunk
+    /// unchanged; so does `Err(Invalid)`.
+    pub fn push_encoded(
+        &mut self,
+        snap: &SnapshotEncoder,
+        entity: EntityId,
+        slot: ClientSlot,
+        kin: &Kinematics,
+    ) -> Result<RecordMeta, RecordError> {
+        if self.entities.len() >= usize::from(u8::MAX) {
+            return Err(RecordError::Full);
+        }
+        let mark = self.w.bit_len();
+        match snap.encode_into(&mut self.w, entity, slot, kin, self.tick) {
+            Ok(meta) => {
+                self.entities.push(entity);
+                Ok(meta)
+            }
+            Err(e) => {
+                self.w.truncate(mark);
+                Err(e)
+            }
+        }
+    }
+
+    /// Removes the record just pushed with [`ChunkBuilder::push_encoded`] (`meta` is what that returned): the frame
+    /// had no budget left for it.
+    pub fn pop_encoded(&mut self, meta: &RecordMeta) {
+        if self.entities.pop().is_some() {
+            let len = self.w.bit_len().saturating_sub(meta.bits);
+            self.w.truncate(len);
         }
     }
 

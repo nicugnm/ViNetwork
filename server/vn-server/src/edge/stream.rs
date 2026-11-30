@@ -11,8 +11,13 @@
 //!   cell manager's key; only verified links are handed to the gateway, whose verifier accepts exactly those
 //!   ([`super::verify::Accepted`]). A link that fails is dropped, so the gateway sees a gap and fetches (A3: gaps
 //!   never raise events; an invalid link is counted and traced as a security event).
+//! - An Offer link counts only if its signer **held** the Offer's source `(cell, lease_epoch)` (T4code-4): the edge
+//!   keeps a bounded [`LeaseHistory`] of the holders it saw in partition-map deltas, the same rule the cell worker's
+//!   `ClusterView` and the cell manager apply. A link signed by any other bus peer (for example the claimant itself,
+//!   the "+1 with correct previous" capture) is refused with a security event; a source lease the edge never saw is
+//!   dropped without one (a gap: the gateway fetches the signed record).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use vn_bus::PeerKeys;
 use vn_cell_worker::meta::EntityMeta;
@@ -44,6 +49,8 @@ pub struct StreamStats {
     pub foreign: u64,
     /// Authority links that failed verification (dropped: the gateway fetches).
     pub bad_links: u64,
+    /// Offer links under a source lease this edge never saw (dropped without an event: the gateway fetches).
+    pub unknown_leases: u64,
     /// Upserts without decodable metadata (kept as updates of mirrored entities, else dropped).
     pub no_meta: u64,
 }
@@ -67,26 +74,97 @@ fn heading_of(yaw: f32) -> u8 {
     u8::try_from(h & 0xFF).unwrap_or(0)
 }
 
-/// What the verifier needs to check links: the bus's certificate keys and the cell manager's node.
+/// Lease epochs remembered per Cell (`[INVENTED]`, as the cell manager's lease history).
+pub const LEASE_HISTORY: usize = 16;
+/// Most Cells whose lease history is kept (`[INVENTED]`; the map has ≤ 4,096 entries per publication).
+pub const MAX_HISTORY_CELLS: usize = 65_536;
+
+/// `(cell, lease_epoch) → holder` for the leases the edge saw in partition-map deltas (T4code-4). Bounded:
+/// [`LEASE_HISTORY`] epochs per Cell, [`MAX_HISTORY_CELLS`] Cells.
+#[derive(Debug, Default, Clone)]
+pub struct LeaseHistory {
+    cells: HashMap<CellId, VecDeque<(LeaseEpoch, NodeId)>>,
+}
+
+impl LeaseHistory {
+    /// An empty history.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records that `holder` holds `cell` at `lease_epoch` (a map delta or the map mirror).
+    pub fn note(&mut self, cell: CellId, lease_epoch: LeaseEpoch, holder: NodeId) {
+        if !self.cells.contains_key(&cell) && self.cells.len() >= MAX_HISTORY_CELLS {
+            return;
+        }
+        let h = self.cells.entry(cell).or_default();
+        if h.iter().any(|(e, _)| *e == lease_epoch) {
+            // A lease epoch has one holder for ever (the cell manager never reissues one): the first wins.
+            return;
+        }
+        if h.len() >= LEASE_HISTORY {
+            h.pop_front();
+        }
+        h.push_back((lease_epoch, holder));
+    }
+
+    /// The node that held `cell` at `lease_epoch`, if the edge saw that lease.
+    pub fn holder_at(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<NodeId> {
+        self.cells
+            .get(&cell)?
+            .iter()
+            .find(|(e, _)| *e == lease_epoch)
+            .map(|(_, n)| *n)
+    }
+}
+
+/// What the verifier needs to check links: the bus's certificate keys, the cell manager's node and the lease
+/// holders seen in the partition map.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkKeys<'a> {
     /// Peer certificate keys (Offer signers).
     pub peers: &'a PeerKeys,
     /// The cell manager (Resolve signer).
     pub cm: NodeId,
+    /// Lease holders (an Offer's signer must have held its source lease).
+    pub leases: &'a LeaseHistory,
+}
+
+/// The verdict on one Offer link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferCheck {
+    /// Verified: the source lease's holder signed it.
+    Valid,
+    /// The edge never saw the source lease: unknown, not an attack (a gap, no event).
+    UnknownLease,
+    /// Inconsistent, signed by a node that did not hold the source lease, or a bad signature.
+    Invalid,
 }
 
 impl LinkKeys<'_> {
-    fn offer_ok(&self, o: &SignedOffer, ch: &AuthorityChanged) -> bool {
+    fn offer_check(&self, o: &SignedOffer, ch: &AuthorityChanged) -> OfferCheck {
         let h = &o.header;
-        h.entity == ch.entity
+        let shaped = h.entity == ch.entity
             && h.epoch.get().checked_add(1) == Some(ch.epoch.get())
             && h.target == ch.holder.cell
-            && ch.previous == Some(h.source.cell)
-            && self
-                .peers
-                .get(o.signer)
-                .is_some_and(|k| vn_repl::authority::ed25519::verify(&k, &h.digest(), &o.signature))
+            && ch.previous == Some(h.source.cell);
+        if !shaped {
+            return OfferCheck::Invalid;
+        }
+        match self.leases.holder_at(h.source.cell, h.source.lease_epoch) {
+            None => OfferCheck::UnknownLease,
+            Some(holder) if holder != o.signer => OfferCheck::Invalid,
+            Some(_) => {
+                let ok = self.peers.get(o.signer).is_some_and(|k| {
+                    vn_repl::authority::ed25519::verify(&k, &h.digest(), &o.signature)
+                });
+                if ok {
+                    OfferCheck::Valid
+                } else {
+                    OfferCheck::Invalid
+                }
+            }
+        }
     }
 
     fn resolve_ok(&self, r: &Resolve, entity: EntityId, holder: CellLeaseToken) -> bool {
@@ -134,8 +212,16 @@ impl StreamDecoder {
         keys: &LinkKeys<'_>,
         accepted: &mut Accepted,
     ) -> Option<GwChanged> {
+        if let AuthorityLink::Offer(o) = &ch.link
+            && keys.offer_check(o, ch) == OfferCheck::UnknownLease
+        {
+            // Not verifiable here (the source lease predates what this edge saw): dropped silently, so the gateway
+            // sees a gap and fetches the signed record.
+            self.stats.unknown_leases = self.stats.unknown_leases.saturating_add(1);
+            return None;
+        }
         let link = match &ch.link {
-            AuthorityLink::Offer(o) if keys.offer_ok(o, ch) => {
+            AuthorityLink::Offer(o) if keys.offer_check(o, ch) == OfferCheck::Valid => {
                 accepted.offer(ch.entity, ch.epoch, o.signature.0);
                 GwLink::Offer(OfferLink {
                     source_lease_epoch: o.header.source.lease_epoch,
@@ -383,7 +469,132 @@ pub fn owner_record_to_bus(gateway_quant: &KinematicQuant, record: &[u8]) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vn_types::Vec3;
+    use vn_repl::authority::OfferHeader;
+    use vn_repl::authority::ed25519::Ed25519Signer;
+    use vn_repl::stream::KeyframeEntry;
+    use vn_types::{AuthorityEpoch, BoundedVec, Tick, Vec3};
+
+    const X: CellId = CellId::new(1);
+    const Y: CellId = CellId::new(2);
+    const NODE_X: NodeId = NodeId::new(11);
+    const NODE_Y: NodeId = NodeId::new(12);
+
+    fn lease(cell: CellId) -> CellLeaseToken {
+        CellLeaseToken {
+            cell,
+            lease_epoch: LeaseEpoch::new(1),
+        }
+    }
+
+    /// Y's keyframe carrying `e` at epoch 2 with an Offer link `{source X@1, target Y}` signed by `signer`.
+    fn keyframe(quant: &KinematicQuant, e: EntityId, signer: &Ed25519Signer) -> Keyframe {
+        let offer = OfferHeader {
+            entity: e,
+            epoch: AuthorityEpoch::new(1),
+            source: lease(X),
+            target: Y,
+            decision: None,
+        }
+        .sign(signer);
+        let kin = Kinematics {
+            pos: Vec3::new(10.0, 10.0, 0.0),
+            vel: Vec3::ZERO,
+            yaw: 0.0,
+            flags: 0,
+        };
+        Keyframe {
+            cell: Y,
+            lease_epoch: LeaseEpoch::new(1),
+            tick: Tick::new(5),
+            entries: BoundedVec::new(vec![KeyframeEntry {
+                entity: e,
+                epoch: AuthorityEpoch::new(2),
+                previous: Some(X),
+                link: Some(AuthorityLink::Offer(offer)),
+                kin: quant.quantize(&kin).unwrap(),
+                components: BoundedVec::default(),
+            }])
+            .unwrap(),
+        }
+    }
+
+    /// T4code-4 regression: a Byzantine worker Y adjacent to X publishes `AuthorityChanged{e, k+1, holder=Y,
+    /// previous=X}` with an Offer `{source=X, target=Y}` signed by **Y's own** certificate key. Before the fix the edge
+    /// verified the signature against whatever node the Offer named as signer and handed the link to the gateway as
+    /// valid; now only the holder of the source lease X@1 can sign it.
+    #[test]
+    fn a_self_signed_offer_link_is_refused_at_the_edge() {
+        let quant = KinematicQuant::standard(0.0, 0.0).unwrap();
+        let peers = PeerKeys::new();
+        let x = Ed25519Signer::from_secret(NODE_X, [1; 32]);
+        let y = Ed25519Signer::from_secret(NODE_Y, [2; 32]);
+        assert!(peers.insert(NODE_X, x.public()));
+        assert!(peers.insert(NODE_Y, y.public()));
+        let mut leases = LeaseHistory::new();
+        leases.note(X, LeaseEpoch::new(1), NODE_X);
+        leases.note(Y, LeaseEpoch::new(1), NODE_Y);
+        let keys = LinkKeys {
+            peers: &peers,
+            cm: NodeId::new(1),
+            leases: &leases,
+        };
+        let e = EntityId::new(42).unwrap();
+
+        // The forged link: a bus peer's valid signature, but not the source lease's holder.
+        let mut dec = StreamDecoder::new(quant);
+        let mut acc = Accepted::default();
+        let out = dec
+            .on_keyframe(&keyframe(&quant, e, &y), NODE_Y, &keys, &mut acc)
+            .unwrap();
+        assert!(
+            out.authority.is_empty(),
+            "the self-signed link reaches the gateway"
+        );
+        assert_eq!(dec.stats().bad_links, 1);
+
+        // The honest link: signed by X's holder.
+        let mut dec = StreamDecoder::new(quant);
+        let mut acc = Accepted::default();
+        let out = dec
+            .on_keyframe(&keyframe(&quant, e, &x), NODE_Y, &keys, &mut acc)
+            .unwrap();
+        assert_eq!(out.authority.len(), 1, "the honest link is handed on");
+        assert_eq!(dec.stats().bad_links, 0);
+
+        // A source lease this edge never saw: dropped without a security event (the gateway fetches).
+        let empty = LeaseHistory::new();
+        let keys = LinkKeys {
+            leases: &empty,
+            ..keys
+        };
+        let mut dec = StreamDecoder::new(quant);
+        let mut acc = Accepted::default();
+        let out = dec
+            .on_keyframe(&keyframe(&quant, e, &x), NODE_Y, &keys, &mut acc)
+            .unwrap();
+        assert!(out.authority.is_empty());
+        assert_eq!((dec.stats().bad_links, dec.stats().unknown_leases), (0, 1));
+    }
+
+    #[test]
+    fn lease_history_is_bounded_and_first_holder_wins() {
+        let mut h = LeaseHistory::new();
+        for e in 1..=(LEASE_HISTORY as u32 + 4) {
+            h.note(X, LeaseEpoch::new(e), NodeId::new(e));
+        }
+        assert_eq!(h.holder_at(X, LeaseEpoch::new(1)), None, "oldest evicted");
+        let last = LeaseEpoch::new(LEASE_HISTORY as u32 + 4);
+        assert_eq!(
+            h.holder_at(X, last),
+            Some(NodeId::new(LEASE_HISTORY as u32 + 4))
+        );
+        h.note(X, last, NodeId::new(99));
+        assert_eq!(
+            h.holder_at(X, last),
+            Some(NodeId::new(LEASE_HISTORY as u32 + 4))
+        );
+        assert_eq!(h.holder_at(Y, last), None);
+    }
 
     #[test]
     fn owner_records_keep_position_and_velocity() {

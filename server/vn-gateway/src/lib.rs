@@ -66,12 +66,13 @@ pub mod interest;
 pub mod mirror;
 pub mod partition;
 pub mod priority;
+pub mod scripts;
 pub mod security;
 pub mod session;
 pub mod types;
 pub mod wireid;
 
 pub use edge::{Edge, EdgeConfig, EdgeOutput};
-pub use gateway::{Effect, Gateway, GatewayConfig, GatewayStats};
+pub use gateway::{CellControl, Effect, Gateway, GatewayConfig, GatewayStats};
 pub use session::{BindResult, CloseReason, Hello};
 pub use types::{ChannelId, ClientId};
