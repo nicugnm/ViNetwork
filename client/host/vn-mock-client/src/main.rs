@@ -9,7 +9,14 @@
 //! ```text
 //! vn-mock-client --dev-server --scenario circle --frames 600            # in-process dev-server double
 //! vn-mock-client --token-file join.token --session 17 --scenario wander  # a token from a server's /join
+//! vn-mock-client --dev-server --script-dir my-resource --frames 300      # + a client resource from a directory
 //! ```
+//!
+//! Client scripting (`vn_core_scripts_enable`, core ABI 1.2): with `--dev-server --script-dir <dir>` the double lists
+//! each directory as a resource (named by its `vn-resource.toml`), serves its files from a loopback HTTPS assets
+//! double under a manifest signed with a fresh key, and sends each resource a `greeting` event; the client
+//! downloads, verifies and runs them. Against another server pass its manifest keys (`--manifest-key`) and, for a
+//! private assets origin, its CA (`--assets-ca`).
 //!
 //! The session runs over vn-net (netcode 1.03 handshake from a 2,048-byte connect token, ChaCha20-Poly1305). Until
 //! `vn-server run` serves clients and `auth`'s `/join` hands out tokens (wave-2 hand-off), `--dev-server` starts the
@@ -27,8 +34,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use vn_client_core::abi::*;
-use vn_client_core::devserver::{DevServerConfig, UdpDevServer};
+use vn_client_core::devassets::{AssetsDouble, DevResource, ManifestSigner};
+use vn_client_core::devserver::{DEV_WORLD_ID, DevScripts, DevServerConfig, UdpDevServer};
 use vn_client_core::ffi::*;
+use vn_client_core::scriptwire::{ResourceList, ScriptEvent};
+use vn_runtime_core::schema::{Direction, EventSchema, Field, FieldType, RecordSchema};
+use vn_runtime_core::value::Value;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -89,6 +100,149 @@ struct Args {
     /// Print every core event.
     #[arg(long)]
     verbose: bool,
+    /// With --dev-server: serve this resource directory to the client (repeatable; see the crate docs).
+    #[arg(long = "script-dir", requires = "dev_server")]
+    script_dirs: Vec<PathBuf>,
+    /// Ed25519 public key (64 hex digits) trusted to sign the server's asset manifests; enables client scripting
+    /// (repeatable).
+    #[arg(long = "manifest-key")]
+    manifest_keys: Vec<String>,
+    /// PEM trust anchors of the server's assets origin (default: the web PKI roots).
+    #[arg(long)]
+    assets_ca: Option<PathBuf>,
+    /// Local asset cache directory for client scripting.
+    #[arg(long)]
+    script_cache: Option<PathBuf>,
+    /// Exit non-zero unless at least this many client resources were running at the end and each one's server
+    /// events reached it.
+    #[arg(long)]
+    expect_scripts: Option<u64>,
+    /// Run a client script command at a frame: `FRAME:NAME [ARGS...]`, e.g. `--script-command "300:say hello"` types
+    /// `/say hello` at frame 300 (repeatable; needs client scripting).
+    #[arg(long = "script-command")]
+    script_commands: Vec<String>,
+    /// Exit non-zero unless at least this many server script events reached the client's resources (`events_delivered`).
+    #[arg(long)]
+    expect_script_events: Option<u64>,
+}
+
+/// One `--script-command`.
+struct ScriptCommand {
+    frame: u64,
+    name: String,
+    args: Vec<String>,
+}
+
+fn parse_script_command(s: &str) -> Result<ScriptCommand> {
+    let (frame, rest) = s
+        .split_once(':')
+        .context("--script-command is FRAME:NAME [ARGS...]")?;
+    let frame: u64 = frame
+        .trim()
+        .parse()
+        .context("--script-command: FRAME is a frame number")?;
+    let mut words = rest.split_whitespace().map(str::to_owned);
+    let name = words
+        .next()
+        .context("--script-command: a command name after FRAME:")?;
+    Ok(ScriptCommand {
+        frame,
+        name: name.trim_start_matches('/').to_owned(),
+        args: words.collect(),
+    })
+}
+
+/// Client scripting the host enables on the core.
+struct ScriptSetup {
+    keys: Vec<[u8; 32]>,
+    roots_pem: Vec<u8>,
+    world_id: u64,
+    /// The greetings the dev-server double sends (one per served resource).
+    greetings: u64,
+    /// Resources whose net events the host declares (the `--script-dir` ones).
+    served: Vec<vn_types::ResourceId>,
+}
+
+/// The net events of a `--script-dir` resource [INVENTED test protocol of the dev-server double]: `greeting
+/// {text: string}` from the server, `ping {n: 0..1000}` back. Declared by the host until the IDL ships each resource's
+/// compiled schemas (TODO(M2-idl)).
+fn dev_events() -> Result<Vec<EventSchema>> {
+    let greeting = EventSchema::new(
+        "greeting",
+        Direction::SimToClient,
+        10,
+        10,
+        1024,
+        RecordSchema::new(
+            "Greeting",
+            vec![Field::new("text", FieldType::String { max_len: 256 })],
+        ),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let ping = EventSchema::new(
+        "ping",
+        Direction::ClientToSim,
+        10,
+        10,
+        64,
+        RecordSchema::new(
+            "Ping",
+            vec![Field::new("n", FieldType::Int { min: 0, max: 1000 })],
+        ),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(vec![greeting, ping])
+}
+
+fn parse_key(hex: &str) -> Result<[u8; 32]> {
+    let hex = hex.trim();
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("--manifest-key: an Ed25519 public key is 64 hex digits");
+    }
+    let mut key = [0u8; 32];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).context("hex")?;
+    }
+    Ok(key)
+}
+
+/// Sign and publish the `--script-dir` resources: the assets double, the resource list and the greetings.
+fn dev_scripts(dirs: &[PathBuf]) -> Result<(AssetsDouble, DevScripts, [u8; 32])> {
+    let signer = ManifestSigner::from_seed(rand::random());
+    let assets = AssetsDouble::spawn().context("starting the HTTPS assets double")?;
+    let mut list = ResourceList {
+        origin: assets.origin(),
+        resources: Vec::new(),
+    };
+    let mut greet = Vec::new();
+    for dir in dirs {
+        let res = DevResource::from_dir(dir)
+            .map_err(|e| anyhow::anyhow!("--script-dir {}: {e}", dir.display()))?;
+        let signed = signer
+            .sign(&res)
+            .map_err(|e| anyhow::anyhow!("--script-dir {}: {e}", dir.display()))?;
+        assets.publish(&signed);
+        list.resources.push(signed.entry(&[]));
+        greet.push(ScriptEvent {
+            resource: res.name.clone(),
+            event: "greeting".into(),
+            payload: Value::record([("text", Value::str("hello from the dev server"))]),
+        });
+        eprintln!(
+            "vn-mock-client: serving resource {} ({} files) from {}",
+            res.name,
+            res.files.len(),
+            assets.origin()
+        );
+    }
+    Ok((
+        assets,
+        DevScripts {
+            list: Some(list),
+            greet,
+        },
+        signer.public_key(),
+    ))
 }
 
 /// State the frame callback touches. Reached only through a raw pointer (see `main`), so the callback's `&mut`
@@ -168,7 +322,8 @@ fn default_adapter() -> Result<PathBuf> {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     );
-    // cargo puts binaries in target/<profile>/ and cdylibs there too; tests run from target/<profile>/deps/.
+    // cargo puts binaries in target/<profile>/ and cdylibs there too; tests run from target/<profile>/deps/; with
+    // cargo's build-dir layout a dependency's cdylib stays in target/<profile>/build/<pkg>/<hash>/out/.
     for cand in [
         dir.join(&name),
         dir.join("deps").join(&name),
@@ -178,10 +333,26 @@ fn default_adapter() -> Result<PathBuf> {
             return Ok(cand);
         }
     }
+    if let Some(p) = newest_build_out(dir, "vn-adapter-mock", &name) {
+        return Ok(p);
+    }
     bail!(
         "{name} not found next to {}; build it with `cargo build -p vn-adapter-mock` or pass --adapter",
         exe.display()
     )
+}
+
+/// The newest `<dir>/build/<package>/<hash>/out/<file>` (cargo's build-dir layout keeps dependency cdylibs there).
+fn newest_build_out(dir: &std::path::Path, package: &str, file: &str) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir.join("build").join(package)).ok()?;
+    rd.filter_map(Result::ok)
+        .map(|e| e.path().join("out").join(file))
+        .filter_map(|p| {
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((t, p))
+        })
+        .max()
+        .map(|(_, p)| p)
 }
 
 fn event_name(kind: u32) -> &'static str {
@@ -284,14 +455,64 @@ fn main() -> Result<()> {
     if args.fps == 0 || args.fps > 1000 {
         bail!("--fps must be 1..=1000");
     }
+    let mut commands: Vec<ScriptCommand> = args
+        .script_commands
+        .iter()
+        .map(|c| parse_script_command(c))
+        .collect::<Result<_>>()?;
+    commands.sort_by_key(|c| c.frame);
+    let mut commands = std::collections::VecDeque::from(commands);
     let adapter_path = match &args.adapter {
         Some(p) => p.clone(),
         None => default_adapter()?,
+    };
+    let (assets, dev_scripts, dev_key) = if args.script_dirs.is_empty() {
+        (None, DevScripts::default(), None)
+    } else {
+        let (a, d, k) = dev_scripts(&args.script_dirs)?;
+        (Some(a), d, Some(k))
+    };
+    let scripts = if dev_key.is_some() || !args.manifest_keys.is_empty() {
+        let mut keys = args
+            .manifest_keys
+            .iter()
+            .map(|k| parse_key(k))
+            .collect::<Result<Vec<_>>>()?;
+        keys.extend(dev_key);
+        let mut roots_pem = match &args.assets_ca {
+            Some(p) => std::fs::read(p).with_context(|| format!("reading {}", p.display()))?,
+            None => Vec::new(),
+        };
+        if let Some(a) = &assets {
+            roots_pem.extend_from_slice(&a.ca_pem());
+        }
+        let world_id = if args.dev_server {
+            DEV_WORLD_ID
+        } else {
+            args.world_id
+        };
+        if world_id == 0 {
+            bail!("--world-id is required with --manifest-key (consent records are per world)");
+        }
+        Some(ScriptSetup {
+            keys,
+            roots_pem,
+            world_id,
+            greetings: dev_scripts.greet.len() as u64,
+            served: dev_scripts
+                .greet
+                .iter()
+                .map(|g| g.resource.clone())
+                .collect(),
+        })
+    } else {
+        None
     };
     let server = if args.dev_server {
         Some(
             UdpDevServer::spawn(DevServerConfig {
                 npcs: args.npcs,
+                scripts: dev_scripts,
                 ..DevServerConfig::default()
             })
             .context("starting the dev-server double")?,
@@ -393,6 +614,48 @@ fn main() -> Result<()> {
         unsafe { destroy(inst) };
         bail!("vn_core_create: {} ({})", status(s), last_error());
     }
+    if let Some(sc) = &scripts {
+        let keys: Vec<u8> = sc.keys.iter().flatten().copied().collect();
+        let cache = args
+            .script_cache
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let roots =
+            String::from_utf8(sc.roots_pem.clone()).context("--assets-ca is not PEM text")?;
+        let world_name = if args.dev_server {
+            "dev-server double"
+        } else {
+            ""
+        };
+        let cfg = vn_core_scripts_config {
+            struct_size: size_of::<vn_core_scripts_config>() as u32,
+            flags: 0,
+            world_id: sc.world_id,
+            world_name: vn_str::of(world_name),
+            trusted_keys: keys.as_ptr(),
+            trusted_key_count: u32::try_from(sc.keys.len()).unwrap_or(u32::MAX),
+            reserved: 0,
+            cache_dir: vn_str::of(&cache),
+            tls_roots_pem: vn_str::of(&roots),
+        };
+        // SAFETY: live core; the config, keys and strings are borrowed for the call.
+        let s = unsafe { vn_core_scripts_enable(core, &raw const cfg) };
+        if s != VN_OK {
+            bail!("vn_core_scripts_enable: {} ({})", status(s), last_error());
+        }
+        for r in &sc.served {
+            // SAFETY: live core, its thread, outside vn_core_pump.
+            let s = unsafe { declare_script_events(core, r.clone(), dev_events()?) };
+            if s != VN_OK {
+                bail!(
+                    "declaring the events of {r}: {} ({})",
+                    status(s),
+                    last_error()
+                );
+            }
+        }
+    }
     // SAFETY: live core; the token is borrowed for the call.
     let s = unsafe { vn_core_connect_token(core, token.as_ptr(), token.len(), session) };
     if s != VN_OK {
@@ -425,6 +688,21 @@ fn main() -> Result<()> {
     let mut events = vec![vn_core_event::default(); 256];
     let (mut spawned, mut corrections, mut connected_at, mut max_remote) = (0u64, 0u64, None, 0u32);
     for frame in 0..args.frames {
+        while commands.front().is_some_and(|c| c.frame <= frame) {
+            let Some(c) = commands.pop_front() else { break };
+            if scripts.is_none() {
+                bail!("--script-command needs client scripting (--manifest-key or --script-dir)");
+            }
+            // SAFETY: live core, its thread, outside vn_core_pump.
+            let s =
+                unsafe { vn_client_core::ffi::run_script_command(core, &c.name, c.args.clone()) };
+            eprintln!(
+                "frame {frame}: script command /{} {} -> {}",
+                c.name,
+                c.args.join(" "),
+                status(s)
+            );
+        }
         // SAFETY: live instance; not inside the callback; nothing else references `state` during the step.
         let s = unsafe { step(inst, dt_us) };
         if s != VN_OK {
@@ -474,6 +752,16 @@ fn main() -> Result<()> {
     };
     // SAFETY: live core; valid out struct.
     let _ = unsafe { vn_core_get_stats(core, &raw mut stats) };
+    // Script counters before the disconnect below stops every resource.
+    let script_stats = scripts.as_ref().map(|_| {
+        let mut ss = vn_core_script_stats {
+            struct_size: size_of::<vn_core_script_stats>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: live core; valid out struct.
+        let s = unsafe { vn_core_get_script_stats(core, &raw mut ss) };
+        (s, ss)
+    });
     // SAFETY: the loop is over; nothing else references `state`.
     let snapshot = unsafe { &*state };
     let (pumps, pump_errors, last) = (snapshot.pumps, snapshot.pump_errors, snapshot.last_out);
@@ -491,6 +779,7 @@ fn main() -> Result<()> {
     unsafe { destroy(inst) };
     drop(lib);
     let server_stats = server.map(UdpDevServer::stop);
+    drop(assets);
 
     println!(
         "vn-mock-client: frames={} pumps={pumps} pump_errors={pump_errors} state={} connected_at_frame={} \
@@ -511,14 +800,66 @@ fn main() -> Result<()> {
     if let Some((s, n)) = server_stats {
         println!(
             "dev-server: sessions_opened={} owner_accepted={} owner_rejected={} snapshots={} dropped_auth={} \
-             dropped_replay={}",
+             dropped_replay={} resource_lists={} script_events_out={} script_events_in={}",
             s.sessions_opened,
             s.owner_accepted,
             s.owner_rejected,
             s.snapshots,
             n.dropped_auth,
-            n.dropped_replay
+            n.dropped_replay,
+            s.resource_lists,
+            s.script_events_out,
+            s.script_events_in
         );
+    }
+    if let Some((s, ss)) = &script_stats {
+        if *s != VN_OK {
+            bail!("vn_core_get_script_stats: {}", status(*s));
+        }
+        println!(
+            "scripts: resources_running={} resources_failed={} integrity_failures={} bytes_downloaded={} \
+             cache_hits={} native_calls={} native_refused={} events_in={} events_routed={} events_delivered={} \
+             events_undeliverable={} events_dropped={} events_out={} entries_killed={} frames_over_budget={} \
+             last_frame_us={}",
+            ss.resources_running,
+            ss.resources_failed,
+            ss.integrity_failures,
+            ss.bytes_downloaded,
+            ss.cache_hits,
+            ss.native_calls,
+            ss.native_refused,
+            ss.events_in,
+            ss.events_routed,
+            ss.events_delivered,
+            ss.events_undeliverable,
+            ss.events_dropped,
+            ss.events_out,
+            ss.entries_killed,
+            ss.frames_over_budget,
+            ss.last_frame_us
+        );
+    }
+    if let Some(want) = args.expect_scripts {
+        let (running, delivered) = script_stats.as_ref().map_or((0, 0), |(_, ss)| {
+            (ss.resources_running, ss.events_delivered)
+        });
+        let greetings = scripts.as_ref().map_or(0, |s| s.greetings);
+        if running < want || delivered < greetings {
+            bail!(
+                "expected >= {want} running client resources and {greetings} server events delivered to them, saw \
+                 {running} running and {delivered} delivered"
+            );
+        }
+    }
+    if let Some(want) = args.expect_script_events {
+        let delivered = script_stats
+            .as_ref()
+            .map_or(0, |(_, ss)| ss.events_delivered);
+        if delivered < want {
+            bail!(
+                "expected >= {want} server script events delivered to client resources, saw {delivered}"
+            );
+        }
     }
     if let Some(want) = args.expect_remote
         && (connected_at.is_none() || max_remote < want)

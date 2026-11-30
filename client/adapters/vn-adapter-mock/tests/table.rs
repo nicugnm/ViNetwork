@@ -366,10 +366,8 @@ fn v1_1_natives_file_and_consent_prompt() {
     assert_eq!(s, VN_OK);
     let mut file = vn_str::EMPTY;
     // SAFETY: valid instance and out slot; natives_file is legal outside the callback.
-    assert_eq!(
-        unsafe { (api.natives_file.unwrap())(inst, &raw mut file) },
-        VN_OK
-    );
+    let s = unsafe { (api.natives_file.unwrap())(inst, &raw mut file) };
+    assert_eq!(s, VN_OK);
     // SAFETY: static string from the adapter.
     let text = unsafe { file.as_str() }.unwrap();
     assert!(text.contains("\"world-owned-write\"") && text.contains("mock.echo"));
@@ -390,10 +388,8 @@ fn v1_1_natives_file_and_consent_prompt() {
         ..Default::default()
     };
     // SAFETY: valid instance, request and out slot.
-    assert_eq!(
-        unsafe { (api.consent_prompt.unwrap())(inst, &raw const req, &raw mut t) },
-        VN_E_NOT_SAFE_POINT
-    );
+    let s = unsafe { (api.consent_prompt.unwrap())(inst, &raw const req, &raw mut t) };
+    assert_eq!(s, VN_E_NOT_SAFE_POINT);
     // SAFETY: `probe` outlives the steps; the instance is destroyed before it drops.
     let s = unsafe {
         (api.set_frame_callback.unwrap())(inst, Some(consent_frame), (&raw mut probe).cast())

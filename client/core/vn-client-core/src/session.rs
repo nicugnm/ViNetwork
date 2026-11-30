@@ -844,7 +844,8 @@ impl ClientCore {
                     self.last_recv_us = now;
                     if channel == ChannelId::Control {
                         bump(&mut self.stats.control_in);
-                        if scriptwire::message_type(&data) == Some(scriptwire::types::RESOURCE_LIST) {
+                        if scriptwire::message_type(&data) == Some(scriptwire::types::RESOURCE_LIST)
+                        {
                             self.on_resource_list(&data);
                         } else {
                             match msgs::decode_to_client(&data) {
@@ -900,10 +901,8 @@ impl ClientCore {
             bump(&mut self.stats.script_events_bad);
             return;
         }
-        match scriptwire::decode_script_event(
-            data,
-            vn_proto::channel::MAX_SERVER_RELIABLE_MESSAGE,
-        ) {
+        match scriptwire::decode_script_event(data, vn_proto::channel::MAX_SERVER_RELIABLE_MESSAGE)
+        {
             Ok(ev) if self.script_in.len() < MAX_SCRIPT_EVENTS_IN => {
                 bump(&mut self.stats.script_events_in);
                 self.script_in.push_back(ev);

@@ -14,6 +14,8 @@ vn-client-core = { workspace = true, features = ["dev-server"] }
 vn-proto = { workspace = true }
 vn-net = { workspace = true }
 vn-types = { workspace = true }
+# Script event payloads (the runtime's marshalled value) for the dev-server double's greetings.
+vn-runtime-core = { workspace = true }
 rand = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }

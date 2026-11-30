@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Test fixture of vn-mock-client: a client resource the dev-server double serves with --script-dir.
+[resource]
+name = "hello-client"
+version = "1.0.0"
+api = "0.1"
+
+[sides.client]
+entry = "client/main.luau"

@@ -34,9 +34,16 @@ pub const QUEUE: usize = 64;
 
 /// Fetches bytes from an origin (HTTPS in production; an in-memory map in tests).
 pub trait Fetch: Send + Sync {
-    /// GET `path` (≤ `max` bytes).
-    fn get(&self, origin: &str, path: &str, max: u64, cancel: &AtomicBool)
-    -> Result<Vec<u8>, FetchError>;
+    /// GET `path` (≤ `max` bytes). `allow_private`: the origin may resolve to non-public addresses (dev worlds only,
+    /// [`https::is_public`]).
+    fn get(
+        &self,
+        origin: &str,
+        path: &str,
+        max: u64,
+        allow_private: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, FetchError>;
 }
 
 /// [`Fetch`] over HTTPS ([`https::get`]).
@@ -59,10 +66,11 @@ impl Fetch for HttpsFetch {
         origin: &str,
         path: &str,
         max: u64,
+        allow_private: bool,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, FetchError> {
         let o = Origin::parse(origin)?;
-        https::get(&self.cfg, &o, path, max, cancel)
+        https::get(&self.cfg, &o, path, max, allow_private, cancel)
     }
 }
 
@@ -93,6 +101,7 @@ impl Fetch for MemFetch {
         _origin: &str,
         path: &str,
         max: u64,
+        _allow_private: bool,
         _cancel: &AtomicBool,
     ) -> Result<Vec<u8>, FetchError> {
         let b = self.objects.get(path).ok_or(FetchError::NotFound)?;
@@ -124,6 +133,8 @@ pub struct FetchJob {
     pub manifest: [u8; 32],
     /// HTTPS origin.
     pub origin: String,
+    /// The origin may resolve to non-public addresses (dev worlds only).
+    pub allow_private: bool,
 }
 
 /// A finished job.
@@ -192,7 +203,10 @@ pub fn run_job(cfg: &AssetConfig, job: &FetchJob, cancel: &AtomicBool) -> FetchO
         }
         None => {
             let path = format!("/v1/manifests/sha256/{}", hex(&job.manifest));
-            let env = match cfg.fetch.get(&job.origin, &path, max_env, cancel) {
+            let env = match cfg
+                .fetch
+                .get(&job.origin, &path, max_env, job.allow_private, cancel)
+            {
                 Ok(b) => b,
                 Err(e) => return fail(format!("manifest: {e}"), false),
             };
@@ -232,7 +246,10 @@ pub fn run_job(cfg: &AssetConfig, job: &FetchJob, cancel: &AtomicBool) -> FetchO
             }
             _ => {
                 let path = format!("/v1/blobs/sha256/{}", hex(&f.digest));
-                let b = match cfg.fetch.get(&job.origin, &path, f.size, cancel) {
+                let b = match cfg
+                    .fetch
+                    .get(&job.origin, &path, f.size, job.allow_private, cancel)
+                {
                     Ok(b) => b,
                     Err(e) => return fail(format!("{}: {e}", f.path), false),
                 };
@@ -349,6 +366,7 @@ mod tests {
             resource: ResourceId::new(name).unwrap(),
             manifest: digest,
             origin: "https://assets.test".into(),
+            allow_private: false,
         }
     }
 
@@ -385,7 +403,10 @@ mod tests {
         else {
             panic!("first fetch failed");
         };
-        assert_eq!(got.get("main.luau").map(Vec::as_slice), Some(&b"print(1)"[..]));
+        assert_eq!(
+            got.get("main.luau").map(Vec::as_slice),
+            Some(&b"print(1)"[..])
+        );
         assert!(downloaded > 0);
         assert_eq!(cache_hits, 0);
         // Second run: everything from the cache, nothing downloaded (the origin is now empty).
@@ -474,6 +495,9 @@ mod tests {
             }
             std::thread::yield_now();
         };
-        assert!(matches!(out.as_slice(), [FetchOutcome::Ready { .. }]), "{out:?}");
+        assert!(
+            matches!(out.as_slice(), [FetchOutcome::Ready { .. }]),
+            "{out:?}"
+        );
     }
 }

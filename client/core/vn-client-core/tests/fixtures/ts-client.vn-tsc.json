@@ -1,0 +1,31 @@
+{
+  "_note": "vn-tsc compile response for tests/fixtures/ts-client (side client, entry client/main.ts, types sdk/types/ts), produced with the pinned toolchain on 2026-11-30; regenerate with tools/vn-tsc's cli.js compile when the SDK typings change.",
+  "diagnostics": [],
+  "entry": "client.main",
+  "files": [
+    {
+      "bytes": 1068,
+      "module": "client.main",
+      "path": "client/main.luau",
+      "sha256": "643bab96f81cee517d77acddeb30adb4a4cc726c103136e120c034bf1d8c3f87"
+    },
+    {
+      "bytes": 5877,
+      "module": "lualib_bundle",
+      "path": "lualib_bundle.luau",
+      "sha256": "81370a91bace91e0ed947bdb6f2a5c3a14a7fdea510934e52eb68fc3a0b74ef5"
+    }
+  ],
+  "ok": true,
+  "side": "client",
+  "toolchain": {
+    "digests": {
+      "lualib": "a7358327e55abf6744e983e56445f58cf8230a95a0872c07c8ef6583ebc5260b",
+      "types": "e86e9eb659e0a0213604d845b50bb95e6d58d5429da84b828f286306cdb2c548",
+      "typescript": "c55f9fcf2e6154a2d8f8f1b6041db9a10cbc8ea9e2f7ae0502f1dea45c413f16",
+      "vn_tsc": "c96687a719d33612de7107b5cdea2aead49705191d538b76d41b2159db1286eb"
+    },
+    "pinned": true
+  },
+  "v": 1
+}

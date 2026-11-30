@@ -33,6 +33,10 @@ pub const MIN_DECISION: Duration = Duration::from_millis(500);
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Most queued prompts [INVENTED].
 pub const MAX_QUEUED: usize = 64;
+/// Most prompts shown in one session [INVENTED]: a server listing many resources that each ask for a consent-gated
+/// capability must not wear the player down with a long series of prompts (prompt fatigue); the rest are refused
+/// without a prompt.
+pub const MAX_PROMPTS_PER_SESSION: u32 = 8;
 
 /// The prompt kind of a consent-gated capability.
 pub fn kind_of(cap: &Capability) -> Option<ConsentKind> {
@@ -62,6 +66,8 @@ pub enum Refusal {
     AdapterError,
     /// Too many prompts queued.
     QueueFull,
+    /// The session already showed [`MAX_PROMPTS_PER_SESSION`] prompts.
+    TooManyPrompts,
 }
 
 impl Refusal {
@@ -75,6 +81,9 @@ impl Refusal {
             Refusal::Timeout => "the prompt was not answered in time",
             Refusal::AdapterError => "the consent prompt failed",
             Refusal::QueueFull => "too many consent prompts are pending",
+            Refusal::TooManyPrompts => {
+                "this session already showed the most consent prompts allowed"
+            }
         }
     }
 }
@@ -126,6 +135,7 @@ pub struct ConsentFlow {
     queue: VecDeque<Ask>,
     active: Option<Active>,
     done: Vec<Decision>,
+    session_prompts: u32,
     /// Counters.
     pub counters: ConsentCounters,
 }
@@ -140,6 +150,7 @@ impl ConsentFlow {
             queue: VecDeque::new(),
             active: None,
             done: Vec::new(),
+            session_prompts: 0,
             counters: ConsentCounters::default(),
         }
     }
@@ -166,7 +177,10 @@ impl ConsentFlow {
             self.done.push(decide(Err(Refusal::DevWorld)));
             return;
         }
-        if self.ledger.is_current(self.world, false, resource, cap, wall) {
+        if self
+            .ledger
+            .is_current(self.world, false, resource, cap, wall)
+        {
             self.counters.granted = self.counters.granted.saturating_add(1);
             self.done.push(decide(Ok(())));
             return;
@@ -183,10 +197,22 @@ impl ConsentFlow {
         });
     }
 
+    /// A new session starts: its prompt allowance is fresh, nothing of the old one is pending.
+    pub fn new_session(&mut self) {
+        self.queue.clear();
+        self.active = None;
+        self.done.clear();
+        self.session_prompts = 0;
+    }
+
     /// Drop every pending ask of `resource` (it was unloaded or replaced).
     pub fn forget(&mut self, resource: &ResourceId) {
         self.queue.retain(|a| &a.resource != resource);
-        if self.active.as_ref().is_some_and(|a| &a.ask.resource == resource) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|a| &a.ask.resource == resource)
+        {
             // The adapter keeps showing it; a later answer is ignored (the ticket is forgotten).
             self.active = None;
         }
@@ -214,6 +240,12 @@ impl ConsentFlow {
                 Err(_) => self.finish(a.ask, Err(Refusal::AdapterError), wall),
             }
         }
+        while self.active.is_none()
+            && self.session_prompts >= MAX_PROMPTS_PER_SESSION
+            && let Some(ask) = self.queue.pop_front()
+        {
+            self.finish(ask, Err(Refusal::TooManyPrompts), wall);
+        }
         if self.active.is_none()
             && let Some(ask) = self.queue.pop_front()
         {
@@ -221,6 +253,7 @@ impl ConsentFlow {
             match slot.with(|ad| ad.consent_prompt(ask.kind, world, ask.resource.as_str(), &name)) {
                 Ok(ticket) => {
                     self.counters.prompts = self.counters.prompts.saturating_add(1);
+                    self.session_prompts = self.session_prompts.saturating_add(1);
                     self.active = Some(Active {
                         ask,
                         ticket,
@@ -253,6 +286,9 @@ impl ConsentFlow {
     /// Whether a prompt is up or queued for `resource`.
     pub fn pending_for(&self, resource: &ResourceId) -> bool {
         self.queue.iter().any(|a| &a.resource == resource)
-            || self.active.as_ref().is_some_and(|a| &a.ask.resource == resource)
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|a| &a.ask.resource == resource)
     }
 }

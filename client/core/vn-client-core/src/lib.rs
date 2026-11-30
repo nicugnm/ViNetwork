@@ -21,10 +21,12 @@
 //! | [`script`] | the client script host: one client executor (Luau VMs), budgets, the client ceiling, consent, natives |
 //! | [`assets`] | HTTPS asset download, signed-manifest and per-file hash verification, the local cache |
 //! | [`scriptwire`] | the resource list and script net events on the wire ([INVENTED] provisional layouts) |
-//! | `devserver` (feature `dev-server`) | a test double of the server side on the real vn-net server endpoint |
+//! | `devserver` (feature `dev-server`) | a test double of the server side on the real vn-net server endpoint (also serves a resource list and script events) |
+//! | `devassets` (feature `dev-server`) | a test double of the assets origin: manifest signer and loopback HTTPS server |
 //!
-//! Not yet here (milestone markers in code): `/resume` through `auth` (M2), relay failover (M3, vn-net); script
-//! delivery of server net events and client → server emits from scripts (runtime gap, see [`script`]).
+//! Not yet here (milestone markers in code): `/resume` through `auth` (M2), relay failover (M3, vn-net); the
+//! resources' compiled event schemas shipped with their assets (IDL, TODO(M2-idl); the host declares them for now,
+//! see [`script`]).
 #![cfg_attr(
     not(test),
     deny(
@@ -61,8 +63,8 @@ pub use adapter::{
 pub use headless::HeadlessAdapter;
 pub use math::{Quat, Transform};
 pub use net::{DatagramIo, MemIo, MemNet, UdpIo};
+pub use script::{ClientScripts, ResourceStatus, ScriptStats, ScriptsConfig};
 pub use session::{
     ClientCore, ConnState, CoreConfig, CoreError, DisconnectReason, EntityView, Event, PumpInput,
     PumpOutput, Stats,
 };
-pub use script::{ClientScripts, ResourceStatus, ScriptStats, ScriptsConfig};

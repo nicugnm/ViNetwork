@@ -653,10 +653,7 @@ unsafe extern "C" fn natives_invoke(
     })
 }
 
-unsafe extern "C" fn natives_file(
-    inst: *const vn_adapter_instance,
-    out: *mut vn_str,
-) -> vn_status {
+unsafe extern "C" fn natives_file(inst: *const vn_adapter_instance, out: *mut vn_str) -> vn_status {
     // SAFETY: as in `get_capabilities`.
     let i = try_status!(unsafe { instance(inst) });
     guard(Some(i), || {
@@ -760,7 +757,10 @@ unsafe extern "C" fn consent_poll(
     })
 }
 
-unsafe extern "C" fn consent_indicator(inst: *mut vn_adapter_instance, active_mask: u32) -> vn_status {
+unsafe extern "C" fn consent_indicator(
+    inst: *mut vn_adapter_instance,
+    active_mask: u32,
+) -> vn_status {
     // SAFETY: as in `get_capabilities`.
     let i = try_status!(unsafe { world_instance(inst) });
     guard(Some(i), || {

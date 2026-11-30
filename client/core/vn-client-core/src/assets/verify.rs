@@ -134,8 +134,7 @@ pub fn hex32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (o, pair) in out.iter_mut().zip(b.chunks_exact(2)) {
-        let [hi, lo] = pair else { return None };
+    for (o, [hi, lo]) in out.iter_mut().zip(b.as_chunks::<2>().0) {
         *o = (hex_val(*hi)? << 4) | hex_val(*lo)?;
     }
     Some(out)
@@ -188,13 +187,13 @@ fn b64_val(c: u8) -> Option<u32> {
 /// Strict padded base64: one encoding per byte string (bad length, stray padding and non-zero pad bits refused).
 pub fn base64_decode(s: &str, max: usize) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
-    if bytes.len() % 4 != 0 || (bytes.len() / 4).saturating_mul(3) > max.saturating_add(2) {
+    if !bytes.len().is_multiple_of(4) || (bytes.len() / 4).saturating_mul(3) > max.saturating_add(2)
+    {
         return None;
     }
     let quads = bytes.len() / 4;
     let mut out = Vec::with_capacity(quads.saturating_mul(3));
-    for (i, q) in bytes.chunks_exact(4).enumerate() {
-        let [c0, c1, c2, c3] = q else { return None };
+    for (i, [c0, c1, c2, c3]) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = i.saturating_add(1) == quads;
         let pad = match (*c2, *c3) {
             (b'=', b'=') if last => 2,
@@ -329,7 +328,9 @@ pub fn check_path(s: &str) -> Result<(), VerifyError> {
             return Err(VerifyError::Path("deeper than 16 segments"));
         }
         if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') {
-            return Err(VerifyError::Path("empty, '.', '..' or dot-terminated segment"));
+            return Err(VerifyError::Path(
+                "empty, '.', '..' or dot-terminated segment",
+            ));
         }
         if !seg
             .bytes()

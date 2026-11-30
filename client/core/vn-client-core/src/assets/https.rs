@@ -11,7 +11,7 @@
 //! between reads. Integrity never depends on TLS: callers check every byte against the signed manifest.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -21,6 +21,8 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 /// Largest response head [INVENTED].
 pub const MAX_HEAD: usize = 16 * 1024;
+/// Most response header lines [INVENTED].
+pub const MAX_HEADERS: usize = 128;
 /// Connect timeout [INVENTED].
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Socket read granularity: the cancel flag and the deadline are checked at least this often [INVENTED].
@@ -73,7 +75,12 @@ pub struct Origin {
 impl Origin {
     /// Parse an origin; only `https` is accepted.
     pub fn parse(s: &str) -> Result<Origin, FetchError> {
-        let bad = |why: &str| FetchError::Origin(format!("{why}: {:?}", s.chars().take(80).collect::<String>()));
+        let bad = |why: &str| {
+            FetchError::Origin(format!(
+                "{why}: {:?}",
+                s.chars().take(80).collect::<String>()
+            ))
+        };
         let rest = s
             .strip_prefix("https://")
             .ok_or_else(|| bad("only https:// origins"))?;
@@ -97,10 +104,7 @@ impl Origin {
             (h.to_owned(), port)
         } else {
             match rest.rsplit_once(':') {
-                Some((h, p)) => (
-                    h.to_owned(),
-                    p.parse::<u16>().map_err(|_| bad("bad port"))?,
-                ),
+                Some((h, p)) => (h.to_owned(), p.parse::<u16>().map_err(|_| bad("bad port"))?),
                 None => (rest.to_owned(), 443),
             }
         };
@@ -126,7 +130,9 @@ pub fn client_config(extra_roots_pem: Option<&[u8]>) -> Result<Arc<ClientConfig>
                 n = n.saturating_add(1);
             }
             if n == 0 {
-                return Err(FetchError::Origin("no certificate in the trust anchors".into()));
+                return Err(FetchError::Origin(
+                    "no certificate in the trust anchors".into(),
+                ));
             }
         }
         None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
@@ -140,22 +146,91 @@ pub fn client_config(extra_roots_pem: Option<&[u8]>) -> Result<Arc<ClientConfig>
     Ok(Arc::new(cfg))
 }
 
-/// One HTTPS GET of `path` from `origin`; the body must be at most `max_body` bytes.
+/// Whether `ip` is a public unicast address. The client applies the egress address rule of contracts §5.12 to the
+/// assets origins of production worlds, so a server cannot make its players' clients connect into their own
+/// networks (loopback, private, link-local, CGNAT, multicast, documentation, benchmark and reserved blocks; IPv6
+/// outside `2000::/3`, IPv4-mapped/compatible, NAT64, Teredo, 6to4 and unique-local forms). The ranges follow
+/// `vn-egress`'s table (client crates may not depend on server crates).
+pub fn is_public(ip: IpAddr) -> bool {
+    fn v4_in(ip: u32, net: u32, prefix: u32) -> bool {
+        let mask = 32u32
+            .checked_sub(prefix)
+            .and_then(|shift| u32::MAX.checked_shl(shift))
+            .unwrap_or(0);
+        ip & mask == net & mask
+    }
+    fn v6_in(ip: u128, net: u128, prefix: u32) -> bool {
+        let mask = 128u32
+            .checked_sub(prefix)
+            .and_then(|shift| u128::MAX.checked_shl(shift))
+            .unwrap_or(0);
+        ip & mask == net & mask
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            const NOT_PUBLIC: &[(u32, u32)] = &[
+                (0x0000_0000, 8),  // 0.0.0.0/8
+                (0x0A00_0000, 8),  // 10.0.0.0/8
+                (0x6440_0000, 10), // 100.64.0.0/10
+                (0x7F00_0000, 8),  // 127.0.0.0/8
+                (0xA9FE_0000, 16), // 169.254.0.0/16
+                (0xAC10_0000, 12), // 172.16.0.0/12
+                (0xC000_0000, 24), // 192.0.0.0/24
+                (0xC000_0200, 24), // 192.0.2.0/24
+                (0xC058_6300, 24), // 192.88.99.0/24
+                (0xC0A8_0000, 16), // 192.168.0.0/16
+                (0xC612_0000, 15), // 198.18.0.0/15
+                (0xC633_6400, 24), // 198.51.100.0/24
+                (0xCB00_7100, 24), // 203.0.113.0/24
+                (0xE000_0000, 4),  // 224.0.0.0/4
+                (0xF000_0000, 4),  // 240.0.0.0/4 (and 255.255.255.255)
+            ];
+            let n = u32::from(v4);
+            !NOT_PUBLIC.iter().any(|&(net, p)| v4_in(n, net, p))
+        }
+        IpAddr::V6(v6) => {
+            const NOT_PUBLIC: &[(u128, u32)] = &[
+                (0x2001_0000_0000_0000_0000_0000_0000_0000, 23), // 2001::/23 (Teredo, protocol assignments)
+                (0x2001_0db8_0000_0000_0000_0000_0000_0000, 32), // 2001:db8::/32
+                (0x2002_0000_0000_0000_0000_0000_0000_0000, 16), // 2002::/16 (6to4)
+                (0x3fff_0000_0000_0000_0000_0000_0000_0000, 20), // 3fff::/20
+            ];
+            let n = u128::from(v6);
+            v6_in(n, 0x2000_0000_0000_0000_0000_0000_0000_0000, 3)
+                && !NOT_PUBLIC.iter().any(|&(net, p)| v6_in(n, net, p))
+        }
+    }
+}
+
+/// One HTTPS GET of `path` from `origin`; the body must be at most `max_body` bytes. Unless `allow_private`, only
+/// public addresses of the origin are dialled ([`is_public`]); the address resolved here is the one connected to.
 pub fn get(
     cfg: &Arc<ClientConfig>,
     origin: &Origin,
     path: &str,
     max_body: u64,
+    allow_private: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, FetchError> {
     if !path.starts_with('/') || path.bytes().any(|b| b <= b' ' || b >= 0x7f) {
         return Err(FetchError::Protocol("bad request path".into()));
     }
     let started = Instant::now();
-    let addrs: Vec<_> = (origin.host.as_str(), origin.port)
+    let resolved: Vec<_> = (origin.host.as_str(), origin.port)
         .to_socket_addrs()
         .map_err(|e| FetchError::Io(format!("resolving {}: {e}", origin.host)))?
         .collect();
+    let addrs: Vec<_> = resolved
+        .iter()
+        .copied()
+        .filter(|a| allow_private || is_public(a.ip()))
+        .collect();
+    if addrs.is_empty() && !resolved.is_empty() {
+        return Err(FetchError::Origin(format!(
+            "{} resolves only to non-public addresses (allowed on dev worlds only)",
+            origin.host
+        )));
+    }
     let mut tcp = None;
     let mut last = String::from("no address");
     for a in addrs.iter().take(4) {
@@ -175,7 +250,8 @@ pub fn get(
         .map_err(|e| FetchError::Io(e.to_string()))?;
     let name = ServerName::try_from(origin.host.clone())
         .map_err(|_| FetchError::Origin(origin.host.clone()))?;
-    let conn = ClientConnection::new(cfg.clone(), name).map_err(|e| FetchError::Io(e.to_string()))?;
+    let conn =
+        ClientConnection::new(cfg.clone(), name).map_err(|e| FetchError::Io(e.to_string()))?;
     let mut tls = StreamOwned::new(conn, tcp);
     let host = if origin.host.contains(':') {
         format!("[{}]", origin.host)
@@ -235,16 +311,22 @@ pub fn get(
         if let (Some(h), Some(len)) = (head_end, body_len) {
             let have = u64::try_from(buf.len().saturating_sub(h)).unwrap_or(u64::MAX);
             if have > len {
-                return Err(FetchError::Protocol("body longer than Content-Length".into()));
+                return Err(FetchError::Protocol(
+                    "body longer than Content-Length".into(),
+                ));
             }
         }
     }
     let (Some(h), Some(len)) = (head_end, body_len) else {
-        return Err(FetchError::Protocol("connection closed before the response head".into()));
+        return Err(FetchError::Protocol(
+            "connection closed before the response head".into(),
+        ));
     };
     let body = buf.split_off(h);
     if u64::try_from(body.len()).ok() != Some(len) {
-        return Err(FetchError::Protocol("body shorter than Content-Length".into()));
+        return Err(FetchError::Protocol(
+            "body shorter than Content-Length".into(),
+        ));
     }
     Ok(body)
 }
@@ -255,7 +337,8 @@ fn find_head_end(buf: &[u8]) -> Option<usize> {
 
 /// Parse a response head: `200` only, a single `Content-Length` ≤ `max_body`, no transfer or content coding.
 pub fn parse_head(head: &[u8], max_body: u64) -> Result<u64, FetchError> {
-    let text = core::str::from_utf8(head).map_err(|_| FetchError::Protocol("non-UTF-8 head".into()))?;
+    let text =
+        core::str::from_utf8(head).map_err(|_| FetchError::Protocol("non-UTF-8 head".into()))?;
     let mut lines = text.split("\r\n");
     let status = lines.next().unwrap_or("");
     let mut parts = status.splitn(3, ' ');
@@ -269,7 +352,11 @@ pub fn parse_head(head: &[u8], max_body: u64) -> Result<u64, FetchError> {
         other => return Err(FetchError::Protocol(format!("status {other}"))),
     }
     let mut len = None;
-    for line in lines.take(128) {
+    for (i, line) in lines.enumerate() {
+        // Every header is checked: a coding or a second Content-Length past a cap must not slip through unread.
+        if i >= MAX_HEADERS {
+            return Err(FetchError::Protocol("too many response headers".into()));
+        }
         let Some((k, v)) = line.split_once(':') else {
             return Err(FetchError::Protocol("malformed header".into()));
         };
@@ -290,7 +377,8 @@ pub fn parse_head(head: &[u8], max_body: u64) -> Result<u64, FetchError> {
             len = Some(n);
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             return Err(FetchError::Protocol("transfer codings are refused".into()));
-        } else if k.eq_ignore_ascii_case("content-encoding") && !v.eq_ignore_ascii_case("identity") {
+        } else if k.eq_ignore_ascii_case("content-encoding") && !v.eq_ignore_ascii_case("identity")
+        {
             return Err(FetchError::Protocol("content codings are refused".into()));
         }
     }
@@ -327,6 +415,85 @@ mod tests {
     }
 
     #[test]
+    fn public_addresses() {
+        let public = [
+            "8.8.8.8",
+            "1.1.1.1",
+            "2606:4700::1111",
+            "2a00:1450:4001::200e",
+        ];
+        let not_public = [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "198.18.0.1",
+            "192.0.2.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "ff02::1",
+            "::ffff:8.8.8.8",
+            "::ffff:127.0.0.1",
+            "64:ff9b::808:808",
+            "2001::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+        ];
+        for a in public {
+            assert!(is_public(a.parse().unwrap()), "{a}");
+        }
+        for a in not_public {
+            assert!(!is_public(a.parse().unwrap()), "{a}");
+        }
+    }
+
+    #[test]
+    fn production_fetches_refuse_non_public_origins_before_connecting() {
+        // A listener nobody would reach: if the rule failed, the request would connect and fail differently.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = Origin::parse(&format!("https://{}", l.local_addr().unwrap())).unwrap();
+        let cfg = client_config(None).unwrap();
+        let cancel = AtomicBool::new(false);
+        let r = get(&cfg, &origin, "/v1/blobs/sha256/00", 10, false, &cancel);
+        assert!(
+            matches!(r, Err(FetchError::Origin(ref m)) if m.contains("non-public")),
+            "{r:?}"
+        );
+        l.set_nonblocking(true).unwrap();
+        assert!(l.accept().is_err(), "no connection was made");
+    }
+
+    #[test]
+    fn headers_past_the_cap_are_refused_not_skipped() {
+        // 128 filler headers, then a transfer coding: before the fix the loop stopped reading at 128 lines and
+        // accepted the response as a 1-byte identity body.
+        let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Length: 1");
+        for i in 0..MAX_HEADERS {
+            head.push_str(&format!("\r\nX-Filler-{i}: x"));
+        }
+        head.push_str("\r\nTransfer-Encoding: chunked");
+        assert!(matches!(
+            parse_head(head.as_bytes(), 100),
+            Err(FetchError::Protocol(_))
+        ));
+        // Exactly the cap is fine.
+        let mut head = String::from("HTTP/1.1 200 OK\r\nContent-Length: 1");
+        for i in 0..MAX_HEADERS - 1 {
+            head.push_str(&format!("\r\nX-Filler-{i}: x"));
+        }
+        assert_eq!(parse_head(head.as_bytes(), 100), Ok(1));
+    }
+
+    #[test]
     fn response_heads() {
         let ok = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 12";
         assert_eq!(parse_head(ok, 100), Ok(12));
@@ -345,7 +512,11 @@ mod tests {
             b"SPDY 200",
             b"HTTP/1.1 200 OK\r\nbroken",
         ] {
-            assert!(parse_head(bad, 100).is_err(), "{}", String::from_utf8_lossy(bad));
+            assert!(
+                parse_head(bad, 100).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
         }
     }
 }

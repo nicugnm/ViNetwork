@@ -448,9 +448,16 @@ mod tests {
         let c = parse_natives_file(FILE).unwrap();
         let names: Vec<&str> = c.decls.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["a.echo", "a.file", "a.odd", "a.guess"]);
-        assert_eq!(c.dropped, 4, "handle params, duplicate name, duplicate id, bad name");
+        assert_eq!(
+            c.dropped, 4,
+            "handle params, duplicate name, duplicate id, bad name"
+        );
         let odd = c.decls.iter().find(|d| d.name == "a.odd").unwrap();
-        assert_eq!(odd.class, NativeClass::Unclassified, "unknown classes are never-tier");
+        assert_eq!(
+            odd.class,
+            NativeClass::Unclassified,
+            "unknown classes are never-tier"
+        );
         assert!(c.meta["a.guess"].assumed);
         assert!(parse_natives_file("{").is_err());
         assert!(parse_natives_file(r#"{"format":2,"natives":[]}"#).is_err());
@@ -459,7 +466,10 @@ mod tests {
     #[test]
     fn argument_conversion_is_strict() {
         let n = |ty, v: Value| to_native("t", 0, ty, &v);
-        assert_eq!(n(NativeType::I64, Value::Number(5.0)), Ok(NativeValue::I64(5)));
+        assert_eq!(
+            n(NativeType::I64, Value::Number(5.0)),
+            Ok(NativeValue::I64(5))
+        );
         assert!(n(NativeType::I64, Value::Number(5.5)).is_err());
         assert!(n(NativeType::I64, Value::Number(1e300)).is_err());
         assert!(n(NativeType::F64, Value::Number(f64::NAN)).is_err());
@@ -470,15 +480,15 @@ mod tests {
             ("y", Value::Number(2.0)),
             ("z", Value::Number(3.0)),
         ]);
-        assert_eq!(n(NativeType::Vec3, v3), Ok(NativeValue::Vec3([1.0, 2.0, 3.0])));
-        assert!(
-            n(
-                NativeType::Vec3,
-                Value::record([("x", Value::Number(1.0))])
-            )
-            .is_err()
+        assert_eq!(
+            n(NativeType::Vec3, v3),
+            Ok(NativeValue::Vec3([1.0, 2.0, 3.0]))
         );
-        assert!(to_value("t", NativeValue::Handle(9)).is_err(), "handles never reach scripts");
+        assert!(n(NativeType::Vec3, Value::record([("x", Value::Number(1.0))])).is_err());
+        assert!(
+            to_value("t", NativeValue::Handle(9)).is_err(),
+            "handles never reach scripts"
+        );
         assert!(to_value("t", NativeValue::I64(i64::MAX)).is_err());
     }
 

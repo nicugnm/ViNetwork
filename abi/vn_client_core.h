@@ -19,10 +19,11 @@
 #define VN_CORE_ABI_MAJOR 1
 
 // ABI minor of `vn_client_core.h`.
-#define VN_CORE_ABI_MINOR 1
+#define VN_CORE_ABI_MINOR 2
 
 // `major << 16 | minor`. Minor 1 (wave 2): `vn_core_connect_token`, disconnect reasons 7-9; `vn_core_connect` (the
-// plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`.
+// plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`. Minor 2 (wave 3, additive): client
+// scripting, `vn_core_scripts_enable` and `vn_core_get_script_stats`.
 #define VN_CORE_ABI_VERSION ((VN_CORE_ABI_MAJOR << 16) | VN_CORE_ABI_MINOR)
 
 // Connection states (`vn_core_get_state`, `vn_core_pump_out.state`).
@@ -109,6 +110,9 @@
 // Present in the adapter (`handle` valid).
 #define VN_CORE_ENTITY_SPAWNED 4
 
+// Most trusted manifest keys in `vn_core_scripts_config` [INVENTED].
+#define VN_CORE_SCRIPTS_MAX_KEYS 16
+
 // Opaque client core handle.
 typedef struct vn_core vn_core;
 
@@ -165,6 +169,87 @@ typedef struct vn_core_pump_out {
     // 0.
     uint32_t reserved;
 } vn_core_pump_out;
+
+// Client scripting configuration (input; ABI 1.2). Fields past `struct_size` take defaults; every pointer is
+// borrowed for the call.
+typedef struct vn_core_scripts_config {
+    // `sizeof(vn_core_scripts_config)` of the caller.
+    uint32_t struct_size;
+    // 0 (no flags are defined).
+    uint32_t flags;
+    // The world (consent records are kept per world, resource and capability).
+    uint64_t world_id;
+    // Display name of the world for consent prompts (UTF-8, at most 64 characters are shown).
+    vn_str world_name;
+    // `trusted_key_count` raw 32-byte Ed25519 public keys trusted to sign asset manifests, back to back.
+    const uint8_t *trusted_keys;
+    // Number of keys at `trusted_keys` (1 to `VN_CORE_SCRIPTS_MAX_KEYS`).
+    uint32_t trusted_key_count;
+    // 0.
+    uint32_t reserved;
+    // Local asset cache directory (UTF-8 path); empty = no cache.
+    vn_str cache_dir;
+    // PEM trust anchors for the assets origin; empty = the web PKI roots.
+    vn_str tls_roots_pem;
+} vn_core_scripts_config;
+
+// Client scripting counters (output; ABI 1.2).
+typedef struct vn_core_script_stats {
+    // Caller sets; callee writes at most this many bytes.
+    uint32_t struct_size;
+    // 0.
+    uint32_t reserved;
+    // Resources running.
+    uint64_t resources_running;
+    // Resources that failed to fetch, verify or load.
+    uint64_t resources_failed;
+    // Asset integrity refusals (signature, digest, size, path).
+    uint64_t integrity_failures;
+    // Asset bytes downloaded.
+    uint64_t bytes_downloaded;
+    // Asset objects served from the local cache.
+    uint64_t cache_hits;
+    // Script entries killed by the CPU deadline.
+    uint64_t entries_killed;
+    // Resources suspended (3 kills in 60 s, memory, repeated faults).
+    uint64_t resources_suspended;
+    // Resources stopped for an unenforceable deadline.
+    uint64_t escalations;
+    // Frames whose script phase exceeded the 2 ms soft budget.
+    uint64_t frames_over_budget;
+    // Script time of the last frame (us).
+    uint64_t last_frame_us;
+    // Native calls that reached the adapter.
+    uint64_t native_calls;
+    // Native calls refused.
+    uint64_t native_refused;
+    // Calls of natives the adapter tags [ASSUMED].
+    uint64_t native_assumed;
+    // Natives dropped from the adapter's natives file (invalid entries and the never-tier).
+    uint64_t natives_dropped;
+    // Consent prompts shown.
+    uint64_t consent_prompts;
+    // Consents granted.
+    uint64_t consent_granted;
+    // Consents refused (any reason).
+    uint64_t consent_refused;
+    // Server script events received.
+    uint64_t events_in;
+    // Server script events routed to a running resource.
+    uint64_t events_routed;
+    // Server script events handed to the resource's client VM.
+    uint64_t events_delivered;
+    // Routed server events the runtime refused (no declared schema of that name, invalid payload).
+    uint64_t events_undeliverable;
+    // Server script events dropped (unknown resource, hold full or expired, session ended).
+    uint64_t events_dropped;
+    // Client script events queued to the server.
+    uint64_t events_out;
+    // Client script events refused (rate, size, resource not running).
+    uint64_t events_refused;
+    // Queued client script events the session could not send.
+    uint64_t events_send_failed;
+} vn_core_script_stats;
 
 // Counters (output).
 typedef struct vn_core_stats {
@@ -294,6 +379,27 @@ vn_status vn_core_pump(struct vn_core *core,
                        const struct vn_core_pump_in *input,
                        struct vn_core_pump_out *output)
 VN_ADAPTER_NOEXCEPT;
+
+// Enable client scripting (ABI 1.2): from now on `vn_core_pump` also runs the client script host at the same safe
+// point. The server's resource list names the resources; their files come from its HTTPS assets origin, are
+// verified against a manifest signed by one of `trusted_keys` and run in sandboxed Luau VMs under the client
+// budgets and capability ceiling (contracts sec. 5.10, 5.12). Once per core, in any state.
+//
+// Errors: `VN_E_STATE` if already enabled; `VN_E_INVALID_ARGUMENT` for a bad config (no or too many keys, a key that
+// is not an Ed25519 point, non-UTF-8 strings, bad trust anchors); `VN_E_IO` if the cache directory or the asset
+// worker cannot be set up.
+//
+// # Safety
+// `core` as for [`vn_core_destroy`]; `config` points to a readable `vn_core_scripts_config` with `struct_size` set,
+// whose `trusted_keys` points to `trusted_key_count * 32` readable bytes and whose strings follow the `vn_str`
+// contract.
+vn_status vn_core_scripts_enable(struct vn_core *core, const struct vn_core_scripts_config *config) VN_ADAPTER_NOEXCEPT;
+
+// Client scripting counters (ABI 1.2; works when FAULTED). `VN_E_STATE` if scripting is not enabled.
+//
+// # Safety
+// `core` as for [`vn_core_destroy`]; `out` points to a writable `vn_core_script_stats` with `struct_size` set.
+vn_status vn_core_get_script_stats(const struct vn_core *core, struct vn_core_script_stats *out) VN_ADAPTER_NOEXCEPT;
 
 // Current `VN_CORE_STATE_*` (works when FAULTED).
 //

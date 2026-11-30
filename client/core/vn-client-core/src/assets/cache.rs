@@ -123,8 +123,13 @@ impl AssetCache {
             .filter_map(Result::ok)
             .filter_map(|e| {
                 let m = e.metadata().ok()?;
-                m.is_file()
-                    .then(|| (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), e.path()))
+                m.is_file().then(|| {
+                    (
+                        m.modified().unwrap_or(std::time::UNIX_EPOCH),
+                        m.len(),
+                        e.path(),
+                    )
+                })
             })
             .collect();
         let mut total: u64 = entries.iter().fold(0u64, |a, e| a.saturating_add(e.1));

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Test fixture: a client resource written in TypeScript. client/main.luau and lualib_bundle.luau are the pinned
+# vn-tsc output for client/main.ts (see ../ts-client.vn-tsc.json); the client runs only the Luau.
+[resource]
+name = "ts-hello"
+version = "1.0.0"
+api = "0.1"
+
+[sides.client]
+entry = "client/main.ts"

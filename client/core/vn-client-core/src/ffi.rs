@@ -25,14 +25,17 @@ use std::thread::ThreadId;
 
 use crate::abi::*;
 use crate::adapter::{FfiAdapter, GameAdapter};
-use crate::session::{ClientCore, CoreConfig, DisconnectReason, Event, PumpInput};
+use crate::script::{ClientScripts, ScriptsConfig};
+use crate::session::{ClientCore, CoreConfig, DisconnectReason, Event, PumpInput, PumpOutput};
+use vn_runtime_core::executor::LogLevel;
 
 /// ABI major of `vn_client_core.h`.
 pub const VN_CORE_ABI_MAJOR: u32 = 1;
 /// ABI minor of `vn_client_core.h`.
-pub const VN_CORE_ABI_MINOR: u32 = 1;
+pub const VN_CORE_ABI_MINOR: u32 = 2;
 /// `major << 16 | minor`. Minor 1 (wave 2): `vn_core_connect_token`, disconnect reasons 7-9; `vn_core_connect` (the
-/// plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`.
+/// plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`. Minor 2 (wave 3, additive): client
+/// scripting, `vn_core_scripts_enable` and `vn_core_get_script_stats`.
 pub const VN_CORE_ABI_VERSION: u32 = (VN_CORE_ABI_MAJOR << 16) | VN_CORE_ABI_MINOR;
 
 /// Connection states (`vn_core_get_state`, `vn_core_pump_out.state`).
@@ -225,10 +228,102 @@ pub struct vn_core_entity {
     pub flags: u32,
 }
 
+/// Client scripting configuration (input; ABI 1.2). Fields past `struct_size` take defaults; every pointer is
+/// borrowed for the call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct vn_core_scripts_config {
+    /// `sizeof(vn_core_scripts_config)` of the caller.
+    pub struct_size: u32,
+    /// 0 (no flags are defined).
+    pub flags: u32,
+    /// The world (consent records are kept per world, resource and capability).
+    pub world_id: u64,
+    /// Display name of the world for consent prompts (UTF-8, at most 64 characters are shown).
+    pub world_name: vn_str,
+    /// `trusted_key_count` raw 32-byte Ed25519 public keys trusted to sign asset manifests, back to back.
+    pub trusted_keys: *const u8,
+    /// Number of keys at `trusted_keys` (1 to `VN_CORE_SCRIPTS_MAX_KEYS`).
+    pub trusted_key_count: u32,
+    /// 0.
+    pub reserved: u32,
+    /// Local asset cache directory (UTF-8 path); empty = no cache.
+    pub cache_dir: vn_str,
+    /// PEM trust anchors for the assets origin; empty = the web PKI roots.
+    pub tls_roots_pem: vn_str,
+}
+
+/// Most trusted manifest keys in `vn_core_scripts_config` [INVENTED].
+pub const VN_CORE_SCRIPTS_MAX_KEYS: u32 = 16;
+
+/// Client scripting counters (output; ABI 1.2).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct vn_core_script_stats {
+    /// Caller sets; callee writes at most this many bytes.
+    pub struct_size: u32,
+    /// 0.
+    pub reserved: u32,
+    /// Resources running.
+    pub resources_running: u64,
+    /// Resources that failed to fetch, verify or load.
+    pub resources_failed: u64,
+    /// Asset integrity refusals (signature, digest, size, path).
+    pub integrity_failures: u64,
+    /// Asset bytes downloaded.
+    pub bytes_downloaded: u64,
+    /// Asset objects served from the local cache.
+    pub cache_hits: u64,
+    /// Script entries killed by the CPU deadline.
+    pub entries_killed: u64,
+    /// Resources suspended (3 kills in 60 s, memory, repeated faults).
+    pub resources_suspended: u64,
+    /// Resources stopped for an unenforceable deadline.
+    pub escalations: u64,
+    /// Frames whose script phase exceeded the 2 ms soft budget.
+    pub frames_over_budget: u64,
+    /// Script time of the last frame (us).
+    pub last_frame_us: u64,
+    /// Native calls that reached the adapter.
+    pub native_calls: u64,
+    /// Native calls refused.
+    pub native_refused: u64,
+    /// Calls of natives the adapter tags [ASSUMED].
+    pub native_assumed: u64,
+    /// Natives dropped from the adapter's natives file (invalid entries and the never-tier).
+    pub natives_dropped: u64,
+    /// Consent prompts shown.
+    pub consent_prompts: u64,
+    /// Consents granted.
+    pub consent_granted: u64,
+    /// Consents refused (any reason).
+    pub consent_refused: u64,
+    /// Server script events received.
+    pub events_in: u64,
+    /// Server script events routed to a running resource.
+    pub events_routed: u64,
+    /// Server script events handed to the resource's client VM.
+    pub events_delivered: u64,
+    /// Routed server events the runtime refused (no declared schema of that name, invalid payload).
+    pub events_undeliverable: u64,
+    /// Server script events dropped (unknown resource, hold full or expired, session ended).
+    pub events_dropped: u64,
+    /// Client script events queued to the server.
+    pub events_out: u64,
+    /// Client script events refused (rate, size, resource not running).
+    pub events_refused: u64,
+    /// Queued client script events the session could not send.
+    pub events_send_failed: u64,
+}
+
 const V1_SIZE_CORE_CONFIG: u32 = 48;
 const V1_SIZE_PUMP_IN: u32 = 32;
 const V1_SIZE_PUMP_OUT: u32 = 32;
 const V1_SIZE_STATS: u32 = 128;
+/// `vn_core_scripts_config` as introduced in ABI 1.2.
+const V1_2_SIZE_SCRIPTS_CONFIG: u32 = 80;
+/// `vn_core_script_stats` as introduced in ABI 1.2.
+const V1_2_SIZE_SCRIPT_STATS: u32 = 208;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -238,6 +333,8 @@ const _: () = {
     assert!(size_of::<vn_core_stats>() == V1_SIZE_STATS as usize);
     assert!(size_of::<vn_core_event>() == 24);
     assert!(size_of::<vn_core_entity>() == 24);
+    assert!(size_of::<vn_core_scripts_config>() == V1_2_SIZE_SCRIPTS_CONFIG as usize);
+    assert!(size_of::<vn_core_script_stats>() == V1_2_SIZE_SCRIPT_STATS as usize);
 };
 
 type LogCallback = (unsafe extern "C" fn(*mut c_void, u32, vn_str), *mut c_void);
@@ -245,6 +342,8 @@ type LogCallback = (unsafe extern "C" fn(*mut c_void, u32, vn_str), *mut c_void)
 struct Inner {
     core: ClientCore,
     adapter: FfiAdapter,
+    /// Client scripting, once the host enabled it (`vn_core_scripts_enable`).
+    scripts: Option<ClientScripts>,
 }
 
 /// Opaque client core handle.
@@ -470,7 +569,11 @@ pub unsafe extern "C" fn vn_core_create(
             faulted: Cell::new(false),
             allow_faults: flags & VN_CORE_FLAG_ALLOW_FAULT_INJECTION != 0,
             log,
-            inner: RefCell::new(Inner { core, adapter: fa }),
+            inner: RefCell::new(Inner {
+                core,
+                adapter: fa,
+                scripts: None,
+            }),
         });
         let assumed = caps.supported & !caps.confirmed;
         for bit in 0..VN_CAP_COUNT_V1 {
@@ -627,6 +730,28 @@ pub unsafe extern "C" fn vn_core_pump(
             Ok(o) => o,
             Err(e) => return fail(e.status(), e.to_string()),
         };
+        // Client scripting at the same safe point, after the session work (ADR-0005 sec. 5).
+        if let Some(scripts) = i.scripts.as_mut() {
+            scripts.pump(
+                &mut i.core,
+                &mut i.adapter as &mut dyn GameAdapter,
+                &pin,
+                &o,
+            );
+            for l in scripts.take_logs() {
+                let level = match l.level {
+                    LogLevel::Error => VN_LOG_ERROR,
+                    LogLevel::Warn => VN_LOG_WARN,
+                    _ => VN_LOG_INFO,
+                };
+                let who = l.resource.as_ref().map_or("host", |r| r.as_str());
+                c.log(level, &format!("script {who}: {}", l.message));
+            }
+        }
+        let o = PumpOutput {
+            state: i.core.state().to_abi(),
+            ..o
+        };
         if output.is_null() {
             return VN_OK;
         }
@@ -642,6 +767,211 @@ pub unsafe extern "C" fn vn_core_pump(
         };
         // SAFETY: non-null output with struct_size set (contract).
         unsafe { write_sized(output, out, V1_SIZE_PUMP_OUT, |v, n| v.struct_size = n) }
+    })
+}
+
+/// Borrowed UTF-8 of a config string (`vn_str`), empty allowed.
+///
+/// # Safety
+/// `s` must satisfy the `vn_str` contract (null with `len == 0`, or `len` readable bytes).
+unsafe fn config_str<'a>(s: vn_str, what: &str) -> Result<&'a str, vn_status> {
+    if s.len == 0 {
+        return Ok("");
+    }
+    // SAFETY: forwarded contract.
+    unsafe { s.as_str() }.ok_or_else(|| fail(VN_E_INVALID_ARGUMENT, format!("{what} is not UTF-8")))
+}
+
+/// Enable client scripting (ABI 1.2): from now on `vn_core_pump` also runs the client script host at the same safe
+/// point. The server's resource list names the resources; their files come from its HTTPS assets origin, are
+/// verified against a manifest signed by one of `trusted_keys` and run in sandboxed Luau VMs under the client
+/// budgets and capability ceiling (contracts sec. 5.10, 5.12). Once per core, in any state.
+///
+/// Errors: `VN_E_STATE` if already enabled; `VN_E_INVALID_ARGUMENT` for a bad config (no or too many keys, a key that
+/// is not an Ed25519 point, non-UTF-8 strings, bad trust anchors); `VN_E_IO` if the cache directory or the asset
+/// worker cannot be set up.
+///
+/// # Safety
+/// `core` as for [`vn_core_destroy`]; `config` points to a readable `vn_core_scripts_config` with `struct_size` set,
+/// whose `trusted_keys` points to `trusted_key_count * 32` readable bytes and whose strings follow the `vn_str`
+/// contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vn_core_scripts_enable(
+    core: *mut vn_core,
+    config: *const vn_core_scripts_config,
+) -> vn_status {
+    // SAFETY: forwarded contract.
+    let c = try_status!(unsafe { core_ref(core, false) });
+    ffi_guard(Some(c), || {
+        if config.is_null() {
+            return fail(VN_E_INVALID_ARGUMENT, "null scripts config");
+        }
+        // SAFETY: non-null and readable (contract); size checked before the full read.
+        let size = unsafe { config.cast::<u32>().read() };
+        if size < V1_2_SIZE_SCRIPTS_CONFIG {
+            return fail(
+                VN_E_INVALID_ARGUMENT,
+                "vn_core_scripts_config.struct_size below the ABI 1.2 size",
+            );
+        }
+        // SAFETY: at least the 1.2 struct is present.
+        let cfg = unsafe { config.read() };
+        if cfg.flags != 0 || cfg.reserved != 0 {
+            return fail(VN_E_INVALID_ARGUMENT, "unknown scripts flags");
+        }
+        if cfg.trusted_key_count == 0
+            || cfg.trusted_key_count > VN_CORE_SCRIPTS_MAX_KEYS
+            || cfg.trusted_keys.is_null()
+        {
+            return fail(
+                VN_E_INVALID_ARGUMENT,
+                "between 1 and 16 trusted manifest keys are required",
+            );
+        }
+        // SAFETY: `trusted_keys` points to `trusted_key_count * 32` readable bytes (contract); the count is <= 16.
+        let raw = unsafe {
+            core::slice::from_raw_parts(cfg.trusted_keys, (cfg.trusted_key_count as usize) * 32)
+        };
+        let keys: Vec<[u8; 32]> = raw.as_chunks::<32>().0.to_vec();
+        // SAFETY: the strings follow the vn_str contract (borrowed for the call); copied below.
+        let world_name = try_status!(unsafe { config_str(cfg.world_name, "world_name") });
+        // SAFETY: as above.
+        let cache_dir = try_status!(unsafe { config_str(cfg.cache_dir, "cache_dir") });
+        // SAFETY: as above.
+        let roots = try_status!(unsafe { config_str(cfg.tls_roots_pem, "tls_roots_pem") });
+        let Ok(mut guard) = c.inner.try_borrow_mut() else {
+            return fail(VN_E_STATE, "re-entrant call");
+        };
+        if guard.scripts.is_some() {
+            return fail(VN_E_STATE, "client scripting is already enabled");
+        }
+        if cfg.world_id == 0 {
+            return fail(VN_E_INVALID_ARGUMENT, "world_id 0");
+        }
+        let scripts = ClientScripts::new(ScriptsConfig {
+            trusted_manifest_keys: keys,
+            tls_roots_pem: (!roots.is_empty()).then(|| roots.as_bytes().to_vec()),
+            cache_dir: (!cache_dir.is_empty()).then(|| std::path::PathBuf::from(cache_dir)),
+            world_id: vn_types::WorldId::new(cfg.world_id),
+            world_name: world_name.to_owned(),
+            fuel: None,
+            fetch: None,
+        });
+        match scripts {
+            Ok(s) => {
+                guard.scripts = Some(s);
+                VN_OK
+            }
+            Err(e) if e.is_config() => fail(VN_E_INVALID_ARGUMENT, e.to_string()),
+            Err(e) => fail(VN_E_IO, e.to_string()),
+        }
+    })
+}
+
+/// Declare the typed net events of `resource` on a core whose scripting is enabled: a Rust-only helper for Rust hosts
+/// of the C ABI (it is not `extern "C"` and not in `vn_client_core.h`). It applies when the resource next loads.
+/// TODO(M2-idl): the resource's compiled event schemas ship in its signed assets and replace this.
+///
+/// # Safety
+/// `core` as for [`vn_core_destroy`], called on the core's thread outside `vn_core_pump`.
+pub unsafe fn declare_script_events(
+    core: *mut vn_core,
+    resource: vn_types::ResourceId,
+    events: Vec<vn_runtime_core::schema::EventSchema>,
+) -> vn_status {
+    // SAFETY: forwarded contract.
+    let c = try_status!(unsafe { core_ref(core, false) });
+    ffi_guard(Some(c), || {
+        let Ok(mut i) = c.inner.try_borrow_mut() else {
+            return fail(VN_E_STATE, "re-entrant call");
+        };
+        match i.scripts.as_mut() {
+            Some(s) => {
+                s.declare_events(resource, events);
+                VN_OK
+            }
+            None => fail(VN_E_STATE, "client scripting is not enabled"),
+        }
+    })
+}
+
+/// Queue a client command (`/say hi` → `name = "say"`, `args = ["hi"]`) for the next scripted frame: a Rust-only
+/// helper for Rust hosts of the C ABI (not `extern "C"`, not in `vn_client_core.h`; TODO(M2): a command entry in the
+/// adapter ABI's input path). `VN_E_INVALID_ARGUMENT` for a bad name or a full queue.
+///
+/// # Safety
+/// `core` as for [`vn_core_destroy`], called on the core's thread outside `vn_core_pump`.
+pub unsafe fn run_script_command(core: *mut vn_core, name: &str, args: Vec<String>) -> vn_status {
+    // SAFETY: forwarded contract.
+    let c = try_status!(unsafe { core_ref(core, false) });
+    ffi_guard(Some(c), || {
+        let Ok(mut i) = c.inner.try_borrow_mut() else {
+            return fail(VN_E_STATE, "re-entrant call");
+        };
+        match i.scripts.as_mut().map(|s| s.run_command(name, args)) {
+            Some(true) => VN_OK,
+            Some(false) => fail(
+                VN_E_INVALID_ARGUMENT,
+                "not a command name, or the queue is full",
+            ),
+            None => fail(VN_E_STATE, "client scripting is not enabled"),
+        }
+    })
+}
+
+/// Client scripting counters (ABI 1.2; works when FAULTED). `VN_E_STATE` if scripting is not enabled.
+///
+/// # Safety
+/// `core` as for [`vn_core_destroy`]; `out` points to a writable `vn_core_script_stats` with `struct_size` set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vn_core_get_script_stats(
+    core: *const vn_core,
+    out: *mut vn_core_script_stats,
+) -> vn_status {
+    // SAFETY: forwarded contract.
+    let c = try_status!(unsafe { core_ref(core, true) });
+    ffi_guard(Some(c), || {
+        if out.is_null() {
+            return fail(VN_E_INVALID_ARGUMENT, "null out");
+        }
+        let Ok(i) = c.inner.try_borrow() else {
+            return fail(VN_E_STATE, "re-entrant call");
+        };
+        let Some(scripts) = i.scripts.as_ref() else {
+            return fail(VN_E_STATE, "client scripting is not enabled");
+        };
+        let s = scripts.stats();
+        let v = vn_core_script_stats {
+            struct_size: 0,
+            reserved: 0,
+            resources_running: s.resources_running,
+            resources_failed: s.resources_failed,
+            integrity_failures: s.integrity_failures,
+            bytes_downloaded: s.bytes_downloaded,
+            cache_hits: s.cache_hits,
+            entries_killed: s.entries_killed,
+            resources_suspended: s.resources_suspended,
+            escalations: s.escalations,
+            frames_over_budget: s.frames_over_budget,
+            last_frame_us: s.last_frame_us,
+            native_calls: s.native_calls,
+            native_refused: s.native_refused,
+            native_assumed: s.native_assumed,
+            natives_dropped: s.natives_dropped,
+            consent_prompts: s.consent_prompts,
+            consent_granted: s.consent_granted,
+            consent_refused: s.consent_refused,
+            events_in: s.events_in,
+            events_routed: s.events_routed,
+            events_delivered: s.events_delivered,
+            events_undeliverable: s.events_undeliverable,
+            events_dropped: s.events_dropped,
+            events_out: s.events_out,
+            events_refused: s.events_refused,
+            events_send_failed: s.events_send_failed,
+        };
+        // SAFETY: non-null output with struct_size set (contract).
+        unsafe { write_sized(out, v, V1_2_SIZE_SCRIPT_STATS, |v, n| v.struct_size = n) }
     })
 }
 

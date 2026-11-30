@@ -4,23 +4,31 @@
 //!
 //! | Concern | Where |
 //! |---|---|
-//! | Resources: the server's `ResourceList` → HTTPS download, signed manifest, per-file hashes, cache | [`crate::assets`] |
+//! | The session: [`ClientScripts::pump`] runs after `ClientCore::pump` in the same frame callback; scripts live exactly as long as the session (`IN_SESSION`), the world's profile comes from `Welcome` | [`ClientScripts::pump`] |
+//! | Resources: the server's `ResourceList` → HTTPS download, signed manifest, per-file hashes, cache; production worlds only from public addresses (contracts §5.12 address rule), dev worlds also from private ones | [`crate::assets`] |
 //! | Bundles: sources only (Luau, and TypeScript compiled to Luau by `vn-tsc`: a `.ts` entry runs its `.luau` output); never bytecode, never `eval` | the runtime's ingestion; [`ClientScripts::load_verified`] |
 //! | Budgets (contracts §5.10): 2 ms per frame soft aggregate, 8 ms per entry hard, 0.1/0.25/1 ms and 8/32/96 MB per class, 3 kills in 60 s suspend; plus an escalation for an entry the interrupt cannot stop | the runtime's ledger; [`ClientScripts::frame`] |
-//! | Client ceiling and native safety classes (contracts §5.12, ADR-0006 §7): server-scope capabilities never bind; never-tier natives never resolve; grantable ones need the operator's approval; consent-gated ones need the player | the runtime's `EffectiveCaps` / `NativeTable`; [`natives`], [`consent`] |
+//! | Client ceiling and native safety classes (contracts §5.12, ADR-0006 §7): server-scope capabilities never bind; never-tier natives never resolve; grantable ones need the operator's approval; consent-gated ones need the player, at most [`consent::MAX_PROMPTS_PER_SESSION`] prompts a session | the runtime's `EffectiveCaps` / `NativeTable`; [`natives`], [`consent`] |
 //! | Natives over the adapter ABI (ADR-0005 §9 placeholder, D1) | [`natives::AdapterNatives`] |
-//! | Net events to and from the server | [`crate::scriptwire`]; [`ClientScripts::emit`], [`ClientScripts::on_server_event`] |
+//! | Net events to and from the server | [`crate::scriptwire`]; [`ClientScripts::on_server_event`], the `vn:net/client` host, [`ClientScripts::emit`] |
 //!
-//! **Runtime gaps (wave 3, reported as NEEDS):** `vn-runtime-core`/`vn-runtime-luau` bind `net.on`/`net.emit` only on
-//! server sides and have no host-side entry that delivers a server event into a client VM, nor a client → server net
-//! host. Server events therefore reach this host, are validated and routed to their resource, and are then counted
-//! as undeliverable ([`ScriptStats::events_undeliverable`]); [`ClientScripts::emit`] is the outbound seam the
-//! runtime's client net host will call. Client event schemas come from the IDL (TODO(M2-idl)).
+//! **Net events:** server events arrive on EVENTS, wait while their resource loads, are routed to it and handed to
+//! the runtime ([`vn_runtime_core::executor::Executor::deliver_server_event`]), which checks the resource's declared
+//! `*->client` schema and runs its `net.on` handlers; a client VM's `net.emit` passes the runtime's guard (declared
+//! `client->*` schema, payload, rate) and this host's `vn:net/client` host, which queues it for EVENTS (≤ 16 KB).
+//! The declared schemas ship with the resource's signed assets (`events.json`, written by `vn build` from its WIT
+//! schema; `vn_runtime_core::declared`); a host may add more with [`ClientScripts::declare_events`]. Without them a
+//! resource neither receives nor sends net events.
+//!
+//! **World view:** `vn:entities/view` and `vn:state/client-view` are answered from the session: the local player
+//! (`[INVENTED]`: the SessionId, which is the PlayerId dev worlds assign) and its avatar's wire id, the mirrored
+//! entities; script components and replicated state records are not mirrored to clients yet (they read as absent).
+//! Client commands (`vn:mgmt/commands`) run through [`ClientScripts::run_command`].
 
 pub mod consent;
 pub mod natives;
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -30,13 +38,16 @@ use std::time::Instant;
 use vn_runtime_core::bundle::Bundle;
 use vn_runtime_core::capability::{Approval, Capability};
 use vn_runtime_core::ceiling::{NativeDecl, NativeTable};
-use vn_runtime_core::executor::{Executor, ExecutorConfig, LoadRequest, LogLevel};
-use vn_runtime_core::host::{Clock, Hosts, NoEntities};
+use vn_runtime_core::executor::{Escalation, Executor, ExecutorConfig, LoadRequest, LogLevel};
+use vn_runtime_core::host::{CallerContext, Clock, Hosts, NoEntities};
 use vn_runtime_core::idem::TokenBucket;
+use vn_runtime_core::idl::{ApiHosts, Val, val_to_value};
 use vn_runtime_core::manifest::{ApiVersion, Manifest};
 use vn_runtime_core::provenance::PublisherId;
+use vn_runtime_core::schema::EventSchema;
 use vn_runtime_core::side::{Profile, Side};
 use vn_runtime_core::value::Value;
+use vn_runtime_core::vn_api;
 use vn_runtime_luau::LuauFactory;
 use vn_types::{NodeId, ResourceId, WorldId};
 
@@ -44,22 +55,24 @@ use crate::adapter::GameAdapter;
 use crate::assets::cache::{AssetCache, DEFAULT_MAX_BYTES};
 use crate::assets::verify::{TrustedKeys, VerifiedManifest, VerifyLimits};
 use crate::assets::{AssetConfig, AssetPipeline, Fetch, FetchJob, FetchOutcome, HttpsFetch};
-use crate::scriptwire::{ResourceList, ScriptEvent, encode_value};
+use crate::scriptwire::{ResourceList, ScriptEvent};
+use crate::session::{ClientCore, ConnState, PumpInput, PumpOutput};
 
 use self::consent::{ConsentFlow, Decision, kind_of};
 use self::natives::{AdapterNatives, AdapterSlot, NativeCatalog, parse_natives_file};
 
 /// The resource manifest file inside a resource's assets.
 pub const RESOURCE_MANIFEST: &str = "vn-resource.toml";
-/// The script API this client host offers (ADR-0006 §4; the resource's `api` must be supported by it).
-pub const HOST_API: ApiVersion = ApiVersion { major: 1, minor: 4 };
+/// The script API this client host offers (ADR-0006 §4; the resource's `api` must be supported by it): the generated
+/// SDK's train, the same as the server's executors (the wave-2 value 1.4 refused every resource built against
+/// `sdk/api`, which declares `api = "0.1"`).
+pub const HOST_API: ApiVersion = vn_runtime_core::HOST_API;
 /// Contracts §5.10: client scripts 2 ms per frame (soft aggregate).
 pub const FRAME_SOFT_BUDGET: Duration = Duration::from_millis(2);
-/// Contracts §5.10: 8 ms per entry (hard). A frame's script phase longer than [`ESCALATE_FACTOR`] times this is an
-/// unenforceable deadline (an entry stuck in a long builtin the interrupt cannot stop, T4code-24).
+/// Contracts §5.10: 8 ms per entry (hard). An entry that runs past `vn_runtime_core::executor::UNENFORCEABLE_FACTOR`
+/// times its deadline (a long builtin the interrupt cannot stop, T4code-24) is an unenforceable deadline: the runtime
+/// restarts the VM and reports an `Escalation`, and this host then stops the resource (contracts §5.10).
 pub const ENTRY_HARD_DEADLINE: Duration = Duration::from_millis(8);
-/// See [`ENTRY_HARD_DEADLINE`] [INVENTED].
-pub const ESCALATE_FACTOR: u32 = 4;
 /// Server events held while their resource is still loading [INVENTED].
 pub const MAX_HELD_EVENTS: usize = 256;
 /// How long a held event waits for its resource [INVENTED].
@@ -144,7 +157,10 @@ pub struct ScriptStats {
     pub events_in: u64,
     /// Server events routed to a running resource.
     pub events_routed: u64,
-    /// Server events that reached their resource but could not enter the VM (runtime gap).
+    /// Server events handed to the resource's client VM (`vn:net/client-dispatch#on-event`).
+    pub events_delivered: u64,
+    /// Server events routed to their resource that the runtime refused (no declared `*->client` schema of that
+    /// name, an invalid payload, a resource without a client VM).
     pub events_undeliverable: u64,
     /// Server events dropped (unknown resource, hold full or expired).
     pub events_dropped: u64,
@@ -152,6 +168,12 @@ pub struct ScriptStats {
     pub events_out: u64,
     /// Outbound events refused (rate, size, unknown resource).
     pub events_refused: u64,
+    /// Queued outbound events the session could not send (it ended, or its channel refused them).
+    pub events_send_failed: u64,
+    /// Sessions whose scripts were torn down when the session ended.
+    pub sessions_ended: u64,
+    /// Client commands delivered ([`ClientScripts::run_command`]).
+    pub commands_run: u64,
 }
 
 /// Where a resource is.
@@ -174,6 +196,8 @@ pub enum ResourceStatus {
 #[derive(Debug)]
 struct Prepared {
     has_client: bool,
+    /// The events the resource's assets declare (`events.json`).
+    events: Vec<EventSchema>,
     manifest: Manifest,
     bundle: Bundle,
     approval: Approval,
@@ -221,13 +245,119 @@ fn wall_now() -> Duration {
         .unwrap_or_default()
 }
 
+/// Client → server emits of client VMs waiting for the session.
+#[derive(Debug, Default)]
+struct VmOutbox {
+    queue: VecDeque<ScriptEvent>,
+    refused: u64,
+}
+
+/// The client executor's `vn:net/client` host: `net.emit` of a client VM, after the runtime's guard checked the
+/// resource's declared `client->*` schema, the payload and the rate. Queued here (≤ [`MAX_OUTBOUND`], ≤ 16 KB on the
+/// wire, contracts §5.11) and sent by [`ClientScripts::pump`] on EVENTS.
+struct ClientNet {
+    outbox: Rc<RefCell<VmOutbox>>,
+}
+
+impl vn_api::net::client::Host<CallerContext> for ClientNet {
+    fn emit(&self, ctx: &CallerContext, schema: vn_api::types::core::SchemaId, payload: Val) {
+        let ev = ScriptEvent {
+            resource: ctx.resource().clone(),
+            event: schema,
+            payload: val_to_value(&payload),
+        };
+        let Ok(mut o) = self.outbox.try_borrow_mut() else {
+            return;
+        };
+        if ev.seal_c2s().is_err() || o.queue.len() >= MAX_OUTBOUND {
+            o.refused = o.refused.saturating_add(1);
+            return;
+        }
+        o.queue.push_back(ev);
+    }
+}
+
+/// What client VMs see of the world (`vn:entities/view`, `vn:state/client-view`), refreshed from the session
+/// before every scripted frame.
+#[derive(Debug, Default)]
+struct WorldView {
+    player: u64,
+    ped: Option<u64>,
+    entities: BTreeSet<u64>,
+}
+
+struct ClientView {
+    world: Rc<RefCell<WorldView>>,
+}
+
+impl vn_api::entities::view::Host<CallerContext> for ClientView {
+    fn exists(&self, _ctx: &CallerContext, e: vn_api::types::core::EntityId) -> bool {
+        self.world
+            .try_borrow()
+            .is_ok_and(|w| w.entities.contains(&e.0))
+    }
+    fn position(
+        &self,
+        _ctx: &CallerContext,
+        _e: vn_api::types::core::EntityId,
+    ) -> Option<vn_api::types::core::Vec3> {
+        // TODO(M2): positions from the interpolation buffer (the adapter owns rendered positions).
+        None
+    }
+    fn component(
+        &self,
+        _ctx: &CallerContext,
+        _e: vn_api::types::core::EntityId,
+        _schema: vn_api::types::core::SchemaId,
+    ) -> Option<Val> {
+        // TODO(M2): script components are not replicated to clients yet.
+        None
+    }
+    fn local_player(&self, _ctx: &CallerContext) -> vn_api::types::core::PlayerId {
+        vn_api::types::core::PlayerId(self.world.try_borrow().map_or(0, |w| w.player))
+    }
+    fn local_ped(&self, _ctx: &CallerContext) -> Option<vn_api::types::core::EntityId> {
+        self.world
+            .try_borrow()
+            .ok()
+            .and_then(|w| w.ped)
+            .map(vn_api::types::core::EntityId)
+    }
+}
+
+impl vn_api::state::client_view::Host<CallerContext> for ClientView {
+    fn get(
+        &self,
+        _ctx: &CallerContext,
+        _schema: vn_api::types::core::SchemaId,
+        _key: String,
+    ) -> Option<Val> {
+        // TODO(M2): replicated state records are not mirrored to clients yet.
+        None
+    }
+}
+
 /// Why scripting could not start.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScriptError(pub String);
+pub enum ScriptError {
+    /// The configuration is invalid (keys, trust anchors).
+    Config(String),
+    /// The cache directory or the asset worker could not be set up.
+    Io(String),
+}
+
+impl ScriptError {
+    /// A configuration error (the host passed something invalid).
+    pub fn is_config(&self) -> bool {
+        matches!(self, ScriptError::Config(_))
+    }
+}
 
 impl core::fmt::Display for ScriptError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            ScriptError::Config(m) | ScriptError::Io(m) => f.write_str(m),
+        }
     }
 }
 
@@ -266,6 +396,17 @@ pub struct ClientScripts {
     logs: VecDeque<ScriptLog>,
     indicator: u32,
     started_now: BTreeSet<ResourceId>,
+    in_session: bool,
+    /// Counters of executors (and their natives hosts) already dropped: (kills, native calls, refused, assumed).
+    folded: (u64, u64, u64, u64),
+    /// Client → server emits of client VMs (the `vn:net/client` host).
+    vm_outbox: Rc<RefCell<VmOutbox>>,
+    world_view: Rc<RefCell<WorldView>>,
+    commands: VecDeque<(String, Vec<String>)>,
+    /// Escalations the runtime reported (its escalation hook), handled after the frame.
+    escalated: Rc<RefCell<Vec<Escalation>>>,
+    /// Event schemas the host declared per resource (TODO(M2-idl): compiled schemas shipped with the resource).
+    event_schemas: BTreeMap<ResourceId, Vec<EventSchema>>,
     stats: ScriptStats,
 }
 
@@ -284,18 +425,24 @@ impl ClientScripts {
     pub fn new(cfg: ScriptsConfig) -> Result<ClientScripts, ScriptError> {
         let (trusted, bad) = TrustedKeys::from_raw(&cfg.trusted_manifest_keys);
         if bad > 0 {
-            return Err(ScriptError(format!("{bad} trusted manifest key(s) are not Ed25519 keys")));
+            return Err(ScriptError::Config(format!(
+                "{bad} trusted manifest key(s) are not Ed25519 keys"
+            )));
+        }
+        if trusted.is_empty() {
+            return Err(ScriptError::Config("no trusted manifest keys".into()));
         }
         let fetch: Box<dyn Fetch> = match cfg.fetch {
             Some(f) => f,
             None => Box::new(
-                HttpsFetch::new(cfg.tls_roots_pem.as_deref()).map_err(|e| ScriptError(e.to_string()))?,
+                HttpsFetch::new(cfg.tls_roots_pem.as_deref())
+                    .map_err(|e| ScriptError::Config(e.to_string()))?,
             ),
         };
         let cache = match &cfg.cache_dir {
             Some(d) => Some(
                 AssetCache::open(d, DEFAULT_MAX_BYTES)
-                    .map_err(|e| ScriptError(format!("asset cache: {}", e.0)))?,
+                    .map_err(|e| ScriptError::Io(format!("asset cache: {}", e.0)))?,
             ),
             None => None,
         };
@@ -305,7 +452,7 @@ impl ClientScripts {
             cache,
             limits: VerifyLimits::default(),
         })
-        .map_err(|e| ScriptError(format!("asset worker: {e}")))?;
+        .map_err(|e| ScriptError::Io(format!("asset worker: {e}")))?;
         Ok(ClientScripts {
             world: cfg.world_id,
             fuel: cfg.fuel,
@@ -331,19 +478,183 @@ impl ClientScripts {
             logs: VecDeque::new(),
             indicator: 0,
             started_now: BTreeSet::new(),
+            in_session: false,
+            folded: (0, 0, 0, 0),
+            vm_outbox: Rc::new(RefCell::new(VmOutbox::default())),
+            world_view: Rc::new(RefCell::new(WorldView::default())),
+            commands: VecDeque::new(),
+            escalated: Rc::new(RefCell::new(Vec::new())),
+            event_schemas: BTreeMap::new(),
             stats: ScriptStats::default(),
         })
+    }
+
+    fn fold_executor_counters(&mut self) {
+        let s = self.stats();
+        self.folded = (
+            s.entries_killed,
+            s.native_calls,
+            s.native_refused,
+            s.native_assumed,
+        );
+        self.stats.resources_suspended = 0;
+    }
+
+    /// One frame of client scripting, called right after [`ClientCore::pump`] inside the same frame callback (the
+    /// adapter's safe point, ADR-0005 §5) with that pump's input and output.
+    ///
+    /// - When the session reaches `IN_SESSION`, the world's profile comes from `Welcome` (dev worlds never grant
+    ///   consent-gated capabilities).
+    /// - The resource list and the server script events the core received go to this host; the host's frame runs
+    ///   when the world is ready (world calls fail during loading); queued client → server events go back to the
+    ///   core on EVENTS.
+    /// - When the session ends (disconnect, kick, fault), every resource stops, the executor and its VMs are dropped
+    ///   and pending events are discarded: a world's scripts never outlive its session. The next session starts
+    ///   from its own resource list (verified files come from the cache).
+    pub fn pump(
+        &mut self,
+        core: &mut ClientCore,
+        adapter: &mut dyn GameAdapter,
+        input: &PumpInput,
+        out: &PumpOutput,
+    ) {
+        let in_session = core.state() == ConnState::InSession;
+        self.clock.t.set(FrameTime {
+            now_us: input.time_us,
+            tick: u64::from(out.server_tick),
+        });
+        let slot = self.slot.clone();
+        slot.enter(adapter, || {
+            if !in_session {
+                if self.in_session {
+                    self.end_session();
+                }
+                return;
+            }
+            if !self.in_session {
+                self.in_session = true;
+                let dev = core.profile() == Some(vn_proto::control::Profile::Dev);
+                self.set_profile(dev);
+            }
+            if let Ok(mut w) = self.world_view.try_borrow_mut() {
+                w.player = core.session();
+                w.entities.clear();
+                w.ped = None;
+                for e in core.entities() {
+                    let id = e.id.get();
+                    if e.own_avatar {
+                        w.ped = Some(id);
+                    }
+                    if w.entities.len() < 1 << 16 {
+                        w.entities.insert(id);
+                    }
+                }
+            }
+            if let Some(list) = core.take_resource_list() {
+                self.on_resource_list(list);
+            }
+            for ev in core.take_script_events() {
+                self.on_server_event(ev);
+            }
+            if input.world_ready {
+                self.frame_at_safe_point(input.time_us);
+            }
+        });
+        for ev in self.take_outbound() {
+            if core.send_script_event(&ev).is_err() {
+                self.stats.events_send_failed = self.stats.events_send_failed.saturating_add(1);
+            }
+        }
+    }
+
+    /// Stop every resource and drop the executor (the session ended). Runs at the safe point when called from
+    /// [`ClientScripts::pump`], so `resource.stop` handlers may still use natives.
+    fn end_session(&mut self) {
+        self.in_session = false;
+        self.stats.sessions_ended = self.stats.sessions_ended.saturating_add(1);
+        for id in self.order.clone().iter().rev() {
+            self.stop(id);
+        }
+        self.resources.clear();
+        self.order.clear();
+        let dropped = self.held.len().saturating_add(self.outbound.len());
+        self.stats.events_dropped = self
+            .stats
+            .events_dropped
+            .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+        self.held.clear();
+        self.outbound.clear();
+        self.emit_rates.clear();
+        self.undeliverable_logged.clear();
+        self.log_tail = None;
+        self.last_log_poll = None;
+        self.started_now.clear();
+        // Keep the executor's counters in the stats before it goes.
+        self.fold_executor_counters();
+        self.exec = None;
+        self.natives = None;
+        self.profile = Profile::Production;
+        self.consent.new_session();
+        if self.indicator != 0 {
+            let _ = self.slot.with(|a| a.consent_indicator(0));
+            self.indicator = 0;
+        }
     }
 
     /// The world's profile (from `Welcome`): dev worlds never grant consent-gated capabilities. Fixed once the
     /// executor exists (it is created at the first load); a later change is refused (`false`).
     pub fn set_profile(&mut self, dev: bool) -> bool {
-        let p = if dev { Profile::Dev } else { Profile::Production };
+        let p = if dev {
+            Profile::Dev
+        } else {
+            Profile::Production
+        };
         if self.exec.is_some() {
             return p == self.profile;
         }
         self.profile = p;
         true
+    }
+
+    /// Queues a client command (`/say hello` → `run_command("say", ["hello"])`) for the next scripted frame: the
+    /// registered handler of every running resource that registered `name` gets `{player = nil, args}` (a local
+    /// command has no acting server player). At most 64 queued [INVENTED]; false if full or `name` is not a command
+    /// name (`[a-z0-9_-]{1,32}`).
+    pub fn run_command(&mut self, name: &str, args: Vec<String>) -> bool {
+        let ok = !name.is_empty()
+            && name.len() <= 32
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+            && args.len() <= 16
+            && args.iter().all(|a| a.len() <= 256);
+        if !ok || self.commands.len() >= 64 {
+            return false;
+        }
+        self.commands.push_back((name.to_owned(), args));
+        true
+    }
+
+    fn run_commands(&mut self) {
+        let Some(exec) = &self.exec else {
+            return;
+        };
+        use vn_api::mgmt::commands_dispatch::{Dispatch as _, Invocation};
+        while let Some((name, args)) = self.commands.pop_front() {
+            exec.deliver()
+                .matching("name", Val::str(&name))
+                .on_command(Invocation { player: None, args });
+            self.stats.commands_run = self.stats.commands_run.saturating_add(1);
+        }
+    }
+
+    /// Declare the typed net events of `resource` (its `sim->client` / `service->client` schemas, whose events reach
+    /// its client VM, and its `client->*` schemas, which its client VM may emit). Applies when the resource next
+    /// loads. TODO(M2-idl): the resource's compiled schemas ship in its signed assets and replace this host-side
+    /// declaration (runtime-architect NEEDS); until then a resource without declared schemas can neither receive
+    /// nor send net events.
+    pub fn declare_events(&mut self, resource: ResourceId, events: Vec<EventSchema>) {
+        self.event_schemas.insert(resource, events);
     }
 
     /// Counters.
@@ -354,11 +665,16 @@ impl ClientScripts {
             .values()
             .filter(|r| r.status == ResourceStatus::Running)
             .count() as u64;
+        let (_, calls, refused, assumed) = self.folded;
+        let (mut c, mut r, mut a) = (0, 0, 0);
         if let Some(n) = &self.natives {
-            s.native_calls = n.counters.calls.get();
-            s.native_refused = n.counters.refused.get();
-            s.native_assumed = n.counters.assumed.get();
+            c = n.counters.calls.get();
+            r = n.counters.refused.get();
+            a = n.counters.assumed.get();
         }
+        s.native_calls = calls.saturating_add(c);
+        s.native_refused = refused.saturating_add(r);
+        s.native_assumed = assumed.saturating_add(a);
         s.natives_dropped = self.natives_dropped;
         s.consent_prompts = self.consent.counters.prompts;
         s.consent_granted = self.consent.counters.granted;
@@ -403,7 +719,13 @@ impl ClientScripts {
     pub fn on_resource_list(&mut self, list: ResourceList) {
         self.origin = Some(list.origin.clone());
         let listed: BTreeSet<ResourceId> = list.resources.iter().map(|r| r.name.clone()).collect();
-        for gone in self.order.clone().iter().filter(|r| !listed.contains(*r)).rev() {
+        for gone in self
+            .order
+            .clone()
+            .iter()
+            .filter(|r| !listed.contains(*r))
+            .rev()
+        {
             self.stop(gone);
         }
         self.order = list.resources.iter().map(|r| r.name.clone()).collect();
@@ -420,6 +742,8 @@ impl ClientScripts {
                 resource: e.name.clone(),
                 manifest: e.manifest,
                 origin: list.origin.clone(),
+                // Production worlds serve assets from public addresses only (contracts §5.12 address rule).
+                allow_private: self.profile == Profile::Dev,
             };
             let status = match self.assets.submit(job) {
                 Ok(()) => ResourceStatus::Fetching,
@@ -511,7 +835,12 @@ impl ClientScripts {
 
     /// Queue a client → server event of a running resource (the seam the runtime's client net host calls;
     /// rate-limited per (resource, event) and capped at 16 KB, contracts §5.11).
-    pub fn emit(&mut self, resource: &ResourceId, event: &str, payload: Value) -> Result<(), String> {
+    pub fn emit(
+        &mut self,
+        resource: &ResourceId,
+        event: &str,
+        payload: Value,
+    ) -> Result<(), String> {
         let refuse = |s: &mut Self, why: String| {
             s.stats.events_refused = s.stats.events_refused.saturating_add(1);
             Err(why)
@@ -543,9 +872,18 @@ impl ClientScripts {
         Ok(())
     }
 
-    /// Take queued client → server events (the session sends them on EVENTS).
+    /// Take queued client → server events (the host's [`ClientScripts::emit`] and the client VMs' `net.emit`), oldest
+    /// first within each; the session sends them on EVENTS.
     pub fn take_outbound(&mut self) -> Vec<ScriptEvent> {
-        self.outbound.drain(..).collect()
+        let mut out: Vec<ScriptEvent> = self.outbound.drain(..).collect();
+        if let Ok(mut o) = self.vm_outbox.try_borrow_mut() {
+            let n = u64::try_from(o.queue.len()).unwrap_or(u64::MAX);
+            self.stats.events_out = self.stats.events_out.saturating_add(n);
+            self.stats.events_refused = self.stats.events_refused.saturating_add(o.refused);
+            o.refused = 0;
+            out.extend(o.queue.drain(..));
+        }
+        out
     }
 
     /// One frame at the safe point: assets, consent, loads, server events, scheduler and budgets.
@@ -567,7 +905,11 @@ impl ClientScripts {
             Ok(text) => match parse_natives_file(&text) {
                 Ok(c) => c,
                 Err(e) => {
-                    self.host_log(LogLevel::Warn, None, format!("adapter natives file refused: {e}"));
+                    self.host_log(
+                        LogLevel::Warn,
+                        None,
+                        format!("adapter natives file refused: {e}"),
+                    );
                     NativeCatalog::default()
                 }
             },
@@ -576,8 +918,11 @@ impl ClientScripts {
         self.natives_dropped = catalog.dropped as u64;
         let natives = Rc::new(AdapterNatives::new(self.slot.clone(), &catalog));
         let decls: Vec<NativeDecl> = catalog.decls.clone();
-        let never = NativeTable::filter(&decls, &vn_runtime_core::capability::EffectiveCaps::none(Side::Client))
-            .dropped_never();
+        let never = NativeTable::filter(
+            &decls,
+            &vn_runtime_core::capability::EffectiveCaps::none(Side::Client),
+        )
+        .dropped_never();
         self.natives_dropped = self.natives_dropped.saturating_add(never as u64);
         let cfg = ExecutorConfig {
             side: Side::Client,
@@ -589,9 +934,21 @@ impl ClientScripts {
             fuel: self.fuel,
             natives: decls,
         };
+        let view = Rc::new(ClientView {
+            world: self.world_view.clone(),
+        });
+        let api = ApiHosts {
+            net_client: Some(Rc::new(ClientNet {
+                outbox: self.vm_outbox.clone(),
+            })),
+            entities_view: Some(view.clone()),
+            state_client_view: Some(view),
+            ..ApiHosts::default()
+        };
         let hosts = Hosts {
+            api,
             natives: Some(natives.clone()),
-            ..Hosts::default()
+            registrations: None,
         };
         self.exec = Some(Executor::new(
             cfg,
@@ -600,25 +957,22 @@ impl ClientScripts {
             self.clock.clone(),
             Rc::new(NoEntities),
         ));
+        if let Some(exec) = &self.exec {
+            let sink = self.escalated.clone();
+            exec.set_escalation_hook(move |e| {
+                if let Ok(mut v) = sink.try_borrow_mut()
+                    && v.len() < 64
+                {
+                    v.push(e.clone());
+                }
+            });
+        }
         self.natives = Some(natives);
-    }
-
-    fn cpu_by_resource(&self) -> BTreeMap<ResourceId, Duration> {
-        self.exec
-            .as_ref()
-            .map(|e| {
-                e.monitor()
-                    .into_iter()
-                    .map(|r| (r.resource, r.counters.cpu))
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     fn frame_at_safe_point(&mut self, now_us: u64) {
         let started = Instant::now();
         self.started_now.clear();
-        let cpu_before = self.cpu_by_resource();
         // Downloads that finished.
         for out in self.assets.poll(16) {
             match out {
@@ -629,20 +983,29 @@ impl ClientScripts {
                     downloaded,
                     cache_hits,
                 } => {
-                    self.stats.bytes_downloaded = self.stats.bytes_downloaded.saturating_add(downloaded);
+                    self.stats.bytes_downloaded =
+                        self.stats.bytes_downloaded.saturating_add(downloaded);
                     self.stats.cache_hits = self.stats.cache_hits.saturating_add(cache_hits);
-                    let current = self
-                        .resources
-                        .get(&job.resource)
-                        .is_some_and(|r| r.digest == job.manifest && r.status == ResourceStatus::Fetching);
+                    let current = self.resources.get(&job.resource).is_some_and(|r| {
+                        r.digest == job.manifest && r.status == ResourceStatus::Fetching
+                    });
                     if current {
-                        let approved = self.resources.get(&job.resource).map(|r| r.approved.clone()).unwrap_or_default();
+                        let approved = self
+                            .resources
+                            .get(&job.resource)
+                            .map(|r| r.approved.clone())
+                            .unwrap_or_default();
                         self.load_verified(&manifest, &files, &approved);
                     }
                 }
-                FetchOutcome::Failed { job, error, integrity } => {
+                FetchOutcome::Failed {
+                    job,
+                    error,
+                    integrity,
+                } => {
                     if integrity {
-                        self.stats.integrity_failures = self.stats.integrity_failures.saturating_add(1);
+                        self.stats.integrity_failures =
+                            self.stats.integrity_failures.saturating_add(1);
                     }
                     if let Some(r) = self.resources.get_mut(&job.resource)
                         && r.digest == job.manifest
@@ -650,7 +1013,11 @@ impl ClientScripts {
                         r.status = ResourceStatus::Failed(error.clone());
                         self.stats.resources_failed = self.stats.resources_failed.saturating_add(1);
                     }
-                    self.host_log(LogLevel::Error, Some(&job.resource), format!("assets: {error}"));
+                    self.host_log(
+                        LogLevel::Error,
+                        Some(&job.resource),
+                        format!("assets: {error}"),
+                    );
                 }
             }
         }
@@ -661,6 +1028,7 @@ impl ClientScripts {
         }
         self.start_ready();
         self.deliver_held();
+        self.run_commands();
         if let Some(exec) = &self.exec {
             exec.begin_tick();
             exec.pump();
@@ -670,7 +1038,7 @@ impl ClientScripts {
         if elapsed > FRAME_SOFT_BUDGET {
             self.stats.frames_over_budget = self.stats.frames_over_budget.saturating_add(1);
         }
-        self.watch_budgets(&cpu_before);
+        self.watch_budgets();
         self.update_indicator();
         let started_any = !self.started_now.is_empty();
         self.forward_logs(now_us, started_any);
@@ -701,10 +1069,11 @@ impl ClientScripts {
     }
 
     fn start_ready(&mut self) {
-        let ready = self
-            .order
-            .iter()
-            .any(|id| self.resources.get(id).is_some_and(|r| r.status == ResourceStatus::AwaitingDependencies));
+        let ready = self.order.iter().any(|id| {
+            self.resources
+                .get(id)
+                .is_some_and(|r| r.status == ResourceStatus::AwaitingDependencies)
+        });
         if !ready {
             return;
         }
@@ -712,37 +1081,50 @@ impl ClientScripts {
         let Some(exec) = &self.exec else { return };
         for id in self.order.clone() {
             let deps_loaded = match self.resources.get(&id) {
-                Some(r) if r.status == ResourceStatus::AwaitingDependencies => r
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|p| {
+                Some(r) if r.status == ResourceStatus::AwaitingDependencies => {
+                    r.prepared.as_ref().is_some_and(|p| {
                         p.manifest
                             .dependencies
                             .keys()
                             .all(|d| self.resources.get(d).is_some_and(|dr| dr.loaded))
-                    }),
+                    })
+                }
                 _ => continue,
             };
             if !deps_loaded {
                 continue;
             }
-            let Some(r) = self.resources.get_mut(&id) else { continue };
-            let Some(mut p) = r.prepared.take() else { continue };
+            let Some(r) = self.resources.get_mut(&id) else {
+                continue;
+            };
+            let Some(mut p) = r.prepared.take() else {
+                continue;
+            };
             // Consent-gated capabilities the player did not grant are removed from the request: their API never
             // resolves (contracts §5.12).
-            let denied: Vec<Capability> = p.consent_wanted.difference(&p.consent_granted).cloned().collect();
+            let denied: Vec<Capability> = p
+                .consent_wanted
+                .difference(&p.consent_granted)
+                .cloned()
+                .collect();
             for c in &denied {
                 p.manifest.request.capabilities.remove(c);
                 p.approval.capabilities.remove(c);
             }
             let has_client = p.has_client;
+            let mut events = p.events;
+            for e in self.event_schemas.get(&id).cloned().unwrap_or_default() {
+                if !events.iter().any(|x| x.name == e.name) {
+                    events.push(e);
+                }
+            }
             let req = LoadRequest {
                 manifest: p.manifest,
                 bundle: p.bundle,
                 approval: p.approval,
                 provenance: None,
                 config: BTreeMap::new(),
-                events: Vec::new(),
+                events,
             };
             match exec.load(req) {
                 Ok(()) => {
@@ -791,67 +1173,75 @@ impl ClientScripts {
         self.held = keep;
     }
 
-    /// Hand one routed server event to the resource's client VM.
-    ///
-    /// TODO(runtime, NEEDS runtime-architect): `vn-runtime-core` has no host entry that runs a server → client event
-    /// in a client VM (its `deliver_client_event` takes client → server events only, and `vn-runtime-luau` binds
-    /// `net.on` on server sides only). Until it does, the event is counted as undeliverable and logged once per
-    /// (resource, event).
+    /// Hand one routed server event to the resource's client VM: the runtime checks it against the resource's
+    /// declared `*->client` schema and runs its `net.on` handlers (`vn:net/client-dispatch#on-event`). A refusal
+    /// is counted and logged once per (resource, event).
     fn dispatch(&mut self, ev: ScriptEvent) {
-        let _payload_bytes = encode_value(&ev.payload, usize::MAX).map(|b| b.len());
-        self.stats.events_undeliverable = self.stats.events_undeliverable.saturating_add(1);
-        if self.undeliverable_logged.insert((ev.resource.clone(), ev.event.clone())) {
-            let msg = format!(
-                "server event {:?} reached {} but client scripts cannot receive net events yet (the runtime binds net.on on server sides only)",
-                ev.event, ev.resource
-            );
-            self.host_log(LogLevel::Warn, Some(&ev.resource), msg);
+        let Some(exec) = &self.exec else {
+            self.stats.events_dropped = self.stats.events_dropped.saturating_add(1);
+            return;
+        };
+        match exec.deliver_server_event(&ev.resource, &ev.event, ev.payload) {
+            Ok(()) => {
+                self.stats.events_delivered = self.stats.events_delivered.saturating_add(1);
+            }
+            Err(e) => {
+                self.stats.events_undeliverable = self.stats.events_undeliverable.saturating_add(1);
+                if self
+                    .undeliverable_logged
+                    .insert((ev.resource.clone(), ev.event.clone()))
+                {
+                    let msg = format!("server event {:?} not delivered: {e}", ev.event);
+                    self.host_log(LogLevel::Warn, Some(&ev.resource), msg);
+                }
+            }
         }
     }
 
-    fn watch_budgets(&mut self, cpu_before: &BTreeMap<ResourceId, Duration>) {
-        let Some(exec) = &self.exec else { return };
-        let rows = exec.monitor();
+    fn watch_budgets(&mut self) {
+        let Some(rows) = self.exec.as_ref().map(Executor::monitor) else {
+            return;
+        };
         let (mut kills, mut suspended) = (0u64, 0u64);
-        let mut worst: Option<(Duration, ResourceId)> = None;
         for row in &rows {
             kills = kills.saturating_add(row.counters.kills);
             if row.counters.suspended {
                 suspended = suspended.saturating_add(1);
             }
-            let before = cpu_before.get(&row.resource).copied().unwrap_or_default();
-            let used = row.counters.cpu.saturating_sub(before);
-            // A resource that started this frame ran its module top level under the lifecycle deadline.
-            let deadline = if self.started_now.contains(&row.resource) {
-                vn_runtime_core::executor::LIFECYCLE_DEADLINE
-            } else {
-                ENTRY_HARD_DEADLINE
-            };
-            if used > deadline.saturating_mul(ESCALATE_FACTOR)
-                && worst.as_ref().is_none_or(|(d, _)| used > *d)
-            {
-                worst = Some((used, row.resource.clone()));
-            }
         }
-        self.stats.entries_killed = kills;
+        self.stats.entries_killed = self.folded.0.saturating_add(kills);
         self.stats.resources_suspended = suspended;
-        // An unenforceable deadline (contracts §5.10): a resource used far more than its hard deadline in one frame,
-        // so an entry ran where the interrupt cannot stop it (a long builtin, T4code-24). Escalate: stop it.
-        if let Some((used, id)) = worst {
-            let _ = exec.unload(&id);
-            if let Some(r) = self.resources.get_mut(&id) {
-                r.loaded = false;
-                r.status = ResourceStatus::Failed(format!(
-                    "stopped: {} ms of script time in one frame (unenforceable deadline)",
-                    used.as_millis()
-                ));
+        // An unenforceable deadline (contracts §5.10): the runtime saw an entry overrun its deadline by
+        // UNENFORCEABLE_FACTOR (a long builtin the interrupt cannot stop, T4code-24) and restarted the VM; the client
+        // core stops the resource.
+        let escalated: Vec<Escalation> = self
+            .escalated
+            .try_borrow_mut()
+            .map(|mut v| v.drain(..).collect())
+            .unwrap_or_default();
+        for e in escalated {
+            let Some(r) = self.resources.get_mut(&e.resource) else {
+                continue;
+            };
+            if !r.loaded {
+                continue;
+            }
+            r.loaded = false;
+            r.status = ResourceStatus::Failed(format!(
+                "stopped: an entry used {} ms against its {} ms deadline (unenforceable deadline)",
+                e.cpu.as_millis(),
+                e.deadline.as_millis()
+            ));
+            if let Some(exec) = &self.exec {
+                let _ = exec.unload(&e.resource);
             }
             self.stats.escalations = self.stats.escalations.saturating_add(1);
             let msg = format!(
-                "stopped after an unenforceable deadline ({} ms in one frame)",
-                used.as_millis()
+                "stopped after an unenforceable deadline ({} ms used, {} ms allowed)",
+                e.cpu.as_millis(),
+                e.deadline.as_millis()
             );
-            self.host_log(LogLevel::Error, Some(&id), msg);
+            self.host_log(LogLevel::Error, Some(&e.resource), msg);
         }
     }
 
@@ -863,9 +1253,7 @@ impl ClientScripts {
             .flat_map(|r| r.consent_caps.iter())
             .filter_map(kind_of)
             .fold(0u32, |m, k| m | k.bit());
-        if mask != self.indicator
-            && self.slot.with(|a| a.consent_indicator(mask)).is_ok()
-        {
+        if mask != self.indicator && self.slot.with(|a| a.consent_indicator(mask)).is_ok() {
             self.indicator = mask;
         }
     }
@@ -919,7 +1307,8 @@ fn prepare(
     let text = files
         .get(RESOURCE_MANIFEST)
         .ok_or_else(|| format!("no {RESOURCE_MANIFEST} in the resource's files"))?;
-    let text = core::str::from_utf8(text).map_err(|_| format!("{RESOURCE_MANIFEST} is not UTF-8"))?;
+    let text =
+        core::str::from_utf8(text).map_err(|_| format!("{RESOURCE_MANIFEST} is not UTF-8"))?;
     let mut manifest = Manifest::parse(text).map_err(|e| format!("{RESOURCE_MANIFEST}: {e}"))?;
     if &manifest.name != id {
         return Err(format!(
@@ -948,6 +1337,11 @@ fn prepare(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let bundle = Bundle::new(sources).map_err(|e| format!("bundle: {e}"))?;
+    // The declared net events ship with the verified assets (`vn build`); a bad file refuses the resource.
+    let events = match files.get(vn_runtime_core::declared::EVENTS_FILE) {
+        Some(b) => vn_runtime_core::declared::parse(b).map_err(|e| e.to_string())?,
+        None => Vec::new(),
+    };
     let mut approval = Approval::default();
     for a in approved {
         match Capability::parse(a) {
@@ -967,6 +1361,7 @@ fn prepare(
         .collect();
     Ok(Prepared {
         has_client: manifest.client.is_some(),
+        events,
         manifest,
         bundle,
         approval,

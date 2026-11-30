@@ -17,6 +17,8 @@ static_assert(offsetof(vn_adapter_api, natives_file) == 112 && offsetof(vn_adapt
 static_assert(sizeof(vn_consent_request) == 48 && sizeof(vn_consent_result) == 16);
 static_assert(std::is_standard_layout_v<vn_consent_request> && std::is_trivially_copyable_v<vn_consent_result>);
 static_assert(sizeof(vn_core_stats) == 128 && sizeof(vn_core_entity) == 24);
+static_assert(sizeof(vn_core_scripts_config) == 80 && sizeof(vn_core_script_stats) == 208);
+static_assert(std::is_standard_layout_v<vn_core_scripts_config> && std::is_trivially_copyable_v<vn_core_script_stats>);
 
 // Every function-pointer type in the table is noexcept.
 template <typename F> constexpr bool is_noexcept_fnptr = false;
@@ -50,5 +52,7 @@ static_assert(noexcept(vn_core_abi_version()));
 static_assert(noexcept(vn_core_pump(nullptr, nullptr, nullptr)));
 static_assert(noexcept(vn_core_create(nullptr, nullptr, nullptr, nullptr)));
 static_assert(noexcept(vn_core_connect_token(nullptr, nullptr, 0, 0)));
+static_assert(noexcept(vn_core_scripts_enable(nullptr, nullptr)));
+static_assert(noexcept(vn_core_get_script_stats(nullptr, nullptr)));
 
 int main() { return VN_ADAPTER_ABI_MAJOR_OF(VN_ADAPTER_ABI_VERSION) == 1u ? 0 : 1; }

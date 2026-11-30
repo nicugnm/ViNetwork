@@ -67,11 +67,23 @@ _Static_assert(sizeof(vn_core_stats) == 128, "vn_core_stats");
 _Static_assert(offsetof(vn_core_stats, assumed_caps_used) == 120, "stats.assumed_caps_used");
 _Static_assert(sizeof(vn_core_event) == 24, "vn_core_event");
 _Static_assert(sizeof(vn_core_entity) == 24, "vn_core_entity");
+_Static_assert(sizeof(vn_core_scripts_config) == 80, "vn_core_scripts_config (ABI 1.2)");
+_Static_assert(offsetof(vn_core_scripts_config, world_id) == 8, "scripts_config.world_id");
+_Static_assert(offsetof(vn_core_scripts_config, world_name) == 16, "scripts_config.world_name");
+_Static_assert(offsetof(vn_core_scripts_config, trusted_keys) == 32, "scripts_config.trusted_keys");
+_Static_assert(offsetof(vn_core_scripts_config, trusted_key_count) == 40, "scripts_config.trusted_key_count");
+_Static_assert(offsetof(vn_core_scripts_config, cache_dir) == 48, "scripts_config.cache_dir");
+_Static_assert(offsetof(vn_core_scripts_config, tls_roots_pem) == 64, "scripts_config.tls_roots_pem");
+_Static_assert(sizeof(vn_core_script_stats) == 208, "vn_core_script_stats (ABI 1.2)");
+_Static_assert(offsetof(vn_core_script_stats, resources_running) == 8, "script_stats.resources_running");
+_Static_assert(offsetof(vn_core_script_stats, events_delivered) == 160, "script_stats.events_delivered");
+_Static_assert(offsetof(vn_core_script_stats, events_send_failed) == 200, "script_stats.events_send_failed");
 #endif
 
 _Static_assert(VN_ADAPTER_ABI_VERSION == 0x10001u, "adapter ABI v1.1");
 _Static_assert(VN_CONSENT_KIND_BIT(VN_CONSENT_SCREEN_CAPTURE) == 0x10u, "consent kind bits");
-_Static_assert(VN_CORE_ABI_VERSION == 0x10001, "core ABI v1.1 (vn_core_connect_token)");
+_Static_assert(VN_CORE_ABI_VERSION == 0x10002, "core ABI v1.2 (vn_core_scripts_enable, vn_core_get_script_stats)");
+_Static_assert(VN_CORE_SCRIPTS_MAX_KEYS == 16, "trusted manifest keys per core");
 _Static_assert(VN_CORE_CONNECT_TOKEN_BYTES == 2048, "netcode 1.03 connect token");
 _Static_assert(VN_CORE_DISCONNECT_SERVER_CLOSED == 9, "disconnect reasons 7-9 (ABI 1.1)");
 _Static_assert(VN_CAP_COUNT_V1 == 16u, "16 capability bits in v1.0");

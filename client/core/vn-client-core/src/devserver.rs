@@ -21,8 +21,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +46,7 @@ use crate::math::{Quat, Transform, length, sub};
 use crate::msgs::{self, SnapshotInput};
 use crate::net::RECV_BUF;
 use crate::reconcile::seq_newer;
+use crate::scriptwire::{self, ResourceList, ScriptEvent};
 
 /// Snapshot interval (20 Hz).
 pub const SNAPSHOT_INTERVAL_US: u64 = 50_000;
@@ -82,6 +83,72 @@ pub struct DevServerConfig {
     /// Avatar spawn points: session `k` starts at `spawn_points[(k − 1) mod len]` (bots pass their agents' start
     /// positions); empty = a 2 m grid around `spawn`.
     pub spawn_points: Vec<Vec3>,
+    /// Client scripting the double serves (none by default).
+    pub scripts: DevScripts,
+}
+
+/// Client scripting served by the double ([`crate::scriptwire`]'s provisional `[INVENTED]` messages).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DevScripts {
+    /// Sent on CONTROL to every session right after its `Welcome` and initial spawns.
+    pub list: Option<ResourceList>,
+    /// Server script events sent on EVENTS to every session right after the list (the client holds them until
+    /// their resource runs).
+    pub greet: Vec<ScriptEvent>,
+}
+
+/// Most script events queued in either direction of a [`ScriptMailbox`] [INVENTED].
+pub const MAILBOX_CAP: usize = 4096;
+
+#[derive(Debug, Default)]
+struct Mailbox {
+    to_clients: VecDeque<(u64, ScriptEvent)>,
+    from_clients: VecDeque<(u64, ScriptEvent)>,
+}
+
+/// Script events between test code and the double's sessions, shared with the serving thread
+/// ([`DevServer::script_mailbox`], [`UdpDevServer::script_mailbox`]).
+#[derive(Debug, Clone, Default)]
+pub struct ScriptMailbox {
+    inner: Arc<Mutex<Mailbox>>,
+}
+
+impl ScriptMailbox {
+    /// Queue a server → client event for `session` (sent at the next advance); `false` when the queue is full.
+    pub fn send(&self, session: u64, ev: ScriptEvent) -> bool {
+        match self.inner.lock() {
+            Ok(mut m) if m.to_clients.len() < MAILBOX_CAP => {
+                m.to_clients.push_back((session, ev));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Client → server events received so far, `(session, event)`, oldest first.
+    pub fn take_received(&self) -> Vec<(u64, ScriptEvent)> {
+        self.inner
+            .lock()
+            .map(|mut m| m.from_clients.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn take_outgoing(&self) -> Vec<(u64, ScriptEvent)> {
+        self.inner
+            .lock()
+            .map(|mut m| m.to_clients.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn received(&self, session: u64, ev: ScriptEvent) -> bool {
+        match self.inner.lock() {
+            Ok(mut m) if m.from_clients.len() < MAILBOX_CAP => {
+                m.from_clients.push_back((session, ev));
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Default for DevServerConfig {
@@ -98,6 +165,7 @@ impl Default for DevServerConfig {
             start_unix: 1_000_000,
             rng_seed: Some(7),
             spawn_points: Vec::new(),
+            scripts: DevScripts::default(),
         }
     }
 }
@@ -129,6 +197,12 @@ pub struct DevServerStats {
     pub udp_send_retries: u64,
     /// Datagrams dropped because the receive queue was full ([`UdpDevServer`]).
     pub udp_rx_queue_dropped: u64,
+    /// Resource lists sent.
+    pub resource_lists: u64,
+    /// Server → client script events sent.
+    pub script_events_out: u64,
+    /// Client → server script events received.
+    pub script_events_in: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +306,7 @@ pub struct DevServer {
     by_session: BTreeMap<u64, ClientId>,
     npcs: Vec<Npc>,
     last_snapshot_us: Option<u64>,
+    mailbox: ScriptMailbox,
     stats: DevServerStats,
 }
 
@@ -325,6 +400,7 @@ impl DevServer {
             by_session: BTreeMap::new(),
             npcs: Vec::new(),
             last_snapshot_us: None,
+            mailbox: ScriptMailbox::default(),
             stats: DevServerStats::default(),
             cfg,
         };
@@ -471,11 +547,56 @@ impl DevServer {
         self.net.handle_datagram(inst, from, data);
     }
 
+    /// The script mailbox: queue server → client events, read client → server events.
+    pub fn script_mailbox(&self) -> ScriptMailbox {
+        self.mailbox.clone()
+    }
+
+    fn send_script_event(&mut self, client: ClientId, ev: &ScriptEvent) {
+        let ok = ev
+            .seal_s2c()
+            .ok()
+            .is_some_and(|b| self.net.send(client, ChannelId::Events, &b).is_ok());
+        if ok {
+            self.stats.script_events_out = self.stats.script_events_out.saturating_add(1);
+        } else {
+            self.stats.send_refused = self.stats.send_refused.saturating_add(1);
+        }
+    }
+
+    fn on_script_event(&mut self, client: ClientId, data: &[u8]) {
+        let Some(session) = self
+            .sessions
+            .get(&client)
+            .filter(|s| s.welcomed)
+            .map(|s| s.session)
+        else {
+            self.stats.decode_errors = self.stats.decode_errors.saturating_add(1);
+            return;
+        };
+        match scriptwire::decode_script_event(data, vn_proto::channel::MAX_CLIENT_RELIABLE_MESSAGE)
+        {
+            Ok(ev) => {
+                self.stats.script_events_in = self.stats.script_events_in.saturating_add(1);
+                let _ = self.mailbox.received(session, ev);
+            }
+            Err(_) => self.stats.decode_errors = self.stats.decode_errors.saturating_add(1),
+        }
+    }
+
     /// Advance to `now_us`: application events, snapshots at 20 Hz, TIMESYNC, then vn-net timers and packets.
     pub fn advance(&mut self, now_us: u64) {
         self.sync_tick(now_us);
         let inst = self.instant(now_us);
         self.events(now_us, inst);
+        for (session, ev) in self.mailbox.take_outgoing() {
+            match self.by_session.get(&session).copied() {
+                Some(client) if self.sessions.get(&client).is_some_and(|s| s.welcomed) => {
+                    self.send_script_event(client, &ev);
+                }
+                _ => self.stats.send_refused = self.stats.send_refused.saturating_add(1),
+            }
+        }
         self.timesync(now_us, inst);
         if self
             .last_snapshot_us
@@ -545,6 +666,11 @@ impl DevServer {
                     channel: ChannelId::Control,
                     data,
                 } => self.on_control(client, &data, inst),
+                ServerEvent::Message {
+                    client,
+                    channel: ChannelId::Events,
+                    data,
+                } => self.on_script_event(client, &data),
                 ServerEvent::Message { .. } => {}
                 ServerEvent::Chunk {
                     client,
@@ -656,6 +782,18 @@ impl DevServer {
             if self.visible_avatars(other) < cap {
                 self.spawn_into(other, avatar, 1, AVATAR_MODEL, 0);
             }
+        }
+        // Client scripting: the resource list, then the greeting events.
+        if let Some(list) = self.cfg.scripts.list.clone() {
+            match scriptwire::seal_resource_list(&list) {
+                Ok(b) if self.net.send(client, ChannelId::Control, &b).is_ok() => {
+                    self.stats.resource_lists = self.stats.resource_lists.saturating_add(1);
+                }
+                _ => self.stats.send_refused = self.stats.send_refused.saturating_add(1),
+            }
+        }
+        for ev in self.cfg.scripts.greet.clone() {
+            self.send_script_event(client, &ev);
         }
     }
 
@@ -866,6 +1004,7 @@ fn unix_now() -> u64 {
 /// The double on a UDP socket, in its own thread (wall clock). Tokens are minted on the caller's thread.
 pub struct UdpDevServer {
     addr: SocketAddr,
+    mailbox: ScriptMailbox,
     mint: DevTokenMint,
     start_unix: u64,
     next_session: AtomicU64,
@@ -888,6 +1027,7 @@ impl UdpDevServer {
         cfg.start_unix = start_unix;
         let mint = DevTokenMint::new(Key::from_bytes(cfg.token_key), WorldId::new(DEV_WORLD_ID));
         let server = DevServer::new(cfg, addr, 0).map_err(|e| io::Error::other(e.0))?;
+        let mailbox = server.script_mailbox();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = std::thread::Builder::new()
@@ -895,6 +1035,7 @@ impl UdpDevServer {
             .spawn(move || serve(&sock, server, &stop2))?;
         Ok(UdpDevServer {
             addr,
+            mailbox,
             mint,
             start_unix,
             next_session: AtomicU64::new(1),
@@ -906,6 +1047,11 @@ impl UdpDevServer {
     /// The bound address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The script mailbox of the serving thread's double.
+    pub fn script_mailbox(&self) -> ScriptMailbox {
+        self.mailbox.clone()
     }
 
     /// Mints a connect token for a new session: `(token, session id)`.

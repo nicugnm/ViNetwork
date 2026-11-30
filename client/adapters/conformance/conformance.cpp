@@ -5,16 +5,19 @@
 //   vn_adapter_conformance <adapter shared library> [--model <id>] [--unknown-model <id>]
 //
 // Loads the library at run time (dlopen / LoadLibrary), resolves vn_adapter_query and checks the contract of
-// abi/vn_adapter.h v1.0: version negotiation, struct_size rules, info strings, capability masks and provenance,
+// abi/vn_adapter.h v1.1: version negotiation, struct_size rules, info strings, capability masks and provenance,
 // lifecycle and re-entrancy, safe-point and thread enforcement, spawn/despawn/get/set per supported kind, stale and
 // garbage handles, non-finite refusal, the local player, natives, callback removal and, with VN_CAP_DETERMINISTIC,
-// two identical runs. Tests that need host-driven frames are skipped (and reported) without VN_CAP_HOST_STEP.
+// two identical runs; v1.1: the natives file and the consent entries (all or none present, safe point only,
+// argument refusal, prompt -> pending -> decided -> ticket forgotten, no grant within 500 ms). Tests that need
+// host-driven frames are skipped (and reported) without VN_CAP_HOST_STEP.
 // Exit status: 0 all checks passed, 1 a check failed, 2 usage or load error.
 //
 // C++23 with C++20 idioms (contracts rev 3 sec. 4.3); built with -fno-exceptions -fno-rtti.
 #include "vn_adapter.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -158,6 +161,11 @@ struct Probe {
     uint32_t min_struct_size = ~0u;
     uint64_t digest = 0xCBF29CE484222325ull;
     std::vector<vn_adapter_handle> handles;
+    uint64_t ticket = 0;       // v1.1 consent prompt under test
+    vn_status prompt_status = VN_OK;
+    vn_consent_result final_result{};
+    vn_status final_status = VN_OK;
+    vn_status after_final = VN_OK;
 };
 
 void on_frame(void* user, const vn_adapter_frame* f) noexcept {
@@ -331,6 +339,145 @@ void body_natives(Probe& p, const vn_adapter_frame&) {
     }
     check_status(s, VN_E_NOT_FOUND, "unknown native id");
     check_status(p.api->natives_invoke(p.inst, 1, nullptr, 0, nullptr), VN_E_INVALID_ARGUMENT, "null result");
+}
+
+// ---- v1.1 consent entries (contracts sec. 5.12) --------------------------------------------------------------------
+bool has_consent(const vn_adapter_api* api) {
+    return VN_ADAPTER_HAS(api, consent_prompt) && VN_ADAPTER_HAS(api, consent_poll) &&
+           VN_ADAPTER_HAS(api, consent_indicator);
+}
+
+vn_consent_request consent_request(vn_consent_kind kind) {
+    vn_consent_request r{};
+    r.struct_size = sizeof r;
+    r.kind = kind;
+    r.world_id = 0x5645;
+    r.resource = vn_str{"conformance", 11};
+    r.world_name = vn_str{"conformance world", 17};
+    return r;
+}
+
+void body_consent_prompt(Probe& p, const vn_adapter_frame&) {
+    uint64_t t = 0;
+    check_status(p.api->consent_prompt(p.inst, nullptr, &t), VN_E_INVALID_ARGUMENT, "consent_prompt: null request");
+    vn_consent_request r = consent_request(VN_CONSENT_MICROPHONE);
+    check_status(p.api->consent_prompt(p.inst, &r, nullptr), VN_E_INVALID_ARGUMENT, "consent_prompt: null ticket");
+    r.struct_size = 8;
+    check_status(p.api->consent_prompt(p.inst, &r, &t), VN_E_INVALID_ARGUMENT, "consent_prompt: short request");
+    for (const vn_consent_kind bad : {0u, 5u, 0xFFFFFFFFu}) {
+        r = consent_request(bad);
+        check_status(p.api->consent_prompt(p.inst, &r, &t), VN_E_INVALID_ARGUMENT, "consent_prompt: unknown kind");
+    }
+    r = consent_request(VN_CONSENT_MICROPHONE);
+    r.resource = vn_str{"\xff\xfe", 2};
+    check_status(p.api->consent_prompt(p.inst, &r, &t), VN_E_INVALID_ARGUMENT, "consent_prompt: non-UTF-8 name");
+    vn_consent_result res{};
+    res.struct_size = sizeof res;
+    check_status(p.api->consent_poll(p.inst, 0xDEAD0000BEEFull, &res), VN_E_NOT_FOUND, "consent_poll: unknown ticket");
+    check_status(p.api->consent_indicator(p.inst, VN_CONSENT_KIND_BIT(VN_CONSENT_MICROPHONE)), VN_OK,
+                 "consent_indicator: a known kind");
+    check_status(p.api->consent_indicator(p.inst, 1u << 31), VN_E_INVALID_ARGUMENT, "consent_indicator: unknown bit");
+    check_status(p.api->consent_indicator(p.inst, 0), VN_OK, "consent_indicator: off");
+    r = consent_request(VN_CONSENT_CLIPBOARD);
+    p.prompt_status = p.api->consent_prompt(p.inst, &r, &p.ticket);
+    if (p.prompt_status != VN_OK) {
+        return;
+    }
+    check(p.ticket != 0, "consent_prompt: non-zero ticket");
+    res = vn_consent_result{};
+    res.struct_size = sizeof res;
+    check_status(p.api->consent_poll(p.inst, p.ticket, &res), VN_OK, "consent_poll right after the prompt");
+    check(res.state == VN_CONSENT_PENDING, "a prompt is pending when shown (its input is ignored for 500 ms)",
+          res.state, VN_CONSENT_PENDING);
+    check(res.decided_after_us == 0, "decided_after_us is 0 while pending", static_cast<long long>(res.decided_after_us));
+    check_status(p.api->consent_poll(p.inst, p.ticket, nullptr), VN_E_INVALID_ARGUMENT, "consent_poll: null out");
+}
+
+void body_consent_poll(Probe& p, const vn_adapter_frame&) {
+    if (p.ticket == 0 || p.final_status != VN_OK || p.final_result.state != VN_CONSENT_PENDING) {
+        return;
+    }
+    vn_consent_result res{};
+    res.struct_size = sizeof res;
+    p.final_status = p.api->consent_poll(p.inst, p.ticket, &res);
+    p.final_result = res;
+    if (p.final_status == VN_OK && res.state != VN_CONSENT_PENDING) {
+        vn_consent_result again{};
+        again.struct_size = sizeof again;
+        p.after_final = p.api->consent_poll(p.inst, p.ticket, &again);
+    }
+}
+
+void test_v1_1(const vn_adapter_api* api, vn_adapter_instance* inst, const vn_adapter_caps& caps) {
+    section("v1.1: natives file and consent prompts");
+    // A v1.1 table is long enough for every v1.1 field; the entries themselves may be NULL (VN_ADAPTER_HAS).
+    if (static_cast<size_t>(api->struct_size) < offsetof(vn_adapter_api, consent_indicator) +
+                                                    sizeof(api->consent_indicator)) {
+        skip("a v1.0 table (no v1.1 entries)");
+        return;
+    }
+    check(VN_ADAPTER_HAS(api, natives_file) || !has(caps, VN_CAP_NATIVES_INVOKE),
+          "an adapter with VN_CAP_NATIVES_INVOKE has a natives file");
+    if (api->natives_file != nullptr) {
+        vn_str f{};
+        const vn_status s = api->natives_file(inst, &f);
+        if (has(caps, VN_CAP_NATIVES_INVOKE)) {
+            check_status(s, VN_OK, "natives_file with VN_CAP_NATIVES_INVOKE");
+            const std::string_view text(f.ptr, f.len);
+            check(f.len > 0 && valid_utf8(f), "the natives file is non-empty UTF-8");
+            check(text.find("\"natives\"") != std::string_view::npos && text.find("\"format\"") != std::string_view::npos,
+                  "the natives file names its format and natives");
+            check(text.find("\"class\"") != std::string_view::npos && text.find("\"provenance\"") != std::string_view::npos,
+                  "natives carry a safety class and provenance (ADR-0006 sec. 7)");
+        } else {
+            check_status(s, VN_E_UNSUPPORTED, "natives_file without VN_CAP_NATIVES_INVOKE");
+        }
+        check_status(api->natives_file(inst, nullptr), VN_E_INVALID_ARGUMENT, "natives_file: null out");
+    }
+    const bool any = api->consent_prompt != nullptr || api->consent_poll != nullptr || api->consent_indicator != nullptr;
+    if (!has_consent(api)) {
+        check(!any, "the consent entries are all present or all NULL");
+        skip("no consent prompt (consent-gated capabilities are never granted)");
+        return;
+    }
+    vn_consent_request r = consent_request(VN_CONSENT_MICROPHONE);
+    uint64_t t = 0;
+    vn_consent_result res{};
+    res.struct_size = sizeof res;
+    check_status(api->consent_prompt(inst, &r, &t), VN_E_NOT_SAFE_POINT, "consent_prompt outside the safe point");
+    check_status(api->consent_poll(inst, 1, &res), VN_E_NOT_SAFE_POINT, "consent_poll outside the safe point");
+    check_status(api->consent_indicator(inst, 0), VN_E_NOT_SAFE_POINT, "consent_indicator outside the safe point");
+    if (!has(caps, VN_CAP_HOST_STEP)) {
+        skip("no VN_CAP_HOST_STEP: consent prompts need the game's own loop");
+        return;
+    }
+    Probe p;
+    p.api = api;
+    p.inst = inst;
+    p.caps = caps;
+    check_status(api->set_frame_callback(inst, &on_frame, &p), VN_OK, "set_frame_callback");
+    run(p, &body_consent_prompt, 1);
+    if (p.prompt_status == VN_E_UNSUPPORTED) {
+        skip("this instance cannot show a prompt (VN_E_UNSUPPORTED)");
+    } else {
+        check_status(p.prompt_status, VN_OK, "consent_prompt at the safe point");
+        // Poll for up to 130 s of adapter time: a prompt is decided (or still pending, never anything else).
+        p.final_result.state = VN_CONSENT_PENDING;
+        for (int i = 0; i < 7800 && p.final_status == VN_OK && p.final_result.state == VN_CONSENT_PENDING; ++i) {
+            run(p, &body_consent_poll, 1);
+        }
+        check_status(p.final_status, VN_OK, "consent_poll until decided");
+        const vn_consent_state st = p.final_result.state;
+        check(st == VN_CONSENT_PENDING || st == VN_CONSENT_GRANTED || st == VN_CONSENT_DENIED, "a known state", st);
+        if (st == VN_CONSENT_GRANTED) {
+            check(p.final_result.decided_after_us >= 500000, "a grant comes no sooner than 500 ms after the prompt",
+                  static_cast<long long>(p.final_result.decided_after_us), 500000);
+        }
+        if (st != VN_CONSENT_PENDING) {
+            check_status(p.after_final, VN_E_NOT_FOUND, "a final answer forgets the ticket");
+        }
+    }
+    check_status(api->set_frame_callback(inst, nullptr, nullptr), VN_OK, "remove the callback");
 }
 
 void body_digest(Probe& p, const vn_adapter_frame& f) {
@@ -603,6 +750,7 @@ int main(int argc, char** argv) {
             test_safe_point(api, inst);
             test_threads(api, inst);
             test_frames(api, inst, caps, opt);
+            test_v1_1(api, inst, caps);
             api->destroy(inst);
             test_determinism(api, caps, opt);
         }

@@ -372,3 +372,182 @@ fn output_struct_size_rules() {
     assert_eq!(big.extra, 0xDEAD_BEEF);
     teardown(&h);
 }
+
+fn scripts_config(keys: &[u8], roots: &str) -> vn_core_scripts_config {
+    vn_core_scripts_config {
+        struct_size: size_of::<vn_core_scripts_config>() as u32,
+        flags: 0,
+        world_id: vn_client_core::devserver::DEV_WORLD_ID,
+        world_name: vn_str::of("c-abi world"),
+        trusted_keys: keys.as_ptr(),
+        trusted_key_count: (keys.len() / 32) as u32,
+        reserved: 0,
+        cache_dir: vn_str::EMPTY,
+        tls_roots_pem: vn_str::of(roots),
+    }
+}
+
+fn script_stats(h: &Host) -> (vn_status, vn_core_script_stats) {
+    let mut s = vn_core_script_stats {
+        struct_size: size_of::<vn_core_script_stats>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: live core; valid out struct.
+    let status = unsafe { vn_core_get_script_stats(h.core, &raw mut s) };
+    (status, s)
+}
+
+#[test]
+fn scripts_enable_validates_its_config_and_runs_a_resource_through_the_pump() {
+    use vn_client_core::devassets::{AssetsDouble, DevResource, ManifestSigner};
+    use vn_client_core::devserver::DevScripts;
+    use vn_client_core::scriptwire::{ResourceList, ScriptEvent};
+
+    let signer = ManifestSigner::from_seed([0x33; 32]);
+    let toml = "[resource]\nname = \"abi-hello\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\n[sides.client]\nentry = \"client/main.luau\"\n";
+    let src = "local vn = require('@vn/client')\nlocal natives = require('@vn/natives')\nvn.on('resource.start', function() natives.invoke('mock.hud_text', { 'abi' }) end)\n";
+    let res = DevResource::new(
+        "abi-hello",
+        "1.0.0",
+        &[
+            ("vn-resource.toml", toml.as_bytes()),
+            ("client/main.luau", src.as_bytes()),
+        ],
+    )
+    .unwrap();
+    let signed = signer.sign(&res).unwrap();
+    let assets = AssetsDouble::spawn().unwrap();
+    assets.publish(&signed);
+    let server = UdpDevServer::spawn(DevServerConfig {
+        scripts: DevScripts {
+            list: Some(ResourceList {
+                origin: assets.origin(),
+                resources: vec![signed.entry(&[])],
+            }),
+            greet: vec![ScriptEvent {
+                resource: res.name.clone(),
+                event: "greeting".into(),
+                payload: vn_runtime_core::value::Value::Nil,
+            }],
+        },
+        ..DevServerConfig::default()
+    })
+    .unwrap();
+    let h = host(0, "scenario=idle");
+    assert_eq!(
+        script_stats(&h).0,
+        VN_E_STATE,
+        "no stats before scripting is enabled"
+    );
+
+    let key = signer.public_key();
+    let pem = String::from_utf8(assets.ca_pem()).unwrap();
+    let enable = |cfg: &vn_core_scripts_config| {
+        // SAFETY: live core; the config, its keys and strings are borrowed for the call.
+        unsafe { vn_core_scripts_enable(h.core, cfg) }
+    };
+    // SAFETY: live core; a null config is refused.
+    let s = unsafe { vn_core_scripts_enable(h.core, core::ptr::null()) };
+    assert_eq!(s, VN_E_INVALID_ARGUMENT);
+    let mut short = scripts_config(&key, &pem);
+    short.struct_size = 8;
+    assert_eq!(enable(&short), VN_E_INVALID_ARGUMENT, "short struct");
+    assert_eq!(
+        enable(&scripts_config(&[], &pem)),
+        VN_E_INVALID_ARGUMENT,
+        "no keys"
+    );
+    let many = vec![0u8; 32 * 17];
+    let mut too_many = scripts_config(&key, &pem);
+    too_many.trusted_keys = many.as_ptr();
+    too_many.trusted_key_count = 17;
+    assert_eq!(enable(&too_many), VN_E_INVALID_ARGUMENT, "17 keys");
+    let not_a_point = [0x02u8; 32];
+    assert_eq!(
+        enable(&scripts_config(&not_a_point, &pem)),
+        VN_E_INVALID_ARGUMENT,
+        "{}",
+        last_error()
+    );
+    let mut no_world = scripts_config(&key, &pem);
+    no_world.world_id = 0;
+    assert_eq!(enable(&no_world), VN_E_INVALID_ARGUMENT, "world 0");
+    let mut flags = scripts_config(&key, &pem);
+    flags.flags = 1;
+    assert_eq!(enable(&flags), VN_E_INVALID_ARGUMENT, "unknown flags");
+    let bad_utf8 = [0xFFu8, 0xFE];
+    let mut bad_dir = scripts_config(&key, &pem);
+    bad_dir.cache_dir = vn_str {
+        ptr: bad_utf8.as_ptr().cast(),
+        len: 2,
+    };
+    assert_eq!(
+        enable(&bad_dir),
+        VN_E_INVALID_ARGUMENT,
+        "non-UTF-8 cache dir"
+    );
+    assert_eq!(
+        enable(&scripts_config(
+            &key,
+            "-----BEGIN CERTIFICATE-----\nnope\n-----END CERTIFICATE-----\n"
+        )),
+        VN_E_INVALID_ARGUMENT,
+        "bad trust anchors: {}",
+        last_error()
+    );
+    assert_eq!(
+        enable(&scripts_config(&key, &pem)),
+        VN_OK,
+        "{}",
+        last_error()
+    );
+    assert_eq!(enable(&scripts_config(&key, &pem)), VN_E_STATE, "only once");
+
+    let (token, session) = server.mint_token().unwrap();
+    // SAFETY: live core; token borrowed for the call.
+    let status = unsafe { vn_core_connect_token(h.core, token.as_ptr(), token.len(), session) };
+    assert_eq!(status, VN_OK, "{}", last_error());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        step(&h);
+        assert_eq!(h.last_pump, VN_OK, "{}", last_error());
+        let (s, st) = script_stats(&h);
+        assert_eq!(s, VN_OK);
+        if st.resources_running == 1 && st.events_routed == 1 {
+            assert_eq!(
+                (st.native_calls, st.integrity_failures, st.resources_failed),
+                (1, 0, 0)
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "the resource never ran: {st:?}");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    // Output struct_size rules: below the 1.2 size is refused, a larger (future) struct gets 208 bytes.
+    let mut small = vn_core_script_stats {
+        struct_size: 16,
+        ..Default::default()
+    };
+    // SAFETY: live core; valid out struct.
+    let st = unsafe { vn_core_get_script_stats(h.core, &raw mut small) };
+    assert_eq!(st, VN_E_INVALID_ARGUMENT);
+    #[repr(C)]
+    struct Bigger {
+        s: vn_core_script_stats,
+        sentinel: u64,
+    }
+    let mut big = Bigger {
+        s: vn_core_script_stats {
+            struct_size: size_of::<Bigger>() as u32,
+            ..Default::default()
+        },
+        sentinel: 0xA5A5_A5A5_A5A5_A5A5,
+    };
+    // SAFETY: live core; the struct is larger than the callee's.
+    let st = unsafe { vn_core_get_script_stats(h.core, &raw mut big.s) };
+    assert_eq!(st, VN_OK);
+    assert_eq!(big.s.struct_size, 208);
+    assert_eq!(big.sentinel, 0xA5A5_A5A5_A5A5_A5A5);
+    assert_eq!(big.s.resources_running, 1);
+    teardown(&h);
+}
