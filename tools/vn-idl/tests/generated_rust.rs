@@ -274,20 +274,22 @@ fn capability_tables() {
 }
 
 /// A host implements a generated trait; a new WIT function would break this build (ADR-0006 §5).
-struct Log(Vec<String>);
+/// The context is the runtime's caller context; here the resource name.
+#[derive(Default)]
+struct Log(std::cell::RefCell<Vec<String>>);
 
-impl vn_api::runtime::log::Host for Log {
-    fn debug(&mut self, message: String) {
-        self.0.push(format!("debug {message}"));
+impl vn_api::runtime::log::Host<str> for Log {
+    fn debug(&self, ctx: &str, message: String) {
+        self.0.borrow_mut().push(format!("{ctx} debug {message}"));
     }
-    fn info(&mut self, message: String) {
-        self.0.push(format!("info {message}"));
+    fn info(&self, ctx: &str, message: String) {
+        self.0.borrow_mut().push(format!("{ctx} info {message}"));
     }
-    fn warn(&mut self, message: String) {
-        self.0.push(format!("warn {message}"));
+    fn warn(&self, ctx: &str, message: String) {
+        self.0.borrow_mut().push(format!("{ctx} warn {message}"));
     }
-    fn error(&mut self, message: String) {
-        self.0.push(format!("error {message}"));
+    fn error(&self, ctx: &str, message: String) {
+        self.0.borrow_mut().push(format!("{ctx} error {message}"));
     }
 }
 
@@ -312,9 +314,9 @@ impl acme_bank::shop::Plugin for Bank {
 
 #[test]
 fn traits_are_implementable() {
-    let mut l = Log(Vec::new());
-    vn_api::runtime::log::Host::info(&mut l, "hello".into());
-    assert_eq!(l.0, vec!["info hello".to_string()]);
+    let l = Log::default();
+    vn_api::runtime::log::Host::info(&l, "res", "hello".into());
+    assert_eq!(*l.0.borrow(), vec!["res info hello".to_string()]);
     let _ = Bank;
     // enums parse and print their WIT names; unknown cases are rejected
     assert_eq!(
@@ -322,4 +324,196 @@ fn traits_are_implementable() {
         Some("interior")
     );
     assert!(vn_api::types::server::SpaceKind::parse("vn-unknown").is_none());
+}
+
+// ------------------------------------------------------------------ the binding (bind::*)
+
+use vn_api::bind;
+use vn_api::support::{CallError, Deliver, HostFuture, Reply, Val};
+
+/// An entities host that answers positions and refuses unknown entities.
+struct Ents;
+
+impl vn_api::entities::entities::Host<str> for Ents {
+    fn spawn(
+        &self,
+        _: &str,
+        _: vn_api::entities::entities::EntityKind,
+        _: vn_api::types::core::Vec3,
+        _: vn_api::entities::entities::SpawnOpts,
+    ) -> Result<vn_api::types::core::EntityId, vn_api::entities::entities::EntityError> {
+        Ok(vn_api::types::core::EntityId(9))
+    }
+    fn despawn(
+        &self,
+        _: &str,
+        _: vn_api::types::core::EntityId,
+    ) -> Result<(), vn_api::entities::entities::EntityError> {
+        Ok(())
+    }
+    fn exists(&self, _: &str, e: vn_api::types::core::EntityId) -> bool {
+        e.0 == 9
+    }
+    fn is_authority(&self, _: &str, _: vn_api::types::core::EntityId) -> bool {
+        true
+    }
+    fn kind_of(
+        &self,
+        _: &str,
+        _: vn_api::types::core::EntityId,
+    ) -> Option<vn_api::entities::entities::EntityKind> {
+        Some(vn_api::entities::entities::EntityKind::Ped)
+    }
+    fn position(
+        &self,
+        _: &str,
+        e: vn_api::types::core::EntityId,
+    ) -> Result<vn_api::types::core::Vec3, vn_api::entities::entities::EntityError> {
+        if e.0 == 9 {
+            Ok(vn_api::types::core::Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            })
+        } else {
+            Err(vn_api::entities::entities::EntityError::NotFound)
+        }
+    }
+    fn set_position(
+        &self,
+        _: &str,
+        _: vn_api::types::core::EntityId,
+        _: vn_api::types::core::Vec3,
+    ) -> Result<(), vn_api::entities::entities::EntityError> {
+        Ok(())
+    }
+    fn heading(
+        &self,
+        _: &str,
+        _: vn_api::types::core::EntityId,
+    ) -> Result<f32, vn_api::entities::entities::EntityError> {
+        Ok(90.0)
+    }
+    fn set_heading(
+        &self,
+        _: &str,
+        _: vn_api::types::core::EntityId,
+        _: f32,
+    ) -> Result<(), vn_api::entities::entities::EntityError> {
+        Ok(())
+    }
+    fn owner(
+        &self,
+        _: &str,
+        _: vn_api::types::core::EntityId,
+    ) -> Option<vn_api::types::core::PlayerId> {
+        None
+    }
+}
+
+fn ents() -> bind::Hosts<str> {
+    bind::Hosts {
+        entities_entities: Some(std::rc::Rc::new(Ents)),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn bind_calls_decode_validate_and_encode() {
+    let h = ents();
+    // a result function: Ok encodes the record, Err the WIT error value
+    match bind::call(&h, "res", "vn:entities/entities#position", &[Val::Num(9.0)]).unwrap() {
+        Reply::Result(Ok(v)) => {
+            assert_eq!(v.get("x"), &Val::Num(1.0));
+            assert_eq!(v.get("z"), &Val::Num(3.0));
+        }
+        other => panic!("{other:?}"),
+    }
+    match bind::call(&h, "res", "vn:entities/entities#position", &[Val::Num(5.0)]).unwrap() {
+        Reply::Result(Err(e)) => assert_eq!(e, vn_api::support::e_case("not-found", None)),
+        other => panic!("{other:?}"),
+    }
+    // a plain function
+    match bind::call(&h, "res", "vn:entities/entities#kind-of", &[Val::Num(9.0)]).unwrap() {
+        Reply::Value(v) => assert_eq!(v, Val::str("ped")),
+        other => panic!("{other:?}"),
+    }
+    // entity ids are safe ints >= 1: 0, fractions, NaN and strings never reach the host
+    for bad in [Val::Num(0.0), Val::Num(1.5), Val::Num(f64::NAN), Val::str("9")] {
+        let e = bind::call(&h, "res", "vn:entities/entities#position", &[bad.clone()]);
+        assert!(matches!(e, Err(CallError::Invalid(_))), "{bad:?}: {e:?}");
+    }
+    // records: unknown fields and wrong enum cases are refused; `range` is enforced
+    let pos = Val::map([("x", Val::Num(0.0)), ("y", Val::Num(0.0)), ("z", Val::Num(0.0))]);
+    let ok = bind::call(
+        &h,
+        "res",
+        "vn:entities/entities#spawn",
+        &[Val::str("ped"), pos.clone(), Val::map([("heading", Val::Num(90.0))])],
+    );
+    assert!(matches!(ok, Ok(Reply::Result(Ok(Val::Num(n)))) if n == 9.0), "{ok:?}");
+    for (kind, opts) in [
+        (Val::str("tank"), Val::map([])),
+        (Val::str("ped"), Val::map([("haeding", Val::Num(1.0))])),
+        (Val::str("ped"), Val::map([("heading", Val::Num(361.0))])),
+        (Val::str("ped"), Val::map([("model", Val::str(&"m".repeat(65)))])),
+    ] {
+        let r = bind::call(&h, "res", "vn:entities/entities#spawn", &[kind, pos.clone(), opts]);
+        assert!(matches!(r, Err(CallError::Invalid(_))), "{r:?}");
+    }
+    // absent hosts and unknown functions
+    assert!(matches!(
+        bind::call(&h, "res", "vn:kv/kv#get", &[Val::str("k")]),
+        Err(CallError::Unavailable("vn:kv/kv"))
+    ));
+    assert!(matches!(
+        bind::call(&h, "res", "vn:kv/kv#nope", &[]),
+        Err(CallError::Unknown(_))
+    ));
+    assert!(matches!(
+        bind::call(&h, "res", "vn:timers/timers#after", &[]),
+        Err(CallError::Registration)
+    ));
+    assert!(h.provides("vn:entities/entities") && !h.provides("vn:kv/kv"));
+}
+
+#[test]
+fn bind_registrations_are_decoded_and_validated() {
+    let r = bind::register("vn:timers/timers#after", &[Val::Num(250.0), Val::Num(3.0)]).unwrap();
+    assert_eq!(r.target, "vn:timers/timers-dispatch#on-timer");
+    assert_eq!(r.handler, 3);
+    assert_eq!(r.arg("ms"), &Val::Num(250.0));
+    // `@vn param=ms range=0..86400000`
+    assert!(bind::register("vn:timers/timers#after", &[Val::Num(86_400_001.0), Val::Num(1.0)]).is_err());
+    let hook = bind::register("vn:runtime/lifecycle#on-start", &[Val::Num(1.0)]).unwrap();
+    assert_eq!(hook.hook, Some("resource.start"));
+    assert_eq!(hook.target, "vn:runtime/lifecycle-dispatch#on-start");
+    let row = bind::function("vn:kv/kv#get").unwrap();
+    assert!(row.is_async && row.returns_result && !row.registration);
+    assert!(bind::FUNCTIONS.iter().any(|r| r.key == "vn:entities/entity-hooks#on-spawned" && r.registration));
+}
+
+/// A runtime-side `Deliver` that records deliveries.
+#[derive(Default)]
+struct Rec(std::cell::RefCell<Vec<(String, Vec<Val>)>>);
+
+impl Deliver for Rec {
+    fn deliver(&self, target: &'static str, args: Vec<Val>) -> Option<Val> {
+        self.0.borrow_mut().push((target.to_string(), args));
+        Some(Val::Bytes(b"state".to_vec()))
+    }
+    fn deliver_async(&self, _: &'static str, _: Vec<Val>) -> HostFuture<Option<Val>> {
+        Box::pin(async { None })
+    }
+}
+
+#[test]
+fn dispatch_traits_deliver_typed_values() {
+    use vn_api::runtime::lifecycle_dispatch::{Dispatch, StartInfo};
+    let r = Rec::default();
+    r.on_start(StartInfo { reloaded: true });
+    assert_eq!(r.on_before_reload(), Some(Some(b"state".to_vec())));
+    let seen = r.0.borrow();
+    assert_eq!(seen[0].0, "vn:runtime/lifecycle-dispatch#on-start");
+    assert_eq!(seen[0].1, vec![Val::map([("reloaded", Val::Bool(true))])]);
 }

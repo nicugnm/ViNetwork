@@ -424,7 +424,7 @@ return function(host, prelude)
 			local raw = host["vn:state/state#version"]
 			if raw ~= nil then
 				ns["version"] = function(scope, schema, key)
-					return prelude.unwrap(raw(scope, prelude.schemaId(schema), key))
+					return prelude.await("unwrap", raw(scope, prelude.schemaId(schema), key))
 				end
 			end
 		end
@@ -432,7 +432,7 @@ return function(host, prelude)
 			local raw = host["vn:state/state#fetch"]
 			if raw ~= nil then
 				ns["fetch"] = function(scope, schema, key)
-					return prelude.unwrap(raw(scope, prelude.schemaId(schema), key))
+					return prelude.await("unwrap", raw(scope, prelude.schemaId(schema), key))
 				end
 			end
 		end
@@ -440,7 +440,7 @@ return function(host, prelude)
 			local raw = host["vn:state/state#write"]
 			if raw ~= nil then
 				ns["write"] = function(scope, schema, key, payload, ifVersion)
-					return prelude.unwrap(raw(scope, prelude.schemaId(schema), key, payload, ifVersion))
+					return prelude.await("unwrap", raw(scope, prelude.schemaId(schema), key, payload, ifVersion))
 				end
 			end
 		end
@@ -448,7 +448,7 @@ return function(host, prelude)
 			local raw = host["vn:state/state#delete"]
 			if raw ~= nil then
 				ns["delete"] = function(scope, schema, key)
-					return prelude.unwrap(raw(scope, prelude.schemaId(schema), key))
+					return prelude.await("unwrap", raw(scope, prelude.schemaId(schema), key))
 				end
 			end
 		end
@@ -487,7 +487,7 @@ return function(host, prelude)
 			local raw = host["vn:instances/teleport#teleport"]
 			if raw ~= nil then
 				ns["teleport"] = function(e, pos, space)
-					return prelude.unwrap(raw(e, pos, space))
+					return prelude.await("unwrap", raw(e, pos, space))
 				end
 			end
 		end
@@ -579,7 +579,7 @@ return function(host, prelude)
 			local raw = host["vn:players/sessions#kick"]
 			if raw ~= nil then
 				ns["kick"] = function(p, reason)
-					return prelude.unwrap(raw(p, reason))
+					return prelude.await("unwrap", raw(p, reason))
 				end
 			end
 		end
@@ -594,7 +594,7 @@ return function(host, prelude)
 			local raw = host["vn:connect/identity-provider#verify"]
 			if raw ~= nil then
 				ns["verify"] = function(proof)
-					return prelude.value(raw(proof))
+					return prelude.await("value", raw(proof))
 				end
 			end
 		end
@@ -609,7 +609,7 @@ return function(host, prelude)
 			local raw = host["vn:players/identity#claims"]
 			if raw ~= nil then
 				ns["claims"] = function(p)
-					return raw(p)
+					return prelude.await("plain", raw(p))
 				end
 			end
 		end
@@ -617,7 +617,7 @@ return function(host, prelude)
 			local raw = host["vn:players/identity#ip"]
 			if raw ~= nil then
 				ns["ip"] = function(p)
-					return raw(p)
+					return prelude.await("plain", raw(p))
 				end
 			end
 		end
@@ -625,7 +625,7 @@ return function(host, prelude)
 			local raw = host["vn:players/identity#account"]
 			if raw ~= nil then
 				ns["account"] = function(p)
-					return raw(p)
+					return prelude.await("plain", raw(p))
 				end
 			end
 		end
@@ -640,7 +640,7 @@ return function(host, prelude)
 			local raw = host["vn:leases/leases#acquire"]
 			if raw ~= nil then
 				ns["acquire"] = function(key, opts)
-					return prelude.value(raw(key, opts))
+					return prelude.await("value", raw(key, opts))
 				end
 			end
 		end
@@ -648,7 +648,7 @@ return function(host, prelude)
 			local raw = host["vn:leases/leases#renew"]
 			if raw ~= nil then
 				ns["renew"] = function(l)
-					return prelude.unwrap(raw(l))
+					return prelude.await("unwrap", raw(l))
 				end
 			end
 		end
@@ -656,7 +656,7 @@ return function(host, prelude)
 			local raw = host["vn:leases/leases#release"]
 			if raw ~= nil then
 				ns["release"] = function(l)
-					return prelude.unwrap(raw(l))
+					return prelude.await("unwrap", raw(l))
 				end
 			end
 		end
@@ -664,7 +664,7 @@ return function(host, prelude)
 			local raw = host["vn:leases/leases#view"]
 			if raw ~= nil then
 				ns["view"] = function(key)
-					return raw(key)
+					return prelude.await("plain", raw(key))
 				end
 			end
 		end
@@ -679,7 +679,7 @@ return function(host, prelude)
 			local raw = host["vn:links/links#set"]
 			if raw ~= nil then
 				ns["set"] = function(kind, members, opts)
-					return prelude.unwrap(raw(kind, members, opts))
+					return prelude.await("unwrap", raw(kind, members, opts))
 				end
 			end
 		end
@@ -687,7 +687,7 @@ return function(host, prelude)
 			local raw = host["vn:links/links#clear"]
 			if raw ~= nil then
 				ns["clear"] = function(id)
-					return prelude.unwrap(raw(id))
+					return prelude.await("unwrap", raw(id))
 				end
 			end
 		end
@@ -702,7 +702,7 @@ return function(host, prelude)
 			local raw = host["vn:links/locks#set"]
 			if raw ~= nil then
 				ns["set"] = function(e, kind, opts)
-					return prelude.unwrap(raw(e, kind, opts))
+					return prelude.await("unwrap", raw(e, kind, opts))
 				end
 			end
 		end
@@ -710,7 +710,7 @@ return function(host, prelude)
 			local raw = host["vn:links/locks#clear"]
 			if raw ~= nil then
 				ns["clear"] = function(e, kind)
-					return prelude.unwrap(raw(e, kind))
+					return prelude.await("unwrap", raw(e, kind))
 				end
 			end
 		end
@@ -740,7 +740,7 @@ return function(host, prelude)
 			local raw = host["vn:instances/instances#create"]
 			if raw ~= nil then
 				ns["create"] = function(opts)
-					return prelude.unwrap(raw(opts))
+					return prelude.await("unwrap", raw(opts))
 				end
 			end
 		end
@@ -748,7 +748,7 @@ return function(host, prelude)
 			local raw = host["vn:instances/instances#close"]
 			if raw ~= nil then
 				ns["close"] = function(space)
-					return prelude.unwrap(raw(space))
+					return prelude.await("unwrap", raw(space))
 				end
 			end
 		end
@@ -756,7 +756,7 @@ return function(host, prelude)
 			local raw = host["vn:instances/move#move"]
 			if raw ~= nil then
 				ns["move"] = function(e, to)
-					return prelude.unwrap(raw(e, to))
+					return prelude.await("unwrap", raw(e, to))
 				end
 			end
 		end
@@ -764,7 +764,7 @@ return function(host, prelude)
 			local raw = host["vn:instances/move#move-component"]
 			if raw ~= nil then
 				ns["moveComponent"] = function(e, to)
-					return prelude.unwrap(raw(e, to))
+					return prelude.await("unwrap", raw(e, to))
 				end
 			end
 		end
@@ -779,7 +779,7 @@ return function(host, prelude)
 			local raw = host["vn:kv/kv#get"]
 			if raw ~= nil then
 				ns["get"] = function(key, opts)
-					return prelude.unwrap(raw(key, opts))
+					return prelude.await("unwrap", raw(key, opts))
 				end
 			end
 		end
@@ -787,7 +787,7 @@ return function(host, prelude)
 			local raw = host["vn:kv/kv#set"]
 			if raw ~= nil then
 				ns["set"] = function(key, value, opts)
-					return prelude.unwrap(raw(key, value, opts))
+					return prelude.await("unwrap", raw(key, value, opts))
 				end
 			end
 		end
@@ -795,7 +795,7 @@ return function(host, prelude)
 			local raw = host["vn:kv/kv#delete"]
 			if raw ~= nil then
 				ns["delete"] = function(key, opts)
-					return prelude.unwrap(raw(key, opts))
+					return prelude.await("unwrap", raw(key, opts))
 				end
 			end
 		end
@@ -803,7 +803,7 @@ return function(host, prelude)
 			local raw = host["vn:kv/kv#list"]
 			if raw ~= nil then
 				ns["list"] = function(prefix, opts)
-					return prelude.unwrap(raw(prefix, opts))
+					return prelude.await("unwrap", raw(prefix, opts))
 				end
 			end
 		end
@@ -818,7 +818,7 @@ return function(host, prelude)
 			local raw = host["vn:http/http#fetch"]
 			if raw ~= nil then
 				ns["fetch"] = function(url, opts)
-					return prelude.value(raw(url, opts))
+					return prelude.await("value", raw(url, opts))
 				end
 			end
 		end
@@ -856,7 +856,7 @@ return function(host, prelude)
 			local raw = host["vn:services/services#call"]
 			if raw ~= nil then
 				ns["call"] = function(target, method, args, opts)
-					return prelude.unwrap(raw(target, method, args, opts))
+					return prelude.await("unwrap", raw(target, method, args, opts))
 				end
 			end
 		end
@@ -871,7 +871,7 @@ return function(host, prelude)
 			local raw = host["vn:services/plugins#call"]
 			if raw ~= nil then
 				ns["call"] = function(target, method, args, opts)
-					return prelude.unwrap(raw(target, method, args, opts))
+					return prelude.await("unwrap", raw(target, method, args, opts))
 				end
 			end
 		end
@@ -911,9 +911,14 @@ return function(host, prelude)
 		["player.joined"] = host["vn:players/players#on-joined"],
 		["player.left"] = host["vn:players/players#on-left"],
 	})
-	local after = host["vn:timers/timers#after"]
-	M.sleep = function(ms)
-		return prelude.sleep(after, ms)
+	-- sleep (prelude, on the runtime's scheduler)
+	do
+		local raw = host["@sleep"]
+		if raw ~= nil then
+			M.sleep = function(ms)
+				return prelude.await("plain", raw(ms))
+			end
+		end
 	end
 	M.isError = prelude.isError
 	M.kind = prelude.kind

@@ -11,6 +11,8 @@
 //! | [`edge`] | the gateway over `vn-net` UDP, bridged to the bus (stream decoder, A3 verifier bridge) | ADR-0002 §D2.7, §D9 |
 //! | [`dev`] | the dev profile in one process over the in-process bus (serialize always, B5) | contracts §3.2 |
 //! | [`stats`] | tick-duration histograms (M1 gate: tick p99 < 15 ms) | contracts §5.18 |
+//! | [`ring`] | crash rings: attribution of uncatchable faults, read by `cm` (Q5) | ADR-0001 rev 4 §4 I3 |
+//! | [`supervisor`], [`child`], [`control`] | the production layout: death table, enrollment relay, TD4 gate | ADR-0001 rev 4 §4 I5 |
 //!
 //! Dependency rule (B2): only this crate depends on every role crate.
 #![cfg_attr(
@@ -29,6 +31,8 @@ pub mod control;
 pub mod dev;
 pub mod edge;
 pub mod plan;
+#[cfg(unix)]
+pub mod ring;
 pub mod roles;
 #[allow(unsafe_code)]
 pub mod sandbox;

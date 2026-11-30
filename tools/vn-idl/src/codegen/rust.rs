@@ -277,6 +277,403 @@ pub mod support {
             self.validate_as(Self::INFO.id, Self::INFO.client_input())
         }
     }
+"#;
+
+/// The binding half of the `support` module: the dynamic value, its typed conversions and the
+/// call and delivery contract between a script runtime and the generated glue in `bind`.
+pub const SUPPORT_BIND: &str = r#"
+    // ------------------------------------------------------------------ binding (ADR-0006 §5)
+
+    /// A script value in transit between a VM and the generated glue ([`super::bind`]).
+    ///
+    /// The runtime builds it from VM values with its bounded marshaller (depth, element and byte
+    /// caps, ADR-0006 §8), so every recursion below is bounded by that depth. Luau strings that are
+    /// valid UTF-8 are `Str`, other strings and `buffer`s are `Bytes`; sequence tables are `List`,
+    /// tables with string keys `Map` (records with camelCase keys, `{ tag, val }` variants, flags).
+    #[derive(Clone, Debug, PartialEq, Default)]
+    pub enum Val {
+        #[default]
+        Nil,
+        Bool(bool),
+        Num(f64),
+        Str(::std::string::String),
+        Bytes(::std::vec::Vec<u8>),
+        List(::std::vec::Vec<Val>),
+        Map(::std::vec::Vec<(::std::string::String, Val)>),
+    }
+
+    /// `nil`, for absent fields.
+    pub const NIL: &Val = &Val::Nil;
+
+    impl Val {
+        /// A string value.
+        pub fn str(s: &str) -> Val {
+            Val::Str(::std::string::String::from(s))
+        }
+        /// A table with string keys.
+        pub fn map<'k>(pairs: impl ::core::iter::IntoIterator<Item = (&'k str, Val)>) -> Val {
+            Val::Map(pairs.into_iter().map(|(k, v)| (::std::string::String::from(k), v)).collect())
+        }
+        /// The value of key `k` of a `Map` (`nil` otherwise).
+        pub fn get(&self, k: &str) -> &Val {
+            match self {
+                Val::Map(m) => m.iter().find(|(n, _)| n == k).map_or(NIL, |(_, v)| v),
+                _ => NIL,
+            }
+        }
+        /// The size of the value in a compact encoding, in bytes: what `max-len` bounds for typed
+        /// payloads (`@vn payload=`), whose host encoding is the host's (ADR-0006 §5 codec input).
+        pub fn len(&self) -> usize {
+            match self {
+                Val::Nil | Val::Bool(_) => 1,
+                Val::Num(_) => 9,
+                Val::Str(s) => s.len().saturating_add(5),
+                Val::Bytes(b) => b.len().saturating_add(5),
+                Val::List(l) => l.iter().fold(5usize, |n, v| n.saturating_add(v.len())),
+                Val::Map(m) => m.iter().fold(5usize, |n, (k, v)| {
+                    n.saturating_add(k.len()).saturating_add(5).saturating_add(v.len())
+                }),
+            }
+        }
+        /// True for `nil`.
+        pub fn is_empty(&self) -> bool {
+            matches!(self, Val::Nil)
+        }
+        /// The script type name.
+        pub fn kind(&self) -> &'static str {
+            match self {
+                Val::Nil => "nil",
+                Val::Bool(_) => "boolean",
+                Val::Num(_) => "number",
+                Val::Str(_) => "string",
+                Val::Bytes(_) => "buffer",
+                Val::List(_) => "list",
+                Val::Map(_) => "table",
+            }
+        }
+    }
+
+    fn mismatch(cx: &Cx, want: &str, v: &Val) -> ValidationError {
+        cx.fail("type", ::std::format!("expected {want}, got {}", v.kind()))
+    }
+
+    /// Generated for every named type: decode from a script value (type and case checks only; the
+    /// IDL constraints are [`Validate`] and the `validate_*_args` functions).
+    pub trait FromVal: Sized {
+        fn from_val(v: &Val, cx: &mut Cx) -> ::core::result::Result<Self, ValidationError>;
+    }
+
+    /// Generated for every named type: encode as a script value.
+    pub trait ToVal {
+        fn to_val(&self) -> Val;
+    }
+
+    /// A typed payload (`@vn payload=`): any script value; its schema is the host's to check.
+    pub fn d_payload(v: &Val, cx: &mut Cx) -> ::core::result::Result<Val, ValidationError> {
+        let _ = cx;
+        Ok(v.clone())
+    }
+
+    pub fn d_bool(v: &Val, cx: &mut Cx) -> ::core::result::Result<bool, ValidationError> {
+        match v {
+            Val::Bool(b) => Ok(*b),
+            other => Err(mismatch(cx, "a boolean", other)),
+        }
+    }
+
+    pub fn d_f64(v: &Val, cx: &mut Cx) -> ::core::result::Result<f64, ValidationError> {
+        match v {
+            Val::Num(n) => Ok(*n),
+            other => Err(mismatch(cx, "a number", other)),
+        }
+    }
+
+    pub fn d_f32(v: &Val, cx: &mut Cx) -> ::core::result::Result<f32, ValidationError> {
+        let n = d_f64(v, cx)?;
+        let f = n as f32;
+        if n.is_finite() && !f.is_finite() {
+            return Err(cx.fail("range", ::std::format!("{n} does not fit an f32")));
+        }
+        Ok(f)
+    }
+
+    /// An integral script number within `min..=max` (Luau numbers are doubles; integral floats
+    /// are integers, X4-X7).
+    pub fn d_int(v: &Val, cx: &mut Cx, min: i128, max: i128) -> ::core::result::Result<i128, ValidationError> {
+        let n = d_f64(v, cx)?;
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(cx.fail("type", ::std::format!("{n} is not an integer")));
+        }
+        // |n| <= 2^127 is exact in i128 after this check; larger values are out of every range.
+        if !(-1.0e38..=1.0e38).contains(&n) {
+            return Err(cx.fail("range", ::std::format!("{n} is outside {min}..{max}")));
+        }
+        let i = n as i128;
+        if i < min || i > max {
+            return Err(cx.fail("range", ::std::format!("{n} is outside {min}..{max}")));
+        }
+        Ok(i)
+    }
+
+    macro_rules! int_decoders {
+        ($($name:ident: $t:ty),* $(,)?) => {
+            $(
+                pub fn $name(v: &Val, cx: &mut Cx) -> ::core::result::Result<$t, ValidationError> {
+                    let i = d_int(v, cx, i128::from(<$t>::MIN), i128::from(<$t>::MAX))?;
+                    <$t>::try_from(i).map_err(|_| cx.fail("range", ::std::format!("{i} does not fit")))
+                }
+            )*
+        };
+    }
+    int_decoders!(d_u8: u8, d_u16: u16, d_u32: u32, d_u64: u64, d_i8: i8, d_i16: i16, d_i32: i32, d_i64: i64);
+
+    pub fn d_char(v: &Val, cx: &mut Cx) -> ::core::result::Result<char, ValidationError> {
+        match v {
+            Val::Str(s) => {
+                let mut it = s.chars();
+                match (it.next(), it.next()) {
+                    (::core::option::Option::Some(c), ::core::option::Option::None) => Ok(c),
+                    _ => Err(cx.fail("type", ::std::string::String::from("expected one character"))),
+                }
+            }
+            other => Err(mismatch(cx, "a one-character string", other)),
+        }
+    }
+
+    pub fn d_string(v: &Val, cx: &mut Cx) -> ::core::result::Result<::std::string::String, ValidationError> {
+        match v {
+            Val::Str(s) => Ok(s.clone()),
+            Val::Bytes(_) => Err(cx.fail("type", ::std::string::String::from("expected UTF-8 text"))),
+            other => Err(mismatch(cx, "a string", other)),
+        }
+    }
+
+    /// `list<u8>`: a `buffer` or a (byte) string (X3).
+    pub fn d_bytes(v: &Val, cx: &mut Cx) -> ::core::result::Result<::std::vec::Vec<u8>, ValidationError> {
+        match v {
+            Val::Bytes(b) => Ok(b.clone()),
+            Val::Str(s) => Ok(s.clone().into_bytes()),
+            other => Err(mismatch(cx, "a buffer", other)),
+        }
+    }
+
+    pub fn d_list<T>(
+        v: &Val,
+        cx: &mut Cx,
+        f: impl Fn(&Val, &mut Cx) -> ::core::result::Result<T, ValidationError>,
+    ) -> ::core::result::Result<::std::vec::Vec<T>, ValidationError> {
+        let items: &[Val] = match v {
+            Val::List(l) => l,
+            Val::Map(m) if m.is_empty() => &[],
+            other => return Err(mismatch(cx, "a list", other)),
+        };
+        let mut out = ::std::vec::Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            cx.index(i);
+            let r = f(item, cx);
+            cx.leave();
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn d_option<T>(
+        v: &Val,
+        cx: &mut Cx,
+        f: impl Fn(&Val, &mut Cx) -> ::core::result::Result<T, ValidationError>,
+    ) -> ::core::result::Result<::core::option::Option<T>, ValidationError> {
+        match v {
+            Val::Nil => Ok(::core::option::Option::None),
+            other => f(other, cx).map(::core::option::Option::Some),
+        }
+    }
+
+    /// The items of a tuple (a list of exactly `n` values).
+    pub fn d_tuple<'v>(v: &'v Val, cx: &mut Cx, n: usize) -> ::core::result::Result<&'v [Val], ValidationError> {
+        match v {
+            Val::List(l) if l.len() == n => Ok(l),
+            other => Err(mismatch(cx, &::std::format!("a list of {n} values"), other)),
+        }
+    }
+
+    /// Item `i` of a decoded tuple.
+    pub fn item(items: &[Val], i: usize) -> &Val {
+        items.get(i).unwrap_or(NIL)
+    }
+
+    /// The fields of a record table; an empty list is an empty table. Unknown keys are refused, so
+    /// a misspelled field is an error instead of a silently absent option (ADR-0006 §8).
+    pub fn d_record<'v>(
+        v: &'v Val,
+        cx: &mut Cx,
+        known: &[&str],
+    ) -> ::core::result::Result<&'v [(::std::string::String, Val)], ValidationError> {
+        let fields: &[(::std::string::String, Val)] = match v {
+            Val::Map(m) => m,
+            Val::List(l) if l.is_empty() => &[],
+            other => return Err(mismatch(cx, "a table", other)),
+        };
+        if let ::core::option::Option::Some((k, _)) = fields.iter().find(|(k, _)| !known.contains(&k.as_str())) {
+            return Err(cx.fail("type", ::std::format!("unknown field `{k}`")));
+        }
+        Ok(fields)
+    }
+
+    /// Field `key` of a record table (`nil` if absent).
+    pub fn field<'v>(fields: &'v [(::std::string::String, Val)], key: &str) -> &'v Val {
+        fields.iter().find(|(k, _)| k == key).map_or(NIL, |(_, v)| v)
+    }
+
+    /// A variant `{ tag, val }`: the case name and the payload (`nil` for payload-less cases).
+    pub fn d_case<'v>(v: &'v Val, cx: &mut Cx) -> ::core::result::Result<(&'v str, &'v Val), ValidationError> {
+        let fields = d_record(v, cx, &["tag", "val"])?;
+        match field(fields, "tag") {
+            Val::Str(t) => Ok((t.as_str(), field(fields, "val"))),
+            other => Err(mismatch(cx, "a case { tag, val }", other)),
+        }
+    }
+
+    pub fn unknown_case(cx: &Cx, tag: &str) -> ValidationError {
+        cx.fail("case", ::std::format!("unknown case `{tag}`"))
+    }
+
+    /// An enum case name.
+    pub fn d_enum<'v>(v: &'v Val, cx: &mut Cx) -> ::core::result::Result<&'v str, ValidationError> {
+        match v {
+            Val::Str(s) => Ok(s.as_str()),
+            other => Err(mismatch(cx, "a case name", other)),
+        }
+    }
+
+    /// Flags: a table of `name = true` (camelCase names, bit `i` for `names[i]`).
+    pub fn d_flags(v: &Val, cx: &mut Cx, names: &[&str]) -> ::core::result::Result<u64, ValidationError> {
+        let fields = d_record(v, cx, names)?;
+        let mut bits = 0u64;
+        for (i, n) in names.iter().enumerate() {
+            match field(fields, n) {
+                Val::Nil | Val::Bool(false) => {}
+                Val::Bool(true) => bits |= 1u64.checked_shl(u32::try_from(i).unwrap_or(u32::MAX)).unwrap_or(0),
+                other => return Err(mismatch(cx, "a boolean flag", other)),
+            }
+        }
+        Ok(bits)
+    }
+
+    /// Encodes flag bits as `{ name = true }`.
+    pub fn e_flags(bits: u64, names: &[&str]) -> Val {
+        Val::Map(
+            names
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| bits & 1u64.checked_shl(u32::try_from(*i).unwrap_or(u32::MAX)).unwrap_or(0) != 0)
+                .map(|(_, n)| (::std::string::String::from(*n), Val::Bool(true)))
+                .collect(),
+        )
+    }
+
+    /// A variant case as `{ tag, val }`.
+    pub fn e_case(tag: &str, val: ::core::option::Option<Val>) -> Val {
+        let mut m = ::std::vec![(::std::string::String::from("tag"), Val::str(tag))];
+        if let ::core::option::Option::Some(v) = val {
+            m.push((::std::string::String::from("val"), v));
+        }
+        Val::Map(m)
+    }
+
+    pub fn e_list<T>(items: &[T], f: impl Fn(&T) -> Val) -> Val {
+        Val::List(items.iter().map(f).collect())
+    }
+
+    pub fn e_option<T>(v: &::core::option::Option<T>, f: impl Fn(&T) -> Val) -> Val {
+        v.as_ref().map_or(Val::Nil, f)
+    }
+
+    /// Why a host call did not reach (or return from) the host.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum CallError {
+        /// No such function in this API.
+        Unknown(::std::string::String),
+        /// The embedding provides no host for the function's interface (the binding leaves it out).
+        Unavailable(&'static str),
+        /// An argument failed decoding or its IDL constraints (C§5.13). Validation is not
+        /// authorization.
+        Invalid(ValidationError),
+        /// A registration function (it takes a `handler`): the runtime keeps the handler.
+        Registration,
+    }
+
+    impl ::core::convert::From<ValidationError> for CallError {
+        fn from(e: ValidationError) -> CallError {
+            CallError::Invalid(e)
+        }
+    }
+
+    impl fmt::Display for CallError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                CallError::Unknown(k) => write!(f, "unknown host function {k}"),
+                CallError::Unavailable(i) => write!(f, "{i} is not available in this executor"),
+                CallError::Invalid(e) => write!(f, "{e}"),
+                CallError::Registration => write!(f, "registration functions are handled by the runtime"),
+            }
+        }
+    }
+
+    impl ::std::error::Error for CallError {}
+
+    /// What a host call produced.
+    pub enum Reply {
+        /// A function without `result<T, E>`: its value (`nil` for none).
+        Value(Val),
+        /// A `result<T, E>` function: `Ok(value)` or `Err(the WIT error value)`.
+        Result(::core::result::Result<Val, Val>),
+        /// An `async func`: completes later (`Err` only for `result<T, E>` functions).
+        Pending(HostFuture<::core::result::Result<Val, Val>>),
+    }
+
+    impl fmt::Debug for Reply {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Reply::Value(v) => f.debug_tuple("Value").field(v).finish(),
+                Reply::Result(r) => f.debug_tuple("Result").field(r).finish(),
+                Reply::Pending(_) => f.write_str("Pending"),
+            }
+        }
+    }
+
+    /// A decoded registration (`on`, `after`, `subscribe`, ...): which dispatch function the handler
+    /// serves, the hook name, the handler token and the other arguments (decoded and validated,
+    /// then re-encoded).
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Registration {
+        /// The registration function, `iface#fn`.
+        pub key: &'static str,
+        /// The dispatch function that delivers to the handler, `iface#fn`.
+        pub target: &'static str,
+        /// The C§5.5 hook name, if the function registers a hook.
+        pub hook: ::core::option::Option<&'static str>,
+        /// The prelude's handler token.
+        pub handler: u32,
+        /// The other arguments by WIT name, in declaration order.
+        pub args: ::std::vec::Vec<(&'static str, Val)>,
+    }
+
+    impl Registration {
+        /// Argument `name` (`nil` if absent).
+        pub fn arg(&self, name: &str) -> &Val {
+            self.args.iter().find(|(n, _)| *n == name).map_or(NIL, |(_, v)| v)
+        }
+    }
+
+    /// Delivers host -> script calls (hooks, events, timers, dispatch functions) to the handlers
+    /// scripts registered. Every generated `Dispatch` trait is implemented for every `Deliver`.
+    pub trait Deliver {
+        /// Runs the handlers registered for `target` (`iface#fn`) with `args`; returns the first
+        /// handler's non-`nil` return value.
+        fn deliver(&self, target: &'static str, args: ::std::vec::Vec<Val>) -> ::core::option::Option<Val>;
+        /// The same for `async` dispatch functions: completes with the first handler's result.
+        fn deliver_async(&self, target: &'static str, args: ::std::vec::Vec<Val>) -> HostFuture<::core::option::Option<Val>>;
+    }
 }
 "#;
 
@@ -284,6 +681,7 @@ const FILE_ATTRS: &str = "#![allow(missing_docs, dead_code, unused_imports, unus
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::ptr_arg, clippy::module_inception)]
 #![allow(clippy::enum_variant_names, clippy::large_enum_variant, clippy::new_without_default)]
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
+#![allow(clippy::redundant_closure, clippy::needless_borrow, clippy::deref_addrof, clippy::let_unit_value)]
 ";
 
 const STR: &str = "::std::string::String";
@@ -381,7 +779,7 @@ fn f64_lit(v: f64) -> String {
 
 /// A value position in generated validation code.
 #[derive(Clone, Debug)]
-enum Place {
+pub(super) enum Place {
     /// A place expression of the value's type (`self.item`, `x.0`).
     Owned(String),
     /// A variable holding a reference to the value (a loop or pattern binding, a parameter).
@@ -414,7 +812,7 @@ impl Place {
     }
 }
 
-fn pkg_mod(p: &Package) -> String {
+pub(super) fn pkg_mod(p: &Package) -> String {
     if p.framework {
         names::rust_mod(&p.short)
     } else {
@@ -423,10 +821,10 @@ fn pkg_mod(p: &Package) -> String {
 }
 
 /// Emission context of one package file.
-struct Gen<'a> {
-    index: &'a Index<'a>,
-    lock: Option<&'a Lock>,
-    pkg: &'a Package,
+pub(super) struct Gen<'a> {
+    pub(super) index: &'a Index<'a>,
+    pub(super) lock: Option<&'a Lock>,
+    pub(super) pkg: &'a Package,
 }
 
 impl<'a> Gen<'a> {
@@ -438,19 +836,26 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn is_newtype(def: &TypeDef) -> bool {
+    pub(super) fn is_newtype(def: &TypeDef) -> bool {
         matches!(def.kind, TypeKind::Alias { .. })
             && (def.tags.has("safe-int") || def.tags.has("brand"))
     }
 
     /// Path of a named type as seen from interface `cur`.
-    fn type_path(&self, cur: &str, r: &TypeRef) -> String {
+    pub(super) fn type_path(&self, cur: &str, r: &TypeRef) -> String {
         let name = names::rust_type(&r.name);
         if r.iface == cur {
             return name;
         }
         let (tpkg, tiface) = r.iface.split_once('/').unwrap_or((r.iface.as_str(), ""));
         let iface_mod = names::rust_mod(tiface);
+        if cur == super::rust_bind::BIND_SCOPE {
+            let pmod = self
+                .index
+                .package_of(&r.iface)
+                .map_or_else(|| names::rust_mod(&names::package_module_id(tpkg)), pkg_mod);
+            return format!("super::{pmod}::{iface_mod}::{name}");
+        }
         let cur_pkg = cur.split_once('/').map_or(cur, |(p, _)| p);
         if tpkg == cur_pkg {
             return format!("super::{iface_mod}::{name}");
@@ -467,7 +872,7 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn ty(&self, cur: &str, ty: &Ty) -> String {
+    pub(super) fn ty(&self, cur: &str, ty: &Ty) -> String {
         match ty {
             Ty::Bool => "bool".into(),
             Ty::U8 => "u8".into(),
@@ -515,7 +920,7 @@ impl<'a> Gen<'a> {
 
     /// Check lines for the value at `place` of type `ty` with the position's own tags.
     #[allow(clippy::too_many_arguments)]
-    fn checks(
+    pub(super) fn checks(
         &self,
         place: &Place,
         ty: &'a Ty,
@@ -1088,14 +1493,14 @@ impl<'a> Gen<'a> {
         let (title, ctx) = match kind {
             "Host" => (
                 format!(
-                    "Host side of `{}`: implemented by the server and the client core.",
+                    "Host side of `{}`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).",
                     i.path
                 ),
                 None,
             ),
             "Dispatch" => (
                 format!(
-                    "Script side of `{}`: the binding delivers these into the VM.",
+                    "Script side of `{}`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).",
                     i.path
                 ),
                 None,
@@ -1122,25 +1527,54 @@ impl<'a> Gen<'a> {
                 self.caller_ctx(&i.path),
             ),
         };
+        let host = kind == "Host";
+        let dispatch = kind == "Dispatch";
+        let fns: Vec<&Function> = i
+            .functions
+            .iter()
+            .filter(|f| !(host && super::rust_bind::is_registration(f)))
+            .collect();
+        let has_resources = host
+            && i.types
+                .iter()
+                .any(|t| matches!(t.kind, TypeKind::Resource { .. }));
+        if host && fns.is_empty() && !has_resources {
+            return;
+        }
         rdoc(out, "    ", &[title]);
-        let _ = writeln!(out, "    pub trait {kind} {{");
-        for f in &i.functions {
+        if host {
+            let _ = writeln!(out, "    pub trait Host<Ctx: ?Sized> {{");
+        } else {
+            let _ = writeln!(out, "    pub trait {kind} {{");
+        }
+        for f in fns {
             rdoc(out, "        ", &self.fn_doc(i, f, &f.name));
             Self::deprecated_attr(out, "        ", f);
-            let mut params = vec!["&mut self".to_string()];
+            let mut params = vec![if host || dispatch {
+                "&self".to_string()
+            } else {
+                "&mut self".to_string()
+            }];
+            if host {
+                params.push("ctx: &Ctx".to_string());
+            }
             if let Some(c) = &ctx {
                 params.push(format!("ctx: &{c}"));
             }
-            params.extend(self.params(&i.path, f));
+            params.extend(self.params_p(&i.path, f));
+            let ret = if dispatch {
+                self.dispatch_ret(&i.path, f)
+            } else {
+                self.ret_p(&i.path, f)
+            };
             let _ = writeln!(
                 out,
-                "        fn {}({}){};",
+                "        fn {}({}){ret};",
                 names::rust_ident(&f.name),
-                params.join(", "),
-                self.ret(&i.path, f)
+                params.join(", ")
             );
         }
-        if kind == "Host" || kind == "Dispatch" {
+        if has_resources {
             for t in &i.types {
                 let TypeKind::Resource { methods } = &t.kind else {
                     continue;
@@ -1151,7 +1585,7 @@ impl<'a> Gen<'a> {
                     let full = format!("{}.{}", t.name, m.name);
                     rdoc(out, "        ", &self.fn_doc(i, m, &full));
                     Self::deprecated_attr(out, "        ", m);
-                    let mut params = vec!["&mut self".to_string()];
+                    let mut params = vec!["&self".to_string(), "ctx: &Ctx".to_string()];
                     let fname = match m.kind {
                         FnKind::Method => {
                             params.push(format!("this: &{rname}"));
@@ -1180,15 +1614,60 @@ impl<'a> Gen<'a> {
                 );
                 let _ = writeln!(
                     out,
-                    "        fn {}(&mut self, this: {rname});",
+                    "        fn {}(&self, ctx: &Ctx, this: {rname});",
                     names::rust_ident(&format!("{rid}_drop"))
                 );
             }
         }
         let _ = writeln!(out, "    }}");
+        if dispatch {
+            let _ = writeln!(out);
+            self.deliver_impl(out, i);
+        }
     }
 
-    fn trait_kinds(i: &Interface) -> Vec<&'static str> {
+    /// Parameters with typed payloads (`@vn payload=<param>`) as `rt::Val`.
+    fn params_p(&self, cur: &str, f: &Function) -> Vec<String> {
+        let payload = super::rust_bind::payload_param(f);
+        f.params
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}: {}",
+                    names::rust_ident(&p.name),
+                    self.ty_p(cur, &p.ty, payload == Some(p.name.as_str()))
+                )
+            })
+            .collect()
+    }
+
+    /// The return type with a typed result payload (`@vn payload=result`) as `rt::Val`.
+    fn ret_p(&self, cur: &str, f: &Function) -> String {
+        let pres = super::rust_bind::payload_result(f);
+        let inner = f.result.as_ref().map(|r| self.ty_p(cur, r, pres));
+        if f.is_async {
+            format!(
+                " -> rt::HostFuture<{}>",
+                inner.unwrap_or_else(|| "()".into())
+            )
+        } else {
+            inner.map_or(String::new(), |r| format!(" -> {r}"))
+        }
+    }
+
+    /// A `Dispatch` return type: `Option<R>` (no handler, or a result that did not decode).
+    fn dispatch_ret(&self, cur: &str, f: &Function) -> String {
+        let pres = super::rust_bind::payload_result(f);
+        let inner = f.result.as_ref().map(|r| self.ty_p(cur, r, pres));
+        match (inner, f.is_async) {
+            (None, false) => String::new(),
+            (None, true) => format!(" -> rt::HostFuture<{OPT}<()>>"),
+            (Some(r), false) => format!(" -> {OPT}<{r}>"),
+            (Some(r), true) => format!(" -> rt::HostFuture<{OPT}<{r}>>"),
+        }
+    }
+
+    pub(super) fn trait_kinds(i: &Interface) -> Vec<&'static str> {
         if i.tags.has("plugin-service") {
             return vec!["Plugin"];
         }
@@ -1258,12 +1737,14 @@ impl<'a> Gen<'a> {
             if let Some(t) = this {
                 params.push(format!("this: &{t}"));
             }
+            let payload = super::rust_bind::payload_param(f);
             for p in &f.params {
-                params.push(format!(
-                    "{}: &{}",
-                    names::rust_ident(&p.name),
+                let ty = if payload == Some(p.name.as_str()) {
+                    "rt::Val".to_string()
+                } else {
                     self.owned(&i.path, &p.ty)
-                ));
+                };
+                params.push(format!("{}: &{ty}", names::rust_ident(&p.name)));
             }
             let _ = writeln!(
                 out,
@@ -1305,7 +1786,7 @@ impl<'a> Gen<'a> {
                     out,
                     "    pub fn {}(cx: &mut rt::Cx, result: &{}) -> {RES}<(), rt::ValidationError> {{",
                     names::rust_ident(&format!("validate_{}_result", names::snake(fname))),
-                    self.ty(&i.path, r)
+                    self.ty_p(&i.path, r, super::rust_bind::payload_result(f))
                 );
                 for l in lines {
                     let _ = writeln!(out, "        {l}");
@@ -1666,6 +2147,7 @@ impl<'a> Gen<'a> {
         for t in &i.types {
             let _ = writeln!(out);
             self.emit_type(out, i, t);
+            self.conv_impls(out, i, t);
             self.schema_impl(out, i, t);
         }
         for kind in Self::trait_kinds(i) {
@@ -1724,7 +2206,7 @@ impl<'a> Gen<'a> {
     }
 }
 
-fn indent_block(text: &str, by: &str) -> String {
+pub(super) fn indent_block(text: &str, by: &str) -> String {
     let mut out = String::new();
     for l in text.lines() {
         if l.is_empty() {
@@ -1766,6 +2248,7 @@ fn framework_file(index: &Index<'_>, api: &Api, fw: &[&Package], lock: Option<&L
     let _ = writeln!(out, "pub const TRAIN: &str = {};", lit(train));
     let _ = writeln!(out);
     out.push_str(SUPPORT);
+    out.push_str(SUPPORT_BIND);
     let mut infos = Vec::new();
     let mut schemas = Vec::new();
     for p in fw {
@@ -1864,6 +2347,17 @@ fn framework_file(index: &Index<'_>, api: &Api, fw: &[&Package], lock: Option<&L
         let _ = writeln!(out, "    }},");
     }
     let _ = writeln!(out, "];");
+    // binding
+    let gens: Vec<Gen<'_>> = fw
+        .iter()
+        .map(|p| Gen {
+            index,
+            lock,
+            pkg: p,
+        })
+        .collect();
+    let _ = writeln!(out);
+    out.push_str(&super::rust_bind::bind_module(&gens));
     // hashes
     if let Some(l) = lock {
         let _ = writeln!(out);

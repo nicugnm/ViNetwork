@@ -1,0 +1,22 @@
+rect area=6.00
+square: rect area=16.00
+circle area=3.14
+count=3 true true false true
+r=0 Shape(rect) Shape(rect)
+ok 10
+finally 5
+RangeError negative: -1 RangeError RangeError: negative: -1
+finally -1
+AppError zero 42 AppError true AppError: zero
+finally 0
+Error TypeError: too big true
+finally 1000
+Error plain Error: plain Error: plain Error|
+caught string a string
+inner finally
+outer caught inner
+finally runs before return
+try
+10 11 0 instances=2
+v6
+bound 12 13

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Rust mirror of `abi/vn_adapter.h` v1.0 (ADR-0005). Hand-written next to the header and pulled into the crates
+//! Rust mirror of `abi/vn_adapter.h` v1.1 (ADR-0005; v1.1 appends `natives_file` and the consent entries). Hand-written next to the header and pulled into the crates
 //! that speak the ABI with `#[path]`, so there is exactly one Rust definition and no extra crate:
 //! `vn-adapter-mock` (implements the table) and `vn-client-core` (calls it).
 //!
@@ -16,7 +16,7 @@ use core::mem::{offset_of, size_of};
 pub type vn_status = i32;
 
 pub const VN_ADAPTER_ABI_MAJOR: u32 = 1;
-pub const VN_ADAPTER_ABI_MINOR: u32 = 0;
+pub const VN_ADAPTER_ABI_MINOR: u32 = 1;
 pub const VN_ADAPTER_ABI_VERSION: u32 = (VN_ADAPTER_ABI_MAJOR << 16) | VN_ADAPTER_ABI_MINOR;
 pub const VN_ADAPTER_QUERY_SYMBOL: &[u8] = b"vn_adapter_query\0";
 
@@ -239,6 +239,42 @@ pub struct vn_value {
     pub str_: vn_str,
 }
 
+/// Consent-gated client capabilities (contracts §5.12; v1.1). Numbering [INVENTED].
+pub type vn_consent_kind = u32;
+pub const VN_CONSENT_MICROPHONE: vn_consent_kind = 1;
+pub const VN_CONSENT_CLIPBOARD: vn_consent_kind = 2;
+pub const VN_CONSENT_OPEN_URL: vn_consent_kind = 3;
+pub const VN_CONSENT_SCREEN_CAPTURE: vn_consent_kind = 4;
+
+/// `VN_CONSENT_KIND_BIT(kind)`; kinds ≥ 32 map to 0.
+pub const fn consent_kind_bit(kind: vn_consent_kind) -> u32 {
+    if kind < 32 { 1u32 << kind } else { 0 }
+}
+
+/// State of a consent prompt (v1.1).
+pub type vn_consent_state = u32;
+pub const VN_CONSENT_PENDING: vn_consent_state = 0;
+pub const VN_CONSENT_GRANTED: vn_consent_state = 1;
+pub const VN_CONSENT_DENIED: vn_consent_state = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct vn_consent_request {
+    pub struct_size: u32,
+    pub kind: vn_consent_kind,
+    pub world_id: u64,
+    pub resource: vn_str,
+    pub world_name: vn_str,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct vn_consent_result {
+    pub struct_size: u32,
+    pub state: vn_consent_state,
+    pub decided_after_us: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct vn_adapter_frame {
@@ -364,6 +400,21 @@ pub type natives_invoke_fn = unsafe extern "C" fn(
     result: *mut vn_value,
 ) -> vn_status;
 
+pub type natives_file_fn =
+    unsafe extern "C" fn(inst: *const vn_adapter_instance, out: *mut vn_str) -> vn_status;
+pub type consent_prompt_fn = unsafe extern "C" fn(
+    inst: *mut vn_adapter_instance,
+    req: *const vn_consent_request,
+    out_ticket: *mut u64,
+) -> vn_status;
+pub type consent_poll_fn = unsafe extern "C" fn(
+    inst: *mut vn_adapter_instance,
+    ticket: u64,
+    out: *mut vn_consent_result,
+) -> vn_status;
+pub type consent_indicator_fn =
+    unsafe extern "C" fn(inst: *mut vn_adapter_instance, active_mask: u32) -> vn_status;
+
 /// The function table. Append-only within a major (ADR-0005 §2).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -383,6 +434,11 @@ pub struct vn_adapter_api {
     pub entity_set_transform: Option<entity_set_transform_fn>,
     pub get_local_player: Option<get_local_player_fn>,
     pub natives_invoke: Option<natives_invoke_fn>,
+    // ---- v1.1 ----
+    pub natives_file: Option<natives_file_fn>,
+    pub consent_prompt: Option<consent_prompt_fn>,
+    pub consent_poll: Option<consent_poll_fn>,
+    pub consent_indicator: Option<consent_indicator_fn>,
 }
 
 /// `vn_adapter_query`.
@@ -402,6 +458,15 @@ pub const V1_SIZE_CAP_INFO: u32 = 24;
 pub const V1_SIZE_CREATE_INFO: u32 = 48;
 pub const V1_SIZE_SPAWN_DESC: u32 = 64;
 pub const V1_SIZE_API: u32 = 112;
+/// v1.1 sizes (the table and the structs introduced in v1.1).
+pub const V1_1_SIZE_API: u32 = 144;
+pub const V1_1_SIZE_CONSENT_REQUEST: u32 = 48;
+pub const V1_1_SIZE_CONSENT_RESULT: u32 = 16;
+
+/// `VN_ADAPTER_HAS(api, field)` for the v1.1 entries, by table size (callers also check the pointer).
+pub const fn table_has_v1_1(struct_size: u32) -> bool {
+    struct_size >= V1_1_SIZE_API
+}
 
 // ---- layout pins (64-bit targets; the 32-bit layout is not a supported target) -------------------------------------
 #[cfg(target_pointer_width = "64")]
@@ -438,9 +503,19 @@ const _: () = {
     assert!(offset_of!(vn_spawn_desc, model) == 8);
     assert!(offset_of!(vn_spawn_desc, transform) == 16);
     assert!(offset_of!(vn_spawn_desc, flags) == 56);
-    assert!(size_of::<vn_adapter_api>() == V1_SIZE_API as usize);
+    assert!(size_of::<vn_adapter_api>() == V1_1_SIZE_API as usize);
     assert!(offset_of!(vn_adapter_api, get_info) == 8);
     assert!(offset_of!(vn_adapter_api, step) == 56);
     assert!(offset_of!(vn_adapter_api, natives_invoke) == 104);
+    assert!(offset_of!(vn_adapter_api, natives_file) == V1_SIZE_API as usize);
+    assert!(offset_of!(vn_adapter_api, consent_prompt) == 120);
+    assert!(offset_of!(vn_adapter_api, consent_poll) == 128);
+    assert!(offset_of!(vn_adapter_api, consent_indicator) == 136);
+    assert!(size_of::<vn_consent_request>() == V1_1_SIZE_CONSENT_REQUEST as usize);
+    assert!(offset_of!(vn_consent_request, world_id) == 8);
+    assert!(offset_of!(vn_consent_request, resource) == 16);
+    assert!(offset_of!(vn_consent_request, world_name) == 32);
+    assert!(size_of::<vn_consent_result>() == V1_1_SIZE_CONSENT_RESULT as usize);
+    assert!(offset_of!(vn_consent_result, decided_after_us) == 8);
     assert!(size_of::<Option<get_info_fn>>() == 8);
 };

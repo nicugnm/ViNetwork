@@ -1,0 +1,3 @@
+try-start | t1 | finally | from-try | try-start | t1 | catch fail | c1 | finally | from-catch | f0 | f1 | f2 | f3 | f4 | loopy=5 | inner-finally | outer-caught inner | positive | non-positive
+a1 a2 b1 a-catch a3 b2 b3 b4
+done

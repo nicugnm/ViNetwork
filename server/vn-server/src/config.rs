@@ -11,6 +11,7 @@
 //! <world>/run/mgmt/mgmt.sock    (vn_mgmt::default_socket_path)
 //! <world>/run/dev/              dev-profile only: token.key (0600) for loopback bots and dev clients
 //! <world>/logs/
+//! <world>/dev-world.id          a dev world without world.toml: its WorldId, created on the first run
 //! ```
 //!
 //! Secrets never appear here, in the environment or in argv (contracts §5.7).
@@ -29,6 +30,8 @@ pub const CONFIG_FORMAT: u32 = 1;
 pub const DEFAULT_EDGE_BIND: &str = "127.0.0.1:47000";
 /// Largest config file read (bytes).
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// Where a dev world without `world.toml` keeps its WorldId (`[INVENTED]` name; 16 hex digits).
+pub const DEV_WORLD_FILE: &str = "dev-world.id";
 
 /// The run profile (contracts §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Hash)]
@@ -287,8 +290,53 @@ pub struct Overrides {
     pub single_process: Option<bool>,
 }
 
+/// The WorldId of a dev world without `world.toml`: read from [`DEV_WORLD_FILE`], or chosen at random and written
+/// there (exclusively, 0600, synced) on the first run, so the data directory stays this world's (T4code-11).
+pub fn dev_world_id(world_dir: &Path) -> Result<WorldId, ConfigError> {
+    let path = world_dir.join(DEV_WORLD_FILE);
+    let io = |source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(s) => parse_world_id(s.trim()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let id = loop {
+                let v: u64 = rand::random();
+                if v != 0 {
+                    break v;
+                }
+            };
+            std::fs::create_dir_all(world_dir).map_err(io)?;
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                o.mode(0o600);
+            }
+            match o.open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    writeln!(f, "{id:016x}").map_err(io)?;
+                    f.sync_all().map_err(io)?;
+                    Ok(WorldId::new(id))
+                }
+                // Another run created it first: use that one.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let s = std::fs::read_to_string(&path).map_err(io)?;
+                    parse_world_id(s.trim())
+                }
+                Err(e) => Err(io(e)),
+            }
+        }
+        Err(e) => Err(io(e)),
+    }
+}
+
 /// Resolves the configuration of a run in `world_dir`. Without `world.toml` only the dev profile may start; it
-/// uses a fresh dev world (random WorldId, the map defaults).
+/// uses the directory's dev world ([`dev_world_id`]: created on the first run, the same on every later run) with
+/// the map defaults.
 pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError> {
     let file = read_world_file(world_dir)?;
     let (world, name, file_profile, partitions, bind, map, workers) = match &file {
@@ -308,14 +356,8 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
                     world_dir.display()
                 )));
             }
-            let id = loop {
-                let v: u64 = rand::random();
-                if v != 0 {
-                    break v;
-                }
-            };
             (
-                WorldId::new(id),
+                dev_world_id(world_dir)?,
                 "dev".to_owned(),
                 None,
                 16,
@@ -427,6 +469,26 @@ public = false
             ..Overrides::default()
         };
         assert!(resolve(d.path(), &p).is_err());
+    }
+
+    #[test]
+    fn a_dev_world_without_world_toml_keeps_its_world_id_across_runs() {
+        // T4code-11: every run used to pick a new WorldId and then refuse its own data directory.
+        let d = tempfile::tempdir().unwrap();
+        let dev = Overrides {
+            profile: Some(Profile::Dev),
+            ..Overrides::default()
+        };
+        let a = resolve(d.path(), &dev).unwrap().world;
+        let b = resolve(d.path(), &dev).unwrap().world;
+        assert_eq!(a, b);
+        assert_ne!(a.get(), 0);
+        // Another directory is another world.
+        let e = tempfile::tempdir().unwrap();
+        assert_ne!(resolve(e.path(), &dev).unwrap().world, a);
+        // A corrupt id file is an error, never a silent new world.
+        std::fs::write(d.path().join(DEV_WORLD_FILE), "nope").unwrap();
+        assert!(resolve(d.path(), &dev).is_err());
     }
 
     #[test]

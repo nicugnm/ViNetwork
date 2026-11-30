@@ -1,0 +1,6 @@
+length 6
+charCodeAt(1) 195 charCodeAt(2) 169
+slice(0, 2) bytes true
+indexOf(l) 3
+upper HéLLO WöRLD
+emoji length 4

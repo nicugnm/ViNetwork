@@ -19,7 +19,7 @@ default = []
 # In-crate test double of the server side (src/devserver.rs), on the real vn-net server endpoint. Not a server crate:
 # it exists only so the client can be exercised end to end until `vn-server run` serves clients (wave-2 hand-off);
 # the vn-server integrator deletes it. Never enabled in the staticlib build.
-dev-server = ["dep:rand"]
+dev-server = ["dep:rand", "dep:rcgen"]
 
 [dependencies]
 vn-types = { workspace = true }
@@ -28,7 +28,21 @@ vn-repl = { workspace = true }
 # The sans-IO core only: the client core does its own non-blocking std socket I/O inside vn_core_pump, so the
 # staticlib does not link tokio (path dependency because the workspace entry keeps vn-net's default features).
 vn-net = { path = "../../../core/vn-net", default-features = false }
+# Client scripting (contracts §5.1 `client`, ADR-0004): the client executor and its Luau VMs.
+vn-runtime-core = { workspace = true }
+vn-runtime-luau = { workspace = true }
+# Asset download (vn-assets protocol): manifest verification and a blocking HTTPS client on the asset worker thread.
+# All in [workspace.dependencies] with D10 licences (sha2 MIT OR Apache-2.0, ed25519-dalek BSD-3-Clause, serde_json
+# MIT OR Apache-2.0, rustls Apache-2.0 OR ISC OR MIT with the ring provider, webpki-roots CDLA-Permissive-2.0 data
+# under the deny.toml exception).
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde_json = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
 rand = { workspace = true, optional = true }
+# dev-server only: the HTTPS assets double's self-signed certificate (MIT OR Apache-2.0).
+rcgen = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

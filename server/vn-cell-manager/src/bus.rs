@@ -213,6 +213,8 @@ pub struct CmBusStats {
     pub escalations: AtomicU64,
     /// Partition maps sent (all links).
     pub maps_sent: AtomicU64,
+    /// Sweeps postponed because the store did not answer `CheckpointLatest` (retried; the Cells stay fenced).
+    pub sweep_retries: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -229,6 +231,8 @@ const LEASE_HISTORY: usize = 16;
 const MAX_SWEEPS: usize = 256;
 /// Most reports one sweep keeps `[INVENTED]` (≥ the entities of the fenced Cells).
 const MAX_SWEEP_REPORTS: usize = 1 << 20;
+/// Delay before a sweep whose batches the store did not return is retried `[INVENTED]`.
+const SWEEP_RETRY_AFTER: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
 struct PendingSweep {
@@ -269,6 +273,8 @@ struct State {
     /// Cells being swept (not fenced again by the session sweep).
     sweeping: BTreeSet<(CellId, LeaseEpoch)>,
     max_seen: BTreeMap<EntityId, AuthorityEpoch>,
+    /// Sweeps waiting for the store (T4code-5): retried at the instant given.
+    sweep_retry: Vec<(BTreeMap<CellId, LeaseEpoch>, Instant)>,
 }
 
 impl State {
@@ -680,8 +686,16 @@ impl CmBus {
     }
 
     /// A report counts only if it is about a Cell the reporter holds now, is internally consistent and every
-    /// signed Offer and Resolve it relies on verifies.
-    fn report_ok(&self, node: NodeId, st: &State, r: &LiveReport) -> bool {
+    /// signed Offer and Resolve it relies on verifies. `fenced` are the Cells the sweep the report answers covers: a
+    /// `Passed` report carries the fenced Cell's own Offer naming the reporter (vn-repl `LiveState::Passed`), so its
+    /// source must be one of them and its target the reporting Cell (T4code-8).
+    fn report_ok(
+        &self,
+        node: NodeId,
+        st: &State,
+        fenced: &BTreeMap<CellId, LeaseEpoch>,
+        r: &LiveReport,
+    ) -> bool {
         let holds = self.cm.read(|s| {
             s.cell(r.cell)
                 .is_some_and(|l| l.state.is_held() && l.holder == Some(node))
@@ -704,7 +718,9 @@ impl CmBus {
                     && c.record.id == r.entity
             }
             LiveState::Passed { offer, .. } => {
-                offer.header.entity == r.entity && offer.header.source.cell == r.cell
+                offer.header.entity == r.entity
+                    && offer.header.target == r.cell
+                    && fenced.contains_key(&offer.header.source.cell)
             }
         };
         let keys = self.bus.peer_keys();
@@ -725,8 +741,9 @@ impl CmBus {
             return;
         };
         let mut ok = Vec::with_capacity(reports.len());
+        let fenced_cells = st.sweeps.get(i).map(|s| s.fenced.clone()).unwrap_or_default();
         for r in reports {
-            if self.report_ok(node, &st, &r) {
+            if self.report_ok(node, &st, &fenced_cells, &r) {
                 ok.push(r);
             } else {
                 bump(&self.stats.reports_refused);
@@ -770,32 +787,75 @@ impl CmBus {
         }
     }
 
-    async fn latest_batch(&self, cell: CellId) -> Option<CheckpointBatch> {
-        let store = self.cfg.store?;
-        let link = self.bus.link_to(store)?;
-        match link
+    /// The store's last committed batch of `cell`: `Ok(None)` only when the store **answered** that it has none.
+    /// An unconfigured or unlinked store, a deadline or a refused request is `Err` (T4code-5: "did not answer" is
+    /// not "has no batch"; sweeping without the batch would drop every checkpointed entity, C5/C6).
+    async fn latest_batch(&self, cell: CellId) -> Result<Option<CheckpointBatch>, String> {
+        let store = self
+            .cfg
+            .store
+            .ok_or_else(|| "no store configured".to_owned())?;
+        let link = self
+            .bus
+            .link_to(store)
+            .ok_or_else(|| format!("no link to the store {store}"))?;
+        let r = link
             .request(
                 &CheckpointLatest { cell },
                 vn_bus::SendMeta::at(self.cm.now_tick()),
                 self.cfg.rpc_timeout,
             )
             .await
-        {
-            Ok(r) => r.batch.filter(|b| b.cell == cell),
-            Err(e) => {
-                tracing::warn!(cell = %cell, error = %e, "store did not return the last batch; sweeping without it");
-                None
+            .map_err(|e| e.to_string())?;
+        Ok(r.batch.filter(|b| b.cell == cell))
+    }
+
+    /// Every fenced Cell's last batch, fetched concurrently under one deadline (`rpc_timeout`), or the first
+    /// failure (the sweep is retried and the Cells stay fenced).
+    async fn latest_batches(
+        &self,
+        fenced: &BTreeMap<CellId, LeaseEpoch>,
+    ) -> Result<Vec<CheckpointBatch>, (CellId, String)> {
+        let fetches = fenced
+            .keys()
+            .map(|c| async move { (*c, self.latest_batch(*c).await) });
+        let all = tokio::time::timeout(
+            self.cfg.rpc_timeout,
+            futures_util::future::join_all(fetches),
+        )
+        .await
+        .map_err(|_| {
+            (
+                fenced.keys().next().copied().unwrap_or(CellId::new(0)),
+                "deadline".to_owned(),
+            )
+        })?;
+        let mut batches = Vec::with_capacity(all.len());
+        for (cell, r) in all {
+            match r {
+                Ok(Some(b)) => batches.push(b),
+                Ok(None) => {}
+                Err(e) => return Err((cell, e)),
             }
         }
+        Ok(batches)
     }
 
     async fn begin_sweep(self: Arc<Self>, fenced: BTreeMap<CellId, LeaseEpoch>) {
-        let mut batches = Vec::new();
-        for cell in fenced.keys() {
-            if let Some(b) = self.latest_batch(*cell).await {
-                batches.push(b);
+        let batches = match self.latest_batches(&fenced).await {
+            Ok(b) => b,
+            Err((cell, e)) => {
+                // Fail closed: the Cells stay fenced (still in `sweeping`, so neither re-fenced nor re-granted) and
+                // the sweep is retried from `periodic` until the store answers.
+                bump(&self.stats.sweep_retries);
+                tracing::warn!(cell = %cell, cells = fenced.len(), error = %e, "store did not return the last batches; the Cells stay fenced and the sweep is retried");
+                let mut st = self.st();
+                let now = Instant::now();
+                st.sweep_retry
+                    .push((fenced, now.checked_add(SWEEP_RETRY_AFTER).unwrap_or(now)));
+                return;
             }
-        }
+        };
         let workers: BTreeSet<NodeId> = self
             .bus
             .links()
@@ -986,7 +1046,10 @@ impl CmBus {
                 o.actions.extend(retry.actions);
             }
             let Some(link) = self.bus.link_to(holder) else {
-                tracing::warn!(cell = %cell, holder = holder.get(), "no link to the sweep result's Cell");
+                // T4code-23: the replacement's link is not up yet. Keep every action (and the empty result that lets
+                // the Cell leave RECOVERING) owed; the next pass delivers them.
+                tracing::warn!(cell = %cell, holder = holder.get(), "no link to the sweep result's Cell; kept owed");
+                self.requeue(cell, owed.after, actions);
                 continue;
             };
             let meta = vn_bus::SendMeta::at(self.cm.now_tick());
@@ -997,17 +1060,59 @@ impl CmBus {
             if chunks.is_empty() {
                 chunks.push(Vec::new());
             }
+            let mut unsent: Vec<SweepAction> = Vec::new();
+            let mut failed = false;
             for chunk in chunks {
+                if failed {
+                    unsent.extend(chunk);
+                    continue;
+                }
                 let msg = SweepResult {
                     cell: token,
-                    actions: BoundedVec::new(chunk).unwrap_or_default(),
+                    actions: BoundedVec::new(chunk.clone()).unwrap_or_default(),
                 };
                 match link.send(&msg, meta).await {
                     Ok(()) => bump(&self.stats.sweep_results),
-                    Err(e) => tracing::warn!(cell = %cell, error = %e, "sweep result not sent"),
+                    Err(e) => {
+                        tracing::warn!(cell = %cell, error = %e, "sweep result not sent; kept owed");
+                        failed = true;
+                        unsent.extend(chunk);
+                    }
                 }
             }
+            if failed {
+                self.requeue(cell, owed.after, unsent);
+            }
         }
+    }
+
+    /// Puts undelivered sweep actions back (ahead of newer ones). An `Activate` goes back unresolved, so its Resolve
+    /// is re-issued for whichever lease holds the Cell at the next delivery (a Resolve names the winner's lease epoch).
+    fn requeue(&self, cell: CellId, after: Option<LeaseEpoch>, actions: Vec<SweepAction>) {
+        let back: Vec<Owed> = actions
+            .into_iter()
+            .map(|a| match a {
+                SweepAction::Activate {
+                    record,
+                    resolve,
+                    ack_to,
+                } => Owed::Activate {
+                    record,
+                    epoch: resolve.body.epoch,
+                    ack_to: ack_to.into_vec(),
+                },
+                other => Owed::Plain(other),
+            })
+            .collect();
+        let mut st = self.st();
+        let o = st.owed.entry(cell).or_default();
+        o.after = match (o.after, after) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let newer = std::mem::take(&mut o.actions);
+        o.actions = back;
+        o.actions.extend(newer);
     }
 
     // ---- periodic: sessions, placement, grants --------------------------------------------------------------
@@ -1038,9 +1143,27 @@ impl CmBus {
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "session sweep failed"),
         }
+        self.retry_sweeps();
         self.finish_sweeps();
         self.place().await;
         self.deliver_owed().await;
+    }
+
+    /// Re-runs sweeps whose batches the store did not return (their Cells are still in `sweeping`).
+    fn retry_sweeps(self: &Arc<Self>) {
+        let due: Vec<BTreeMap<CellId, LeaseEpoch>> = {
+            let mut st = self.st();
+            let now = Instant::now();
+            let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.sweep_retry)
+                .into_iter()
+                .partition(|(_, at)| *at <= now);
+            st.sweep_retry = keep;
+            due.into_iter().map(|(f, _)| f).collect()
+        };
+        for fenced in due {
+            let me = Arc::clone(self);
+            tokio::spawn(async move { me.begin_sweep(fenced).await });
+        }
     }
 
     fn live_workers(&self) -> Vec<NodeId> {
@@ -1235,7 +1358,10 @@ impl CmBus {
     /// The chain walk (ADR-0003 §D7): from the receiver's anchor (its last verified holder), or for an unseen
     /// entity from its creator (the node its id block was granted to), follow `Moved{k+1, Y, sig}` answers whose
     /// signed Offer verifies against the lease history, ≤ `max_hops`, until a `Holder` answers at an epoch not behind
-    /// the chain.
+    /// the chain. An `Offering{k, Y, sig}` answer (the source has not seen the Accept yet) is followed to Y as well:
+    /// a `Holder` at ≥ *k* + 1 there (or a `Moved` onwards) wins, otherwise the source holds it at *k*. Without that
+    /// the record would name the source at *k* while the target already announced *k* + 1, and an honest receiver
+    /// would count the target's claim as refuted (T4code-9).
     pub async fn walk(&self, f: &AuthorityFetch) -> Result<AuthorityRecordBody, FetchError> {
         let e = f.entity;
         let (mut node, mut need) = match f.anchor {
@@ -1248,21 +1374,25 @@ impl CmBus {
                 None,
             ),
         };
+        // The OFFERING source this hop follows, if any: the record falls back to it.
+        let mut offering: Option<(AuthorityEpoch, CellLeaseToken)> = None;
         for _ in 0..self.cfg.max_hops.max(1) {
-            let (answer, token) = self.query(node, e).await?;
+            let answer = match self.query(node, e).await {
+                Ok(a) => a,
+                // The target of an Offer does not answer: the source still holds the entity.
+                Err(_) if offering.is_some() => break,
+                Err(err) => return Err(err),
+            };
+            let (answer, token) = answer;
             match answer {
                 AnswerKind::Holder { epoch } => {
                     if need.is_some_and(|k| epoch < k) {
+                        if offering.is_some() {
+                            break;
+                        }
                         return Err(FetchError::BadLink);
                     }
-                    let decision = DecisionId(self.record_ids.fetch_add(1, Ordering::Relaxed));
-                    return Ok(AuthorityRecordBody {
-                        entity: e,
-                        epoch,
-                        holder: token,
-                        decision,
-                        request: f.request,
-                    });
+                    return Ok(self.record_body(f, epoch, token));
                 }
                 AnswerKind::Moved { epoch, to, link } => {
                     let h = link.header;
@@ -1271,20 +1401,76 @@ impl CmBus {
                         && h.target == to
                         && h.epoch.pair_successor().ok() == Some(epoch)
                         && need.is_none_or(|k| h.epoch >= k)
-                        && {
-                            let st = self.st();
-                            self.verify_offer(self.bus.peer_keys(), &st, &link)
-                        };
+                        && self.offer_verifies(&link);
                     if !linked {
+                        if offering.is_some() {
+                            break;
+                        }
                         return Err(FetchError::BadLink);
                     }
+                    offering = None;
                     node = self.held_by(to).ok_or(FetchError::Broken)?;
                     need = Some(epoch);
                 }
-                AnswerKind::Unknown => return Err(FetchError::Broken),
+                AnswerKind::Offering { epoch, to, link } => {
+                    // (A target that is itself OFFERING onwards accepted first; its own Offer is followed the same
+                    // way and must verify like any other link.)
+                    let h = link.header;
+                    let linked = h.entity == e
+                        && h.source.cell == token.cell
+                        && h.target == to
+                        && h.epoch == epoch
+                        && need.is_none_or(|k| epoch >= k)
+                        && self.offer_verifies(&link);
+                    if !linked {
+                        if offering.is_some() {
+                            break;
+                        }
+                        return Err(FetchError::BadLink);
+                    }
+                    let next = epoch.pair_successor().map_err(|_| FetchError::BadLink)?;
+                    offering = Some((epoch, token));
+                    match self.held_by(to) {
+                        Some(n) => {
+                            node = n;
+                            need = Some(next);
+                        }
+                        None => break,
+                    }
+                }
+                AnswerKind::Unknown => {
+                    if offering.is_some() {
+                        break;
+                    }
+                    return Err(FetchError::Broken);
+                }
             }
         }
-        Err(FetchError::TooLong)
+        match offering {
+            Some((epoch, token)) => Ok(self.record_body(f, epoch, token)),
+            None => Err(FetchError::TooLong),
+        }
+    }
+
+    fn offer_verifies(&self, link: &SignedOffer) -> bool {
+        let st = self.st();
+        self.verify_offer(self.bus.peer_keys(), &st, link)
+    }
+
+    fn record_body(
+        &self,
+        f: &AuthorityFetch,
+        epoch: AuthorityEpoch,
+        holder: CellLeaseToken,
+    ) -> AuthorityRecordBody {
+        let decision = DecisionId(self.record_ids.fetch_add(1, Ordering::Relaxed));
+        AuthorityRecordBody {
+            entity: f.entity,
+            epoch,
+            holder,
+            decision,
+            request: f.request,
+        }
     }
 }
 
@@ -1365,7 +1551,11 @@ mod tests {
             node: NodeId,
             other: NodeId,
             token: CellLeaseToken,
+            /// B's lease (held by `other`, the Cell the sweeps below fence).
+            b_token: CellLeaseToken,
             signer: Ed25519Signer,
+            /// `other`'s certificate key (B's holder: signs B's Offers).
+            other_signer: Ed25519Signer,
             rogue: Ed25519Signer,
         }
 
@@ -1410,16 +1600,20 @@ mod tests {
             );
             let cmb = CmBus::new(cm, bus, CmBusConfig::default());
             let token = cmb.grant(A, node, GrantMode::Fresh).await.unwrap();
-            cmb.grant(B, other, GrantMode::Fresh).await.unwrap();
+            let b_token = cmb.grant(B, other, GrantMode::Fresh).await.unwrap();
             let signer = Ed25519Signer::from_secret(node, [1; 32]);
-            let rogue = Ed25519Signer::from_secret(node, [2; 32]);
+            let other_signer = Ed25519Signer::from_secret(other, [3; 32]);
+            let rogue = Ed25519Signer::from_secret(other, [2; 32]);
             assert!(cmb.bus.peer_keys().insert(node, signer.public()));
+            assert!(cmb.bus.peer_keys().insert(other, other_signer.public()));
             Fixture {
                 cmb,
                 node,
                 other,
                 token,
+                b_token,
                 signer,
+                other_signer,
                 rogue,
             }
         }
@@ -1435,39 +1629,60 @@ mod tests {
             }
         }
 
+        /// B (fenced) gave entity `e` to A at epoch `k`: B's Offer naming A, signed with B's holder key.
+        fn b_offer(f: &Fixture, e: EntityId, k: u32, key: &Ed25519Signer) -> SignedOffer {
+            OfferHeader {
+                entity: e,
+                epoch: AuthorityEpoch::new(k),
+                source: f.b_token,
+                target: A,
+                decision: None,
+            }
+            .sign(key)
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn reports_need_verified_links_about_the_reporters_own_cells() {
             let f = fixture().await;
             let e = EntityId::new(77).unwrap();
-            let header = OfferHeader {
+            let fenced = BTreeMap::from([(B, f.b_token.lease_epoch)]);
+            let st = f.cmb.st();
+            // Honest Passed (vn-repl LiveState::Passed): the fenced Cell B's own Offer naming the reporter's Cell A,
+            // signed with the key of B's holder's certificate under a lease B held.
+            let honest = passed(A, b_offer(&f, e, 3, &f.other_signer));
+            assert!(f.cmb.report_ok(f.node, &st, &fenced, &honest));
+            // A forged signature (a key that is not B's holder's certificate key).
+            assert!(
+                !f.cmb
+                    .report_ok(f.node, &st, &fenced, &passed(A, b_offer(&f, e, 3, &f.rogue)))
+            );
+            // A report about a Cell the reporter does not hold.
+            assert!(!f.cmb.report_ok(f.other, &st, &fenced, &honest));
+            // The Offer's source is not one of the sweep's fenced Cells.
+            assert!(!f.cmb.report_ok(f.node, &st, &BTreeMap::new(), &honest));
+            // The reporter's own outgoing Offer (A → B) is not a Passed shape: a Passed Offer names the reporter.
+            let own = OfferHeader {
                 entity: e,
                 epoch: AuthorityEpoch::new(3),
                 source: f.token,
                 target: B,
                 decision: None,
-            };
-            let st = f.cmb.st();
-            // Honest: A's own Offer, signed with the key of A's certificate, under a lease A held.
-            let honest = passed(A, header.sign(&f.signer));
-            assert!(f.cmb.report_ok(f.node, &st, &honest));
-            // A forged signature (a key that is not the certificate's).
-            assert!(
-                !f.cmb
-                    .report_ok(f.node, &st, &passed(A, header.sign(&f.rogue)))
-            );
-            // A report about a Cell the reporter does not hold.
-            assert!(!f.cmb.report_ok(f.other, &st, &honest));
+            }
+            .sign(&f.signer);
+            assert!(!f.cmb.report_ok(f.node, &st, &fenced, &passed(A, own)));
             // An Offer under a lease epoch the source never held.
-            let mut unheld = header;
-            unheld.source.lease_epoch = LeaseEpoch::new(f.token.lease_epoch.get() + 5);
-            assert!(
-                !f.cmb
-                    .report_ok(f.node, &st, &passed(A, unheld.sign(&f.signer)))
-            );
+            let mut unheld = b_offer(&f, e, 3, &f.other_signer).header;
+            unheld.source.lease_epoch = LeaseEpoch::new(f.b_token.lease_epoch.get() + 5);
+            assert!(!f.cmb.report_ok(
+                f.node,
+                &st,
+                &fenced,
+                &passed(A, unheld.sign(&f.other_signer))
+            ));
             // Internally inconsistent: the report names another entity than its Offer.
             let mut wrong = honest.clone();
             wrong.entity = EntityId::new(78).unwrap();
-            assert!(!f.cmb.report_ok(f.node, &st, &wrong));
+            assert!(!f.cmb.report_ok(f.node, &st, &fenced, &wrong));
             // A Resolve the cell manager never signed.
             let bogus = vn_repl::Resolve {
                 body: vn_repl::ResolveBody {
@@ -1491,7 +1706,88 @@ mod tests {
                     lineage: vn_repl::Lineage::empty(),
                 },
             };
-            assert!(!f.cmb.report_ok(f.node, &st, &active));
+            assert!(!f.cmb.report_ok(f.node, &st, &fenced, &active));
+        }
+
+        fn pending_b_sweep(f: &Fixture) {
+            f.cmb.st().sweeps.push(PendingSweep {
+                fenced: BTreeMap::from([(B, f.b_token.lease_epoch)]),
+                batches: Vec::new(),
+                started: Instant::now(),
+                awaiting: BTreeSet::from([f.node]),
+                reporters: BTreeSet::new(),
+                reports: Vec::new(),
+            });
+        }
+
+        /// T4code-8 regression: honest Passed reports (the fenced Cell's Offer naming the reporter) are evidence;
+        /// before the fix every one of them was refused and logged as `repl.pair_violation`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn honest_passed_reports_reach_the_sweep() {
+            let f = fixture().await;
+            pending_b_sweep(&f);
+            let reports: Vec<LiveReport> = (1..=4u64)
+                .map(|i| {
+                    let e = EntityId::new(100 + i).unwrap();
+                    passed(A, b_offer(&f, e, 2, &f.other_signer))
+                })
+                .collect();
+            f.cmb.on_reports(f.node, f.b_token, reports);
+            let st = f.cmb.st();
+            assert_eq!(st.sweeps[0].reports.len(), 4, "all honest reports kept");
+            assert_eq!(f.cmb.stats.reports_refused.load(Ordering::Relaxed), 0);
+            assert_eq!(f.cmb.stats.reports_accepted.load(Ordering::Relaxed), 4);
+        }
+
+        /// T4code-5 regression: a store that does not answer `CheckpointLatest` (here: none configured or linked)
+        /// must not lead to a sweep decided without the Cell's batch. The Cell stays fenced (still being swept, never
+        /// re-granted empty) and the sweep is queued for a retry. Before the fix the sweep was registered and decided
+        /// with zero batches, dropping every checkpointed entity.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_silent_store_keeps_the_cells_fenced_and_retries() {
+            let f = fixture().await;
+            let fenced = BTreeMap::from([(B, f.b_token.lease_epoch)]);
+            f.cmb.st().sweeping.insert((B, f.b_token.lease_epoch));
+            Arc::clone(&f.cmb).begin_sweep(fenced.clone()).await;
+            assert_eq!(f.cmb.pending_sweeps(), 0, "no sweep decided without the batch");
+            let st = f.cmb.st();
+            assert_eq!(st.sweep_retry.len(), 1, "queued for a retry");
+            assert_eq!(st.sweep_retry[0].0, fenced);
+            assert!(
+                st.sweeping.contains(&(B, f.b_token.lease_epoch)),
+                "still being swept: place() does not re-grant it"
+            );
+            assert!(st.owed.is_empty(), "no (empty) sweep result owed");
+            assert_eq!(f.cmb.stats.sweep_retries.load(Ordering::Relaxed), 1);
+        }
+
+        /// T4code-23 regression: a sweep result for a Cell whose holder has no link yet stays owed (with its
+        /// actions) instead of being dropped with a warning; before the fix the entry was removed before sending.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn sweep_results_without_a_link_stay_owed() {
+            let f = fixture().await;
+            let e = EntityId::new(5).unwrap();
+            f.cmb.st().owed.insert(
+                A,
+                OwedCell {
+                    after: None,
+                    actions: vec![Owed::Plain(SweepAction::Drop {
+                        entity: e,
+                        upto: AuthorityEpoch::new(3),
+                    })],
+                },
+            );
+            assert!(f.cmb.bus.link_to(f.node).is_none(), "no link in this fixture");
+            f.cmb.deliver_owed().await;
+            assert_eq!(f.cmb.owed_cells(), vec![A], "kept owed");
+            let st = f.cmb.st();
+            let o = st.owed.get(&A).unwrap();
+            assert_eq!(o.actions.len(), 1);
+            assert!(matches!(
+                o.actions[0],
+                Owed::Plain(SweepAction::Drop { entity, .. }) if entity == e
+            ));
+            assert_eq!(f.cmb.stats.sweep_results.load(Ordering::Relaxed), 0);
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1499,30 +1795,10 @@ mod tests {
             let f = fixture().await;
             let e = EntityId::new(91).unwrap();
             // A pending sweep of B awaiting the reporter.
-            f.cmb.st().sweeps.push(PendingSweep {
-                fenced: BTreeMap::from([(B, LeaseEpoch::new(1))]),
-                batches: Vec::new(),
-                started: Instant::now(),
-                awaiting: BTreeSet::from([f.node]),
-                reporters: BTreeSet::new(),
-                reports: Vec::new(),
-            });
-            let forged = OfferHeader {
-                entity: e,
-                epoch: AuthorityEpoch::new(1),
-                source: f.token,
-                target: B,
-                decision: None,
-            }
-            .sign(&f.rogue);
-            f.cmb.on_reports(
-                f.node,
-                CellLeaseToken {
-                    cell: B,
-                    lease_epoch: LeaseEpoch::new(1),
-                },
-                vec![passed(A, forged)],
-            );
+            pending_b_sweep(&f);
+            let forged = b_offer(&f, e, 1, &f.rogue);
+            f.cmb
+                .on_reports(f.node, f.b_token, vec![passed(A, forged)]);
             let st = f.cmb.st();
             assert_eq!(
                 st.sweeps[0].reports.len(),

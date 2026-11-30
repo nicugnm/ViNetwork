@@ -8,6 +8,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::ptr_arg, clippy::module_inception)]
 #![allow(clippy::enum_variant_names, clippy::large_enum_variant, clippy::new_without_default)]
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
+#![allow(clippy::redundant_closure, clippy::needless_borrow, clippy::deref_addrof, clippy::let_unit_value)]
 
 /// `acme:heist`.
 pub const PACKAGE: &str = "acme:heist";
@@ -56,6 +57,21 @@ pub mod types {
             rt::int(cx, i128::from(self.slot), 1_i128, 8_i128)?;
             cx.leave();
             Ok(())
+        }
+    }
+    impl rt::FromVal for CollectShare {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let f = rt::d_record(v, cx, &["slot"])?;
+            ::core::result::Result::Ok(CollectShare {
+                slot: { cx.enter("slot"); let r = rt::d_u8(rt::field(f, "slot"), cx); cx.leave(); r? },
+            })
+        }
+    }
+    impl rt::ToVal for CollectShare {
+        fn to_val(&self) -> rt::Val {
+            let mut m = ::std::vec::Vec::new();
+            let v = rt::Val::Num(f64::from(*&self.slot)); if !v.is_empty() { m.push((::std::string::String::from("slot"), v)); }
+            rt::Val::Map(m)
         }
     }
     impl rt::Schema for CollectShare {

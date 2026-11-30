@@ -41,6 +41,7 @@ use crate::math::{Transform, scale, sub};
 use crate::msgs::{self, OwnerRecord, ToClient};
 use crate::net::{DatagramIo, RECV_BUF, UdpIo};
 use crate::reconcile::{CorrectionAction, OwnedState};
+use crate::scriptwire::{self, ResourceList, ScriptEvent};
 
 /// Longest client build string (`vn_core_config.client_build`).
 pub const MAX_BUILD_LEN: usize = 64;
@@ -62,6 +63,8 @@ pub const MAX_EVENTS: usize = 1024;
 const MAX_PENDING_CORRECTIONS: usize = 64;
 /// Slots with a received-state history (512 slots × 8 generations).
 const MAX_SLOT_HISTORIES: usize = 4096;
+/// Server script events queued for the script host [INVENTED].
+pub const MAX_SCRIPT_EVENTS_IN: usize = 1024;
 /// How long the own avatar waits for its first server state before it is bound without one [INVENTED]. `Spawn`
 /// carries no state (`vn_proto::replctl`), so the placement comes from the first SNAPSHOT record; binding (and
 /// sending OWNER records) before it would report the game's local position and be corrected.
@@ -253,6 +256,14 @@ pub struct Stats {
     pub packets_received: u64,
     /// Reliable units vn-net retransmitted.
     pub retransmits: u64,
+    /// Script events received on EVENTS.
+    pub script_events_in: u64,
+    /// Script events sent on EVENTS.
+    pub script_events_out: u64,
+    /// Script events refused (decoding, size, queue full).
+    pub script_events_bad: u64,
+    /// Resource lists received.
+    pub resource_lists: u64,
 }
 
 /// Host configuration.
@@ -440,6 +451,8 @@ pub struct ClientCore {
     stats: Stats,
     identity: Identity,
     recv_buf: Vec<u8>,
+    script_in: VecDeque<ScriptEvent>,
+    resource_list: Option<ResourceList>,
 }
 
 fn push_event(events: &mut VecDeque<Event>, stats: &mut Stats, e: Event) {
@@ -488,7 +501,33 @@ impl ClientCore {
                 caps: 0,
             },
             recv_buf: vec![0u8; RECV_BUF],
+            script_in: VecDeque::new(),
+            resource_list: None,
         }
+    }
+
+    /// Server script events received since the last call, oldest first (the script host consumes them).
+    pub fn take_script_events(&mut self) -> Vec<ScriptEvent> {
+        self.script_in.drain(..).collect()
+    }
+
+    /// The newest `ResourceList` the server sent, once.
+    pub fn take_resource_list(&mut self) -> Option<ResourceList> {
+        self.resource_list.take()
+    }
+
+    /// Send a client → server script event on EVENTS (≤ 16 KB, contracts §5.11). Only in session.
+    pub fn send_script_event(&mut self, ev: &ScriptEvent) -> Result<(), CoreError> {
+        if self.state != ConnState::InSession {
+            return Err(CoreError::State("not in session"));
+        }
+        let bytes = ev.seal_c2s().map_err(|e| CoreError::Invalid(e.0))?;
+        let link = self.link.as_mut().ok_or(CoreError::State("no link"))?;
+        link.net
+            .send(ChannelId::Events, &bytes)
+            .map_err(|e| CoreError::Io(e.to_string()))?;
+        bump(&mut self.stats.script_events_out);
+        Ok(())
     }
 
     /// Set the adapter identity sent in Hello (the server keys its adapter-class table on it, contracts L2).
@@ -638,6 +677,8 @@ impl ClientCore {
         self.slots.clear();
         self.histories.clear();
         self.pending_corrections.clear();
+        self.script_in.clear();
+        self.resource_list = None;
         let was_active = !matches!(self.state, ConnState::Disconnected | ConnState::Faulted);
         if !matches!(self.state, ConnState::Faulted) {
             self.state = ConnState::Disconnected;
@@ -803,12 +844,18 @@ impl ClientCore {
                     self.last_recv_us = now;
                     if channel == ChannelId::Control {
                         bump(&mut self.stats.control_in);
-                        match msgs::decode_to_client(&data) {
-                            Ok(m) => self.apply(m, now),
-                            Err(_) => bump(&mut self.stats.decode_errors),
+                        if scriptwire::message_type(&data) == Some(scriptwire::types::RESOURCE_LIST) {
+                            self.on_resource_list(&data);
+                        } else {
+                            match msgs::decode_to_client(&data) {
+                                Ok(m) => self.apply(m, now),
+                                Err(_) => bump(&mut self.stats.decode_errors),
+                            }
                         }
+                    } else if channel == ChannelId::Events {
+                        self.on_script_event(&data);
                     } else {
-                        // STATE, EVENTS, CHAT/UI and BULK carry script and asset traffic: M2 (ADR-0004).
+                        // STATE, CHAT/UI and BULK carry replicated records, UI and bulk traffic: not served yet.
                         bump(&mut self.stats.ignored_in);
                     }
                 }
@@ -830,6 +877,38 @@ impl ClientCore {
             if self.link.is_none() {
                 return;
             }
+        }
+    }
+
+    fn on_resource_list(&mut self, data: &[u8]) {
+        if self.state != ConnState::InSession {
+            // Script traffic before Welcome is a server bug: refuse it.
+            bump(&mut self.stats.decode_errors);
+            return;
+        }
+        match scriptwire::decode_resource_list(data) {
+            Ok(l) => {
+                bump(&mut self.stats.resource_lists);
+                self.resource_list = Some(l);
+            }
+            Err(_) => bump(&mut self.stats.decode_errors),
+        }
+    }
+
+    fn on_script_event(&mut self, data: &[u8]) {
+        if self.state != ConnState::InSession {
+            bump(&mut self.stats.script_events_bad);
+            return;
+        }
+        match scriptwire::decode_script_event(
+            data,
+            vn_proto::channel::MAX_SERVER_RELIABLE_MESSAGE,
+        ) {
+            Ok(ev) if self.script_in.len() < MAX_SCRIPT_EVENTS_IN => {
+                bump(&mut self.stats.script_events_in);
+                self.script_in.push_back(ev);
+            }
+            _ => bump(&mut self.stats.script_events_bad),
         }
     }
 

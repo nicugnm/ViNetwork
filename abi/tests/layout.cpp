@@ -12,7 +12,10 @@
 static_assert(std::is_standard_layout_v<vn_adapter_api> && std::is_trivially_copyable_v<vn_adapter_api>);
 static_assert(std::is_standard_layout_v<vn_transform> && std::is_trivially_copyable_v<vn_transform>);
 static_assert(std::is_standard_layout_v<vn_core_stats> && std::is_trivially_copyable_v<vn_core_stats>);
-static_assert(sizeof(vn_adapter_api) == 112 && offsetof(vn_adapter_api, natives_invoke) == 104);
+static_assert(sizeof(vn_adapter_api) == 144 && offsetof(vn_adapter_api, natives_invoke) == 104);
+static_assert(offsetof(vn_adapter_api, natives_file) == 112 && offsetof(vn_adapter_api, consent_indicator) == 136);
+static_assert(sizeof(vn_consent_request) == 48 && sizeof(vn_consent_result) == 16);
+static_assert(std::is_standard_layout_v<vn_consent_request> && std::is_trivially_copyable_v<vn_consent_result>);
 static_assert(sizeof(vn_core_stats) == 128 && sizeof(vn_core_entity) == 24);
 
 // Every function-pointer type in the table is noexcept.
@@ -31,6 +34,10 @@ static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::entity_get_transform)>)
 static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::entity_set_transform)>);
 static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::get_local_player)>);
 static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::natives_invoke)>);
+static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::natives_file)>);
+static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::consent_prompt)>);
+static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::consent_poll)>);
+static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::consent_indicator)>);
 static_assert(is_noexcept_fnptr<vn_adapter_frame_fn> && is_noexcept_fnptr<vn_adapter_log_fn>);
 static_assert(is_noexcept_fnptr<vn_adapter_query_fn>);
 

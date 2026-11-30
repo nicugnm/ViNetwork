@@ -258,8 +258,9 @@ impl CellManager {
             .await
             .map_err(raft_err)?;
 
+        // Provisional anchor; re-taken below once t0 is known (T4code-22).
         let mono0 = (clock.now(), clock.wall());
-        let cm = Self {
+        let mut cm = Self {
             raft,
             sm,
             sessions: Mutex::new(NodeSessions::new(clock.now())),
@@ -308,6 +309,10 @@ impl CellManager {
                 }
             }
         }
+        // B8 anchor, taken now that t0 is logged (T4code-22): on a first boot the provisional anchor predates t0, so
+        // `wall − t0` saturated to 0 and the cm's timeline ran ahead of every node by the InitWorld latency.
+        let wall = cm.clock.wall();
+        cm.mono0 = (cm.clock.now(), wall);
         Ok(cm)
     }
 
@@ -338,9 +343,18 @@ impl CellManager {
     /// clock anchored once to the logged t0 (B8: a wall-clock step on this host is not mistaken for node drift).
     pub fn world_us(&self, at: Instant) -> i64 {
         let t0 = self.world().map_or(UnixMillis::EPOCH, |w| w.t0);
-        let anchor_ms = self.mono0.1.saturating_since(t0).as_micros();
-        let since = at.saturating_duration_since(self.mono0.0).as_micros();
-        i64::try_from(anchor_ms.saturating_add(since)).unwrap_or(i64::MAX)
+        // Signed: the anchor's wall time may lie before t0 (a wall step backwards on this host).
+        let anchor_us = i64::try_from(self.mono0.1.get())
+            .unwrap_or(i64::MAX)
+            .saturating_sub(i64::try_from(t0.get()).unwrap_or(i64::MAX))
+            .saturating_mul(1000);
+        let since = match at.checked_duration_since(self.mono0.0) {
+            Some(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
+            None => i64::try_from(self.mono0.0.saturating_duration_since(at).as_micros())
+                .unwrap_or(i64::MAX)
+                .saturating_neg(),
+        };
+        anchor_us.saturating_add(since)
     }
 
     /// B8: records a node's reported position (its tick and sub-tick phase in µs) against this cell manager's

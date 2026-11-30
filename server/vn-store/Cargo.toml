@@ -24,6 +24,8 @@ vn-repl = { workspace = true, features = ["ed25519"] }
 vn-bus = { workspace = true }
 postcard = { workspace = true }
 futures-util = { workspace = true }
+# the store replica id (T4code-2): drawn once from the OS RNG at first initialisation
+rand = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

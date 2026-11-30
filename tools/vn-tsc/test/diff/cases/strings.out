@@ -1,0 +1,24 @@
+héllo|wörld|日本語|emoji 🎉|ascii||Ω≈ç√∫|tab	here
+[héllo][wörld][日本語][emoji 🎉][ascii][][Ω≈ç√∫][tab	here]
+héllo: true true false true 1 héllohéllo héllohéllo
+wörld: false true true false 1 wörldwörld wörldwörld
+日本語: false false false false 1 日本語日本語 日本語日本語
+emoji 🎉: false false false false 2 emoji 🎉emoji 🎉 emoji 🎉emoji 🎉
+ascii: false false false false 1 asciiascii asciiascii
+: false false false false 1  
+Ω≈ç√∫: false false false false 1 Ω≈ç√∫Ω≈ç√∫ Ω≈ç√∫Ω≈ç√∫
+tab	here: false false false false 1 tab	heretab	here tab	heretab	here
+<a><b><><c><日本><>
+a+b
+a b c
+x,y,z
+19 4 -1 -1 q 84 h
+quick|fox|fo|quick |The||
+THE QUICK BROWN FOX the quick brown fox
+005 5aba abc     x|
+The quick br0wn fox The quick br0wn f0x bbbbbb xy.z
+[trim me] [js-space] [l] [r]
+true true true true true
+0;1;4;9;16;25;36;49;64;81;
+0:even 1:odd 2:even 3:odd 4:even
+abc Hi 105

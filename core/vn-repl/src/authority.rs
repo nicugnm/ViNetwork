@@ -807,7 +807,14 @@ struct Entry {
     unknown: bool,
     fetch: Option<PendingFetch>,
     claim: Option<Claim>,
+    /// Records older than the claim that caused the gap, answered since it (refetched, no event).
+    stale_records: u8,
 }
+
+/// Records older than the pending claim that are treated as stale (refetched without an event) before such a record
+/// counts as refuting the claim `[INVENTED]`. A record can race an honest handoff (the cm walked the chain before the
+/// source saw the Accept), so the first stale answer is retried; a Byzantine claimant is still refuted after that.
+const STALE_RECORD_RETRIES: u8 = 1;
 
 /// The outcome of one message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -936,11 +943,13 @@ impl AuthorityView {
             unknown: false,
             fetch: None,
             claim: None,
+            stale_records: 0,
         });
         e.last = Some(rec);
         e.unknown = false;
         e.fetch = None;
         e.claim = None;
+        e.stale_records = 0;
     }
 
     /// A kinematic update from `sender` (delta, ghost): refreshes the verified record if `sender` is its holder.
@@ -1017,6 +1026,7 @@ impl AuthorityView {
             unknown: true,
             fetch: None,
             claim: None,
+            stale_records: 0,
         });
         entry.unknown = true;
         if claim.is_some() {
@@ -1467,6 +1477,23 @@ impl AuthorityView {
                 e.fetch = None;
             }
             return Verdict::of(Outcome::Gap);
+        }
+        // T4code-9: a record older than the claim may have raced an honest handoff (the chain walk reached the
+        // source before its Accept): stale, so refetch without an event, a bounded number of times.
+        if let Some(c) = entry.claim
+            && c.epoch > b.epoch
+            && entry.stale_records < STALE_RECORD_RETRIES
+        {
+            if let Some(e) = self.entries.get_mut(&b.entity) {
+                e.fetch = None;
+                e.stale_records = e.stale_records.saturating_add(1);
+            }
+            let fetch = self.maybe_fetch(b.entity, now);
+            return Verdict {
+                outcome: Outcome::Gap,
+                event: None,
+                fetch,
+            };
         }
         let event = entry.claim.and_then(|c| {
             let refuted = c.epoch > b.epoch || (c.epoch == b.epoch && c.holder != b.holder.cell);

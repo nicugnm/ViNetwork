@@ -8,7 +8,7 @@
         "node": "v22.16.0"
     },
     "digests": {
-        "vn_tsc": "c96687a719d33612de7107b5cdea2aead49705191d538b76d41b2159db1286eb",
+        "vn_tsc": "b0cbfc533efff13f2f54db8f38d94803f9972f3dfc8cdd6a5401e3edd491ebc7",
         "typescript": "c55f9fcf2e6154a2d8f8f1b6041db9a10cbc8ea9e2f7ae0502f1dea45c413f16",
         "lualib": "a7358327e55abf6744e983e56445f58cf8230a95a0872c07c8ef6583ebc5260b"
     }

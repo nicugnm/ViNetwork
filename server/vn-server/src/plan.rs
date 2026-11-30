@@ -12,6 +12,12 @@
 //! | `sim-N` | script | cell-worker | — | — |
 //!
 //! `services`, `front`, `egress` and plugin hosts are not started in M1 (`TODO(M2)`).
+//!
+//! **Restarts.** NodeIds are never reused (B11), and the role libraries take their peers' NodeIds at start
+//! (`vn_cell_worker::BindingConfig`, `vn_cell_manager::CmBusConfig::store`, the gateway's `cm` and `auth`). A dead
+//! child whose NodeId others hold therefore restarts together with exactly those holders
+//! ([`ChildKind::restarts_with`]); everyone else keeps running (TODO(M2): runtime peer updates in those crates,
+//! NEEDS in the wave-3 report, would remove the cascade).
 
 use std::time::Duration;
 
@@ -43,8 +49,6 @@ pub struct DeathPolicy {
     pub effect: &'static str,
     /// Target recovery time.
     pub rto: Duration,
-    /// Other bus children must restart with it (they hold its NodeId in their configuration).
-    pub cascade: bool,
 }
 
 impl ChildKind {
@@ -128,6 +132,32 @@ impl ChildKind {
     pub const fn on_bus(self) -> bool {
         !matches!(self, ChildKind::Ca | ChildKind::Mgmt)
     }
+    /// True if the child writes a crash ring that `cm` reads after an abort (ADR-0001 I3: the children that run
+    /// attributed client input; M1: the cell workers).
+    pub const fn has_ring(self) -> bool {
+        matches!(self, ChildKind::Sim)
+    }
+    /// The kinds that hold this kind's NodeId in their start configuration and so restart with it (transitively
+    /// closed: `store` names `cm`, whose holders restart too). `auth` keeps its session table through every
+    /// restart but its own.
+    pub const fn restarts_with(self) -> &'static [ChildKind] {
+        match self {
+            // cm: store (StoreService), edge (fetches, cm key), workers (heartbeats, leases).
+            // store: cm (CmBusConfig::store), workers (checkpoints) -> and cm's holders.
+            ChildKind::Cm | ChildKind::Store => &[
+                ChildKind::Cm,
+                ChildKind::Store,
+                ChildKind::Edge,
+                ChildKind::Sim,
+            ],
+            // auth: the gateway (SessionBind).
+            ChildKind::Auth => &[ChildKind::Auth, ChildKind::Edge],
+            ChildKind::Ca => &[ChildKind::Ca],
+            ChildKind::Mgmt => &[ChildKind::Mgmt],
+            ChildKind::Edge => &[ChildKind::Edge],
+            ChildKind::Sim => &[ChildKind::Sim],
+        }
+    }
     /// Its `secrets/<dir>/`, if any.
     pub const fn secrets_dir(self) -> Option<&'static str> {
         match self {
@@ -150,38 +180,33 @@ impl ChildKind {
             ChildKind::Ca | ChildKind::Auth | ChildKind::Sim => &[],
         }
     }
-    /// The death table row.
+    /// The death table row (RTOs as ADR-0001 rev 4 §4 I5 states them, `[INVENTED]` there; measured by
+    /// `tests/children.rs`).
     pub const fn death(self) -> DeathPolicy {
         match self {
             ChildKind::Sim => DeathPolicy {
                 effect: "its Cells are fenced at once (supervisor report) and swept; leases reassigned",
                 rto: Duration::from_secs(8),
-                cascade: false,
             },
             ChildKind::Edge => DeathPolicy {
-                effect: "its sessions end; clients reconnect through auth",
+                effect: "its sessions linger, then end; clients reconnect through auth",
                 rto: Duration::from_secs(5),
-                cascade: false,
             },
             ChildKind::Ca | ChildKind::Mgmt => DeathPolicy {
                 effect: "enrollment or management pause; live sessions continue",
                 rto: Duration::from_secs(2),
-                cascade: false,
             },
             ChildKind::Auth => DeathPolicy {
-                effect: "new binds pause; every bus child restarts with the new auth node",
-                rto: Duration::from_secs(10),
-                cascade: true,
+                effect: "new binds pause; the gateway restarts with the new auth node",
+                rto: Duration::from_secs(2),
             },
             ChildKind::Store => DeathPolicy {
-                effect: "checkpoint writes stall; every bus child restarts with the new store node",
-                rto: Duration::from_secs(10),
-                cascade: true,
+                effect: "checkpoint writes stall; cm, the gateway and the workers restart with the new store node",
+                rto: Duration::from_secs(5),
             },
             ChildKind::Cm => DeathPolicy {
                 effect: "every node self-fences at 4 s; the world restarts from the log",
                 rto: Duration::from_secs(20),
-                cascade: true,
             },
         }
     }
@@ -202,5 +227,25 @@ mod tests {
         // TD1: no child mixes domains; script children hold no secrets.
         assert_eq!(ChildKind::Sim.secrets_dir(), None);
         assert!(ChildKind::Sim.data_dirs().is_empty());
+    }
+
+    #[test]
+    fn restart_sets_contain_the_dead_kind_and_are_closed_under_their_own_holders() {
+        for k in ChildKind::START_ORDER {
+            let set = k.restarts_with();
+            assert!(set.contains(&k), "{k:?} restarts itself");
+            for m in set {
+                for h in m.restarts_with() {
+                    assert!(set.contains(h), "{k:?}: {m:?} needs {h:?}");
+                }
+            }
+        }
+        // auth survives every restart but its own (the session table is its state).
+        for k in [ChildKind::Cm, ChildKind::Store, ChildKind::Edge, ChildKind::Sim] {
+            assert!(!k.restarts_with().contains(&ChildKind::Auth), "{k:?}");
+        }
+        // A worker or the gateway restarts alone.
+        assert_eq!(ChildKind::Sim.restarts_with(), &[ChildKind::Sim]);
+        assert_eq!(ChildKind::Edge.restarts_with(), &[ChildKind::Edge]);
     }
 }

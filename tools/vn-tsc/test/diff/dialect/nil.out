@@ -1,0 +1,4 @@
+typeof null undefined
+null === undefined true
+keys b
+in false

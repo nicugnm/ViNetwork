@@ -18,6 +18,34 @@ pub const MAX_COORD: f32 = 8_192.0;
 /// Fastest scripted local-player speed (m/s) [INVENTED].
 pub const MAX_SPEED: f32 = 500.0;
 
+/// Longest scripted consent delay (ms) [INVENTED].
+pub const MAX_CONSENT_AFTER_MS: u32 = 600_000;
+
+/// How the mock answers consent prompts (`consent=`; v1.1 consent entries).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentMode {
+    /// Grant every prompt after `consent_after_ms`.
+    Grant,
+    /// Deny every prompt after `consent_after_ms` (the default: fail closed).
+    Deny,
+    /// Never answer.
+    Pending,
+    /// The instance cannot show a prompt (`consent_prompt` returns `VN_E_UNSUPPORTED`).
+    None,
+}
+
+impl ConsentMode {
+    fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "grant" => ConsentMode::Grant,
+            "deny" => ConsentMode::Deny,
+            "pending" => ConsentMode::Pending,
+            "none" => ConsentMode::None,
+            _ => return None,
+        })
+    }
+}
+
 /// Parsed configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MockConfig {
@@ -40,6 +68,10 @@ pub struct MockConfig {
     pub world: Option<vn_mockworld::Scenario>,
     /// Agents in the vn-mockworld instance (`world_agents`, 1..=64).
     pub world_agents: u32,
+    /// How consent prompts are answered (`consent=grant|deny|pending|none`).
+    pub consent: ConsentMode,
+    /// Adapter time (ms) after which a prompt is answered (`consent_after_ms`; a real prompt ignores input for 500).
+    pub consent_after_ms: u32,
 }
 
 impl Default for MockConfig {
@@ -54,6 +86,8 @@ impl Default for MockConfig {
             wander_period_s: 2.0,
             world: None,
             world_agents: 1,
+            consent: ConsentMode::Deny,
+            consent_after_ms: 600,
         }
     }
 }
@@ -162,6 +196,21 @@ pub fn parse(text: &str) -> Result<MockConfig, ConfigError> {
                 }
                 cfg.world_agents = n;
             }
+            "consent" => {
+                cfg.consent = ConsentMode::parse(value.trim())
+                    .ok_or_else(|| ConfigError(format!("consent: unknown {value:?}")))?;
+            }
+            "consent_after_ms" => {
+                let n: u32 = value.trim().parse().map_err(|_| {
+                    ConfigError(format!("consent_after_ms: not an integer: {value:?}"))
+                })?;
+                if n > MAX_CONSENT_AFTER_MS {
+                    return Err(ConfigError(format!(
+                        "consent_after_ms: {n} above {MAX_CONSENT_AFTER_MS}"
+                    )));
+                }
+                cfg.consent_after_ms = n;
+            }
             other => return Err(ConfigError(format!("unknown key {other:?}"))),
         }
     }
@@ -196,6 +245,9 @@ mod tests {
         let w = parse("world=walk;world_agents=3").unwrap();
         assert_eq!(w.world, Some(vn_mockworld::Scenario::Walk));
         assert_eq!(w.world_agents, 3);
+        assert_eq!(MockConfig::default().consent, ConsentMode::Deny);
+        let c = parse("consent=grant;consent_after_ms=100").unwrap();
+        assert_eq!((c.consent, c.consent_after_ms), (ConsentMode::Grant, 100));
     }
 
     #[test]
@@ -215,6 +267,9 @@ mod tests {
             "world=teleport",
             "world_agents=0",
             "world_agents=65",
+            "consent=yes",
+            "consent_after_ms=-1",
+            "consent_after_ms=600001",
         ] {
             assert!(parse(bad).is_err(), "{bad} should be refused");
         }

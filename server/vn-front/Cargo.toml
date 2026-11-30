@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-front"
+description = "ViNetwork front role (contracts §3.1 `front`, §5.7 T5, §5.20 J1-J5; ADR-0002 §D2.6, §D3): internet HTTPS for /join and /resume, size caps, parsed forwarding to auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Every dependency is a [workspace.dependencies] entry (licences checked there, D10 / ADR-0001 rev 4 §11).
+# B2: a role crate depends only on core/*, runtime/* and vn-bus; `front` never links `auth` (it forwards parsed
+# requests through the `AuthUpstream` seam the vn-server integrator implements).
+[dependencies]
+vn-types = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "macros", "io-util"] }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+tokio-rustls = { workspace = true }
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+
+[dev-dependencies]
+# Dev-only edges (arch-lint ignores them): the HTTPS tests drive a real `auth` behind the seam.
+vn-auth = { workspace = true }
+ed25519-dalek = { workspace = true }
+proptest = { workspace = true }
+criterion = { workspace = true }
+rcgen = { workspace = true }
+hyper = { workspace = true, features = ["client", "server", "http1"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "sync", "time", "macros", "io-util", "test-util"] }
+
+[[bench]]
+name = "parse"
+harness = false
+
+[lints]
+workspace = true

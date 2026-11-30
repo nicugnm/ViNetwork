@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// vn_adapter.h: the ViNetwork Game Adapter ABI, v1.0 (ADR-0005; ADR-0001 rev 4 sec. 3; contracts rev 3 sec. 4.2 item 1).
+// vn_adapter.h: the ViNetwork Game Adapter ABI, v1.1 (ADR-0005; ADR-0001 rev 4 sec. 3; contracts rev 3 sec. 4.2 item 1).
+// v1.1 (additive, ADR-0005 sec. 2): natives_file (ADR-0005 sec. 9, ADR-0006 sec. 7) and the consent prompt entries
+// consent_prompt / consent_poll / consent_indicator (contracts sec. 5.12); vn_consent_request, vn_consent_result.
 //
 // Hand-written, C11 and C++23 clean. Game-agnostic: no game facts live here (D1). An adapter is a shared library
 // exporting exactly one symbol, vn_adapter_query, which hands out a static, immutable function table.
@@ -8,9 +10,9 @@
 // Rules in one place (details and rationale: instruction/adr/0005-game-adapter-abi.md):
 //   * Versioning (sec. 2): VN_ADAPTER_ABI_VERSION = major << 16 | minor. Majors must match. Minors only append table
 //     entries and struct fields; check VN_ADAPTER_HAS(api, fn) before calling an entry added after v1.0.
-//   * Every extensible struct starts with uint32_t struct_size. Inputs below the v1.0 size are refused; outputs are
-//     written up to the caller's struct_size. Value types (vn_str, vn_vec3, vn_quat, vn_transform, vn_value) are
-//     frozen per major.
+//   * Every extensible struct starts with uint32_t struct_size. Inputs below the struct's first size (v1.0, or the
+//     minor that introduced it) are refused; outputs are written up to the caller's struct_size. Value types
+//     (vn_str, vn_vec3, vn_quat, vn_transform, vn_value) are frozen per major.
 //   * Threading (sec. 6): one instance, one game thread (the thread running the frame callback; for host-stepped adapters
 //     the thread that called create). World functions are legal only inside the frame callback (the safe point).
 //   * Ownership (sec. 10): the adapter frees what it allocates; borrowed pointers live for the call; info and capability
@@ -25,7 +27,7 @@
 #include <stdint.h>
 
 #define VN_ADAPTER_ABI_MAJOR 1u
-#define VN_ADAPTER_ABI_MINOR 0u
+#define VN_ADAPTER_ABI_MINOR 1u
 #define VN_ADAPTER_ABI_VERSION ((VN_ADAPTER_ABI_MAJOR << 16) | VN_ADAPTER_ABI_MINOR)
 #define VN_ADAPTER_ABI_MAJOR_OF(v) ((uint32_t)(v) >> 16)
 #define VN_ADAPTER_QUERY_SYMBOL "vn_adapter_query"
@@ -165,6 +167,20 @@ typedef struct vn_value {
     vn_str str;
 } vn_value;
 
+// Consent-gated client capabilities (contracts sec. 5.12, ADR-0004 sec. h; v1.1). Numbering [INVENTED].
+typedef uint32_t vn_consent_kind;
+#define VN_CONSENT_MICROPHONE 1u
+#define VN_CONSENT_CLIPBOARD 2u
+#define VN_CONSENT_OPEN_URL 3u
+#define VN_CONSENT_SCREEN_CAPTURE 4u
+#define VN_CONSENT_KIND_BIT(kind) ((uint32_t)1 << (kind)) // for consent_indicator's active_mask
+
+// State of a consent prompt (consent_poll; v1.1).
+typedef uint32_t vn_consent_state;
+#define VN_CONSENT_PENDING 0u // the prompt is up; poll again on a later frame
+#define VN_CONSENT_GRANTED 1u // the player deliberately confirmed
+#define VN_CONSENT_DENIED 2u  // refused, dismissed, timed out or could not be shown (fail closed)
+
 // ---------------------------------------------------------------------------------------------------------------
 // Extensible structs (first field struct_size).
 // ---------------------------------------------------------------------------------------------------------------
@@ -218,6 +234,23 @@ typedef struct vn_spawn_desc {
     uint32_t reserved; // 0
 } vn_spawn_desc;
 
+// A consent prompt (v1.1; contracts sec. 5.12). The adapter shows a topmost prompt naming the world, the resource and
+// the capability; it ignores input for its first 500 ms, needs a deliberate confirm (not a default button), dims
+// script UI while it is up and never lets script code draw over it. Strings are borrowed for the call.
+typedef struct vn_consent_request {
+    uint32_t struct_size;
+    vn_consent_kind kind; // VN_CONSENT_*
+    uint64_t world_id;    // the world asking (consent is per world, resource and capability)
+    vn_str resource;      // resource name
+    vn_str world_name;    // display name of the world; may be empty
+} vn_consent_request;
+
+typedef struct vn_consent_result {
+    uint32_t struct_size;
+    vn_consent_state state;    // VN_CONSENT_*
+    uint64_t decided_after_us; // time from the prompt becoming visible to the decision (0 while PENDING)
+} vn_consent_result;
+
 // Called by the adapter once per frame at its safe point, on the game thread. Must not unwind.
 typedef void (*vn_adapter_frame_fn)(void* user, const vn_adapter_frame* frame) VN_ADAPTER_NOEXCEPT;
 
@@ -257,6 +290,22 @@ typedef struct vn_adapter_api {
     // Natives placeholder (ADR-0005 sec. 9; TODO(M2) ADR-0006 sec. 7). Needs VN_CAP_NATIVES_INVOKE.
     vn_status (*natives_invoke)(vn_adapter_instance* inst, uint64_t native_id, const vn_value* args,
                                 uint32_t arg_count, vn_value* result) VN_ADAPTER_NOEXCEPT;
+
+    // ---- v1.1 (check VN_ADAPTER_HAS before calling) ----
+
+    // The adapter's natives file (ADR-0006 sec. 7): UTF-8 JSON naming every native with its id, typed parameters,
+    // thread, safety class and provenance. Static until unload. Any state; needs VN_CAP_NATIVES_INVOKE.
+    vn_status (*natives_file)(const vn_adapter_instance* inst, vn_str* out) VN_ADAPTER_NOEXCEPT;
+
+    // Consent prompts (contracts sec. 5.12). World functions (inside the frame callback), never blocking:
+    // consent_prompt shows one prompt and writes a non-zero ticket; consent_poll reports its state and forgets the
+    // ticket once it is final (VN_E_NOT_FOUND afterwards); consent_indicator shows which consent kinds are in use
+    // right now (mask of VN_CONSENT_KIND_BIT, 0 hides the indicator). An adapter that cannot show a prompt leaves
+    // these NULL, and the core then never grants a consent-gated capability.
+    vn_status (*consent_prompt)(vn_adapter_instance* inst, const vn_consent_request* req,
+                                uint64_t* out_ticket) VN_ADAPTER_NOEXCEPT;
+    vn_status (*consent_poll)(vn_adapter_instance* inst, uint64_t ticket, vn_consent_result* out) VN_ADAPTER_NOEXCEPT;
+    vn_status (*consent_indicator)(vn_adapter_instance* inst, uint32_t active_mask) VN_ADAPTER_NOEXCEPT;
 } vn_adapter_api;
 
 // True if the table has the entry point `field` (added in this or an earlier minor).

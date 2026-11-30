@@ -181,6 +181,30 @@ pub struct StopOutcome {
     pub grace_s: u32,
 }
 
+/// `backup` request [INVENTED shape; vn-mgmt and the vn-store `vnbak/1` writer are TODO(M2), ADR-0008 §D6, §D10].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct BackupRequest {
+    /// Include the secrets directory (refused by the server without encryption).
+    pub secrets: bool,
+    /// Include plugin snapshots.
+    pub plugin_data: bool,
+    /// Write without encryption (`vn doctor` warns: backups hold personal data).
+    pub plaintext: bool,
+}
+
+/// `backup` result [INVENTED shape]: the archive the store wrote under `<world>/data/backups/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupOutcome {
+    /// File name inside `data/backups/` (a bare name; anything else is refused by the client).
+    pub file: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// `sha256:<hex>` of the archive.
+    pub sha256: String,
+    /// Wall time of the consistent cut (UTC ms).
+    pub snapshot_unix_ms: u64,
+}
+
 /// Checks a row limit.
 pub fn check_limit(limit: u32) -> Result<u32, AdminError> {
     if (1..=MAX_LIMIT).contains(&limit) {
@@ -237,13 +261,52 @@ mod unix {
         }
     }
 
+    /// Longest path `connect(2)` takes in `sun_path` (108 bytes with the NUL on Linux, 104 on the BSDs and macOS).
+    pub const SUN_PATH_MAX: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
+
+    /// Runs `f` (a connect or bind) on `path`, also when `path` is longer than `sun_path` allows: on Linux the socket's
+    /// directory is opened first and `f` gets the short alias `/proc/self/fd/<dir fd>/<name>`, which names the same
+    /// socket. Without that, a world under a long data directory could not be managed at all ("path must be shorter
+    /// than SUN_LEN"). Elsewhere a too-long path is a clear error.
+    pub fn with_socket_path<T>(
+        path: &Path,
+        f: impl FnOnce(&Path) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let len = path.as_os_str().len();
+        if len <= SUN_PATH_MAX {
+            return f(path);
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            use std::os::fd::AsRawFd;
+            // NotFound here (no such directory) reads as "the world is not running", like a missing socket.
+            let d = std::fs::File::open(dir)?;
+            let alias = PathBuf::from(format!("/proc/self/fd/{}", d.as_raw_fd())).join(name);
+            if alias.as_os_str().len() <= SUN_PATH_MAX {
+                let r = f(&alias);
+                drop(d);
+                return r;
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "the socket path is {len} bytes and Unix sockets allow at most {SUN_PATH_MAX}: use a shorter \
+                 --data-dir or --socket"
+            ),
+        ))
+    }
+
     impl Admin {
         /// Connects to the management socket at `path`.
         pub fn connect(path: &Path) -> Result<Admin, AdminError> {
-            let client = MgmtClient::connect(path, IO_TIMEOUT).map_err(|e| match e {
-                ClientError::Io(io) => io_error(path, &io),
-                other => AdminError::Io(path.to_path_buf(), other.to_string()),
-            })?;
+            let client = with_socket_path(path, |p| {
+                MgmtClient::connect(p, IO_TIMEOUT).map_err(|e| match e {
+                    ClientError::Io(io) => io,
+                    other => std::io::Error::other(other.to_string()),
+                })
+            })
+            .map_err(|io| io_error(path, &io))?;
             Ok(Admin {
                 client,
                 path: path.to_path_buf(),
@@ -256,7 +319,7 @@ mod unix {
                 ClientError::Protocol(m) => AdminError::BadResponse(m),
                 ClientError::Remote(w) => {
                     if matches!(w.code, ErrorCode::UnknownCommand | ErrorCode::Unsupported)
-                        && matches!(cmd, "logs" | "stop")
+                        && matches!(cmd, "logs" | "stop" | "backup")
                     {
                         return AdminError::NotServed(cmd);
                     }
@@ -339,11 +402,22 @@ mod unix {
             serde_json::from_value(v)
                 .map_err(|e| AdminError::BadResponse(format!("bad stop result: {e}")))
         }
+
+        /// `backup` ([INVENTED] shape, see [`BackupRequest`]).
+        pub fn backup(&mut self, req: &BackupRequest) -> Result<BackupOutcome, AdminError> {
+            let args = to_value(req)?;
+            let v = self
+                .client
+                .call("backup", args)
+                .map_err(|e| self.map("backup", e))?;
+            serde_json::from_value(v)
+                .map_err(|e| AdminError::BadResponse(format!("bad backup result: {e}")))
+        }
     }
 
     /// True while something accepts connections at `path`.
     pub fn socket_alive(path: &Path) -> bool {
-        std::os::unix::net::UnixStream::connect(path).is_ok()
+        with_socket_path(path, |p| std::os::unix::net::UnixStream::connect(p)).is_ok()
     }
 }
 
@@ -395,6 +469,10 @@ impl Admin {
     }
     /// Unreachable.
     pub fn stop(&mut self, _req: &StopRequest) -> Result<StopOutcome, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
+    pub fn backup(&mut self, _req: &BackupRequest) -> Result<BackupOutcome, AdminError> {
         Err(AdminError::Unsupported(Self::MSG))
     }
 }
@@ -826,8 +904,17 @@ pub(crate) mod tests {
             }
         }
 
+        /// A temporary directory with a short path: the vn-mgmt server binds its socket with a plain `bind(2)`,
+        /// which fails beyond `sun_path` when `$TMPDIR` is long (CI and agent sandboxes).
+        pub(crate) fn short_tempdir() -> tempfile::TempDir {
+            tempfile::Builder::new()
+                .prefix("vncli")
+                .tempdir_in("/tmp")
+                .unwrap()
+        }
+
         pub(crate) fn start() -> Live {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = short_tempdir();
             let path = world_socket(dir.path());
             let backend = Arc::new(Fake::default());
             let server = MgmtServer::bind(
@@ -903,7 +990,7 @@ pub(crate) mod tests {
 
         #[test]
         fn missing_and_stale_sockets() {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = short_tempdir();
             let path = world_socket(dir.path());
             assert_eq!(
                 Admin::connect(&path).unwrap_err(),
@@ -926,7 +1013,7 @@ pub(crate) mod tests {
         #[test]
         fn malformed_replies_are_refused() {
             use std::io::{BufRead, BufReader, Write};
-            let dir = tempfile::tempdir().unwrap();
+            let dir = short_tempdir();
             let path = dir.path().join("bad.sock");
             let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
             let h = std::thread::spawn(move || {
@@ -940,6 +1027,66 @@ pub(crate) mod tests {
             let mut a = Admin::connect(&path).unwrap();
             assert!(matches!(a.status(), Err(AdminError::BadResponse(_))));
             h.join().unwrap();
+        }
+
+        /// Regression: a world directory deep enough that `<world>/run/mgmt/mgmt.sock` exceeds `sun_path` (108 bytes)
+        /// used to fail every `vn admin` command with "path must be shorter than SUN_LEN" (and four tests failed
+        /// whenever `$TMPDIR` was long).
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn sockets_beyond_sun_path_are_reachable() {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::fd::AsRawFd;
+            let dir = short_tempdir();
+            let deep = dir.path().join("a".repeat(60)).join("b".repeat(60));
+            let sock_dir = deep.join("run").join("mgmt");
+            std::fs::create_dir_all(&sock_dir).unwrap();
+            let path = sock_dir.join("mgmt.sock");
+            assert!(path.as_os_str().len() > crate::admin::unix::SUN_PATH_MAX, "{}", path.display());
+            // Missing socket in an existing directory, and a missing directory: "not running", not an I/O error.
+            assert_eq!(
+                Admin::connect(&path).unwrap_err(),
+                AdminError::NotRunning(path.clone())
+            );
+            let nowhere = deep.join("x".repeat(40)).join("mgmt.sock");
+            assert_eq!(
+                Admin::connect(&nowhere).unwrap_err(),
+                AdminError::NotRunning(nowhere.clone())
+            );
+            assert!(!socket_alive(&path));
+            // A server bound there (through the same directory alias) answers.
+            let d = std::fs::File::open(&sock_dir).unwrap();
+            let alias = PathBuf::from(format!("/proc/self/fd/{}/mgmt.sock", d.as_raw_fd()));
+            let listener = std::os::unix::net::UnixListener::bind(&alias).unwrap();
+            drop(d);
+            assert!(path.exists());
+            let h = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    if BufReader::new(&stream).read_line(&mut line).unwrap() == 0 {
+                        continue;
+                    }
+                    let _ = (&stream).write_all(
+                        b"{\"v\":1,\"id\":1,\"ok\":false,\"error\":{\"code\":\"unknown_command\",\"message\":\"no\"}}\n",
+                    );
+                }
+            });
+            assert!(socket_alive(&path));
+            let mut a = Admin::connect(&path).unwrap();
+            let q = BackupRequest {
+                secrets: false,
+                plugin_data: false,
+                plaintext: false,
+            };
+            assert_eq!(a.backup(&q).unwrap_err(), AdminError::NotServed("backup"));
+            h.join().unwrap();
+            // A file name that alone is too long for any alias: a clear error naming the limit.
+            let long_name = sock_dir.join("s".repeat(120));
+            match Admin::connect(&long_name).unwrap_err() {
+                AdminError::Io(_, m) => assert!(m.contains("at most"), "{m}"),
+                other => panic!("{other:?}"),
+            }
         }
     }
 }

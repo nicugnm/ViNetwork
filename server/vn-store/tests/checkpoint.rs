@@ -638,3 +638,79 @@ proptest! {
         prop_assert!(decode_batch(&bytes[..cut]).is_err());
     }
 }
+
+/// T4code-2: vn-server enrols the store under a fresh NodeId on every start. The partitions' Raft voter id must be
+/// the replica id persisted in the data directory, so a restart under another NodeId still leads every partition and
+/// keeps every acknowledged checkpoint (before the fix the second open timed out as a Learner of its own group).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_under_a_new_node_id_keeps_leading_on_redb() {
+    let k = keys();
+    let dir = tempfile::tempdir().unwrap();
+    let layout = DataLayout::new(dir.path());
+    let b1 = batch(1, 150, vec![fresh(1, 10.0)]);
+    let first_replica = {
+        let mut opts = StoreOptions::new(NodeId::new(2));
+        opts.partitions = 4;
+        let store = Store::open(&layout, TagKey::insecure_test_key(), opts)
+            .await
+            .unwrap();
+        follow(&store, 1);
+        store
+            .write_batch(WRITER, &b1, &k.links, now())
+            .await
+            .unwrap();
+        let r = 0u64;
+        assert_ne!(r, 2, "the voter id is not the per-spawn NodeId");
+        store.shutdown().await.unwrap();
+        r
+    };
+    let mut expected = b1;
+    for node in [8u32, 9] {
+        let mut opts = StoreOptions::new(NodeId::new(node));
+        opts.partitions = 4;
+        let store = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            Store::open(&layout, TagKey::insecure_test_key(), opts),
+        )
+        .await
+        .expect("the store opens without a leader timeout")
+        .unwrap();
+        assert_eq!(store.node(), NodeId::new(node));
+        assert_eq!(0u64, first_replica, "the replica id is stable");
+        let latest = store.latest_batches();
+        assert_eq!(latest.len(), 1, "the acknowledged checkpoint survives");
+        assert_eq!(*latest[0].stored.batch, expected);
+        // The partitions lead: new writes are acknowledged.
+        follow(&store, 2);
+        let b2 = batch(2, 200 + u64::from(node), vec![fresh(1, 11.0)]);
+        store
+            .write_batch(WRITER, &b2, &k.links, now())
+            .await
+            .unwrap();
+        expected = b2;
+        store.shutdown().await.unwrap();
+    }
+}
+
+/// T4code-2 on shared engines (the dev profile's in-memory store and tests): same engines, another NodeId.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_under_a_new_node_id_keeps_leading_on_mem_engines() {
+    let log: Arc<dyn Engine> = Arc::new(MemEngine::new());
+    let sms: Vec<Arc<dyn Engine>> = (0..4)
+        .map(|_| Arc::new(MemEngine::new()) as Arc<dyn Engine>)
+        .collect();
+    let open = |node: u32| {
+        let mut opts = StoreOptions::new(NodeId::new(node));
+        opts.partitions = 4;
+        Store::open_engines(log.clone(), sms.clone(), TagKey::insecure_test_key(), opts)
+    };
+    let a = open(2).await.unwrap();
+    let r = a.replica_id();
+    a.shutdown().await.unwrap();
+    let b = tokio::time::timeout(std::time::Duration::from_secs(20), open(17))
+        .await
+        .expect("no leader timeout")
+        .unwrap();
+    assert_eq!(b.replica_id(), r);
+    b.shutdown().await.unwrap();
+}

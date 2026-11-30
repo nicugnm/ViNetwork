@@ -8,10 +8,25 @@
 //!
 //! The child holds no listener except the edge's UDP socket and the management socket; script children cannot
 //! create sockets at all (TD3).
+//!
+//! Per kind (wave 3, the M1 recovery criteria):
+//! - `cm` reports ready with its own NodeId and t0 but starts its bus endpoint (leases, sweeps) only on `Serve`,
+//!   which names the store and arrives once the store is linked, so no sweep ever runs without the store's batches
+//!   (T4code-1). A dead script child's crash ring arrives with `ChildExited`; the attribution is checked against the
+//!   leases (Q5) and reported as `Attributed` (the supervisor relays it to `auth` as `Quarantine`).
+//! - `store` runs its partitions under a replica id that is stable across restarts (`data/store/replica.id`), so a
+//!   restarted store leads its own one-voter partitions (T4code-2).
+//! - `edge` binds a loopback listener *before* it reports ready and reports `Listening`; a public bind waits for
+//!   `GoPublic` and reports its outcome; a failed bind exits non-zero (T4code-18, T4secu-3).
+//! - `ca` persists a dev world's CA in `secrets/ca/` (restarts keep the root every child trusts), writes the
+//!   append-only issuance log to `secrets/ca/issuance-<start ms>.jsonl` (fsync per record, enrollment fails closed
+//!   when it cannot append) and prunes on a timer (T4secu-14).
+//! - every bus child merges `Deny` NodeIds into its CA peer verifier's deny-list and its bus (B11).
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -22,7 +37,7 @@ use vn_bus::{
     AuthzViews, Bus, BusConfig, BusTls, CredentialSource, ExpectedPeer, MapMirror, NodeCredentials,
     PeerIdentity, TlsError, TlsSide, TracingSecuritySink,
 };
-use vn_ca::{CaPeerVerifier, PeerPolicy, TrustBundle};
+use vn_ca::{CaPeerVerifier, PeerPolicy, RevocationReason, SharedDenyList, TrustBundle};
 use vn_cell_manager::{Assignments, CmBus};
 use vn_cell_worker::SessionTable;
 use vn_repl::authority::ed25519::Ed25519Signer;
@@ -82,6 +97,9 @@ pub struct ChildSpec {
     pub public: bool,
     /// Owner-update rate.
     pub up_hz: u8,
+    /// NodeIds that exited before this child started (deny-listed from the start, B11).
+    #[serde(default)]
+    pub denied: Vec<u32>,
 }
 
 /// Per-spawn credentials (the private key was generated here).
@@ -131,9 +149,10 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
     // it, so taking ownership once is sound.
     let ctl = Arc::new(unsafe { OwnedFd::from_raw_fd(a.control_fd) });
     let _ = rustix::io::fcntl_setfd(ctl.as_fd(), rustix::io::FdFlags::CLOEXEC);
-    let spec = match control::recv(ctl.as_fd()) {
-        Ok((Msg::Start(json), _)) => match serde_json::from_slice::<ChildSpec>(&json) {
-            Ok(s) => s,
+    let (spec, ring) = match control::recv(ctl.as_fd()) {
+        Ok((Msg::Start(json), fds)) => match serde_json::from_slice::<ChildSpec>(&json) {
+            // The crash ring (script children) rides on Start.
+            Ok(s) => (s, fds.into_iter().next().filter(|_| kind.has_ring())),
             Err(e) => {
                 tracing::error!(error = %e, "bad child spec");
                 return ExitCode::from(2);
@@ -184,6 +203,7 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
         ctl: Sender::new(ctl.clone()),
         barriers,
         failed,
+        ring: std::sync::Mutex::new(ring),
     };
     let (tx, rx) = mpsc::channel::<(Msg, Vec<OwnedFd>)>(256);
     let reader = ctl.clone();
@@ -228,6 +248,7 @@ struct Ctx {
     ctl: Sender,
     barriers: Barriers,
     failed: u32,
+    ring: std::sync::Mutex<Option<OwnedFd>>,
 }
 
 impl Ctx {
@@ -253,11 +274,11 @@ fn wall() -> UnixMillis {
     UnixMillis::from_system_time(std::time::SystemTime::now()).unwrap_or(UnixMillis::new(0))
 }
 
+type CtlRx = mpsc::Receiver<(Msg, Vec<OwnedFd>)>;
+type Backlog = Vec<(Msg, Vec<OwnedFd>)>;
+
 /// Waits for `Credentials`, handing other messages back.
-async fn credentials(
-    rx: &mut mpsc::Receiver<(Msg, Vec<OwnedFd>)>,
-    backlog: &mut Vec<(Msg, Vec<OwnedFd>)>,
-) -> anyhow::Result<(Vec<Vec<u8>>, Vec<u8>)> {
+async fn credentials(rx: &mut CtlRx, backlog: &mut Backlog) -> anyhow::Result<(Vec<Vec<u8>>, Vec<u8>)> {
     let deadline = tokio::time::sleep(Duration::from_secs(30));
     tokio::pin!(deadline);
     loop {
@@ -272,15 +293,49 @@ async fn credentials(
     }
 }
 
+/// A child's bus, its TLS configuration and the CA peer verifier's deny-list.
+struct BusCtx {
+    bus: Bus,
+    tls: Arc<BusTls>,
+    deny: SharedDenyList,
+}
+
+/// How long a deny-list entry from an exit is kept: longer than any certificate lives (24 h, `vn_ca`).
+const DENY_HORIZON: Duration = Duration::from_secs(25 * 3600);
+
+impl BusCtx {
+    /// B11: these NodeIds exited; neither the bus nor the certificate verifier accepts them again.
+    fn deny(&self, nodes: &[u32]) {
+        let now = wall();
+        let horizon = UnixMillis::new(
+            now.get()
+                .saturating_add(u64::try_from(DENY_HORIZON.as_millis()).unwrap_or(u64::MAX)),
+        );
+        {
+            let mut d = self
+                .deny
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for n in nodes {
+                if let Err(e) = d.deny(NodeId::new(*n), now, RevocationReason::ChildExit, horizon) {
+                    tracing::warn!(node = n, error = %e, "deny-list entry not recorded");
+                }
+            }
+        }
+        self.bus
+            .deny_nodes(nodes.iter().map(|n| NodeId::new(*n)));
+    }
+}
+
 /// Enrolls `node` (key generated here; CSR relayed to `ca`) and builds the bus with mTLS and the CA hook.
 async fn enroll_bus(
     ctx: &Ctx,
     node: NodeId,
     key: &vn_ca::NodeKey,
     views: AuthzViews,
-    rx: &mut mpsc::Receiver<(Msg, Vec<OwnedFd>)>,
-    backlog: &mut Vec<(Msg, Vec<OwnedFd>)>,
-) -> anyhow::Result<(Bus, Arc<BusTls>, [u8; 32])> {
+    rx: &mut CtlRx,
+    backlog: &mut Backlog,
+) -> anyhow::Result<(BusCtx, [u8; 32])> {
     let csr = key.csr_der().map_err(|e| anyhow::anyhow!("csr: {e}"))?;
     ctx.send(&Msg::Csr {
         node: node.get(),
@@ -302,12 +357,12 @@ async fn enroll_bus(
     };
     let trust = TrustBundle::new(ctx.world(), root, chain.iter().skip(1).cloned().collect())
         .map_err(|e| anyhow::anyhow!("trust bundle: {e}"))?;
-    let deny = Arc::new(RwLock::new(vn_ca::DenyList::new(ctx.world())));
+    let deny: SharedDenyList = Arc::new(RwLock::new(vn_ca::DenyList::new(ctx.world())));
     let tls = BusTls::from_source(&creds)
         .map_err(|e| anyhow::anyhow!("tls: {e}"))?
         .with_peer_verifier(Arc::new(CaPeerVerifier::new(
             trust,
-            deny,
+            deny.clone(),
             PeerPolicy::default(),
         )));
     let id =
@@ -325,16 +380,23 @@ async fn enroll_bus(
         Arc::new(TracingSecuritySink),
     );
     bus.set_local_key(Ed25519Signer::from_secret(node, seed).public());
-    Ok((bus, Arc::new(tls), seed))
+    let b = BusCtx {
+        bus,
+        tls: Arc::new(tls),
+        deny,
+    };
+    // Children started after an exit learn the earlier denials too (B11).
+    b.deny(&ctx.spec.denied);
+    Ok((b, seed))
 }
 
 /// Attaches one inherited link (mTLS handshake on a task).
-fn link(bus: &Bus, tls: &Arc<BusTls>, peer: u32, peer_kind: u8, client: bool, fd: OwnedFd) {
+fn link(b: &BusCtx, peer: u32, peer_kind: u8, client: bool, fd: OwnedFd) {
     let Some(kind) = ChildKind::from_code(peer_kind) else {
         return;
     };
-    let bus = bus.clone();
-    let tls = tls.clone();
+    let bus = b.bus.clone();
+    let tls = b.tls.clone();
     let side = if client {
         TlsSide::Client
     } else {
@@ -350,140 +412,68 @@ fn link(bus: &Bus, tls: &Arc<BusTls>, peer: u32, peer_kind: u8, client: bool, fd
     });
 }
 
-/// The control loop after start: links, stop, and the role's own messages.
+/// The next control message: the backlog first, then the channel.
+async fn next(rx: &mut CtlRx, backlog: &mut Backlog) -> Option<(Msg, Vec<OwnedFd>)> {
+    if !backlog.is_empty() {
+        return Some(backlog.remove(0));
+    }
+    rx.recv().await
+}
+
+/// Handles the messages every bus child understands; returns the others. `None`: stop.
+fn common(b: Option<&BusCtx>, m: Msg, fds: Vec<OwnedFd>) -> Option<Option<(Msg, Vec<OwnedFd>)>> {
+    match m {
+        Msg::Stop => None,
+        Msg::Link {
+            peer,
+            peer_kind,
+            client,
+        } => {
+            if let (Some(b), Some(fd)) = (b, fds.into_iter().next()) {
+                link(b, peer, peer_kind, client, fd);
+            }
+            Some(None)
+        }
+        Msg::Deny { nodes } => {
+            if let Some(b) = b {
+                b.deny(&nodes);
+            }
+            Some(None)
+        }
+        other => Some(Some((other, fds))),
+    }
+}
+
+/// The control loop after start: links, deny-lists, stop, and the role's own messages.
 async fn control_loop(
     ctx: &Ctx,
-    bus: Option<(&Bus, &Arc<BusTls>)>,
-    rx: &mut mpsc::Receiver<(Msg, Vec<OwnedFd>)>,
-    backlog: Vec<(Msg, Vec<OwnedFd>)>,
+    b: Option<&BusCtx>,
+    rx: &mut CtlRx,
+    mut backlog: Backlog,
     mut on_other: impl FnMut(Msg) -> Option<Msg>,
 ) {
-    let mut handle = |m: Msg, fds: Vec<OwnedFd>| -> bool {
-        match m {
-            Msg::Stop => return false,
-            Msg::Link {
-                peer,
-                peer_kind,
-                client,
-            } => {
-                if let (Some((b, t)), Some(fd)) = (bus, fds.into_iter().next()) {
-                    link(b, t, peer, peer_kind, client, fd);
-                }
-            }
-            other => {
+    while let Some((m, fds)) = next(rx, &mut backlog).await {
+        match common(b, m, fds) {
+            None => return,
+            Some(None) => {}
+            Some(Some((other, _))) => {
                 if let Some(reply) = on_other(other) {
                     ctx.send(&reply);
                 }
             }
         }
-        true
-    };
-    for (m, fds) in backlog {
-        if !handle(m, fds) {
-            return;
-        }
-    }
-    while let Some((m, fds)) = rx.recv().await {
-        if !handle(m, fds) {
-            return;
-        }
     }
 }
 
-async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::Result<()> {
+async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
     let mut backlog = Vec::new();
     let world = Arc::new(World::build(ctx.spec.map.clone())?);
     let clock = crate::dev::tick_clock(UnixMillis::new(ctx.spec.t0_ms));
     let (stop_tx, stop) = watch::channel(false);
     match ctx.kind {
         ChildKind::Ca => run_ca(&ctx, &mut rx).await?,
-        ChildKind::Mgmt => {
-            let backend = Arc::new(crate::roles::mgmt::LocalBackend::new(
-                crate::roles::mgmt::LocalView {
-                    world: ctx.world(),
-                    profile: crate::config::Profile::parse(&ctx.spec.profile)
-                        .unwrap_or(crate::config::Profile::Production),
-                    public: ctx.spec.public,
-                    started: std::time::Instant::now(),
-                    clock: None,
-                    auth: None,
-                    workers: Vec::new(),
-                    edge: None,
-                    map: None,
-                    children: Arc::new(Vec::new),
-                    capacity: 10_000,
-                },
-            ));
-            crate::roles::mgmt::spawn(
-                vn_mgmt::server::default_socket_path(&ctx.world_dir),
-                backend,
-                Arc::new(vn_mgmt::NoChildren),
-                stop.clone(),
-            )?;
-            ctx.ready(0, 0);
-            control_loop(&ctx, None, &mut rx, backlog, |_| None).await;
-        }
-        ChildKind::Cm => {
-            let key = vn_ca::NodeKey::generate().map_err(|e| anyhow::anyhow!("key: {e}"))?;
-            let seed = *key
-                .ed25519_seed()
-                .map_err(|e| anyhow::anyhow!("seed: {e}"))?;
-            let secrets = crate::roles::secrets(&ctx.world_dir)?;
-            let tag = crate::roles::key32(&secrets, "cm", "tag.key")?;
-            let data = ctx.world_dir.join("data");
-            let cmgr = crate::roles::cm::open(ctx.world(), &data, tag, &seed, 16)
-                .await
-                .map_err(|e| anyhow::anyhow!("cell manager: {e}"))?;
-            crate::roles::cm::define_world(&cmgr, &world)
-                .await
-                .map_err(|e| anyhow::anyhow!("cells: {e}"))?;
-            let node = cmgr
-                .enroll_node(ChildKind::Cm.roles())
-                .await
-                .map_err(|e| anyhow::anyhow!("enroll: {e}"))?;
-            let views = AuthzViews {
-                leases: Arc::new(cmgr.lease_view()),
-                sessions: Arc::new(DenyAll),
-                assignment: Arc::new(Assignments::new()),
-            };
-            let (bus, tls, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
-            let t0 = cmgr.world().map_or(0, |w| w.t0.get());
-            let cmbus: Arc<CmBus> = crate::roles::cm::run(
-                cmgr.clone(),
-                bus.clone(),
-                NodeId::new(ctx.spec.store),
-                stop.clone(),
-            )
-            .await;
-            ctx.ready(node.get(), t0);
-            let rt = tokio::runtime::Handle::current();
-            control_loop(&ctx, Some((&bus, &tls)), &mut rx, backlog, |m| match m {
-                Msg::AllocNode { kind } => {
-                    let k = ChildKind::from_code(kind)?;
-                    let cm = cmgr.clone();
-                    // enroll_node is async; the control loop runs on the runtime, so block in place.
-                    let r = tokio::task::block_in_place(|| rt.block_on(cm.enroll_node(k.roles())));
-                    Some(match r {
-                        Ok(n) => Msg::NodeAllocated { node: n.get() },
-                        Err(e) => Msg::Failed {
-                            code: 1,
-                            message: e.to_string().into_bytes(),
-                        },
-                    })
-                }
-                Msg::ChildExited { node } => {
-                    let cb = cmbus.clone();
-                    rt.spawn(async move {
-                        if let Err(e) = cb.on_child_exit(NodeId::new(node)).await {
-                            tracing::warn!(node, error = %e, "child exit not recorded");
-                        }
-                    });
-                    None
-                }
-                _ => None,
-            })
-            .await;
-        }
+        ChildKind::Mgmt => run_mgmt(&ctx, &mut rx, backlog, stop.clone()).await?,
+        ChildKind::Cm => run_cm(&ctx, world, &mut rx, backlog, stop.clone()).await?,
         ChildKind::Store => {
             let node = NodeId::new(ctx.spec.node);
             let key = vn_ca::NodeKey::generate().map_err(|e| anyhow::anyhow!("key: {e}"))?;
@@ -493,7 +483,7 @@ async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::R
                 sessions: Arc::new(DenyAll),
                 assignment: Arc::new(DenyAll),
             };
-            let (bus, tls, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
+            let (b, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
             let secrets = crate::roles::secrets(&ctx.world_dir)?;
             let tag = crate::roles::key32(&secrets, "store", "tag.key")?;
             crate::roles::store::run(
@@ -502,14 +492,14 @@ async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::R
                 node,
                 ctx.spec.partitions,
                 NodeId::new(ctx.spec.cm),
-                bus.clone(),
+                b.bus.clone(),
                 mirror,
                 clock,
                 stop.clone(),
             )
             .await?;
             ctx.ready(node.get(), 0);
-            control_loop(&ctx, Some((&bus, &tls)), &mut rx, backlog, |_| None).await;
+            control_loop(&ctx, Some(&b), &mut rx, backlog, |_| None).await;
         }
         ChildKind::Auth => {
             let node = NodeId::new(ctx.spec.node);
@@ -519,18 +509,31 @@ async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::R
                 sessions: Arc::new(DenyAll),
                 assignment: Arc::new(DenyAll),
             };
-            let (bus, tls, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
+            let (b, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
             let state = Arc::new(crate::roles::auth::AuthState::default());
             tokio::spawn(crate::roles::auth::run(
                 crate::roles::auth::AuthSpec {
                     dev_tokens: ctx.spec.dev_tokens,
                 },
-                bus.clone(),
-                state,
+                b.bus.clone(),
+                state.clone(),
                 stop.clone(),
             ));
             ctx.ready(node.get(), 0);
-            control_loop(&ctx, Some((&bus, &tls)), &mut rx, backlog, |_| None).await;
+            let bus = b.bus.clone();
+            control_loop(&ctx, Some(&b), &mut rx, backlog, |m| {
+                if let Msg::Quarantine { session, reason } = m {
+                    match vn_types::SessionId::new(session) {
+                        Ok(s) => {
+                            tracing::info!(session, reason, "auth: quarantine from the cell manager");
+                            crate::roles::auth::quarantine(&bus, &state, s);
+                        }
+                        Err(_) => tracing::warn!("auth: quarantine of session 0 ignored"),
+                    }
+                }
+                None
+            })
+            .await;
         }
         ChildKind::Edge => run_edge(&ctx, world, &mut rx, backlog, stop.clone()).await?,
         ChildKind::Sim => {
@@ -543,8 +546,7 @@ async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::R
                 sessions: sessions.clone(),
                 assignment: Arc::new(DenyAll),
             };
-            let (bus, tls, seed) =
-                enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
+            let (b, seed) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
             let stats = Arc::new(crate::roles::worker::WorkerStats::default());
             let spec = crate::roles::worker::WorkerSpec {
                 node,
@@ -554,23 +556,45 @@ async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::R
                 seed,
                 clock,
             };
+            // The crash ring (ADR-0001 I3) and the seeded-abort switch.
+            let ring = ctx
+                .ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .map(crate::ring::RingWriter::new);
+            if ring.is_none() {
+                tracing::warn!("no crash ring inherited: aborts will be unattributed");
+            }
+            let abort = Arc::new(AtomicBool::new(false));
+            let hook = crate::roles::worker::SharedHook(Arc::new(std::sync::Mutex::new(
+                crate::roles::worker::RingHook::new(ring, abort.clone()),
+            )));
             let h = tokio::runtime::Handle::current();
-            let wbus = bus.clone();
+            let wbus = b.bus.clone();
             let wstop = stop.clone();
             let wstats = stats.clone();
             let worker = std::thread::Builder::new()
                 .name(format!("sim-{}", ctx.index))
                 .spawn(move || {
                     let _g = h.enter();
-                    crate::roles::worker::run_blocking(spec, wbus, mirror, sessions, wstats, wstop);
+                    crate::roles::worker::run_blocking(
+                        spec,
+                        wbus,
+                        mirror,
+                        sessions,
+                        wstats,
+                        wstop,
+                        Some(hook),
+                    );
                 })?;
             ctx.ready(node.get(), 0);
-            // Tick statistics to the supervisor every 5 s (fixed-format, for the run summary).
+            // Tick statistics and the entity census to the supervisor every second (fixed-format).
             let st = stats.clone();
             let sender = ctx.ctl.clone();
             let mut tstop = stop.clone();
             tokio::spawn(async move {
-                let mut iv = tokio::time::interval(Duration::from_secs(5));
+                let mut iv = tokio::time::interval(Duration::from_secs(1));
                 loop {
                     tokio::select! {
                         _ = iv.tick() => {}
@@ -582,7 +606,14 @@ async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::R
                     }
                 }
             });
-            control_loop(&ctx, Some((&bus, &tls)), &mut rx, backlog, |_| None).await;
+            control_loop(&ctx, Some(&b), &mut rx, backlog, |m| {
+                if matches!(m, Msg::SeedAbort) {
+                    tracing::warn!("seeded abort armed (test hook): the next owner update aborts this child");
+                    abort.store(true, Ordering::Relaxed);
+                }
+                None
+            })
+            .await;
             let _ = stop_tx.send(true);
             let _ = ctx.ctl.send(&tick_stats(&stats), &[]);
             let _ = tokio::task::spawn_blocking(move || worker.join()).await;
@@ -594,7 +625,6 @@ async fn run(ctx: Ctx, mut rx: mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::R
 }
 
 fn tick_stats(w: &crate::roles::worker::WorkerStats) -> Msg {
-    use std::sync::atomic::Ordering;
     let s = w.ticks.snapshot();
     let c = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     Msg::TickStats {
@@ -607,64 +637,292 @@ fn tick_stats(w: &crate::roles::worker::WorkerStats) -> Msg {
         avatars: w.avatars.load(Ordering::Relaxed),
         cell_changes: w.cell_changes.load(Ordering::Relaxed),
         overruns: w.overruns.load(Ordering::Relaxed),
+        census_xor: w.census_xor.load(Ordering::Relaxed),
+        census_sum: w.census_sum.load(Ordering::Relaxed),
     }
 }
 
-async fn run_ca(ctx: &Ctx, rx: &mut mpsc::Receiver<(Msg, Vec<OwnedFd>)>) -> anyhow::Result<()> {
-    let world = ctx.world();
-    let secrets = crate::roles::secrets(&ctx.world_dir)?;
-    let ca_dir = ctx.world_dir.join("secrets").join("ca");
-    let mut ca = if ca_dir.join("intermediate.key.pem").exists() {
-        vn_ca::Ca::load(
-            world,
-            &secrets,
-            vn_ca::CaPolicy::default(),
-            Box::new(vn_ca::log::NullSink),
-        )
-        .map_err(|e| anyhow::anyhow!("ca: {e}"))?
-    } else if ctx.spec.profile == "dev" {
-        // A dev world without `vn world init`: an ephemeral in-memory root and intermediate for this run.
-        let root = vn_ca::RootCa::generate(world, wall(), vn_ca::authority::DEFAULT_ROOT_LIFETIME)
-            .map_err(|e| anyhow::anyhow!("root: {e}"))?;
-        let inter = root
-            .issue_intermediate(wall(), vn_ca::authority::DEFAULT_INTERMEDIATE_LIFETIME)
-            .map_err(|e| anyhow::anyhow!("intermediate: {e}"))?;
-        tracing::warn!("dev world without `vn world init`: ephemeral CA for this run");
-        vn_ca::Ca::new(
-            inter,
-            vn_ca::CaPolicy::default(),
-            Box::new(vn_ca::log::NullSink),
-        )
-        .map_err(|e| anyhow::anyhow!("ca: {e}"))?
-    } else {
-        anyhow::bail!("secrets/ca/ has no intermediate: run `vn world init`")
-    };
+/// `mgmt`: the management socket, with the supervisor's child table for `status` and the pid set it refuses as
+/// peers (contracts §5.18 "no child identity"; T4code-19, T4secu-10).
+async fn run_mgmt(
+    ctx: &Ctx,
+    rx: &mut CtlRx,
+    backlog: Backlog,
+    stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let table = crate::roles::mgmt::ChildTable::default();
+    let children = table.clone();
+    let backend = Arc::new(crate::roles::mgmt::LocalBackend::new(
+        crate::roles::mgmt::LocalView {
+            world: ctx.world(),
+            profile: crate::config::Profile::parse(&ctx.spec.profile)
+                .unwrap_or(crate::config::Profile::Production),
+            public: ctx.spec.public,
+            started: std::time::Instant::now(),
+            clock: None,
+            auth: None,
+            workers: Vec::new(),
+            edge: None,
+            map: None,
+            children: Arc::new(move || children.statuses()),
+            capacity: 10_000,
+        },
+    ));
+    crate::roles::mgmt::spawn(
+        vn_mgmt::server::default_socket_path(&ctx.world_dir),
+        backend,
+        Arc::new(table.clone()),
+        stop,
+    )?;
     ctx.ready(0, 0);
-    while let Some((m, _)) = rx.recv().await {
-        match m {
-            Msg::Stop => break,
-            Msg::Issue { node, kind, csr } => {
-                let reply = match issue(&mut ca, node, kind, csr) {
-                    Ok(m) => m,
-                    Err(e) => Msg::Failed {
+    control_loop(ctx, None, rx, backlog, |m| {
+        if let Msg::Children(rows) = m {
+            table.replace(&rows);
+        }
+        None
+    })
+    .await;
+    Ok(())
+}
+
+/// The commands the cm's bus endpoint task receives, in order.
+enum CmCmd {
+    Serve(NodeId),
+    Exited(NodeId, u8, Option<OwnedFd>),
+}
+
+/// `cm`: the consensus log and its NodeId allocation from the start; the bus endpoint once the store is linked.
+async fn run_cm(
+    ctx: &Ctx,
+    world: Arc<World>,
+    rx: &mut CtlRx,
+    mut backlog: Backlog,
+    stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let key = vn_ca::NodeKey::generate().map_err(|e| anyhow::anyhow!("key: {e}"))?;
+    let seed = *key
+        .ed25519_seed()
+        .map_err(|e| anyhow::anyhow!("seed: {e}"))?;
+    let secrets = crate::roles::secrets(&ctx.world_dir)?;
+    let tag = crate::roles::key32(&secrets, "cm", "tag.key")?;
+    let data = ctx.world_dir.join("data");
+    let cmgr = crate::roles::cm::open(ctx.world(), &data, tag, &seed, 16)
+        .await
+        .map_err(|e| anyhow::anyhow!("cell manager: {e}"))?;
+    crate::roles::cm::define_world(&cmgr, &world)
+        .await
+        .map_err(|e| anyhow::anyhow!("cells: {e}"))?;
+    let node = cmgr
+        .enroll_node(ChildKind::Cm.roles())
+        .await
+        .map_err(|e| anyhow::anyhow!("enroll: {e}"))?;
+    let views = AuthzViews {
+        leases: Arc::new(cmgr.lease_view()),
+        sessions: Arc::new(DenyAll),
+        assignment: Arc::new(Assignments::new()),
+    };
+    let (b, _) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
+    let t0 = cmgr.world().map_or(0, |w| w.t0.get());
+    ctx.ready(node.get(), t0);
+    let (cmd_tx, cmd_rx) = mpsc::channel::<CmCmd>(1024);
+    tokio::spawn(cm_service(
+        cmgr.clone(),
+        b.bus.clone(),
+        ctx.ctl.clone(),
+        cmd_rx,
+        stop,
+    ));
+    while let Some((m, fds)) = next(rx, &mut backlog).await {
+        match common(Some(&b), m, fds) {
+            None => break,
+            Some(None) => {}
+            Some(Some((Msg::AllocNode { req, kind }, _))) => {
+                let reply = match ChildKind::from_code(kind) {
+                    Some(k) => match cmgr.enroll_node(k.roles()).await {
+                        Ok(n) => Msg::NodeAllocated { req, node: n.get() },
+                        Err(e) => Msg::Failed {
+                            req,
+                            code: 1,
+                            message: e.to_string().into_bytes(),
+                        },
+                    },
+                    None => Msg::Failed {
+                        req,
                         code: 2,
-                        message: e.into_bytes(),
+                        message: b"unknown child kind".to_vec(),
                     },
                 };
                 ctx.send(&reply);
             }
-            Msg::ChildExited { node } => {
-                if let Err(e) = ca.on_child_exit(NodeId::new(node), wall()) {
-                    tracing::warn!(node, error = %e, "ca: child exit");
+            Some(Some((Msg::Serve { store }, _))) => {
+                let _ = cmd_tx.try_send(CmCmd::Serve(NodeId::new(store)));
+            }
+            Some(Some((Msg::ChildExited { node, kind }, fds))) => {
+                if cmd_tx
+                    .try_send(CmCmd::Exited(NodeId::new(node), kind, fds.into_iter().next()))
+                    .is_err()
+                {
+                    tracing::error!(node, "cm: exit queue full; exit not recorded");
                 }
             }
-            _ => {}
+            Some(Some(_)) => {}
         }
     }
     Ok(())
 }
 
-fn issue(ca: &mut vn_ca::Ca, node: u32, kind: u8, csr: Vec<u8>) -> Result<Msg, String> {
+/// The cm's bus endpoint: waits for `Serve`, then for the store's link, runs `CmBus`, and applies exits in order.
+async fn cm_service(
+    cmgr: Arc<vn_cell_manager::manager::CellManager>,
+    bus: Bus,
+    ctl: Sender,
+    mut cmds: mpsc::Receiver<CmCmd>,
+    stop: watch::Receiver<bool>,
+) {
+    let mut early: Vec<CmCmd> = Vec::new();
+    let store = loop {
+        match cmds.recv().await {
+            Some(CmCmd::Serve(s)) => break s,
+            Some(other) => early.push(other),
+            None => return,
+        }
+    };
+    // No sweep without the store's batches (T4code-1, T4code-5): the endpoint starts once the store is linked.
+    let t = std::time::Instant::now();
+    while bus.link_to(store).is_none() {
+        if t.elapsed() > Duration::from_secs(10) {
+            tracing::error!(%store, "cm: the store's bus link is not up after 10 s; serving anyway");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cmbus: Arc<CmBus> = crate::roles::cm::run(cmgr.clone(), bus, store, stop).await;
+    tracing::info!(%store, wait_ms = t.elapsed().as_millis() as u64, "cm: bus endpoint running");
+    let _ = ctl.send(&Msg::Serving, &[]);
+    for c in early {
+        on_cm_cmd(&cmgr, &cmbus, &ctl, c).await;
+    }
+    while let Some(c) = cmds.recv().await {
+        on_cm_cmd(&cmgr, &cmbus, &ctl, c).await;
+    }
+}
+
+async fn on_cm_cmd(
+    cmgr: &vn_cell_manager::manager::CellManager,
+    cmbus: &Arc<CmBus>,
+    ctl: &Sender,
+    c: CmCmd,
+) {
+    let CmCmd::Exited(node, kind, ring) = c else {
+        return;
+    };
+    // I3/Q5: read the dead child's ring before its leases are fenced; accept only its own Cells.
+    if let Some(fd) = ring.filter(|_| ChildKind::from_code(kind).is_some_and(ChildKind::has_ring)) {
+        match crate::ring::read_image(fd) {
+            Ok(img) => {
+                let recs = crate::ring::decode(&img);
+                match crate::ring::attribution(&recs) {
+                    Some(a) => {
+                        let held = |cell: vn_types::CellId| {
+                            cmgr.read(|s| {
+                                s.cells()
+                                    .find(|(c, _)| **c == cell)
+                                    .and_then(|(_, l)| l.state.is_held().then_some(l.holder).flatten())
+                            })
+                        };
+                        match crate::ring::accept_attribution(&a, node, held) {
+                            Some((session, entity, cell)) => {
+                                tracing::warn!(target: "security", r#type = "flt.child_abort", action = "quarantine", %node, session = %session, entity = %entity, %cell, records = recs.len(), "crash ring: abort attributed (Q5 checked)");
+                                let _ = ctl.send(
+                                    &Msg::Attributed {
+                                        node: node.get(),
+                                        session: session.get(),
+                                        entity: entity.get(),
+                                        cell: cell.get(),
+                                    },
+                                    &[],
+                                );
+                            }
+                            None => {
+                                tracing::warn!(target: "security", r#type = "flt.ring_refused", action = "none", %node, session = a.session, cell = a.cell, "crash ring names a Cell the child did not hold: nobody quarantined (Q5)");
+                            }
+                        }
+                    }
+                    None => tracing::info!(%node, records = recs.len(), "crash ring: fault outside attributed input (unattributed, Q3)"),
+                }
+            }
+            Err(e) => tracing::warn!(%node, error = %e, "crash ring not readable"),
+        }
+    }
+    if let Err(e) = cmbus.on_child_exit(node).await {
+        tracing::warn!(%node, error = %e, "child exit not recorded");
+    }
+}
+
+/// The issuance log of one `ca` start (`[INVENTED]` name; one hash chain per file because `vn_ca::Ca` starts its
+/// chain at sequence 0; NEEDS: a resume constructor to continue one chain across restarts).
+fn issuance_log_path(ctx: &Ctx) -> PathBuf {
+    ctx.world_dir
+        .join("secrets")
+        .join("ca")
+        .join(format!("issuance-{}.jsonl", wall().get()))
+}
+
+async fn run_ca(ctx: &Ctx, rx: &mut CtlRx) -> anyhow::Result<()> {
+    let world = ctx.world();
+    let secrets = crate::roles::secrets(&ctx.world_dir)?;
+    let ca_dir = ctx.world_dir.join("secrets").join("ca");
+    if !ca_dir.join("intermediate.key.pem").exists() {
+        if ctx.spec.profile != "dev" {
+            anyhow::bail!("secrets/ca/ has no intermediate: run `vn world init`");
+        }
+        // A dev world without `vn world init`: create its CA once and keep it, so a restarted ca (or world) issues
+        // under the root every running child trusts. The root key is not kept (dev only).
+        let _root = vn_ca::Ca::init_world(world, &secrets, wall())
+            .map_err(|e| anyhow::anyhow!("dev CA: {e}"))?;
+        tracing::warn!("dev world without `vn world init`: CA created in secrets/ca (root key discarded)");
+    }
+    let log = issuance_log_path(ctx);
+    let sink = vn_ca::log::FileSink::open(&log)
+        .map_err(|e| anyhow::anyhow!("issuance log {}: {e}", log.display()))?;
+    let mut ca = vn_ca::Ca::load(world, &secrets, vn_ca::CaPolicy::default(), Box::new(sink))
+        .map_err(|e| anyhow::anyhow!("ca: {e}"))?;
+    tracing::info!(log = %log.display(), "ca: issuance log (append-only, fsync per record)");
+    ctx.ready(0, 0);
+    let mut prune = tokio::time::interval(Duration::from_secs(60));
+    prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            m = rx.recv() => {
+                let Some((m, _)) = m else { break };
+                match m {
+                    Msg::Stop => break,
+                    Msg::Issue { req, node, kind, csr } => {
+                        let reply = match issue(&mut ca, req, node, kind, csr) {
+                            Ok(m) => m,
+                            Err(e) => Msg::Failed {
+                                req,
+                                code: 2,
+                                message: e.into_bytes(),
+                            },
+                        };
+                        ctx.send(&reply);
+                    }
+                    Msg::ChildExited { node, .. } => {
+                        if let Err(e) = ca.on_child_exit(NodeId::new(node), wall()) {
+                            tracing::warn!(node, error = %e, "ca: child exit");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ = prune.tick() => ca.prune(wall()),
+        }
+    }
+    Ok(())
+}
+
+fn issue(ca: &mut vn_ca::Ca, req: u32, node: u32, kind: u8, csr: Vec<u8>) -> Result<Msg, String> {
     let k = ChildKind::from_code(kind).ok_or("unknown kind")?;
     let roles = k.roles();
     let domain = k.domain();
@@ -692,6 +950,7 @@ fn issue(ca: &mut vn_ca::Ca, node: u32, kind: u8, csr: Vec<u8>) -> Result<Msg, S
     let mut chain = vec![cert.der];
     chain.extend(cert.chain);
     Ok(Msg::Issued {
+        req,
         chain,
         root: ca.trust_bundle().root_der().to_vec(),
     })
@@ -700,8 +959,8 @@ fn issue(ca: &mut vn_ca::Ca, node: u32, kind: u8, csr: Vec<u8>) -> Result<Msg, S
 async fn run_edge(
     ctx: &Ctx,
     world: Arc<World>,
-    rx: &mut mpsc::Receiver<(Msg, Vec<OwnedFd>)>,
-    mut backlog: Vec<(Msg, Vec<OwnedFd>)>,
+    rx: &mut CtlRx,
+    mut backlog: Backlog,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let node = NodeId::new(ctx.spec.node);
@@ -712,7 +971,7 @@ async fn run_edge(
         sessions: Arc::new(DenyAll),
         assignment: Arc::new(DenyAll),
     };
-    let (bus, tls, _) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
+    let (b, _) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
     let bind: std::net::SocketAddr = ctx
         .spec
         .edge_bind
@@ -720,14 +979,10 @@ async fn run_edge(
         .map_err(|e| anyhow::anyhow!("edge bind: {e}"))?;
     // Dev tokens: a per-boot key written where local bots read it; otherwise a key nobody holds (no /join in M1).
     let token_key: [u8; 32] = rand::random();
+    let key_path = ctx.world_dir.join("run").join("dev").join("token.key");
     if ctx.spec.dev_tokens {
-        crate::dev::write_token_key(
-            &ctx.world_dir.join("run").join("dev").join("token.key"),
-            &token_key,
-        )?;
+        crate::dev::write_token_key(&key_path, &token_key)?;
     }
-    ctx.ready(node.get(), 0);
-    let (go_tx, mut go_rx) = watch::channel(!ctx.spec.public);
     let counters = Arc::new(crate::edge::EdgeCounters::default());
     let spec = crate::edge::EdgeSpec {
         world: ctx.world(),
@@ -742,30 +997,61 @@ async fn run_edge(
         up_hz: ctx.spec.up_hz,
         map: world.clone(),
     };
-    let ebus = bus.clone();
-    let estop = stop.clone();
-    tokio::spawn(async move {
-        // TD4: a public listener opens only after the supervisor says every self-test passed.
-        while !*go_rx.borrow() {
-            if go_rx.changed().await.is_err() {
-                return;
+    let serve = |sock: std::net::UdpSocket| {
+        let (spec, bus, mirror, counters, stop) = (
+            spec.clone(),
+            b.bus.clone(),
+            mirror.clone(),
+            counters.clone(),
+            stop.clone(),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = crate::edge::run(spec, bus, mirror, sock, counters, stop).await {
+                tracing::error!(error = %e, "edge failed");
             }
-        }
-        match crate::edge::bind_udp(bind) {
-            Ok(sock) => {
-                if let Err(e) = crate::edge::run(spec, ebus, mirror, sock, counters, estop).await {
-                    tracing::error!(error = %e, "edge failed");
+        });
+    };
+    let mut listening = false;
+    if !ctx.spec.public {
+        // Loopback: bound before ready, so "every child ready" means a listener exists (T4code-18).
+        let sock = match crate::edge::bind_udp(bind) {
+            Ok(s) => s,
+            Err(e) => {
+                ctx.send(&Msg::Listening { ok: false });
+                anyhow::bail!("edge bind {bind}: {e}");
+            }
+        };
+        ctx.send(&Msg::Listening { ok: true });
+        serve(sock);
+        listening = true;
+    }
+    ctx.ready(node.get(), 0);
+    let mut result = Ok(());
+    while let Some((m, fds)) = next(rx, &mut backlog).await {
+        match common(Some(&b), m, fds) {
+            None => break,
+            Some(None) => {}
+            Some(Some((Msg::GoPublic, _))) if !listening => {
+                // TD4: a public listener opens only after the supervisor says every self-test passed.
+                match crate::edge::bind_udp(bind) {
+                    Ok(sock) => {
+                        ctx.send(&Msg::Listening { ok: true });
+                        serve(sock);
+                        listening = true;
+                    }
+                    Err(e) => {
+                        tracing::error!(%bind, error = %e, "edge bind failed");
+                        ctx.send(&Msg::Listening { ok: false });
+                        result = Err(anyhow::anyhow!("edge bind {bind}: {e}"));
+                        break;
+                    }
                 }
             }
-            Err(e) => tracing::error!(%bind, error = %e, "edge bind failed"),
+            Some(Some(_)) => {}
         }
-    });
-    control_loop(ctx, Some((&bus, &tls)), rx, backlog, |m| {
-        if matches!(m, Msg::GoPublic) {
-            let _ = go_tx.send(true);
-        }
-        None
-    })
-    .await;
-    Ok(())
+    }
+    if ctx.spec.dev_tokens {
+        crate::dev::remove_token_key(&key_path, &token_key);
+    }
+    result
 }

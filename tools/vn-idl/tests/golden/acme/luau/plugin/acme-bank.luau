@@ -5,12 +5,12 @@ return function(host, prelude)
 	local M = {}
 	M["shop"] = table.freeze({
 		["buy"] = function(p, opts)
-			return prelude.value(host["@call"]("plugin", "acme:bank/shop#buy", nil, opts, p))
+			return prelude.await("value", host["@call"]("plugin", "acme:bank/shop#buy", nil, opts, p))
 		end,
 	})
 	M["bank"] = table.freeze({
 		["credit"] = function(opts)
-			return prelude.value(host["@call"]("plugin", "acme:bank/bank#credit", nil, opts))
+			return prelude.await("value", host["@call"]("plugin", "acme:bank/bank#credit", nil, opts))
 		end,
 	})
 	return table.freeze(M)

@@ -68,12 +68,19 @@ impl Setup {
     }
 }
 
+/// A valid Ed25519 resume public key (`/join` refuses keys that could never resume, T5).
+fn resume_key() -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&[5; 32])
+        .verifying_key()
+        .to_bytes()
+}
+
 fn req(svc: &JoinService, name: &str) -> JoinRequest {
     JoinRequest {
         provider: "dev".into(),
         proof: name.as_bytes().to_vec(),
         nonce: svc.nonce().unwrap(),
-        resume_key: [5; 32],
+        resume_key: resume_key(),
         build: "vn-mock-client/0.0.0".into(),
         peer: "127.0.0.1".parse().unwrap(),
     }
@@ -104,7 +111,8 @@ async fn dev_join_issues_a_token_the_gateway_opens() {
     assert_eq!(opened.private.client_id, g.session.get());
     // T4 + T12: the join record's MAC binds; the first gateway wins; a second bind is refused quietly.
     assert_eq!(
-        svc.session_bind(g.session, GatewayId(1), &g.token.mac),
+        svc.session_bind(g.session, GatewayId(1), &g.token.mac)
+            .map(|b| b.player),
         Ok(g.player)
     );
     assert_eq!(
@@ -137,7 +145,7 @@ async fn nonces_are_single_use() {
 }
 
 #[tokio::test]
-async fn production_has_no_dev_provider_and_device_key_is_m2() {
+async fn production_has_no_dev_provider_and_device_key_verifies() {
     let setup = Setup {
         cfg: JoinConfig::new(WORLD, Profile::Production),
         profile: Profile::Production,
@@ -153,7 +161,22 @@ async fn production_has_no_dev_provider_and_device_key_is_m2() {
     r.proof = vec![0; 96];
     assert_eq!(
         denied(svc.join(r, None).await),
-        Denial::Identity(IdentityError::Unsupported)
+        Denial::Identity(IdentityError::Invalid),
+        "device-key verifies signatures now: an all-zero proof is invalid"
+    );
+}
+
+#[tokio::test]
+async fn a_resume_key_that_could_never_resume_is_refused_at_join() {
+    let (svc, _) = Setup::dev().build();
+    let mut r = req(&svc, "a");
+    // The identity point has small order (a weak key): no strict signature could ever verify under it.
+    let mut weak = [0u8; 32];
+    weak[0] = 1;
+    r.resume_key = weak;
+    assert_eq!(
+        denied(svc.join(r, None).await),
+        Denial::BadRequest("resume key")
     );
 }
 
@@ -305,17 +328,62 @@ async fn deferred_hook_shows_a_message_then_admits() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn hook_timeout_fails_closed_unless_open() {
+async fn hook_timeout_fails_closed() {
     let (s, _) = hooked(Ok(HookDecision::Accept), Some(Duration::from_secs(400)));
     let (svc, _) = s.build();
     let d = denied(svc.join(req(&svc, "a"), None).await);
     assert!(matches!(d, Denial::HookFailed(_)));
     assert_eq!(d.wire_reason(), "retry");
+}
 
-    let (mut s, _) = hooked(Err(HookError::Failed("db down".into())), None);
+/// Accepts its first `accept_first` calls, then fails (an owner backend that goes down).
+struct FlakyHook {
+    calls: std::sync::atomic::AtomicUsize,
+    accept_first: usize,
+}
+
+impl ConnectionHook for FlakyHook {
+    fn on_request(
+        &self,
+        _req: HookRequest,
+        _join: PendingJoin,
+    ) -> BoxFuture<'static, Result<HookDecision, HookError>> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let accept = n < self.accept_first;
+        Box::pin(async move {
+            if accept {
+                Ok(HookDecision::Accept)
+            } else {
+                Err(HookError::Failed("db down".into()))
+            }
+        })
+    }
+}
+
+/// Threat model F-1: `fail = open` admits only accounts the hook accepted within the last 7 days, never new or
+/// unknown ones (before the fix every account was admitted on a hook failure, so a banned player who slowed the
+/// owner's ban backend got in).
+#[tokio::test]
+async fn fail_open_admits_only_recently_accepted_accounts() {
+    let mut s = Setup::dev();
+    s.hook = Some(Arc::new(FlakyHook {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        accept_first: 1,
+    }));
     s.cfg.hook.fail = FailPolicy::Open;
-    let (svc, _) = s.build();
-    admitted(svc.join(req(&svc, "a"), None).await);
+    let (svc, clock) = s.build();
+    // "known" is accepted once by a healthy hook.
+    admitted(svc.join(req(&svc, "known"), None).await);
+    // The hook is down now: the known account still gets in (fail = open) ...
+    admitted(svc.join(req(&svc, "known"), None).await);
+    // ... a never-accepted account does not: retry denial.
+    let d = denied(svc.join(req(&svc, "stranger"), None).await);
+    assert_eq!(d.wire_reason(), "retry");
+    assert!(matches!(d, Denial::HookFailed(_)));
+    // Eight days later the old acceptance no longer counts.
+    clock.advance(Duration::from_secs(8 * 24 * 3600));
+    let d = denied(svc.join(req(&svc, "known"), None).await);
+    assert_eq!(d.wire_reason(), "retry");
 }
 
 #[tokio::test]
@@ -342,8 +410,21 @@ async fn kick_frees_capacity() {
     let g = admitted(svc.join(req(&svc, "a"), None).await);
     svc.session_bind(g.session, GatewayId(3), &g.token.mac)
         .unwrap();
-    assert_eq!(svc.kick(g.session), Some(Some(GatewayId(3))));
-    assert_eq!(svc.kick(g.session), None);
+    assert!(svc.kick(g.session));
+    assert!(!svc.kick(g.session));
+    let fx = svc.drain_effects();
+    assert!(
+        fx.contains(&vn_auth::SessionEffect::Evict(vn_auth::Eviction {
+            session: g.session,
+            gateway: GatewayId(3),
+            reason: vn_auth::EvictionReason::Kick,
+        }))
+    );
+    assert!(fx.iter().any(|e| matches!(
+        e,
+        vn_auth::SessionEffect::Record(c)
+            if c.session == g.session && c.status == vn_auth::SessionStatus::Closed
+    )));
     admitted(svc.join(req(&svc, "b"), None).await);
 }
 

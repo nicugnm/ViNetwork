@@ -12,12 +12,18 @@
 //!   [`MAX_DRIFT_PPM`] the node is refused new leases until a later window measures it within bounds again, because
 //!   lease safety (4 s self-fence vs 6 s reassignment, §5.4) assumes both clocks run at the same rate.
 //!
+//! **Minimum-delay filter (T4code-22).** A heartbeat that waited in a queue (a loaded or debug-build cm) arrives with
+//! the node's position from its send time, so its offset reads lower by the delay; one late sample at a window edge
+//! read as 45,000 ppm of drift for an honest idle worker. Delays are never negative, so the least-delayed sample of a
+//! [`BUCKET`] (the one with the **largest** offset) is the estimate of that bucket, and drift is the slope between the
+//! oldest and the newest bucket estimates ≥ [`DRIFT_WINDOW`] apart. Offset warnings use the same estimate.
+//!
 //! The heartbeat's one-way delay is not subtracted `[ASSUMED]`: in a cluster of one it is UDS microseconds, far
 //! below the 5 ms warning. `TODO(M3)`: subtract half the measured RTT on cross-host links.
 //!
 //! Sans-IO: every function takes the local instant and both positions, so tests are deterministic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use vn_types::NodeId;
@@ -32,18 +38,31 @@ pub const DRIFT_WINDOW: Duration = Duration::from_secs(10);
 pub const WARN_EVERY: Duration = Duration::from_secs(30);
 /// Most nodes tracked (the node-session cap).
 pub const MAX_TRACKED: usize = crate::session::MAX_SESSIONS;
+/// Width of one minimum-delay bucket `[INVENTED]` (heartbeats every ~1 s give a few samples per bucket).
+pub const BUCKET: Duration = Duration::from_secs(2);
+/// Buckets kept: the drift window plus two.
+const MAX_BUCKETS: usize = (DRIFT_WINDOW.as_secs() / BUCKET.as_secs()) as usize + 2;
+
+/// The least-delayed sample of one bucket.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Best {
+    start: Instant,
+    offset_us: i64,
+    at: Instant,
+}
 
 /// One node's clock as the cell manager measures it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct NodeClock {
-    /// The newest offset node − cm in µs.
+    /// The newest raw offset node − cm in µs.
     pub offset_us: i64,
+    /// The minimum-delay estimate of the offset (the current bucket's largest offset), in µs.
+    pub best_offset_us: i64,
     /// The drift over the last completed window, in ppm (`None` until one window completed).
     pub drift_ppm: Option<f64>,
     /// True while the last completed window measured drift above [`MAX_DRIFT_PPM`].
     pub drifting: bool,
-    window_start: Instant,
-    window_offset_us: i64,
+    buckets: VecDeque<Best>,
     last_warn: Option<Instant>,
 }
 
@@ -87,10 +106,10 @@ impl ClockBook {
         }
         let c = self.nodes.entry(node).or_insert(NodeClock {
             offset_us,
+            best_offset_us: offset_us,
             drift_ppm: None,
             drifting: false,
-            window_start: at,
-            window_offset_us: offset_us,
+            buckets: VecDeque::new(),
             last_warn: None,
         });
         c.offset_us = offset_us;
@@ -100,11 +119,48 @@ impl ClockBook {
             warn_offset: false,
             drift_changed: None,
         };
-        let elapsed = at.saturating_duration_since(c.window_start);
-        if elapsed >= DRIFT_WINDOW {
-            let elapsed_us = elapsed.as_secs_f64() * 1e6;
+        // Minimum-delay filter: the largest offset of the current bucket. A sample after the bucket's width opens
+        // the next bucket and completes this one.
+        let open = c
+            .buckets
+            .back()
+            .is_some_and(|b| at.saturating_duration_since(b.start) < BUCKET);
+        let mut completed = None;
+        match c.buckets.back_mut() {
+            Some(b) if open => {
+                if offset_us > b.offset_us {
+                    b.offset_us = offset_us;
+                    b.at = at;
+                }
+            }
+            _ => {
+                completed = c.buckets.back().copied();
+                c.buckets.push_back(Best {
+                    start: at,
+                    offset_us,
+                    at,
+                });
+                while c.buckets.len() > MAX_BUCKETS {
+                    c.buckets.pop_front();
+                }
+            }
+        }
+        // The offset estimate: the last completed bucket's (the open one may hold only a late sample so far).
+        if let Some(b) = completed {
+            c.best_offset_us = b.offset_us;
+        } else if c.buckets.len() == 1
+            && let Some(b) = c.buckets.back()
+        {
+            c.best_offset_us = b.offset_us;
+        }
+        // Drift: the just-completed bucket against the window's first bucket, once ≥ DRIFT_WINDOW apart.
+        if let (Some(first), Some(last)) = (c.buckets.front().copied(), completed)
+            && last.start > first.start
+            && last.at.saturating_duration_since(first.at) >= DRIFT_WINDOW
+        {
+            let elapsed_us = last.at.saturating_duration_since(first.at).as_secs_f64() * 1e6;
             #[allow(clippy::cast_precision_loss)] // µs offsets far below 2^52
-            let moved = offset_us.saturating_sub(c.window_offset_us) as f64;
+            let moved = last.offset_us.saturating_sub(first.offset_us) as f64;
             let ppm = moved / elapsed_us * 1e6;
             let drifting = ppm.abs() > MAX_DRIFT_PPM;
             if drifting != c.drifting {
@@ -112,11 +168,13 @@ impl ClockBook {
             }
             c.drifting = drifting;
             c.drift_ppm = Some(ppm);
-            c.window_start = at;
-            c.window_offset_us = offset_us;
             verdict.drift_ppm = Some(ppm);
+            // The next window starts at this measurement's bucket.
+            while c.buckets.front().is_some_and(|b| b.start < last.start) {
+                c.buckets.pop_front();
+            }
         }
-        if offset_us.saturating_abs() > OFFSET_WARN_US
+        if c.best_offset_us.saturating_abs() > OFFSET_WARN_US
             && c.last_warn
                 .is_none_or(|w| at.saturating_duration_since(w) >= WARN_EVERY)
         {
@@ -148,6 +206,29 @@ mod tests {
 
     const N: NodeId = NodeId::new(7);
 
+    fn s(t: Instant, secs: u64) -> Instant {
+        t + Duration::from_secs(secs)
+    }
+
+    /// One heartbeat per second for `secs` seconds from `from`, the node's offset growing by `ppm`, starting at
+    /// `offset0` µs. Returns the verdicts.
+    fn beats(
+        b: &mut ClockBook,
+        t: Instant,
+        from: u64,
+        secs: u64,
+        offset0: i64,
+        ppm: i64,
+    ) -> Vec<ClockVerdict> {
+        (from..from + secs)
+            .map(|i| {
+                let cm_us = i64::try_from(i).unwrap() * 1_000_000;
+                let offset = offset0 + ppm * i64::try_from(i - from).unwrap();
+                b.observe(N, cm_us + offset, cm_us, s(t, i))
+            })
+            .collect()
+    }
+
     #[test]
     fn offsets_warn_at_5ms_but_never_refuse() {
         let mut b = ClockBook::new();
@@ -155,47 +236,40 @@ mod tests {
         let v = b.observe(N, 1_000_000 + 4_000, 1_000_000, t);
         assert_eq!(v.offset_us, 4_000);
         assert!(!v.warn_offset);
-        let v = b.observe(N, 2_000_000 + 6_000, 2_000_000, t + Duration::from_secs(1));
+        let v = b.observe(N, 2_000_000 + 6_000, 2_000_000, s(t, 1));
         assert!(v.warn_offset, "above 5 ms warns");
         // Rate-limited.
-        let v = b.observe(N, 3_000_000 + 6_000, 3_000_000, t + Duration::from_secs(2));
+        let v = b.observe(N, 3_000_000 + 6_000, 3_000_000, s(t, 2));
         assert!(!v.warn_offset);
-        // 2 ms over 11 s is ≈182 ppm: within bounds.
-        let v = b.observe(
-            N,
-            12_000_000 + 6_000,
-            12_000_000,
-            t + Duration::from_secs(11),
-        );
-        assert!((v.drift_ppm.unwrap() - 181.8).abs() < 1.0);
+        // A constant 6 ms offset is not drift, and an offset never refuses.
+        let vs = beats(&mut b, t, 3, 26, 6_000, 0);
+        let ppm: Vec<f64> = vs.iter().filter_map(|v| v.drift_ppm).collect();
+        assert!(!ppm.is_empty(), "a window completed");
+        assert!(ppm.iter().all(|p| p.abs() < 1.0), "{ppm:?}");
         assert!(!b.is_drifting(N));
-        // A constant offset is not drift.
-        let v = b.observe(
-            N,
-            30_000_000 + 6_000,
-            30_000_000,
-            t + Duration::from_secs(29),
-        );
-        assert!(v.drift_ppm.unwrap().abs() < 1.0);
+        // 182 ppm: within bounds.
+        let vs = beats(&mut b, t, 29, 26, 6_000, 182);
+        assert!(vs.iter().filter_map(|v| v.drift_ppm).any(|p| (p - 182.0).abs() < 2.0));
+        assert!(!b.is_drifting(N));
     }
 
     #[test]
     fn drift_above_1000_ppm_refuses_and_recovers() {
         let mut b = ClockBook::new();
         let t = Instant::now();
-        b.observe(N, 0, 0, t);
-        // 10 s of cm time, the node gained 15 ms: 1,500 ppm.
-        let v = b.observe(N, 10_015_000, 10_000_000, t + Duration::from_secs(10));
+        // The node gains 1.5 ms per second: 1,500 ppm.
+        let vs = beats(&mut b, t, 0, 16, 0, 1_500);
+        let v = vs.iter().find(|v| v.drift_changed.is_some()).unwrap();
         assert_eq!(v.drift_changed, Some(true));
         assert!((v.drift_ppm.unwrap() - 1_500.0).abs() < 1.0);
         assert!(b.is_drifting(N));
         // 500 ppm over the next window: within bounds again.
-        let v = b.observe(N, 20_020_000, 20_000_000, t + Duration::from_secs(20));
-        assert_eq!(v.drift_changed, Some(false));
+        let vs = beats(&mut b, t, 16, 16, 24_000, 500);
+        assert!(vs.iter().any(|v| v.drift_changed == Some(false)));
         assert!(!b.is_drifting(N));
         // Slow clocks drift too.
-        let v = b.observe(N, 29_000_000, 30_000_000, t + Duration::from_secs(30));
-        assert_eq!(v.drift_changed, Some(true));
+        let vs = beats(&mut b, t, 32, 16, 32_000, -1_500);
+        assert!(vs.iter().any(|v| v.drift_changed == Some(true)));
         b.remove(N);
         assert!(!b.is_drifting(N));
     }
@@ -204,9 +278,35 @@ mod tests {
     fn short_windows_do_not_measure() {
         let mut b = ClockBook::new();
         let t = Instant::now();
-        b.observe(N, 0, 0, t);
-        let v = b.observe(N, 1_000_000, 0, t + Duration::from_secs(1));
-        assert_eq!(v.drift_ppm, None);
+        let vs = beats(&mut b, t, 0, 9, 0, 100_000);
+        assert!(vs.iter().all(|v| v.drift_ppm.is_none()));
         assert!(!b.is_drifting(N));
+    }
+
+    /// T4code-22 regression: an honest idle worker whose heartbeats sometimes wait ~450 ms in the cm's queue (a
+    /// loaded or debug-build cm) is not drifting. With single-sample windows, the late beat that closed a window read
+    /// as about −43,000 ppm and refused the worker new leases (the reviewer saw 45,372 ppm).
+    #[test]
+    fn delayed_heartbeats_are_not_drift() {
+        let mut b = ClockBook::new();
+        let t = Instant::now();
+        let mut worst: f64 = 0.0;
+        for i in 0..=60u64 {
+            // The node is exactly on time; the cm sees some beats 450 ms late (offset = −delay), including the beats
+            // at 10 s, 30 s and 50 s that close single-sample windows.
+            let late = (i % 10 == 0 && i % 20 != 0) || i % 7 == 3;
+            let delay_us: i64 = if late { 450_000 } else { 300 };
+            let node_us = i64::try_from(i).unwrap() * 1_000_000;
+            let cm_us = node_us + delay_us;
+            let at = s(t, i) + Duration::from_micros(u64::try_from(delay_us).unwrap());
+            let v = b.observe(N, node_us, cm_us, at);
+            if let Some(p) = v.drift_ppm {
+                worst = worst.max(p.abs());
+            }
+            assert!(!b.is_drifting(N), "beat {i}: {v:?}");
+        }
+        assert!(worst < 100.0, "worst drift {worst} ppm");
+        // The offset estimate is a bucket's least-delayed sample, not a late one.
+        assert!(b.get(N).unwrap().best_offset_us.abs() < 1_000);
     }
 }

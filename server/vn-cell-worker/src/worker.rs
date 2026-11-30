@@ -268,8 +268,9 @@ impl CellWorker {
     }
 
     /// Answers the cell manager's `AuthorityQuery{e}` (ADR-0003 §D7 forwarding chain): `Holder{epoch}` from the
-    /// Cell holding it (ACTIVE, or OFFERING with no Accept yet), else `Moved{k+1, Y, sig}` from a forwarding or
-    /// accepted outgoing RTJ entry, with the answering Cell's fencing token. `None`: no Cell here knows it.
+    /// Cell holding it ACTIVE, `Offering{k, Y, sig}` from a Cell that offered it to Y and has no Accept yet (the
+    /// target may already hold it at *k* + 1: T4code-9), else `Moved{k+1, Y, sig}` from a forwarding or accepted
+    /// outgoing RTJ entry, with the answering Cell's fencing token. `None`: no Cell here knows it.
     pub fn answer_query(
         &self,
         entity: EntityId,
@@ -281,12 +282,17 @@ impl CellWorker {
             .filter(|c| c.phase() == CellPhase::Active)
         {
             if let Some(h) = c.entities().get(&entity) {
-                return Some((
-                    c.token(),
-                    AnswerKind::Holder {
+                let answer = match &h.state {
+                    crate::cell::EntityState::Offering(of) => AnswerKind::Offering {
+                        epoch: h.record.authority_epoch,
+                        to: of.offer.header.target,
+                        link: of.offer,
+                    },
+                    crate::cell::EntityState::Active => AnswerKind::Holder {
                         epoch: h.record.authority_epoch,
                     },
-                ));
+                };
+                return Some((c.token(), answer));
             }
         }
         for c in self.cells.values() {

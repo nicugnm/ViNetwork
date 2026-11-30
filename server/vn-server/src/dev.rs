@@ -111,31 +111,65 @@ fn deny_views(leases: Arc<MapMirror>) -> AuthzViews {
     }
 }
 
-/// Writes the dev connect-token key as hex (0600) where bots and dev clients read it.
+/// Writes the dev connect-token key as hex (0600) where bots and dev clients read it: a fresh temporary name created
+/// exclusively without following links, made 0600 before the key is written, synced, renamed over the key file, and
+/// the directory synced (T4secu-15).
 pub fn write_token_key(path: &std::path::Path, key: &[u8; 32]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let tmp = path.with_extension("tmp");
+    let suffix: u64 = rand::random();
+    let tmp = dir.join(format!(".token.{suffix:016x}.tmp"));
     {
         use std::io::Write;
         let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
+        o.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
+            o.mode(0o600).custom_flags(libc_nofollow());
         }
         let mut f = o.open(&tmp)?;
-        writeln!(f, "{}", roles::hex32(key))?;
-        f.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The umask could only have narrowed the mode; make it exactly 0600 before any secret byte is written.
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        let r = writeln!(f, "{}", roles::hex32(key)).and_then(|()| f.sync_all());
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn libc_nofollow() -> i32 {
+    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+}
+
+/// Removes the dev key file at shutdown if it still holds `key` (a newer edge may have replaced it).
+pub fn remove_token_key(path: &std::path::Path, key: &[u8; 32]) {
+    if std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| roles::parse_hex32(&s))
+        .is_some_and(|k| k == *key)
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Starts every role in this process (call inside a multi-threaded tokio runtime).
@@ -326,7 +360,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         let h = handle.clone();
         let t = std::thread::Builder::new().name(name).spawn(move || {
             let _g = h.enter();
-            roles::worker::run_blocking(spec, nb.bus, mirror, sessions, stats, stop);
+            roles::worker::run_blocking(spec, nb.bus, mirror, sessions, stats, stop, None);
         })?;
         threads.push(t);
     }
@@ -383,12 +417,13 @@ pub fn merged_ticks(workers: &[(String, Arc<WorkerStats>)]) -> Option<Snapshot> 
 }
 
 impl DevCluster {
-    /// Stops every role and joins the worker threads.
+    /// Stops every role, joins the worker threads and removes the dev key file.
     pub fn shutdown(self) {
         let _ = self.stop.send(true);
         for t in self.threads {
             let _ = t.join();
         }
+        remove_token_key(&self.token_key_path, &self.token_key);
     }
 
     /// Uptime.

@@ -24,28 +24,9 @@ impl Todo {
     }
 }
 
-/// Every placeholder, in contracts §4.1 order.
+/// Every placeholder, in contracts §4.1 order (`new`, `build`, `check`, `verify`, `doctor`, `backup` and `restore` are
+/// implemented; `backup`/`restore` report their own server-side TODO).
 pub const TODOS: &[Todo] = &[
-    Todo {
-        command: "new",
-        milestone: "M2",
-        what: "create a resource from sdk/templates (Luau or TypeScript, client/sim/service/shared sides; contracts §5.1, ADR-0006)",
-    },
-    Todo {
-        command: "build",
-        milestone: "M2",
-        what: "build a resource bundle (vn-tsc for TypeScript, content digest, operator-signed provenance record; contracts §2.5, TD2, §5.17)",
-    },
-    Todo {
-        command: "check",
-        milestone: "M2",
-        what: "static checks of a resource: manifest, capabilities, IDL validation, eval reachability (contracts §5.12-§5.13, RES-14)",
-    },
-    Todo {
-        command: "verify",
-        milestone: "M2",
-        what: "reproduce a bundle and compare digests and attestations (contracts §6 M2 `vn verify`)",
-    },
     Todo {
         command: "deploy",
         milestone: "M3",
@@ -62,24 +43,9 @@ pub const TODOS: &[Todo] = &[
         what: "add or remove consensus voters (openraft add_learner + change_membership; contracts §3.2)",
     },
     Todo {
-        command: "backup",
-        milestone: "M2",
-        what: "online consistent snapshot over the management socket, secrets only with --secrets (contracts §3.6 S6, ADR-0008 §D6)",
-    },
-    Todo {
-        command: "restore",
-        milestone: "M2",
-        what: "restore a stopped world and advance every id high-water mark and fenced-lease epoch (contracts §3.6 S6, ADR-0008 §D6)",
-    },
-    Todo {
         command: "plugin fuzz",
         milestone: "M3",
         what: "run the generated fuzz harness of a native plugin (contracts §5.14, ADR-0001 follow-up 5)",
-    },
-    Todo {
-        command: "doctor",
-        milestone: "M2",
-        what: "check isolation barriers, exposure and hosting setup (--hosting, --exposure; contracts TD4, B10, RES-6)",
     },
 ];
 

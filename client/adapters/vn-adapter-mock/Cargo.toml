@@ -20,6 +20,8 @@ vn-mockworld = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The natives-file test parses the shipped JSON.
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

@@ -2,11 +2,25 @@
 //! The `cell-worker` role: one `vn_cell_worker::CellWorker` on its bus binding, ticking at 30 Hz on its own thread
 //! (contracts §3.1 "one sim executor"; ADR-0002 §D7), plus the framework's default avatar placement.
 //!
-//! **Placement** (`[INVENTED]` until scripts, M2): when `auth`'s `SessionRecord{Active}` arrives, the worker that
-//! holds the Cell containing the session's spawn point ([`crate::world::World::placement`]) spawns the avatar from
-//! its EntityId block and grants simulation ownership to the session at its gateway (A5). The avatar's record names
-//! the session as controller, so the gateway marks it as the client's own. A `Closed` record despawns the
-//! session's avatars on this worker (`TODO(M1-edge)`: no message carries session ends yet).
+//! **Placement** (`[INVENTED]` until scripts, M2): when `auth`'s `SessionRecord{Active}` of a *fresh* bind arrives
+//! ([`crate::roles::auth::wants_placement`]), the worker that holds the Cell containing the session's spawn point
+//! ([`crate::world::World::placement`]) spawns the avatar from its EntityId block and grants simulation ownership to
+//! the session at its gateway (A5). The avatar's record names the session as controller, so the gateway marks it as
+//! the client's own. Replays of the record to a restarted worker and rebinds never place again: the avatar is
+//! restored from its checkpoint wherever it walked to (T4code-14). A `Closed` record (linger over, quarantine)
+//! despawns the session's avatars on every worker.
+//!
+//! **Crash ring** (ADR-0001 I3, [`crate::ring`]): a record is written before every owner update is applied, and at
+//! the start of every tick; `cm` reads it after an abort. `--seed-abort` arms [`RingHook`] to abort the process
+//! inside the next owner update (the M1 exit test "child abort recovered with ring attribution").
+//!
+//! **Orphan avatars**: an avatar whose session has no live gateway (its gateway's child exited, or no `auth` knows
+//! the session any more, as after an `auth` or world restart) is despawned [`ORPHAN_AFTER`] later, unless the
+//! session binds again meanwhile. `auth`'s `Closed` after the linger normally comes first; this is the safety net
+//! for state `auth` lost (`[INVENTED]`).
+//!
+//! **Census**: every tick the worker hashes its hosted EntityIds (XOR and sum of a 64-bit mix), so a supervisor or
+//! test can check 0 lost and 0 duplicated entities across a recovery without listing them.
 //!
 //! **Tick time** is measured from the start of the bus poll to the end of the send (poll + simulation + output),
 //! the number the M1 gate (tick p99 < 15 ms) refers to.
@@ -16,16 +30,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use std::sync::atomic::AtomicBool;
+
 use tokio::sync::watch;
 use vn_bus::msg::{SessionRecord, SessionState};
 use vn_bus::{Bus, MapMirror};
 use vn_cell_worker::driver::TickClock;
+use vn_cell_worker::hook::SimHook;
+use vn_cell_worker::msg::OwnerUpdate;
 use vn_cell_worker::{
     BindingConfig, CellPhase, CellWorker, CertKeyRing, SessionTable, SpawnError, WorkerBinding,
 };
-use vn_repl::Kinematics;
 use vn_repl::authority::ed25519::Ed25519Signer;
-use vn_types::{CellId, EntityId, NodeId, Tick};
+use vn_repl::{EntityRecord, Kinematics};
+use vn_types::{CellId, EntityId, NodeId, SessionId, Tick};
 
 use crate::stats::TickHistogram;
 use crate::world::World;
@@ -34,6 +52,10 @@ use crate::world::World;
 const PLACEMENT_TTL: Duration = Duration::from_secs(15);
 /// Pending placements per worker (`[INVENTED]`).
 const MAX_PENDING_PLACEMENTS: usize = 65_536;
+/// How long an avatar may lack a live session before it is despawned (the linger plus a margin, `[INVENTED]`).
+pub const ORPHAN_AFTER: Duration = Duration::from_secs(crate::roles::auth::LINGER.as_secs() + 5);
+/// Orphan candidates remembered (`[INVENTED]`).
+const MAX_ORPHANS: usize = 65_536;
 
 /// What a worker needs.
 #[derive(Clone)]
@@ -80,6 +102,96 @@ pub struct WorkerStats {
     /// Entities seen in another Cell than in the previous tick (a handoff inside this worker), or newly hosted
     /// without being spawned here (a handoff from another worker).
     pub cell_changes: AtomicU64,
+    /// Entity census: XOR of [`census_hash`] over hosted entities.
+    pub census_xor: AtomicU64,
+    /// Entity census: wrapping sum of the same hashes.
+    pub census_sum: AtomicU64,
+    /// Avatars despawned because their session closed.
+    pub despawned: AtomicU64,
+}
+
+/// The census hash of one entity (splitmix64; order-independent sums detect loss and duplication).
+pub const fn census_hash(e: u64) -> u64 {
+    let mut z = e.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The sim hook of a supervised worker: the crash ring and the seeded abort (ADR-0001 I3).
+pub struct RingHook {
+    #[cfg(unix)]
+    ring: Option<crate::ring::RingWriter>,
+    abort: Arc<AtomicBool>,
+    tick: u64,
+    in_inputs: bool,
+}
+
+impl core::fmt::Debug for RingHook {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RingHook").field("tick", &self.tick).finish_non_exhaustive()
+    }
+}
+
+impl RingHook {
+    /// A hook writing into `ring` (if any); `abort` arms the seeded abort.
+    #[cfg(unix)]
+    pub fn new(ring: Option<crate::ring::RingWriter>, abort: Arc<AtomicBool>) -> Self {
+        Self {
+            ring,
+            abort,
+            tick: 0,
+            in_inputs: false,
+        }
+    }
+
+    #[cfg(unix)]
+    fn write(&mut self, kind: crate::ring::Kind, session: u64, entity: u64, cell: u32, player: u64) {
+        if let Some(r) = &mut self.ring {
+            r.record(kind, self.tick, session, entity, cell, player);
+        }
+    }
+
+    /// A worker tick starts (nothing is attributed until the next input).
+    pub fn begin_tick(&mut self, now: Tick) {
+        self.tick = now.get();
+        self.in_inputs = false;
+        #[cfg(unix)]
+        self.write(crate::ring::Kind::Tick, 0, 0, 0, 0);
+    }
+}
+
+/// Shares one [`RingHook`] between the worker (which owns its hook) and the tick loop.
+#[derive(Debug, Clone)]
+pub struct SharedHook(pub Arc<std::sync::Mutex<RingHook>>);
+
+impl SimHook for SharedHook {
+    fn on_owner_update(&mut self, cell: CellId, record: &EntityRecord, update: &OwnerUpdate) {
+        let mut h = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        h.in_inputs = true;
+        #[cfg(unix)]
+        h.write(
+            crate::ring::Kind::Input,
+            update.session.get(),
+            record.id.get(),
+            cell.get(),
+            update.player.get(),
+        );
+        if h.abort.load(Ordering::Relaxed) {
+            // The seeded uncatchable fault (test hook): no unwinding, no cleanup; the ring already names this input.
+            tracing::error!(session = %update.session, entity = %record.id, %cell, "seeded abort (--seed-abort): aborting inside an owner update");
+            std::process::abort();
+        }
+    }
+
+    fn on_entity_tick(&mut self, cell: CellId, _record: &mut EntityRecord, _now: Tick) {
+        let mut h = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if h.in_inputs {
+            h.in_inputs = false;
+            #[cfg(unix)]
+            h.write(crate::ring::Kind::InputsDone, 0, 0, cell.get(), 0);
+        }
+    }
 }
 
 struct Pending {
@@ -87,7 +199,8 @@ struct Pending {
     since: Instant,
 }
 
-/// Runs the worker on the current thread until `stop` (call inside the runtime: `handle.enter()`).
+/// Runs the worker on the current thread until `stop` (call inside the runtime: `handle.enter()`). `hook`
+/// (supervised workers) writes the crash ring.
 pub fn run_blocking(
     spec: WorkerSpec,
     bus: Bus,
@@ -95,6 +208,7 @@ pub fn run_blocking(
     sessions: Arc<SessionTable>,
     stats: Arc<WorkerStats>,
     stop: watch::Receiver<bool>,
+    hook: Option<SharedHook>,
 ) {
     let world = spec.world.clone();
     let keys = Arc::new(CertKeyRing::new(bus.peer_keys().clone(), spec.cm));
@@ -105,6 +219,9 @@ pub fn run_blocking(
         keys,
         Arc::new(Ed25519Signer::from_secret(spec.node, spec.seed)),
     );
+    if let Some(h) = &hook {
+        w.set_hook(Box::new(h.clone()));
+    }
     let mut b = match WorkerBinding::new(bus, mirror, BindingConfig::new(spec.cm, spec.store)) {
         Ok(b) => b,
         Err(e) => {
@@ -113,7 +230,10 @@ pub fn run_blocking(
         }
     };
     b.set_clock(spec.clock);
-    b.set_sessions(sessions);
+    b.set_sessions(sessions.clone());
+    let mut orphans: HashMap<SessionId, Instant> = HashMap::new();
+    let mut closed: HashMap<SessionId, Instant> = HashMap::new();
+    let mut last_orphan_sweep = Instant::now();
     let mut pending: VecDeque<Pending> = VecDeque::new();
     let mut where_: HashMap<EntityId, CellId> = HashMap::new();
     let mut spawned_here: HashSet<EntityId> = HashSet::new();
@@ -123,24 +243,23 @@ pub fn run_blocking(
     while !*stop.borrow() {
         let now = spec.clock.now();
         let started = Instant::now();
+        if let Some(h) = &hook {
+            h.0.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .begin_tick(now);
+        }
         b.poll(&mut w, now);
         for r in b.take_session_records() {
             match r.state {
+                SessionState::Closed if closed.len() < MAX_ORPHANS => {
+                    closed.insert(r.session, started);
+                }
                 SessionState::Active => {
-                    if pending.len() < MAX_PENDING_PLACEMENTS {
-                        pending.push_back(Pending {
-                            record: r,
-                            since: started,
-                        });
-                    }
+                    closed.remove(&r.session);
                 }
-                SessionState::Closed => {
-                    for (cell, e) in w.avatars_of(r.session) {
-                        w.despawn(cell, e, now);
-                    }
-                }
-                SessionState::Linger => {}
+                _ => {}
             }
+            on_record(&mut w, &mut pending, &stats, r, now, started);
         }
         place(
             &spec,
@@ -163,6 +282,7 @@ pub fn run_blocking(
         // Gauges.
         let mut cells = 0u64;
         let mut entities = 0u64;
+        let (mut cx, mut cs) = (0u64, 0u64);
         let mut now_where: HashMap<EntityId, CellId> = HashMap::with_capacity(where_.len());
         for c in w.cells() {
             if c.phase() == CellPhase::Active {
@@ -172,6 +292,9 @@ pub fn run_blocking(
                         continue;
                     }
                     entities += 1;
+                    let ch = census_hash(e.get());
+                    cx ^= ch;
+                    cs = cs.wrapping_add(ch);
                     let moved = match where_.get(e) {
                         Some(prev) => *prev != c.id(),
                         None => !spawned_here.remove(e),
@@ -186,6 +309,22 @@ pub fn run_blocking(
         where_ = now_where;
         stats.cells.store(cells, Ordering::Relaxed);
         stats.entities.store(entities, Ordering::Relaxed);
+        stats.census_xor.store(cx, Ordering::Relaxed);
+        stats.census_sum.store(cs, Ordering::Relaxed);
+        if last_orphan_sweep.elapsed() >= Duration::from_secs(1) {
+            last_orphan_sweep = Instant::now();
+            closed.retain(|_, t| last_orphan_sweep.saturating_duration_since(*t) < ORPHAN_AFTER * 2);
+            sweep_orphans(
+                &mut w,
+                b.bus(),
+                &sessions,
+                &mut orphans,
+                &closed,
+                &stats,
+                now,
+                last_orphan_sweep,
+            );
+        }
         if last_report.elapsed() >= Duration::from_secs(10) {
             let snap = stats.ticks.snapshot();
             let win = snap.since(&window);
@@ -216,6 +355,114 @@ pub fn run_blocking(
     tracing::info!(node = %spec.node, binding = ?b.stats(), "cell worker stopped");
 }
 
+/// One `SessionRecord` from `auth` (already applied to the T12 session table by the binding).
+fn on_record(
+    w: &mut CellWorker,
+    pending: &mut VecDeque<Pending>,
+    stats: &WorkerStats,
+    r: SessionRecord,
+    now: Tick,
+    at: Instant,
+) {
+    match r.state {
+        SessionState::Active => {
+            // Only a fresh bind places an avatar, exactly once (T4code-14).
+            if crate::roles::auth::wants_placement(&r)
+                && pending.len() < MAX_PENDING_PLACEMENTS
+                && !pending.iter().any(|p| p.record.session == r.session)
+            {
+                pending.push_back(Pending {
+                    record: r,
+                    since: at,
+                });
+            }
+        }
+        SessionState::Closed => {
+            pending.retain(|p| p.record.session != r.session);
+            despawn_avatars(w, stats, r.session, now);
+        }
+        SessionState::Linger => {}
+    }
+}
+
+/// Despawns avatars whose session has had no live gateway for [`ORPHAN_AFTER`] (see the module docs), and at once
+/// those of sessions `auth` closed (an avatar restored from a checkpoint after its session's `Closed` arrived).
+#[allow(clippy::too_many_arguments)]
+fn sweep_orphans(
+    w: &mut CellWorker,
+    bus: &Bus,
+    sessions: &SessionTable,
+    orphans: &mut HashMap<SessionId, Instant>,
+    closed: &HashMap<SessionId, Instant>,
+    stats: &WorkerStats,
+    now: Tick,
+    at: Instant,
+) {
+    use vn_bus::SessionView;
+    use vn_cell_worker::PlayerDirectory;
+    let mut controllers: HashSet<SessionId> = HashSet::new();
+    for c in w.cells() {
+        if c.phase() != CellPhase::Active {
+            continue;
+        }
+        for h in c.entities().values() {
+            if h.is_active()
+                && let Some(s) = vn_cell_worker::meta::controller_of(&h.record)
+            {
+                controllers.insert(s);
+            }
+        }
+    }
+    orphans.retain(|s, _| controllers.contains(s));
+    for s in controllers.iter().filter(|s| closed.contains_key(s)) {
+        tracing::info!(session = %s, "avatar of a closed session (restored after the close): despawned");
+        despawn_avatars(w, stats, *s, now);
+        orphans.remove(s);
+    }
+    for s in &controllers {
+        if closed.contains_key(s) {
+            continue;
+        }
+        let live = sessions
+            .bound_gateway(*s)
+            .is_some_and(|g| !bus.deny_list().contains(g));
+        if live {
+            orphans.remove(s);
+        } else if orphans.len() < MAX_ORPHANS {
+            orphans.entry(*s).or_insert(at);
+        }
+    }
+    let due: Vec<SessionId> = orphans
+        .iter()
+        .filter(|(_, t)| at.saturating_duration_since(**t) >= ORPHAN_AFTER)
+        .map(|(s, _)| *s)
+        .collect();
+    for s in due {
+        orphans.remove(&s);
+        tracing::info!(session = %s, "avatar without a live session for the linger: despawned");
+        despawn_avatars(w, stats, s, now);
+        if let (Some(g), Some(player)) = (sessions.bound_gateway(s), sessions.player_of(s)) {
+            // Drop it from the T12 view too; a later bind (any version) applies again because the entry is gone.
+            sessions.apply(&SessionRecord {
+                session: s,
+                player,
+                gateway: g,
+                state: SessionState::Closed,
+                version: u64::MAX,
+            });
+        }
+    }
+}
+
+fn despawn_avatars(w: &mut CellWorker, stats: &WorkerStats, session: SessionId, now: Tick) {
+    for (cell, e) in w.avatars_of(session) {
+        if w.despawn(cell, e, now) {
+            stats.despawned.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(session = %session, entity = %e, %cell, "avatar despawned (session closed)");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn place(
     spec: &WorkerSpec,
@@ -243,8 +490,16 @@ fn place(
             continue;
         };
         let holder = b.mirror().cell(cell).map(|c| c.holder);
-        if holder.is_some_and(|h| h != spec.node) {
-            continue; // another worker places it
+        if let Some(h) = holder.filter(|h| *h != spec.node) {
+            // Another live worker places it. A dead holder's Cell is being swept and may come here: keep waiting.
+            let live = b.bus().link_to(h).is_some() && !b.bus().deny_list().contains(h);
+            if live {
+                continue;
+            }
+            if at.saturating_duration_since(p.since) < PLACEMENT_TTL {
+                pending.push_back(p);
+            }
+            continue;
         }
         let active = w.cell(cell).is_some_and(|c| c.phase() == CellPhase::Active);
         let retry = if active {

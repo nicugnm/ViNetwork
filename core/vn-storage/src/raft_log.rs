@@ -7,7 +7,13 @@
 //! | Table | Key | Value (enveloped) |
 //! |---|---|---|
 //! | `raft_log` | group u64 ‖ index u64 | postcard(`C::Entry`) |
-//! | `raft_meta` | group u64 ‖ tag u8 (1 vote, 2 committed, 3 last purged) | postcard(value) |
+//! | `raft_meta` | group u64 ‖ tag u8 (1 vote, 2 committed, 3 last purged, 16 replica id) | postcard(value) |
+//!
+//! **Replica identity.** The Raft voter id of the replica that owns a log database is persisted in it
+//! ([`load_replica_id`], [`store_replica_id`]) under a domain the caller reserves (no Raft group uses it). It is chosen
+//! once, at the first initialisation, and never derived from a per-spawn bus `NodeId`: the supervisor enrols every
+//! child under a fresh NodeId on each start, and a one-voter group whose voter id changed can never elect itself
+//! again (T4code-2).
 //!
 //! **Durability.** `append`, `save_vote` and `truncate_after` commit `Immediate` (fsync, 2PC, quick-repair) and only
 //! then call openraft's flush callback, so "the Raft log is the durability point" (§D2). `save_committed` and
@@ -49,6 +55,7 @@ pub const MAX_META_BYTES: usize = 64 << 10;
 const META_VOTE: u8 = 1;
 const META_COMMITTED: u8 = 2;
 const META_PURGED: u8 = 3;
+const META_REPLICA: u8 = 16;
 
 /// The key of entry `index` of `group`.
 pub fn entry_key(group: u64, index: u64) -> [u8; 16] {
@@ -397,5 +404,84 @@ where
         self.engine
             .commit(batch, Durability::Deferred)
             .map_err(io::Error::from)
+    }
+}
+
+/// The persisted Raft voter id of this replica, stored under `domain` (a group id no Raft group of `engine` uses),
+/// or `None` if none was stored yet. The record is tag-verified like every Raft metadata record (scrubbed with
+/// [`META_TABLE`]).
+pub fn load_replica_id(
+    engine: &dyn Engine,
+    tag_key: &TagKey,
+    domain: u64,
+) -> Result<Option<u64>, StorageError> {
+    let key = meta_key(domain, META_REPLICA);
+    let Some(raw) = engine.get(META_TABLE, &key)? else {
+        return Ok(None);
+    };
+    let scope = Scope {
+        domain,
+        table: META_TABLE.name(),
+        key: &key,
+    };
+    let payload = envelope::open(tag_key, scope, RecordKind::RaftMeta, &raw)?;
+    let id: u64 = from_postcard(payload, MAX_META_BYTES)
+        .map_err(|_| StorageError::corrupted(META_TABLE.name(), &key, "undecodable replica id"))?;
+    if id == 0 {
+        return Err(StorageError::corrupted(
+            META_TABLE.name(),
+            &key,
+            "replica id 0",
+        ));
+    }
+    Ok(Some(id))
+}
+
+/// Persists `id` (non-zero) as this replica's Raft voter id under `domain`, durably (fsync) before it is used.
+pub fn store_replica_id(
+    engine: &dyn Engine,
+    tag_key: &TagKey,
+    domain: u64,
+    id: u64,
+) -> Result<(), StorageError> {
+    let key = meta_key(domain, META_REPLICA);
+    if id == 0 {
+        return Err(StorageError::corrupted(
+            META_TABLE.name(),
+            &key,
+            "replica id 0",
+        ));
+    }
+    let payload = to_postcard(&id, MAX_META_BYTES)?;
+    let scope = Scope {
+        domain,
+        table: META_TABLE.name(),
+        key: &key,
+    };
+    let mut batch = WriteBatch::new();
+    batch.put(
+        META_TABLE,
+        key.to_vec(),
+        envelope::seal(tag_key, scope, RecordKind::RaftMeta, &payload)?,
+    );
+    engine.commit(batch, Durability::Immediate)
+}
+
+#[cfg(test)]
+mod replica_tests {
+    use super::*;
+    use crate::mem::MemEngine;
+
+    #[test]
+    fn replica_id_round_trips_and_is_tag_checked() {
+        let e = MemEngine::new();
+        let k = TagKey::insecure_test_key();
+        assert_eq!(load_replica_id(&e, &k, 7).unwrap(), None);
+        store_replica_id(&e, &k, 7, 0xABCD).unwrap();
+        assert_eq!(load_replica_id(&e, &k, 7).unwrap(), Some(0xABCD));
+        // Another domain is another record; a foreign tag key does not verify.
+        assert_eq!(load_replica_id(&e, &k, 8).unwrap(), None);
+        assert!(load_replica_id(&e, &TagKey::from_bytes([9; 32]), 7).is_err());
+        assert!(store_replica_id(&e, &k, 7, 0).is_err());
     }
 }

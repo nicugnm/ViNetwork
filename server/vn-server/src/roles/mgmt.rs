@@ -5,9 +5,14 @@
 //! [`LocalBackend`] answers from the state of the roles this process can see. In the dev profile that is every
 //! role. A production `mgmt` child sees none of them: the management queries need bus messages that are not in the
 //! catalogue yet (NEEDS), so it answers `status` with what it knows and `Unavailable` otherwise.
+//!
+//! In the child layout the supervisor pushes its child table (name, state, pid, restarts) over the control channel
+//! ([`ChildTable`]): `vn admin status` lists the children, and the pids in it are refused as management peers
+//! (contracts §5.18 "no child identity may manage the world"; T4code-19, T4secu-10).
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use vn_bus::MapMirror;
@@ -27,6 +32,74 @@ use crate::stats::Snapshot;
 
 /// Children as the supervisor (or the dev process) reports them.
 pub type ChildrenFn = Arc<dyn Fn() -> Vec<ChildStatus> + Send + Sync>;
+
+#[derive(Debug, Default)]
+struct TableInner {
+    rows: Vec<ChildStatus>,
+    pids: HashSet<i32>,
+}
+
+/// The supervisor's child table as the `mgmt` child last received it: the `status` children and the pid set
+/// refused as management peers.
+#[derive(Debug, Clone, Default)]
+pub struct ChildTable(Arc<RwLock<TableInner>>);
+
+impl ChildTable {
+    /// Replaces the table with the supervisor's rows (names are truncated and stripped of control characters).
+    #[cfg(unix)]
+    pub fn replace(&self, rows: &[crate::control::ChildRow]) {
+        let mut statuses = Vec::with_capacity(rows.len());
+        let mut pids = HashSet::with_capacity(rows.len());
+        for r in rows {
+            let name: String = String::from_utf8_lossy(&r.name)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect();
+            let kind = crate::plan::ChildKind::from_code(r.kind);
+            let state = crate::control::ChildState::from_code(r.state)
+                .map_or("unknown", crate::control::ChildState::as_str);
+            if r.pid != 0 {
+                pids.insert(i32::try_from(r.pid).unwrap_or(-1));
+            }
+            statuses.push(ChildStatus {
+                name,
+                roles: kind
+                    .map(|k| {
+                        k.roles()
+                            .iter()
+                            .map(|role| role.as_str().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                domain: kind.map_or("unknown", |k| k.domain().as_str()).to_owned(),
+                pid: (r.pid != 0).then_some(r.pid),
+                state: state.to_owned(),
+                restarts: r.restarts,
+            });
+        }
+        let mut t = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        t.rows = statuses;
+        t.pids = pids;
+    }
+    /// The rows for `status`.
+    pub fn statuses(&self) -> Vec<ChildStatus> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rows
+            .clone()
+    }
+}
+
+impl vn_mgmt::ChildPids for ChildTable {
+    fn is_child(&self, pid: i32) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pids
+            .contains(&pid)
+    }
+}
 
 /// What the backend can see.
 pub struct LocalView {
@@ -234,6 +307,45 @@ impl MgmtBackend for LocalBackend {
                 services: Vec::new(),
             })
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use vn_mgmt::ChildPids;
+
+    #[test]
+    fn the_child_table_lists_children_and_refuses_their_pids_as_peers() {
+        let t = ChildTable::default();
+        assert!(!t.is_child(1234));
+        t.replace(&[
+            crate::control::ChildRow {
+                name: b"sim-0\x1b[31m".to_vec(),
+                kind: crate::plan::ChildKind::Sim.code(),
+                pid: 1234,
+                state: crate::control::ChildState::Ready as u8,
+                restarts: 1,
+            },
+            crate::control::ChildRow {
+                name: b"cm".to_vec(),
+                kind: crate::plan::ChildKind::Cm.code(),
+                pid: 0,
+                state: crate::control::ChildState::Restarting as u8,
+                restarts: 2,
+            },
+        ]);
+        assert!(t.is_child(1234), "a child's pid is refused as a management peer");
+        assert!(!t.is_child(4321));
+        let s = t.statuses();
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].name, "sim-0[31m", "control characters stripped");
+        assert_eq!((s[0].state.as_str(), s[0].pid, s[0].restarts), ("ready", Some(1234), 1));
+        assert_eq!((s[1].state.as_str(), s[1].pid), ("restarting", None));
+        assert_eq!(s[1].domain, "core");
+        // A new table replaces the old pids.
+        t.replace(&[]);
+        assert!(!t.is_child(1234));
     }
 }
 

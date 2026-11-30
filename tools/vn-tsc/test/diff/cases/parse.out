@@ -1,0 +1,58 @@
+[] Number=0 int=NaN int16=NaN float=NaN
+[ ] Number=0 int=NaN int16=NaN float=NaN
+[0] Number=0 int=0 int16=0 float=0
+[-0] Number=-0 int=-0 int16=-0 float=-0
+[+1] Number=1 int=1 int16=1 float=1
+[1e3] Number=1000 int=1 int16=483 float=1000
+[1E-3] Number=0.001 int=1 int16=30 float=0.001
+[.5] Number=0.5 int=NaN int16=NaN float=0.5
+[5.] Number=5 int=5 int16=5 float=5
+[0x1f] Number=31 int=31 int16=31 float=0
+[0X1F] Number=31 int=31 int16=31 float=0
+[-0x1f] Number=NaN int=-31 int16=-31 float=-0
+[0b101] Number=5 int=0 int16=45313 float=0
+[0o17] Number=15 int=0 int16=0 float=0
+[1_000] Number=NaN int=1 int16=1 float=1
+[12px] Number=NaN int=12 int16=18 float=12
+[  42  ] Number=42 int=42 int16=66 float=42
+[\t\n7 ] Number=7 int=7 int16=7 float=7
+[Infinity] Number=Infinity int=NaN int16=NaN float=Infinity
+[-Infinity] Number=-Infinity int=NaN int16=NaN float=-Infinity
+[+Infinity] Number=Infinity int=NaN int16=NaN float=Infinity
+[infinity] Number=NaN int=NaN int16=NaN float=NaN
+[NaN] Number=NaN int=NaN int16=NaN float=NaN
+[1e400] Number=Infinity int=1 int16=123904 float=Infinity
+[-1e400] Number=-Infinity int=-1 int16=-123904 float=-Infinity
+[9007199254740993] Number=9007199254740992 int=9007199254740992 int16=10378291982571407000 float=9007199254740992
+[0.1e1] Number=1 int=0 int16=0 float=1
+[1e] Number=NaN int=1 int16=30 float=1
+[e1] Number=NaN int=NaN int16=225 float=NaN
+[--1] Number=NaN int=NaN int16=NaN float=NaN
+[1.2.3] Number=NaN int=1 int16=1 float=1.2
+[٣] Number=NaN int=NaN int16=NaN float=NaN
+[0x] Number=NaN int=NaN int16=NaN float=0
+[00012] Number=12 int=12 int16=18 float=12
+[-.5e-3] Number=-0.0005 int=NaN int16=NaN float=-0.0005
+parseInt(ff, 16) = 255
+parseInt(zz, 36) = 1295
+parseInt(777, 8) = 511
+parseInt(102, 2) = 2
+parseInt(10, 37) = NaN
+parseInt(10, 1) = NaN
+parseInt(10, 0) = 10
+parseInt(-7f, 16) = -127
+parseInt(0x10, 16) = 16
+parseInt(0x10, 10) = 0
+0: isNaN=false isFinite=true N.isNaN=false N.isFinite=true N.isInteger=true
+-0: isNaN=false isFinite=true N.isNaN=false N.isFinite=true N.isInteger=true
+1.5: isNaN=false isFinite=true N.isNaN=false N.isFinite=true N.isInteger=false
+NaN: isNaN=true isFinite=false N.isNaN=true N.isFinite=false N.isInteger=false
+Infinity: isNaN=false isFinite=false N.isNaN=false N.isFinite=false N.isInteger=false
+-Infinity: isNaN=false isFinite=false N.isNaN=false N.isFinite=false N.isInteger=false
+9007199254740992: isNaN=false isFinite=true N.isNaN=false N.isFinite=true N.isInteger=true
+9007199254740994: isNaN=false isFinite=true N.isNaN=false N.isFinite=true N.isInteger=true
+1e+300: isNaN=false isFinite=true N.isNaN=false N.isFinite=true N.isInteger=true
+-1: isNaN=false isFinite=true N.isNaN=false N.isFinite=true N.isInteger=true
+1 0 NaN
+9007199254740991 -9007199254740991 2.220446049250313e-16 1.7976931348623157e+308 5e-324
+Infinity -Infinity NaN

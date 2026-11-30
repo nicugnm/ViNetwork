@@ -7,6 +7,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::ptr_arg, clippy::module_inception)]
 #![allow(clippy::enum_variant_names, clippy::large_enum_variant, clippy::new_without_default)]
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
+#![allow(clippy::redundant_closure, clippy::needless_borrow, clippy::deref_addrof, clippy::let_unit_value)]
 
 /// The `vn:*` version train (ADR-0006 §4.1).
 pub const TRAIN: &str = "0.1.0";
@@ -262,6 +263,399 @@ pub mod support {
             self.validate_as(Self::INFO.id, Self::INFO.client_input())
         }
     }
+
+    // ------------------------------------------------------------------ binding (ADR-0006 §5)
+
+    /// A script value in transit between a VM and the generated glue ([`super::bind`]).
+    ///
+    /// The runtime builds it from VM values with its bounded marshaller (depth, element and byte
+    /// caps, ADR-0006 §8), so every recursion below is bounded by that depth. Luau strings that are
+    /// valid UTF-8 are `Str`, other strings and `buffer`s are `Bytes`; sequence tables are `List`,
+    /// tables with string keys `Map` (records with camelCase keys, `{ tag, val }` variants, flags).
+    #[derive(Clone, Debug, PartialEq, Default)]
+    pub enum Val {
+        #[default]
+        Nil,
+        Bool(bool),
+        Num(f64),
+        Str(::std::string::String),
+        Bytes(::std::vec::Vec<u8>),
+        List(::std::vec::Vec<Val>),
+        Map(::std::vec::Vec<(::std::string::String, Val)>),
+    }
+
+    /// `nil`, for absent fields.
+    pub const NIL: &Val = &Val::Nil;
+
+    impl Val {
+        /// A string value.
+        pub fn str(s: &str) -> Val {
+            Val::Str(::std::string::String::from(s))
+        }
+        /// A table with string keys.
+        pub fn map<'k>(pairs: impl ::core::iter::IntoIterator<Item = (&'k str, Val)>) -> Val {
+            Val::Map(pairs.into_iter().map(|(k, v)| (::std::string::String::from(k), v)).collect())
+        }
+        /// The value of key `k` of a `Map` (`nil` otherwise).
+        pub fn get(&self, k: &str) -> &Val {
+            match self {
+                Val::Map(m) => m.iter().find(|(n, _)| n == k).map_or(NIL, |(_, v)| v),
+                _ => NIL,
+            }
+        }
+        /// The size of the value in a compact encoding, in bytes: what `max-len` bounds for typed
+        /// payloads (`@vn payload=`), whose host encoding is the host's (ADR-0006 §5 codec input).
+        pub fn len(&self) -> usize {
+            match self {
+                Val::Nil | Val::Bool(_) => 1,
+                Val::Num(_) => 9,
+                Val::Str(s) => s.len().saturating_add(5),
+                Val::Bytes(b) => b.len().saturating_add(5),
+                Val::List(l) => l.iter().fold(5usize, |n, v| n.saturating_add(v.len())),
+                Val::Map(m) => m.iter().fold(5usize, |n, (k, v)| {
+                    n.saturating_add(k.len()).saturating_add(5).saturating_add(v.len())
+                }),
+            }
+        }
+        /// True for `nil`.
+        pub fn is_empty(&self) -> bool {
+            matches!(self, Val::Nil)
+        }
+        /// The script type name.
+        pub fn kind(&self) -> &'static str {
+            match self {
+                Val::Nil => "nil",
+                Val::Bool(_) => "boolean",
+                Val::Num(_) => "number",
+                Val::Str(_) => "string",
+                Val::Bytes(_) => "buffer",
+                Val::List(_) => "list",
+                Val::Map(_) => "table",
+            }
+        }
+    }
+
+    fn mismatch(cx: &Cx, want: &str, v: &Val) -> ValidationError {
+        cx.fail("type", ::std::format!("expected {want}, got {}", v.kind()))
+    }
+
+    /// Generated for every named type: decode from a script value (type and case checks only; the
+    /// IDL constraints are [`Validate`] and the `validate_*_args` functions).
+    pub trait FromVal: Sized {
+        fn from_val(v: &Val, cx: &mut Cx) -> ::core::result::Result<Self, ValidationError>;
+    }
+
+    /// Generated for every named type: encode as a script value.
+    pub trait ToVal {
+        fn to_val(&self) -> Val;
+    }
+
+    /// A typed payload (`@vn payload=`): any script value; its schema is the host's to check.
+    pub fn d_payload(v: &Val, cx: &mut Cx) -> ::core::result::Result<Val, ValidationError> {
+        let _ = cx;
+        Ok(v.clone())
+    }
+
+    pub fn d_bool(v: &Val, cx: &mut Cx) -> ::core::result::Result<bool, ValidationError> {
+        match v {
+            Val::Bool(b) => Ok(*b),
+            other => Err(mismatch(cx, "a boolean", other)),
+        }
+    }
+
+    pub fn d_f64(v: &Val, cx: &mut Cx) -> ::core::result::Result<f64, ValidationError> {
+        match v {
+            Val::Num(n) => Ok(*n),
+            other => Err(mismatch(cx, "a number", other)),
+        }
+    }
+
+    pub fn d_f32(v: &Val, cx: &mut Cx) -> ::core::result::Result<f32, ValidationError> {
+        let n = d_f64(v, cx)?;
+        let f = n as f32;
+        if n.is_finite() && !f.is_finite() {
+            return Err(cx.fail("range", ::std::format!("{n} does not fit an f32")));
+        }
+        Ok(f)
+    }
+
+    /// An integral script number within `min..=max` (Luau numbers are doubles; integral floats
+    /// are integers, X4-X7).
+    pub fn d_int(v: &Val, cx: &mut Cx, min: i128, max: i128) -> ::core::result::Result<i128, ValidationError> {
+        let n = d_f64(v, cx)?;
+        if !n.is_finite() || n.fract() != 0.0 {
+            return Err(cx.fail("type", ::std::format!("{n} is not an integer")));
+        }
+        // |n| <= 2^127 is exact in i128 after this check; larger values are out of every range.
+        if !(-1.0e38..=1.0e38).contains(&n) {
+            return Err(cx.fail("range", ::std::format!("{n} is outside {min}..{max}")));
+        }
+        let i = n as i128;
+        if i < min || i > max {
+            return Err(cx.fail("range", ::std::format!("{n} is outside {min}..{max}")));
+        }
+        Ok(i)
+    }
+
+    macro_rules! int_decoders {
+        ($($name:ident: $t:ty),* $(,)?) => {
+            $(
+                pub fn $name(v: &Val, cx: &mut Cx) -> ::core::result::Result<$t, ValidationError> {
+                    let i = d_int(v, cx, i128::from(<$t>::MIN), i128::from(<$t>::MAX))?;
+                    <$t>::try_from(i).map_err(|_| cx.fail("range", ::std::format!("{i} does not fit")))
+                }
+            )*
+        };
+    }
+    int_decoders!(d_u8: u8, d_u16: u16, d_u32: u32, d_u64: u64, d_i8: i8, d_i16: i16, d_i32: i32, d_i64: i64);
+
+    pub fn d_char(v: &Val, cx: &mut Cx) -> ::core::result::Result<char, ValidationError> {
+        match v {
+            Val::Str(s) => {
+                let mut it = s.chars();
+                match (it.next(), it.next()) {
+                    (::core::option::Option::Some(c), ::core::option::Option::None) => Ok(c),
+                    _ => Err(cx.fail("type", ::std::string::String::from("expected one character"))),
+                }
+            }
+            other => Err(mismatch(cx, "a one-character string", other)),
+        }
+    }
+
+    pub fn d_string(v: &Val, cx: &mut Cx) -> ::core::result::Result<::std::string::String, ValidationError> {
+        match v {
+            Val::Str(s) => Ok(s.clone()),
+            Val::Bytes(_) => Err(cx.fail("type", ::std::string::String::from("expected UTF-8 text"))),
+            other => Err(mismatch(cx, "a string", other)),
+        }
+    }
+
+    /// `list<u8>`: a `buffer` or a (byte) string (X3).
+    pub fn d_bytes(v: &Val, cx: &mut Cx) -> ::core::result::Result<::std::vec::Vec<u8>, ValidationError> {
+        match v {
+            Val::Bytes(b) => Ok(b.clone()),
+            Val::Str(s) => Ok(s.clone().into_bytes()),
+            other => Err(mismatch(cx, "a buffer", other)),
+        }
+    }
+
+    pub fn d_list<T>(
+        v: &Val,
+        cx: &mut Cx,
+        f: impl Fn(&Val, &mut Cx) -> ::core::result::Result<T, ValidationError>,
+    ) -> ::core::result::Result<::std::vec::Vec<T>, ValidationError> {
+        let items: &[Val] = match v {
+            Val::List(l) => l,
+            Val::Map(m) if m.is_empty() => &[],
+            other => return Err(mismatch(cx, "a list", other)),
+        };
+        let mut out = ::std::vec::Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            cx.index(i);
+            let r = f(item, cx);
+            cx.leave();
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn d_option<T>(
+        v: &Val,
+        cx: &mut Cx,
+        f: impl Fn(&Val, &mut Cx) -> ::core::result::Result<T, ValidationError>,
+    ) -> ::core::result::Result<::core::option::Option<T>, ValidationError> {
+        match v {
+            Val::Nil => Ok(::core::option::Option::None),
+            other => f(other, cx).map(::core::option::Option::Some),
+        }
+    }
+
+    /// The items of a tuple (a list of exactly `n` values).
+    pub fn d_tuple<'v>(v: &'v Val, cx: &mut Cx, n: usize) -> ::core::result::Result<&'v [Val], ValidationError> {
+        match v {
+            Val::List(l) if l.len() == n => Ok(l),
+            other => Err(mismatch(cx, &::std::format!("a list of {n} values"), other)),
+        }
+    }
+
+    /// Item `i` of a decoded tuple.
+    pub fn item(items: &[Val], i: usize) -> &Val {
+        items.get(i).unwrap_or(NIL)
+    }
+
+    /// The fields of a record table; an empty list is an empty table. Unknown keys are refused, so
+    /// a misspelled field is an error instead of a silently absent option (ADR-0006 §8).
+    pub fn d_record<'v>(
+        v: &'v Val,
+        cx: &mut Cx,
+        known: &[&str],
+    ) -> ::core::result::Result<&'v [(::std::string::String, Val)], ValidationError> {
+        let fields: &[(::std::string::String, Val)] = match v {
+            Val::Map(m) => m,
+            Val::List(l) if l.is_empty() => &[],
+            other => return Err(mismatch(cx, "a table", other)),
+        };
+        if let ::core::option::Option::Some((k, _)) = fields.iter().find(|(k, _)| !known.contains(&k.as_str())) {
+            return Err(cx.fail("type", ::std::format!("unknown field `{k}`")));
+        }
+        Ok(fields)
+    }
+
+    /// Field `key` of a record table (`nil` if absent).
+    pub fn field<'v>(fields: &'v [(::std::string::String, Val)], key: &str) -> &'v Val {
+        fields.iter().find(|(k, _)| k == key).map_or(NIL, |(_, v)| v)
+    }
+
+    /// A variant `{ tag, val }`: the case name and the payload (`nil` for payload-less cases).
+    pub fn d_case<'v>(v: &'v Val, cx: &mut Cx) -> ::core::result::Result<(&'v str, &'v Val), ValidationError> {
+        let fields = d_record(v, cx, &["tag", "val"])?;
+        match field(fields, "tag") {
+            Val::Str(t) => Ok((t.as_str(), field(fields, "val"))),
+            other => Err(mismatch(cx, "a case { tag, val }", other)),
+        }
+    }
+
+    pub fn unknown_case(cx: &Cx, tag: &str) -> ValidationError {
+        cx.fail("case", ::std::format!("unknown case `{tag}`"))
+    }
+
+    /// An enum case name.
+    pub fn d_enum<'v>(v: &'v Val, cx: &mut Cx) -> ::core::result::Result<&'v str, ValidationError> {
+        match v {
+            Val::Str(s) => Ok(s.as_str()),
+            other => Err(mismatch(cx, "a case name", other)),
+        }
+    }
+
+    /// Flags: a table of `name = true` (camelCase names, bit `i` for `names[i]`).
+    pub fn d_flags(v: &Val, cx: &mut Cx, names: &[&str]) -> ::core::result::Result<u64, ValidationError> {
+        let fields = d_record(v, cx, names)?;
+        let mut bits = 0u64;
+        for (i, n) in names.iter().enumerate() {
+            match field(fields, n) {
+                Val::Nil | Val::Bool(false) => {}
+                Val::Bool(true) => bits |= 1u64.checked_shl(u32::try_from(i).unwrap_or(u32::MAX)).unwrap_or(0),
+                other => return Err(mismatch(cx, "a boolean flag", other)),
+            }
+        }
+        Ok(bits)
+    }
+
+    /// Encodes flag bits as `{ name = true }`.
+    pub fn e_flags(bits: u64, names: &[&str]) -> Val {
+        Val::Map(
+            names
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| bits & 1u64.checked_shl(u32::try_from(*i).unwrap_or(u32::MAX)).unwrap_or(0) != 0)
+                .map(|(_, n)| (::std::string::String::from(*n), Val::Bool(true)))
+                .collect(),
+        )
+    }
+
+    /// A variant case as `{ tag, val }`.
+    pub fn e_case(tag: &str, val: ::core::option::Option<Val>) -> Val {
+        let mut m = ::std::vec![(::std::string::String::from("tag"), Val::str(tag))];
+        if let ::core::option::Option::Some(v) = val {
+            m.push((::std::string::String::from("val"), v));
+        }
+        Val::Map(m)
+    }
+
+    pub fn e_list<T>(items: &[T], f: impl Fn(&T) -> Val) -> Val {
+        Val::List(items.iter().map(f).collect())
+    }
+
+    pub fn e_option<T>(v: &::core::option::Option<T>, f: impl Fn(&T) -> Val) -> Val {
+        v.as_ref().map_or(Val::Nil, f)
+    }
+
+    /// Why a host call did not reach (or return from) the host.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum CallError {
+        /// No such function in this API.
+        Unknown(::std::string::String),
+        /// The embedding provides no host for the function's interface (the binding leaves it out).
+        Unavailable(&'static str),
+        /// An argument failed decoding or its IDL constraints (C§5.13). Validation is not
+        /// authorization.
+        Invalid(ValidationError),
+        /// A registration function (it takes a `handler`): the runtime keeps the handler.
+        Registration,
+    }
+
+    impl ::core::convert::From<ValidationError> for CallError {
+        fn from(e: ValidationError) -> CallError {
+            CallError::Invalid(e)
+        }
+    }
+
+    impl fmt::Display for CallError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                CallError::Unknown(k) => write!(f, "unknown host function {k}"),
+                CallError::Unavailable(i) => write!(f, "{i} is not available in this executor"),
+                CallError::Invalid(e) => write!(f, "{e}"),
+                CallError::Registration => write!(f, "registration functions are handled by the runtime"),
+            }
+        }
+    }
+
+    impl ::std::error::Error for CallError {}
+
+    /// What a host call produced.
+    pub enum Reply {
+        /// A function without `result<T, E>`: its value (`nil` for none).
+        Value(Val),
+        /// A `result<T, E>` function: `Ok(value)` or `Err(the WIT error value)`.
+        Result(::core::result::Result<Val, Val>),
+        /// An `async func`: completes later (`Err` only for `result<T, E>` functions).
+        Pending(HostFuture<::core::result::Result<Val, Val>>),
+    }
+
+    impl fmt::Debug for Reply {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Reply::Value(v) => f.debug_tuple("Value").field(v).finish(),
+                Reply::Result(r) => f.debug_tuple("Result").field(r).finish(),
+                Reply::Pending(_) => f.write_str("Pending"),
+            }
+        }
+    }
+
+    /// A decoded registration (`on`, `after`, `subscribe`, ...): which dispatch function the handler
+    /// serves, the hook name, the handler token and the other arguments (decoded and validated,
+    /// then re-encoded).
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Registration {
+        /// The registration function, `iface#fn`.
+        pub key: &'static str,
+        /// The dispatch function that delivers to the handler, `iface#fn`.
+        pub target: &'static str,
+        /// The C§5.5 hook name, if the function registers a hook.
+        pub hook: ::core::option::Option<&'static str>,
+        /// The prelude's handler token.
+        pub handler: u32,
+        /// The other arguments by WIT name, in declaration order.
+        pub args: ::std::vec::Vec<(&'static str, Val)>,
+    }
+
+    impl Registration {
+        /// Argument `name` (`nil` if absent).
+        pub fn arg(&self, name: &str) -> &Val {
+            self.args.iter().find(|(n, _)| *n == name).map_or(NIL, |(_, v)| v)
+        }
+    }
+
+    /// Delivers host -> script calls (hooks, events, timers, dispatch functions) to the handlers
+    /// scripts registered. Every generated `Dispatch` trait is implemented for every `Deliver`.
+    pub trait Deliver {
+        /// Runs the handlers registered for `target` (`iface#fn`) with `args`; returns the first
+        /// handler's non-`nil` return value.
+        fn deliver(&self, target: &'static str, args: ::std::vec::Vec<Val>) -> ::core::option::Option<Val>;
+        /// The same for `async` dispatch functions: completes with the first handler's result.
+        fn deliver_async(&self, target: &'static str, args: ::std::vec::Vec<Val>) -> HostFuture<::core::option::Option<Val>>;
+    }
 }
 
 /// Types every side shares. No money or item type exists in any vn:* package (contracts F2, D11).
@@ -301,6 +695,16 @@ pub mod types {
         /// `@vn brand entity-id safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct EntityId(pub u64);
+        impl rt::FromVal for EntityId {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(EntityId)
+            }
+        }
+        impl rt::ToVal for EntityId {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// Stable per (account, world), unlinkable across worlds (C§2.5).
         ///
@@ -308,6 +712,16 @@ pub mod types {
         /// `@vn brand safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct PlayerId(pub u64);
+        impl rt::FromVal for PlayerId {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(PlayerId)
+            }
+        }
+        impl rt::ToVal for PlayerId {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// One connection session (C§2.5).
         ///
@@ -315,6 +729,16 @@ pub mod types {
         /// `@vn brand safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct SessionId(pub u64);
+        impl rt::FromVal for SessionId {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(SessionId)
+            }
+        }
+        impl rt::ToVal for SessionId {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// A fencing epoch (P4).
         ///
@@ -322,6 +746,16 @@ pub mod types {
         /// `@vn safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct Epoch(pub u64);
+        impl rt::FromVal for Epoch {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(Epoch)
+            }
+        }
+        impl rt::ToVal for Epoch {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// Milliseconds: tick-derived for `time.now`, UTC for `time.wall` (SR9).
         ///
@@ -329,6 +763,16 @@ pub mod types {
         /// `@vn safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct TimeMs(pub i64);
+        impl rt::FromVal for TimeMs {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_i64(v, cx).map(TimeMs)
+            }
+        }
+        impl rt::ToVal for TimeMs {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// Simulation tick, `floor((t - t0) * 30)` (C§2.5).
         ///
@@ -336,6 +780,16 @@ pub mod types {
         /// `@vn safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct Tick(pub u64);
+        impl rt::FromVal for Tick {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(Tick)
+            }
+        }
+        impl rt::ToVal for Tick {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// A CallId or a `durableKey(...)` digest (P3).
         ///
@@ -343,6 +797,16 @@ pub mod types {
         /// `@vn brand max-len=64`
         #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct IdemKey(pub ::std::string::String);
+        impl rt::FromVal for IdemKey {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_string(v, cx).map(IdemKey)
+            }
+        }
+        impl rt::ToVal for IdemKey {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Str((&self.0).clone())
+            }
+        }
 
         /// The runtime's UUIDv7 CallId, stable across retries (C§2.5).
         ///
@@ -350,6 +814,16 @@ pub mod types {
         /// `@vn brand max-len=36`
         #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct CallId(pub ::std::string::String);
+        impl rt::FromVal for CallId {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_string(v, cx).map(CallId)
+            }
+        }
+        impl rt::ToVal for CallId {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Str((&self.0).clone())
+            }
+        }
 
         /// A lease key, UTF-8, under the calling resource's prefix (C§2.5).
         ///
@@ -395,6 +869,23 @@ pub mod types {
                 Ok(())
             }
         }
+        impl rt::FromVal for Lease {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["key", "epoch"])?;
+                ::core::result::Result::Ok(Lease {
+                    key: { cx.enter("key"); let r = rt::d_string(rt::field(f, "key"), cx); cx.leave(); r? },
+                    epoch: { cx.enter("epoch"); let r = <Epoch as rt::FromVal>::from_val(rt::field(f, "epoch"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Lease {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.key).clone()); if !v.is_empty() { m.push((::std::string::String::from("key"), v)); }
+                let v = rt::ToVal::to_val(&self.epoch); if !v.is_empty() { m.push((::std::string::String::from("epoch"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// Gateway receipt plus its attested event record (P6, C§5.3), opaque to scripts; `attest`
         /// events are <= 768 B.
@@ -403,6 +894,16 @@ pub mod types {
         /// `@vn brand max-len=1024`
         #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct Receipt(pub ::std::vec::Vec<u8>);
+        impl rt::FromVal for Receipt {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_bytes(v, cx).map(Receipt)
+            }
+        }
+        impl rt::ToVal for Receipt {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Bytes((&self.0).clone())
+            }
+        }
 
         /// A position or direction in metres, world axes as the adapter defines them (\[ASSUMED\] Z up).
         ///
@@ -428,6 +929,25 @@ pub mod types {
                 Ok(())
             }
         }
+        impl rt::FromVal for Vec3 {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["x", "y", "z"])?;
+                ::core::result::Result::Ok(Vec3 {
+                    x: { cx.enter("x"); let r = rt::d_f32(rt::field(f, "x"), cx); cx.leave(); r? },
+                    y: { cx.enter("y"); let r = rt::d_f32(rt::field(f, "y"), cx); cx.leave(); r? },
+                    z: { cx.enter("z"); let r = rt::d_f32(rt::field(f, "z"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Vec3 {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Num(f64::from(*&self.x)); if !v.is_empty() { m.push((::std::string::String::from("x"), v)); }
+                let v = rt::Val::Num(f64::from(*&self.y)); if !v.is_empty() { m.push((::std::string::String::from("y"), v)); }
+                let v = rt::Val::Num(f64::from(*&self.z)); if !v.is_empty() { m.push((::std::string::String::from("z"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// A registration (event handler, hook, timer, subscription); dropping or disposing it cancels.
         ///
@@ -437,15 +957,25 @@ pub mod types {
             /// The host's handle representation (node-local, never on the wire).
             pub rep: u32,
         }
+        impl rt::FromVal for Subscription {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u32(v, cx).map(|rep| Self { rep })
+            }
+        }
+        impl rt::ToVal for Subscription {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(f64::from(self.rep))
+            }
+        }
 
-        /// Host side of `vn:types/core`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:types/core`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Cancel now; idempotent.
             ///
             /// `vn:types/core#subscription.cancel`, since 0.1.0
-            fn subscription_cancel(&mut self, this: &Subscription);
+            fn subscription_cancel(&self, ctx: &Ctx, this: &Subscription);
             /// Release a `subscription` handle (the script dropped or disposed it).
-            fn subscription_drop(&mut self, this: Subscription);
+            fn subscription_drop(&self, ctx: &Ctx, this: Subscription);
         }
     }
 
@@ -480,6 +1010,16 @@ pub mod types {
         /// `@vn safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct SpaceId(pub u64);
+        impl rt::FromVal for SpaceId {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(SpaceId)
+            }
+        }
+        impl rt::ToVal for SpaceId {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// What a Space is (C§2.1).
         ///
@@ -519,6 +1059,17 @@ pub mod types {
                 }
             }
         }
+        impl rt::FromVal for SpaceKind {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for SpaceKind {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
+            }
+        }
 
         /// The logical Space (C§2.1, C§2.5); never an AuthSpaceId, Cell or layer index (L10).
         ///
@@ -534,6 +1085,23 @@ pub mod types {
                 rt::int(cx, i128::from(self.id.0), 0_i128, 9007199254740991_i128)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for SpaceRef {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["id", "kind"])?;
+                ::core::result::Result::Ok(SpaceRef {
+                    id: { cx.enter("id"); let r = <SpaceId as rt::FromVal>::from_val(rt::field(f, "id"), cx); cx.leave(); r? },
+                    kind: { cx.enter("kind"); let r = <SpaceKind as rt::FromVal>::from_val(rt::field(f, "kind"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for SpaceRef {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.id); if !v.is_empty() { m.push((::std::string::String::from("id"), v)); }
+                let v = rt::ToVal::to_val(&self.kind); if !v.is_empty() { m.push((::std::string::String::from("kind"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -578,6 +1146,17 @@ pub mod types {
                 }
             }
         }
+        impl rt::FromVal for Side {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for Side {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
+            }
+        }
 
         /// Set only by the host after P6 verification; `event` is the canonical encoding of the attested
         /// event record.
@@ -595,6 +1174,25 @@ pub mod types {
                 rt::int(cx, i128::from(self.player.0), 0_i128, 9007199254740991_i128)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for Attested {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["player", "eventType", "event"])?;
+                ::core::result::Result::Ok(Attested {
+                    player: { cx.enter("player"); let r = <super::core::PlayerId as rt::FromVal>::from_val(rt::field(f, "player"), cx); cx.leave(); r? },
+                    event_type: { cx.enter("event-type"); let r = rt::d_string(rt::field(f, "eventType"), cx); cx.leave(); r? },
+                    event: { cx.enter("event"); let r = rt::d_bytes(rt::field(f, "event"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Attested {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.player); if !v.is_empty() { m.push((::std::string::String::from("player"), v)); }
+                let v = rt::Val::Str((&self.event_type).clone()); if !v.is_empty() { m.push((::std::string::String::from("eventType"), v)); }
+                let v = rt::Val::Bytes((&self.event).clone()); if !v.is_empty() { m.push((::std::string::String::from("event"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -664,6 +1262,43 @@ pub mod types {
                 Ok(())
             }
         }
+        impl rt::FromVal for CallerContext {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["resource", "side", "node", "player", "entity", "space", "session", "callId", "idem", "fence", "receipt", "attested"])?;
+                ::core::result::Result::Ok(CallerContext {
+                    resource: { cx.enter("resource"); let r = rt::d_string(rt::field(f, "resource"), cx); cx.leave(); r? },
+                    side: { cx.enter("side"); let r = <Side as rt::FromVal>::from_val(rt::field(f, "side"), cx); cx.leave(); r? },
+                    node: { cx.enter("node"); let r = rt::d_u32(rt::field(f, "node"), cx); cx.leave(); r? },
+                    player: { cx.enter("player"); let r = rt::d_option(rt::field(f, "player"), cx, |v, cx| <super::core::PlayerId as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    entity: { cx.enter("entity"); let r = rt::d_option(rt::field(f, "entity"), cx, |v, cx| <super::core::EntityId as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    space: { cx.enter("space"); let r = <SpaceRef as rt::FromVal>::from_val(rt::field(f, "space"), cx); cx.leave(); r? },
+                    session: { cx.enter("session"); let r = rt::d_option(rt::field(f, "session"), cx, |v, cx| <super::core::SessionId as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    call_id: { cx.enter("call-id"); let r = <super::core::CallId as rt::FromVal>::from_val(rt::field(f, "callId"), cx); cx.leave(); r? },
+                    idem: { cx.enter("idem"); let r = <super::core::IdemKey as rt::FromVal>::from_val(rt::field(f, "idem"), cx); cx.leave(); r? },
+                    fence: { cx.enter("fence"); let r = rt::d_option(rt::field(f, "fence"), cx, |v, cx| <super::core::Lease as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    receipt: { cx.enter("receipt"); let r = rt::d_option(rt::field(f, "receipt"), cx, |v, cx| <super::core::Receipt as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    attested: { cx.enter("attested"); let r = rt::d_option(rt::field(f, "attested"), cx, |v, cx| <Attested as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for CallerContext {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.resource).clone()); if !v.is_empty() { m.push((::std::string::String::from("resource"), v)); }
+                let v = rt::ToVal::to_val(&self.side); if !v.is_empty() { m.push((::std::string::String::from("side"), v)); }
+                let v = rt::Val::Num(f64::from(*&self.node)); if !v.is_empty() { m.push((::std::string::String::from("node"), v)); }
+                let v = rt::e_option(&self.player, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("player"), v)); }
+                let v = rt::e_option(&self.entity, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                let v = rt::ToVal::to_val(&self.space); if !v.is_empty() { m.push((::std::string::String::from("space"), v)); }
+                let v = rt::e_option(&self.session, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("session"), v)); }
+                let v = rt::ToVal::to_val(&self.call_id); if !v.is_empty() { m.push((::std::string::String::from("callId"), v)); }
+                let v = rt::ToVal::to_val(&self.idem); if !v.is_empty() { m.push((::std::string::String::from("idem"), v)); }
+                let v = rt::e_option(&self.fence, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("fence"), v)); }
+                let v = rt::e_option(&self.receipt, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("receipt"), v)); }
+                let v = rt::e_option(&self.attested, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("attested"), v)); }
+                rt::Val::Map(m)
+            }
+        }
     }
 }
 
@@ -701,18 +1336,18 @@ pub mod runtime {
             ],
         };
 
-        /// Host side of `vn:runtime/log`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:runtime/log`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Debug output; dropped unless the world's log level enables it.
             ///
             /// `vn:runtime/log#debug`, since 0.1.0; `@vn cost=cheap`
-            fn debug(&mut self, message: ::std::string::String);
+            fn debug(&self, ctx: &Ctx, message: ::std::string::String);
             /// `vn:runtime/log#info`, since 0.1.0; `@vn cost=cheap`
-            fn info(&mut self, message: ::std::string::String);
+            fn info(&self, ctx: &Ctx, message: ::std::string::String);
             /// `vn:runtime/log#warn`, since 0.1.0; `@vn cost=cheap`
-            fn warn(&mut self, message: ::std::string::String);
+            fn warn(&self, ctx: &Ctx, message: ::std::string::String);
             /// `vn:runtime/log#error`, since 0.1.0; `@vn cost=cheap`
-            fn error(&mut self, message: ::std::string::String);
+            fn error(&self, ctx: &Ctx, message: ::std::string::String);
         }
 
         /// Validate the arguments of `vn:runtime/log#debug` (ADR-0006 §8).
@@ -777,20 +1412,20 @@ pub mod runtime {
             ],
         };
 
-        /// Host side of `vn:runtime/time`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:runtime/time`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Tick-derived time in ms; identical on every executor for one tick.
             ///
             /// `vn:runtime/time#now`, since 0.1.0; `@vn cost=cheap`
-            fn now(&mut self) -> super::super::types::core::TimeMs;
+            fn now(&self, ctx: &Ctx) -> super::super::types::core::TimeMs;
             /// UTC wall clock in ms.
             ///
             /// `vn:runtime/time#wall`, since 0.1.0; `@vn cost=cheap`
-            fn wall(&mut self) -> super::super::types::core::TimeMs;
+            fn wall(&self, ctx: &Ctx) -> super::super::types::core::TimeMs;
             /// The current simulation tick.
             ///
             /// `vn:runtime/time#tick`, since 0.1.0; `@vn cost=cheap`
-            fn tick(&mut self) -> super::super::types::core::Tick;
+            fn tick(&self, ctx: &Ctx) -> super::super::types::core::Tick;
         }
 
         /// Validate a result of `vn:runtime/time#now` (plugin and service results, ADR-0006 §8).
@@ -840,17 +1475,17 @@ pub mod runtime {
             ],
         };
 
-        /// Host side of `vn:runtime/ids`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:runtime/ids`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// The CallId of the current entry (stable across retries of an at-least-once call).
             ///
             /// `vn:runtime/ids#call-id`, since 0.1.0; `@vn cost=cheap`
-            fn call_id(&mut self) -> super::super::types::core::CallId;
+            fn call_id(&self, ctx: &Ctx) -> super::super::types::core::CallId;
             /// A deterministic key from parts, e.g. `durableKey(lease.key, lease.epoch, "share", player)`:
             /// at-most-once per lease and slot (P3). Domain-separated by resource.
             ///
             /// `vn:runtime/ids#durable-key`, since 0.1.0; `@vn cost=cheap`
-            fn durable_key(&mut self, parts: ::std::vec::Vec<::std::string::String>) -> super::super::types::core::IdemKey;
+            fn durable_key(&self, ctx: &Ctx, parts: ::std::vec::Vec<::std::string::String>) -> super::super::types::core::IdemKey;
         }
 
         /// Validate a result of `vn:runtime/ids#call-id` (plugin and service results, ADR-0006 §8).
@@ -931,13 +1566,35 @@ pub mod runtime {
                 Ok(())
             }
         }
+        impl rt::FromVal for ConfigValue {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "boolean" => { cx.enter("boolean"); let r = rt::d_bool(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Boolean(r?)) }
+                    "number" => { cx.enter("number"); let r = rt::d_f64(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Number(r?)) }
+                    "text" => { cx.enter("text"); let r = rt::d_string(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Text(r?)) }
+                    "text-list" => { cx.enter("text-list"); let r = rt::d_list(val, cx, |v, cx| rt::d_string(v, cx)); cx.leave(); ::core::result::Result::Ok(Self::TextList(r?)) }
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for ConfigValue {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Boolean(x) => rt::e_case("boolean", ::core::option::Option::Some(rt::Val::Bool(*x))),
+                    Self::Number(x) => rt::e_case("number", ::core::option::Option::Some(rt::Val::Num(*x))),
+                    Self::Text(x) => rt::e_case("text", ::core::option::Option::Some(rt::Val::Str((x).clone()))),
+                    Self::TextList(x) => rt::e_case("text-list", ::core::option::Option::Some(rt::e_list(x, |v| rt::Val::Str((v).clone())))),
+                }
+            }
+        }
 
-        /// Host side of `vn:runtime/config`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:runtime/config`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// The value of `key`, or none if the manifest declares no such entry.
             ///
             /// `vn:runtime/config#get`, since 0.1.0; `@vn cost=cheap`
-            fn get(&mut self, key: ::std::string::String) -> ::core::option::Option<ConfigValue>;
+            fn get(&self, ctx: &Ctx, key: ::std::string::String) -> ::core::option::Option<ConfigValue>;
         }
 
         /// Validate the arguments of `vn:runtime/config#get` (ADR-0006 §8).
@@ -987,21 +1644,12 @@ pub mod runtime {
             ],
         };
 
-        /// Host side of `vn:runtime/lifecycle`: implemented by the server and the client core.
-        pub trait Host {
-            /// `vn:runtime/lifecycle#on-start`, since 0.1.0; `@vn handler=fn:lifecycle-dispatch.on-start hook=resource.start`
-            fn on_start(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-            /// `vn:runtime/lifecycle#on-stop`, since 0.1.0; `@vn handler=fn:lifecycle-dispatch.on-stop hook=resource.stop`
-            fn on_stop(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-            /// The handler may return <= 64 KB that the next version reads with `reload-state` (dev reload,
-            /// C§5.6).
-            ///
-            /// `vn:runtime/lifecycle#on-before-reload`, since 0.1.0; `@vn handler=fn:lifecycle-dispatch.on-before-reload hook=resource.beforeReload`
-            fn on_before_reload(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+        /// Host side of `vn:runtime/lifecycle`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// What the previous version returned from `resource.beforeReload`, once, during `resource.start`.
             ///
             /// `vn:runtime/lifecycle#reload-state`, since 0.1.0
-            fn reload_state(&mut self) -> ::core::option::Option<::std::vec::Vec<u8>>;
+            fn reload_state(&self, ctx: &Ctx) -> ::core::option::Option<::std::vec::Vec<u8>>;
         }
     }
 
@@ -1046,17 +1694,48 @@ pub mod runtime {
                 Ok(())
             }
         }
+        impl rt::FromVal for StartInfo {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["reloaded"])?;
+                ::core::result::Result::Ok(StartInfo {
+                    reloaded: { cx.enter("reloaded"); let r = rt::d_bool(rt::field(f, "reloaded"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for StartInfo {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Bool(*&self.reloaded); if !v.is_empty() { m.push((::std::string::String::from("reloaded"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Script side of `vn:runtime/lifecycle-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:runtime/lifecycle-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:runtime/lifecycle-dispatch#on-start`, since 0.1.0
-            fn on_start(&mut self, info: StartInfo);
+            fn on_start(&self, info: StartInfo);
             /// `vn:runtime/lifecycle-dispatch#on-stop`, since 0.1.0
-            fn on_stop(&mut self);
+            fn on_stop(&self);
             /// <= 64 KB, else the state is dropped and the drop is logged.
             ///
             /// `vn:runtime/lifecycle-dispatch#on-before-reload`, since 0.1.0
-            fn on_before_reload(&mut self) -> ::core::option::Option<::std::vec::Vec<u8>>;
+            fn on_before_reload(&self) -> ::core::option::Option<::core::option::Option<::std::vec::Vec<u8>>>;
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:runtime/lifecycle-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_start(&self, info: StartInfo) {
+                let _ = rt::Deliver::deliver(self, "vn:runtime/lifecycle-dispatch#on-start", ::std::vec![rt::ToVal::to_val(&info)]);
+            }
+            fn on_stop(&self) {
+                let _ = rt::Deliver::deliver(self, "vn:runtime/lifecycle-dispatch#on-stop", ::std::vec![]);
+            }
+            fn on_before_reload(&self) -> ::core::option::Option<::core::option::Option<::std::vec::Vec<u8>>> {
+                let v = rt::Deliver::deliver(self, "vn:runtime/lifecycle-dispatch#on-before-reload", ::std::vec![])?;
+                let mut cx = rt::Cx::new("vn:runtime/lifecycle-dispatch#on-before-reload", false);
+                let cx = &mut cx;
+                (rt::d_option(&v, cx, |v, cx| rt::d_bytes(v, cx))).ok()
+            }
         }
 
         /// Validate the arguments of `vn:runtime/lifecycle-dispatch#on-start` (ADR-0006 §8).
@@ -1131,14 +1810,36 @@ pub mod runtime {
                 Ok(())
             }
         }
+        impl rt::FromVal for EvalError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "syntax" => { cx.enter("syntax"); let r = rt::d_string(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Syntax(r?)) }
+                    "runtime" => { cx.enter("runtime"); let r = rt::d_string(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Runtime(r?)) }
+                    "budget" => ::core::result::Result::Ok(Self::Budget),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for EvalError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Syntax(x) => rt::e_case("syntax", ::core::option::Option::Some(rt::Val::Str((x).clone()))),
+                    Self::Runtime(x) => rt::e_case("runtime", ::core::option::Option::Some(rt::Val::Str((x).clone()))),
+                    Self::Budget => rt::e_case("budget", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:runtime/eval`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:runtime/eval`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Compile `source` as a fresh chunk named `name` and run it in this VM under the caller's
             /// budget. Returns the chunk's first result as text, if any.
             ///
             /// `vn:runtime/eval#eval`, since 0.1.0; `@vn cost=expensive`
-            fn eval(&mut self, name: ::std::string::String, source: ::std::string::String) -> ::core::result::Result<::core::option::Option<::std::string::String>, EvalError>;
+            fn eval(&self, ctx: &Ctx, name: ::std::string::String, source: ::std::string::String) -> ::core::result::Result<::core::option::Option<::std::string::String>, EvalError>;
         }
 
         /// Validate the arguments of `vn:runtime/eval#eval` (ADR-0006 §8).
@@ -1194,18 +1895,16 @@ pub mod events {
             ],
         };
 
-        /// Host side of `vn:events/events`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:events/events`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Deliver `payload` to this executor's handlers of `schema`, synchronously, in registration order.
             ///
             /// `vn:events/events#emit`, since 0.1.0; delivery: synchronous in one executor; `@vn payload=payload typed=schema`
-            fn emit(&mut self, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>);
-            /// `vn:events/events#on`, since 0.1.0; delivery: synchronous in one executor; `@vn handler=fn:events-dispatch.on-event typed=schema`
-            fn on(&mut self, schema: super::super::types::core::SchemaId, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn emit(&self, ctx: &Ctx, schema: super::super::types::core::SchemaId, payload: rt::Val);
         }
 
         /// Validate the arguments of `vn:events/events#emit` (ADR-0006 §8).
-        pub fn validate_emit_args(cx: &mut rt::Cx, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_emit_args(cx: &mut rt::Cx, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("schema");
             rt::max_len(cx, schema.len(), 160)?;
             cx.leave();
@@ -1251,10 +1950,17 @@ pub mod events {
             ],
         };
 
-        /// Script side of `vn:events/events-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:events/events-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:events/events-dispatch#on-event`, since 0.1.0; `@vn payload=payload`
-            fn on_event(&mut self, payload: ::std::vec::Vec<u8>);
+            fn on_event(&self, payload: rt::Val);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:events/events-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_event(&self, payload: rt::Val) {
+                let _ = rt::Deliver::deliver(self, "vn:events/events-dispatch#on-event", ::std::vec![(&payload).clone()]);
+            }
         }
     }
 
@@ -1286,18 +1992,16 @@ pub mod events {
             ],
         };
 
-        /// Host side of `vn:events/cluster`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:events/cluster`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Publish to every subscribed executor of this resource. Best effort, per publisher order.
             ///
             /// `vn:events/cluster#publish`, since 0.1.0; delivery: at-most-once, rate-limited; `@vn payload=payload typed=schema`
-            fn publish(&mut self, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>);
-            /// `vn:events/cluster#subscribe`, since 0.1.0; delivery: at-most-once, rate-limited; `@vn handler=fn:cluster-dispatch.on-message typed=schema`
-            fn subscribe(&mut self, schema: super::super::types::core::SchemaId, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn publish(&self, ctx: &Ctx, schema: super::super::types::core::SchemaId, payload: rt::Val);
         }
 
         /// Validate the arguments of `vn:events/cluster#publish` (ADR-0006 §8).
-        pub fn validate_publish_args(cx: &mut rt::Cx, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_publish_args(cx: &mut rt::Cx, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("schema");
             rt::max_len(cx, schema.len(), 160)?;
             cx.leave();
@@ -1343,10 +2047,17 @@ pub mod events {
             ],
         };
 
-        /// Script side of `vn:events/cluster-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:events/cluster-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:events/cluster-dispatch#on-message`, since 0.1.0; `@vn payload=payload`
-            fn on_message(&mut self, payload: ::std::vec::Vec<u8>);
+            fn on_message(&self, payload: rt::Val);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:events/cluster-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_message(&self, payload: rt::Val) {
+                let _ = rt::Deliver::deliver(self, "vn:events/cluster-dispatch#on-message", ::std::vec![(&payload).clone()]);
+            }
         }
     }
 }
@@ -1385,20 +2096,16 @@ pub mod net {
             ],
         };
 
-        /// Host side of `vn:net/client`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:net/client`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Send a `client->sim` or `client->service` event; dropped locally above its `rate`/`burst`.
             ///
             /// `vn:net/client#emit`, since 0.1.0; delivery: client -> server: at-most-once, reliable within a session; `@vn payload=payload typed=schema`
-            fn emit(&mut self, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>);
-            /// Handle a `sim->client` or `service->client` event.
-            ///
-            /// `vn:net/client#on`, since 0.1.0; `@vn handler=fn:client-dispatch.on-event typed=schema`
-            fn on(&mut self, schema: super::super::types::core::SchemaId, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn emit(&self, ctx: &Ctx, schema: super::super::types::core::SchemaId, payload: rt::Val);
         }
 
         /// Validate the arguments of `vn:net/client#emit` (ADR-0006 §8).
-        pub fn validate_emit_args(cx: &mut rt::Cx, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_emit_args(cx: &mut rt::Cx, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("schema");
             rt::max_len(cx, schema.len(), 160)?;
             cx.leave();
@@ -1444,10 +2151,17 @@ pub mod net {
             ],
         };
 
-        /// Script side of `vn:net/client-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:net/client-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:net/client-dispatch#on-event`, since 0.1.0; `@vn payload=payload`
-            fn on_event(&mut self, payload: ::std::vec::Vec<u8>);
+            fn on_event(&self, payload: rt::Val);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:net/client-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_event(&self, payload: rt::Val) {
+                let _ = rt::Deliver::deliver(self, "vn:net/client-dispatch#on-event", ::std::vec![(&payload).clone()]);
+            }
         }
     }
 
@@ -1511,28 +2225,42 @@ pub mod net {
                 Ok(())
             }
         }
+        impl rt::FromVal for EventContext {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["session", "tick", "receipt"])?;
+                ::core::result::Result::Ok(EventContext {
+                    session: { cx.enter("session"); let r = <super::super::types::core::SessionId as rt::FromVal>::from_val(rt::field(f, "session"), cx); cx.leave(); r? },
+                    tick: { cx.enter("tick"); let r = <super::super::types::core::Tick as rt::FromVal>::from_val(rt::field(f, "tick"), cx); cx.leave(); r? },
+                    receipt: { cx.enter("receipt"); let r = rt::d_option(rt::field(f, "receipt"), cx, |v, cx| <super::super::types::core::Receipt as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for EventContext {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.session); if !v.is_empty() { m.push((::std::string::String::from("session"), v)); }
+                let v = rt::ToVal::to_val(&self.tick); if !v.is_empty() { m.push((::std::string::String::from("tick"), v)); }
+                let v = rt::e_option(&self.receipt, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("receipt"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:net/server`: implemented by the server and the client core.
-        pub trait Host {
-            /// Handle a `client->sim` (on the player's authority executor) or `client->service` event.
-            /// The payload is already validated (shape, size, ranges, finiteness, `reach`); authorize here.
-            ///
-            /// `vn:net/server#on`, since 0.1.0; `@vn handler=fn:server-dispatch.on-event typed=schema`
-            fn on(&mut self, schema: super::super::types::core::SchemaId, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+        /// Host side of `vn:net/server`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:net/server#emit-to`, since 0.1.0; delivery: server -> client: reliable within a session; `@vn payload=payload typed=schema`
-            fn emit_to(&mut self, player: super::super::types::core::PlayerId, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>);
+            fn emit_to(&self, ctx: &Ctx, player: super::super::types::core::PlayerId, schema: super::super::types::core::SchemaId, payload: rt::Val);
             /// Every player in one area of an area set inside `space` (`emit-area(space, "county", "north")`).
             ///
             /// `vn:net/server#emit-area`, since 0.1.0; delivery: server -> client: reliable within a session; `@vn payload=payload spatial typed=schema`
-            fn emit_area(&mut self, space: super::super::types::server::SpaceRef, set: super::super::types::server::AreaSet, area: ::std::string::String, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>);
+            fn emit_area(&self, ctx: &Ctx, space: super::super::types::server::SpaceRef, set: super::super::types::server::AreaSet, area: ::std::string::String, schema: super::super::types::core::SchemaId, payload: rt::Val);
             /// Every player in a non-base Space; refused on the base Space (use `emit-area`/`emit-near`).
             ///
             /// `vn:net/server#emit-space`, since 0.1.0; delivery: server -> client: reliable within a session; `@vn payload=payload typed=schema`
-            fn emit_space(&mut self, space: super::super::types::server::SpaceRef, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>);
+            fn emit_space(&self, ctx: &Ctx, space: super::super::types::server::SpaceRef, schema: super::super::types::core::SchemaId, payload: rt::Val);
             /// Players mutually visible with `origin` within `radius` metres (V6; never geometric fan-out).
             ///
             /// `vn:net/server#emit-near`, since 0.1.0; delivery: server -> client: reliable within a session; `@vn payload=payload spatial typed=schema`
-            fn emit_near(&mut self, origin: super::super::types::core::EntityId, radius: f32, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>);
+            fn emit_near(&self, ctx: &Ctx, origin: super::super::types::core::EntityId, radius: f32, schema: super::super::types::core::SchemaId, payload: rt::Val);
         }
 
         /// Validate the arguments of `vn:net/server#on` (ADR-0006 §8).
@@ -1544,7 +2272,7 @@ pub mod net {
         }
 
         /// Validate the arguments of `vn:net/server#emit-to` (ADR-0006 §8).
-        pub fn validate_emit_to_args(cx: &mut rt::Cx, player: &super::super::types::core::PlayerId, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_emit_to_args(cx: &mut rt::Cx, player: &super::super::types::core::PlayerId, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("player");
             rt::int(cx, i128::from(player.0), 0_i128, 9007199254740991_i128)?;
             cx.leave();
@@ -1558,7 +2286,7 @@ pub mod net {
         }
 
         /// Validate the arguments of `vn:net/server#emit-area` (ADR-0006 §8).
-        pub fn validate_emit_area_args(cx: &mut rt::Cx, space: &super::super::types::server::SpaceRef, set: &super::super::types::server::AreaSet, area: &::std::string::String, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_emit_area_args(cx: &mut rt::Cx, space: &super::super::types::server::SpaceRef, set: &super::super::types::server::AreaSet, area: &::std::string::String, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("space");
             rt::Validate::validate_in(space, cx)?;
             cx.leave();
@@ -1578,7 +2306,7 @@ pub mod net {
         }
 
         /// Validate the arguments of `vn:net/server#emit-space` (ADR-0006 §8).
-        pub fn validate_emit_space_args(cx: &mut rt::Cx, space: &super::super::types::server::SpaceRef, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_emit_space_args(cx: &mut rt::Cx, space: &super::super::types::server::SpaceRef, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("space");
             rt::Validate::validate_in(space, cx)?;
             cx.leave();
@@ -1592,7 +2320,7 @@ pub mod net {
         }
 
         /// Validate the arguments of `vn:net/server#emit-near` (ADR-0006 §8).
-        pub fn validate_emit_near_args(cx: &mut rt::Cx, origin: &super::super::types::core::EntityId, radius: &f32, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_emit_near_args(cx: &mut rt::Cx, origin: &super::super::types::core::EntityId, radius: &f32, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("origin");
             rt::int(cx, i128::from(origin.0), 1_i128, 9007199254740991_i128)?;
             cx.leave();
@@ -1636,14 +2364,21 @@ pub mod net {
             ],
         };
 
-        /// Script side of `vn:net/server-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:net/server-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:net/server-dispatch#on-event`, since 0.1.0; `@vn payload=payload`
-            fn on_event(&mut self, player: super::super::types::core::PlayerId, payload: ::std::vec::Vec<u8>, ctx: super::server::EventContext);
+            fn on_event(&self, player: super::super::types::core::PlayerId, payload: rt::Val, ctx: super::server::EventContext);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:net/server-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_event(&self, player: super::super::types::core::PlayerId, payload: rt::Val, ctx: super::server::EventContext) {
+                let _ = rt::Deliver::deliver(self, "vn:net/server-dispatch#on-event", ::std::vec![rt::ToVal::to_val(&player), (&payload).clone(), rt::ToVal::to_val(&ctx)]);
+            }
         }
 
         /// Validate the arguments of `vn:net/server-dispatch#on-event` (ADR-0006 §8).
-        pub fn validate_on_event_args(cx: &mut rt::Cx, player: &super::super::types::core::PlayerId, payload: &::std::vec::Vec<u8>, ctx: &super::server::EventContext) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_on_event_args(cx: &mut rt::Cx, player: &super::super::types::core::PlayerId, payload: &rt::Val, ctx: &super::server::EventContext) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("player");
             rt::int(cx, i128::from(player.0), 0_i128, 9007199254740991_i128)?;
             cx.leave();
@@ -1732,6 +2467,17 @@ pub mod entities {
                 }
             }
         }
+        impl rt::FromVal for EntityKind {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for EntityKind {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
+            }
+        }
 
         /// `vn:entities/entities.entity-error`, since 0.1.0.
         /// `@vn open`
@@ -1760,6 +2506,30 @@ pub mod entities {
             fn validate_in(&self, cx: &mut rt::Cx) -> ::core::result::Result<(), rt::ValidationError> {
                 let _ = cx;
                 Ok(())
+            }
+        }
+        impl rt::FromVal for EntityError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "not-found" => ::core::result::Result::Ok(Self::NotFound),
+                    "not-authority" => ::core::result::Result::Ok(Self::NotAuthority),
+                    "quota" => ::core::result::Result::Ok(Self::Quota),
+                    "invalid-model" => ::core::result::Result::Ok(Self::InvalidModel),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for EntityError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::NotFound => rt::e_case("not-found", ::core::option::Option::None),
+                    Self::NotAuthority => rt::e_case("not-authority", ::core::option::Option::None),
+                    Self::Quota => rt::e_case("quota", ::core::option::Option::None),
+                    Self::InvalidModel => rt::e_case("invalid-model", ::core::option::Option::None),
+                }
             }
         }
 
@@ -1798,37 +2568,56 @@ pub mod entities {
                 Ok(())
             }
         }
+        impl rt::FromVal for SpawnOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["model", "heading", "owner"])?;
+                ::core::result::Result::Ok(SpawnOpts {
+                    model: { cx.enter("model"); let r = rt::d_option(rt::field(f, "model"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    heading: { cx.enter("heading"); let r = rt::d_option(rt::field(f, "heading"), cx, |v, cx| rt::d_f32(v, cx)); cx.leave(); r? },
+                    owner: { cx.enter("owner"); let r = rt::d_option(rt::field(f, "owner"), cx, |v, cx| <super::super::types::core::PlayerId as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for SpawnOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.model, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("model"), v)); }
+                let v = rt::e_option(&self.heading, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("heading"), v)); }
+                let v = rt::e_option(&self.owner, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("owner"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:entities/entities`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:entities/entities`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Spawn in the caller's Space at `pos`.
             ///
             /// `vn:entities/entities#spawn`, since 0.1.0; `@vn cost=normal`
-            fn spawn(&mut self, kind: EntityKind, pos: super::super::types::core::Vec3, opts: SpawnOpts) -> ::core::result::Result<super::super::types::core::EntityId, EntityError>;
+            fn spawn(&self, ctx: &Ctx, kind: EntityKind, pos: super::super::types::core::Vec3, opts: SpawnOpts) -> ::core::result::Result<super::super::types::core::EntityId, EntityError>;
             /// `vn:entities/entities#despawn`, since 0.1.0; `@vn cost=normal`
-            fn despawn(&mut self, e: super::super::types::core::EntityId) -> ::core::result::Result<(), EntityError>;
+            fn despawn(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> ::core::result::Result<(), EntityError>;
             /// `vn:entities/entities#exists`, since 0.1.0; `@vn cost=cheap`
-            fn exists(&mut self, e: super::super::types::core::EntityId) -> bool;
+            fn exists(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> bool;
             /// True if this executor holds authority for `e` (writes succeed).
             ///
             /// `vn:entities/entities#is-authority`, since 0.1.0; `@vn cost=cheap`
-            fn is_authority(&mut self, e: super::super::types::core::EntityId) -> bool;
+            fn is_authority(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> bool;
             /// `vn:entities/entities#kind-of`, since 0.1.0; `@vn cost=cheap`
-            fn kind_of(&mut self, e: super::super::types::core::EntityId) -> ::core::option::Option<EntityKind>;
+            fn kind_of(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> ::core::option::Option<EntityKind>;
             /// `vn:entities/entities#position`, since 0.1.0; `@vn cost=cheap`
-            fn position(&mut self, e: super::super::types::core::EntityId) -> ::core::result::Result<super::super::types::core::Vec3, EntityError>;
+            fn position(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> ::core::result::Result<super::super::types::core::Vec3, EntityError>;
             /// Server move within the entity's Space (a teleport across Spaces is `instances.teleport`).
             ///
             /// `vn:entities/entities#set-position`, since 0.1.0; `@vn cost=normal`
-            fn set_position(&mut self, e: super::super::types::core::EntityId, pos: super::super::types::core::Vec3) -> ::core::result::Result<(), EntityError>;
+            fn set_position(&self, ctx: &Ctx, e: super::super::types::core::EntityId, pos: super::super::types::core::Vec3) -> ::core::result::Result<(), EntityError>;
             /// `vn:entities/entities#heading`, since 0.1.0; `@vn cost=cheap`
-            fn heading(&mut self, e: super::super::types::core::EntityId) -> ::core::result::Result<f32, EntityError>;
+            fn heading(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> ::core::result::Result<f32, EntityError>;
             /// `vn:entities/entities#set-heading`, since 0.1.0; `@vn cost=normal`
-            fn set_heading(&mut self, e: super::super::types::core::EntityId, deg: f32) -> ::core::result::Result<(), EntityError>;
+            fn set_heading(&self, ctx: &Ctx, e: super::super::types::core::EntityId, deg: f32) -> ::core::result::Result<(), EntityError>;
             /// The current simulation owner (a client), if any.
             ///
             /// `vn:entities/entities#owner`, since 0.1.0; `@vn cost=cheap`
-            fn owner(&mut self, e: super::super::types::core::EntityId) -> ::core::option::Option<super::super::types::core::PlayerId>;
+            fn owner(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> ::core::option::Option<super::super::types::core::PlayerId>;
         }
 
         /// Validate the arguments of `vn:entities/entities#spawn` (ADR-0006 §8).
@@ -2010,18 +2799,18 @@ pub mod entities {
             ],
         };
 
-        /// Host side of `vn:entities/components`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:entities/components`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:entities/components#get`, since 0.1.0; delivery: migrates with the entity; last checkpoint on a crash; `@vn cost=cheap payload=result typed=schema`
-            fn get(&mut self, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> ::core::option::Option<::std::vec::Vec<u8>>;
+            fn get(&self, ctx: &Ctx, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> ::core::option::Option<rt::Val>;
             /// Needs authority; the value is validated against the schema and its `max-bytes`.
             ///
             /// `vn:entities/components#set`, since 0.1.0; delivery: migrates with the entity; last checkpoint on a crash; `@vn cost=normal payload=payload typed=schema`
-            fn set(&mut self, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId, payload: ::std::vec::Vec<u8>) -> ::core::result::Result<(), super::entities::EntityError>;
+            fn set(&self, ctx: &Ctx, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId, payload: rt::Val) -> ::core::result::Result<(), super::entities::EntityError>;
             /// `vn:entities/components#has`, since 0.1.0; delivery: migrates with the entity; last checkpoint on a crash; `@vn cost=cheap typed=schema`
-            fn has(&mut self, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> bool;
+            fn has(&self, ctx: &Ctx, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> bool;
             /// `vn:entities/components#remove`, since 0.1.0; delivery: migrates with the entity; last checkpoint on a crash; `@vn cost=normal typed=schema`
-            fn remove(&mut self, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> ::core::result::Result<bool, super::entities::EntityError>;
+            fn remove(&self, ctx: &Ctx, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> ::core::result::Result<bool, super::entities::EntityError>;
         }
 
         /// Validate the arguments of `vn:entities/components#get` (ADR-0006 §8).
@@ -2036,7 +2825,7 @@ pub mod entities {
         }
 
         /// Validate the arguments of `vn:entities/components#set` (ADR-0006 §8).
-        pub fn validate_set_args(cx: &mut rt::Cx, e: &super::super::types::core::EntityId, schema: &super::super::types::core::SchemaId, payload: &::std::vec::Vec<u8>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_set_args(cx: &mut rt::Cx, e: &super::super::types::core::EntityId, schema: &super::super::types::core::SchemaId, payload: &rt::Val) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("e");
             rt::int(cx, i128::from(e.0), 1_i128, 9007199254740991_i128)?;
             cx.leave();
@@ -2136,30 +2925,22 @@ pub mod entities {
                 Ok(())
             }
         }
-
-        /// Host side of `vn:entities/entity-hooks`: implemented by the server and the client core.
-        pub trait Host {
-            /// `vn:entities/entity-hooks#on-spawned`, since 0.1.0; `@vn handler=fn:entity-dispatch.on-spawned hook=entity.spawned`
-            fn on_spawned(&mut self, r#fn: super::super::types::core::Handler, filter: ::core::option::Option<HookFilter>) -> super::super::types::core::Subscription;
-            /// `vn:entities/entity-hooks#on-despawned`, since 0.1.0; `@vn handler=fn:entity-dispatch.on-despawned hook=entity.despawned`
-            fn on_despawned(&mut self, r#fn: super::super::types::core::Handler, filter: ::core::option::Option<HookFilter>) -> super::super::types::core::Subscription;
-            /// Synchronous, <= 2 ms, on the old executor.
-            ///
-            /// `vn:entities/entity-hooks#on-leaving`, since 0.1.0; `@vn handler=fn:entity-dispatch.on-leaving hook=entity.leaving`
-            fn on_leaving(&mut self, r#fn: super::super::types::core::Handler, filter: ::core::option::Option<HookFilter>) -> super::super::types::core::Subscription;
-            /// On the new executor; re-arm local state here.
-            ///
-            /// `vn:entities/entity-hooks#on-arrived`, since 0.1.0; `@vn handler=fn:entity-dispatch.on-arrived hook=entity.arrived`
-            fn on_arrived(&mut self, r#fn: super::super::types::core::Handler, filter: ::core::option::Option<HookFilter>) -> super::super::types::core::Subscription;
-            /// Advisory, <= 2 ms, no veto.
-            ///
-            /// `vn:entities/entity-hooks#on-space-changing`, since 0.1.0; `@vn handler=fn:entity-dispatch.on-space-changing hook=entity.spaceChanging`
-            fn on_space_changing(&mut self, r#fn: super::super::types::core::Handler, filter: ::core::option::Option<HookFilter>) -> super::super::types::core::Subscription;
-            /// Real Space changes only (never internal handoffs, G3).
-            ///
-            /// `vn:entities/entity-hooks#on-space-changed`, since 0.1.0; `@vn handler=fn:entity-dispatch.on-space-changed hook=entity.spaceChanged`
-            fn on_space_changed(&mut self, r#fn: super::super::types::core::Handler, filter: ::core::option::Option<HookFilter>) -> super::super::types::core::Subscription;
+        impl rt::FromVal for HookFilter {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["component"])?;
+                ::core::result::Result::Ok(HookFilter {
+                    component: { cx.enter("component"); let r = rt::d_option(rt::field(f, "component"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
         }
+        impl rt::ToVal for HookFilter {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.component, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("component"), v)); }
+                rt::Val::Map(m)
+            }
+        }
+
 
         /// Validate the arguments of `vn:entities/entity-hooks#on-spawned` (ADR-0006 §8).
         pub fn validate_on_spawned_args(cx: &mut rt::Cx, r#fn: &super::super::types::core::Handler, filter: &::core::option::Option<HookFilter>) -> ::core::result::Result<(), rt::ValidationError> {
@@ -2290,6 +3071,17 @@ pub mod entities {
                 }
             }
         }
+        impl rt::FromVal for DespawnReason {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for DespawnReason {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
+            }
+        }
 
         /// `vn:entities/entity-dispatch.leave-reason`, since 0.1.0.
         /// `@vn open`
@@ -2322,6 +3114,17 @@ pub mod entities {
                     "unload" => ::core::option::Option::Some(Self::Unload),
                     _ => ::core::option::Option::None,
                 }
+            }
+        }
+        impl rt::FromVal for LeaveReason {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for LeaveReason {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
             }
         }
 
@@ -2359,6 +3162,17 @@ pub mod entities {
                     "reload" => ::core::option::Option::Some(Self::Reload),
                     _ => ::core::option::Option::None,
                 }
+            }
+        }
+        impl rt::FromVal for ArriveReason {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for ArriveReason {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
             }
         }
 
@@ -2418,6 +3232,17 @@ pub mod entities {
                 }
             }
         }
+        impl rt::FromVal for SpaceChangeCause {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for SpaceChangeCause {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
+            }
+        }
 
         /// `vn:entities/entity-dispatch.entity-spawned`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -2430,6 +3255,21 @@ pub mod entities {
                 rt::int(cx, i128::from(self.entity.0), 1_i128, 9007199254740991_i128)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for EntitySpawned {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["entity"])?;
+                ::core::result::Result::Ok(EntitySpawned {
+                    entity: { cx.enter("entity"); let r = <super::super::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "entity"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for EntitySpawned {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.entity); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -2445,6 +3285,23 @@ pub mod entities {
                 rt::int(cx, i128::from(self.entity.0), 1_i128, 9007199254740991_i128)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for EntityDespawned {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["entity", "reason"])?;
+                ::core::result::Result::Ok(EntityDespawned {
+                    entity: { cx.enter("entity"); let r = <super::super::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "entity"), cx); cx.leave(); r? },
+                    reason: { cx.enter("reason"); let r = <DespawnReason as rt::FromVal>::from_val(rt::field(f, "reason"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for EntityDespawned {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.entity); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                let v = rt::ToVal::to_val(&self.reason); if !v.is_empty() { m.push((::std::string::String::from("reason"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -2469,6 +3326,25 @@ pub mod entities {
                 Ok(())
             }
         }
+        impl rt::FromVal for EntityLeaving {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["entity", "to", "reason"])?;
+                ::core::result::Result::Ok(EntityLeaving {
+                    entity: { cx.enter("entity"); let r = <super::super::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "entity"), cx); cx.leave(); r? },
+                    to: { cx.enter("to"); let r = rt::d_option(rt::field(f, "to"), cx, |v, cx| <super::super::types::server::SpaceRef as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    reason: { cx.enter("reason"); let r = <LeaveReason as rt::FromVal>::from_val(rt::field(f, "reason"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for EntityLeaving {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.entity); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                let v = rt::e_option(&self.to, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("to"), v)); }
+                let v = rt::ToVal::to_val(&self.reason); if !v.is_empty() { m.push((::std::string::String::from("reason"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:entities/entity-dispatch.entity-arrived`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -2490,6 +3366,25 @@ pub mod entities {
                 Ok(())
             }
         }
+        impl rt::FromVal for EntityArrived {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["entity", "from", "reason"])?;
+                ::core::result::Result::Ok(EntityArrived {
+                    entity: { cx.enter("entity"); let r = <super::super::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "entity"), cx); cx.leave(); r? },
+                    from: { cx.enter("from"); let r = rt::d_option(rt::field(f, "from"), cx, |v, cx| <super::super::types::server::SpaceRef as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    reason: { cx.enter("reason"); let r = <ArriveReason as rt::FromVal>::from_val(rt::field(f, "reason"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for EntityArrived {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.entity); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                let v = rt::e_option(&self.from, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("from"), v)); }
+                let v = rt::ToVal::to_val(&self.reason); if !v.is_empty() { m.push((::std::string::String::from("reason"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:entities/entity-dispatch.entity-space-changing`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -2507,6 +3402,25 @@ pub mod entities {
                 rt::Validate::validate_in(&self.to, cx)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for EntitySpaceChanging {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["entity", "to", "cause"])?;
+                ::core::result::Result::Ok(EntitySpaceChanging {
+                    entity: { cx.enter("entity"); let r = <super::super::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "entity"), cx); cx.leave(); r? },
+                    to: { cx.enter("to"); let r = <super::super::types::server::SpaceRef as rt::FromVal>::from_val(rt::field(f, "to"), cx); cx.leave(); r? },
+                    cause: { cx.enter("cause"); let r = <SpaceChangeCause as rt::FromVal>::from_val(rt::field(f, "cause"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for EntitySpaceChanging {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.entity); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                let v = rt::ToVal::to_val(&self.to); if !v.is_empty() { m.push((::std::string::String::from("to"), v)); }
+                let v = rt::ToVal::to_val(&self.cause); if !v.is_empty() { m.push((::std::string::String::from("cause"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -2532,21 +3446,64 @@ pub mod entities {
                 Ok(())
             }
         }
+        impl rt::FromVal for EntitySpaceChanged {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["entity", "from", "to", "cause"])?;
+                ::core::result::Result::Ok(EntitySpaceChanged {
+                    entity: { cx.enter("entity"); let r = <super::super::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "entity"), cx); cx.leave(); r? },
+                    from: { cx.enter("from"); let r = <super::super::types::server::SpaceRef as rt::FromVal>::from_val(rt::field(f, "from"), cx); cx.leave(); r? },
+                    to: { cx.enter("to"); let r = <super::super::types::server::SpaceRef as rt::FromVal>::from_val(rt::field(f, "to"), cx); cx.leave(); r? },
+                    cause: { cx.enter("cause"); let r = <SpaceChangeCause as rt::FromVal>::from_val(rt::field(f, "cause"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for EntitySpaceChanged {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.entity); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                let v = rt::ToVal::to_val(&self.from); if !v.is_empty() { m.push((::std::string::String::from("from"), v)); }
+                let v = rt::ToVal::to_val(&self.to); if !v.is_empty() { m.push((::std::string::String::from("to"), v)); }
+                let v = rt::ToVal::to_val(&self.cause); if !v.is_empty() { m.push((::std::string::String::from("cause"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Script side of `vn:entities/entity-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:entities/entity-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:entities/entity-dispatch#on-spawned`, since 0.1.0
-            fn on_spawned(&mut self, ev: EntitySpawned);
+            fn on_spawned(&self, ev: EntitySpawned);
             /// `vn:entities/entity-dispatch#on-despawned`, since 0.1.0
-            fn on_despawned(&mut self, ev: EntityDespawned);
+            fn on_despawned(&self, ev: EntityDespawned);
             /// `vn:entities/entity-dispatch#on-leaving`, since 0.1.0
-            fn on_leaving(&mut self, ev: EntityLeaving);
+            fn on_leaving(&self, ev: EntityLeaving);
             /// `vn:entities/entity-dispatch#on-arrived`, since 0.1.0
-            fn on_arrived(&mut self, ev: EntityArrived);
+            fn on_arrived(&self, ev: EntityArrived);
             /// `vn:entities/entity-dispatch#on-space-changing`, since 0.1.0
-            fn on_space_changing(&mut self, ev: EntitySpaceChanging);
+            fn on_space_changing(&self, ev: EntitySpaceChanging);
             /// `vn:entities/entity-dispatch#on-space-changed`, since 0.1.0
-            fn on_space_changed(&mut self, ev: EntitySpaceChanged);
+            fn on_space_changed(&self, ev: EntitySpaceChanged);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:entities/entity-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_spawned(&self, ev: EntitySpawned) {
+                let _ = rt::Deliver::deliver(self, "vn:entities/entity-dispatch#on-spawned", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
+            fn on_despawned(&self, ev: EntityDespawned) {
+                let _ = rt::Deliver::deliver(self, "vn:entities/entity-dispatch#on-despawned", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
+            fn on_leaving(&self, ev: EntityLeaving) {
+                let _ = rt::Deliver::deliver(self, "vn:entities/entity-dispatch#on-leaving", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
+            fn on_arrived(&self, ev: EntityArrived) {
+                let _ = rt::Deliver::deliver(self, "vn:entities/entity-dispatch#on-arrived", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
+            fn on_space_changing(&self, ev: EntitySpaceChanging) {
+                let _ = rt::Deliver::deliver(self, "vn:entities/entity-dispatch#on-space-changing", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
+            fn on_space_changed(&self, ev: EntitySpaceChanged) {
+                let _ = rt::Deliver::deliver(self, "vn:entities/entity-dispatch#on-space-changed", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
         }
 
         /// Validate the arguments of `vn:entities/entity-dispatch#on-spawned` (ADR-0006 §8).
@@ -2629,24 +3586,24 @@ pub mod entities {
             ],
         };
 
-        /// Host side of `vn:entities/view`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:entities/view`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:entities/view#exists`, since 0.1.0; `@vn cost=cheap`
-            fn exists(&mut self, e: super::super::types::core::EntityId) -> bool;
+            fn exists(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> bool;
             /// `vn:entities/view#position`, since 0.1.0; `@vn cost=cheap`
-            fn position(&mut self, e: super::super::types::core::EntityId) -> ::core::option::Option<super::super::types::core::Vec3>;
+            fn position(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> ::core::option::Option<super::super::types::core::Vec3>;
             /// A component replicated to this client (`replicate=owner|nearby|space`).
             ///
             /// `vn:entities/view#component`, since 0.1.0; `@vn cost=cheap payload=result typed=schema`
-            fn component(&mut self, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> ::core::option::Option<::std::vec::Vec<u8>>;
+            fn component(&self, ctx: &Ctx, e: super::super::types::core::EntityId, schema: super::super::types::core::SchemaId) -> ::core::option::Option<rt::Val>;
             /// This client's player.
             ///
             /// `vn:entities/view#local-player`, since 0.1.0; `@vn cost=cheap`
-            fn local_player(&mut self) -> super::super::types::core::PlayerId;
+            fn local_player(&self, ctx: &Ctx) -> super::super::types::core::PlayerId;
             /// This client's ped, once spawned.
             ///
             /// `vn:entities/view#local-ped`, since 0.1.0; `@vn cost=cheap`
-            fn local_ped(&mut self) -> ::core::option::Option<super::super::types::core::EntityId>;
+            fn local_ped(&self, ctx: &Ctx) -> ::core::option::Option<super::super::types::core::EntityId>;
         }
 
         /// Validate the arguments of `vn:entities/view#exists` (ADR-0006 §8).
@@ -2733,17 +3690,6 @@ pub mod timers {
             ],
         };
 
-        /// Host side of `vn:timers/timers`: implemented by the server and the client core.
-        pub trait Host {
-            /// Run `fn` once after `ms`.
-            ///
-            /// `vn:timers/timers#after`, since 0.1.0; `@vn cost=cheap handler=fn:timers-dispatch.on-timer`
-            fn after(&mut self, ms: u32, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-            /// Run `fn` every `ms` (>= one tick on sim).
-            ///
-            /// `vn:timers/timers#every`, since 0.1.0; `@vn cost=cheap handler=fn:timers-dispatch.on-timer`
-            fn every(&mut self, ms: u32, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-        }
 
         /// Validate the arguments of `vn:timers/timers#after` (ADR-0006 §8).
         pub fn validate_after_args(cx: &mut rt::Cx, ms: &u32, r#fn: &super::super::types::core::Handler) -> ::core::result::Result<(), rt::ValidationError> {
@@ -2789,10 +3735,17 @@ pub mod timers {
             ],
         };
 
-        /// Script side of `vn:timers/timers-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:timers/timers-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:timers/timers-dispatch#on-timer`, since 0.1.0
-            fn on_timer(&mut self);
+            fn on_timer(&self);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:timers/timers-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_timer(&self) {
+                let _ = rt::Deliver::deliver(self, "vn:timers/timers-dispatch#on-timer", ::std::vec![]);
+            }
         }
     }
 
@@ -2832,23 +3785,15 @@ pub mod timers {
         /// `@vn max-len=64`
         pub type TimerName = ::std::string::String;
 
-        /// Host side of `vn:timers/entity-timers`: implemented by the server and the client core.
-        pub trait Host {
-            /// Run `fn` at `hz` per second on this executor; pair it with `world.query` (SR7).
-            ///
-            /// `vn:timers/entity-timers#tick`, since 0.1.0; `@vn cost=normal handler=fn:entity-timers-dispatch.on-tick`
-            fn tick(&mut self, hz: u8, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+        /// Host side of `vn:timers/entity-timers`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Arm a named entity timer; `payload` <= 256 B is delivered to `on-entity-timer` handlers.
             /// Re-arming a name replaces it. Needs authority.
             ///
             /// `vn:timers/entity-timers#arm`, since 0.1.0; `@vn cost=cheap`
-            fn arm(&mut self, e: super::super::types::core::EntityId, name: TimerName, ms: u32, repeat: bool, payload: ::std::vec::Vec<u8>) -> ::core::result::Result<(), super::super::entities::entities::EntityError>;
+            fn arm(&self, ctx: &Ctx, e: super::super::types::core::EntityId, name: TimerName, ms: u32, repeat: bool, payload: ::std::vec::Vec<u8>) -> ::core::result::Result<(), super::super::entities::entities::EntityError>;
             /// `vn:timers/entity-timers#disarm`, since 0.1.0; `@vn cost=cheap`
-            fn disarm(&mut self, e: super::super::types::core::EntityId, name: TimerName) -> ::core::result::Result<bool, super::super::entities::entities::EntityError>;
-            /// Handle the entity timers called `name` (registered again on `resource.start`).
-            ///
-            /// `vn:timers/entity-timers#on-fired`, since 0.1.0; `@vn handler=fn:entity-timers-dispatch.on-entity-timer`
-            fn on_fired(&mut self, name: TimerName, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn disarm(&self, ctx: &Ctx, e: super::super::types::core::EntityId, name: TimerName) -> ::core::result::Result<bool, super::super::entities::entities::EntityError>;
         }
 
         /// Validate the arguments of `vn:timers/entity-timers#tick` (ADR-0006 §8).
@@ -2938,12 +3883,22 @@ pub mod timers {
             ],
         };
 
-        /// Script side of `vn:timers/entity-timers-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:timers/entity-timers-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:timers/entity-timers-dispatch#on-tick`, since 0.1.0
-            fn on_tick(&mut self, tick: super::super::types::core::Tick);
+            fn on_tick(&self, tick: super::super::types::core::Tick);
             /// `vn:timers/entity-timers-dispatch#on-entity-timer`, since 0.1.0
-            fn on_entity_timer(&mut self, e: super::super::types::core::EntityId, payload: ::std::vec::Vec<u8>);
+            fn on_entity_timer(&self, e: super::super::types::core::EntityId, payload: ::std::vec::Vec<u8>);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:timers/entity-timers-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_tick(&self, tick: super::super::types::core::Tick) {
+                let _ = rt::Deliver::deliver(self, "vn:timers/entity-timers-dispatch#on-tick", ::std::vec![rt::ToVal::to_val(&tick)]);
+            }
+            fn on_entity_timer(&self, e: super::super::types::core::EntityId, payload: ::std::vec::Vec<u8>) {
+                let _ = rt::Deliver::deliver(self, "vn:timers/entity-timers-dispatch#on-entity-timer", ::std::vec![rt::ToVal::to_val(&e), rt::Val::Bytes((&payload).clone())]);
+            }
         }
 
         /// Validate the arguments of `vn:timers/entity-timers-dispatch#on-tick` (ADR-0006 §8).
@@ -3032,6 +3987,26 @@ pub mod state {
                 Ok(())
             }
         }
+        impl rt::FromVal for Scope {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "space" => { cx.enter("space"); let r = <super::super::types::server::SpaceRef as rt::FromVal>::from_val(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Space(r?)) }
+                    "region" => { cx.enter("region"); let r = rt::d_u16(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Region(r?)) }
+                    "world" => ::core::result::Result::Ok(Self::World),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for Scope {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Space(x) => rt::e_case("space", ::core::option::Option::Some(rt::ToVal::to_val(x))),
+                    Self::Region(x) => rt::e_case("region", ::core::option::Option::Some(rt::Val::Num(f64::from(*x)))),
+                    Self::World => rt::e_case("world", ::core::option::Option::None),
+                }
+            }
+        }
 
         /// A record version for compare-and-set.
         ///
@@ -3039,6 +4014,16 @@ pub mod state {
         /// `@vn safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct StateVersion(pub u64);
+        impl rt::FromVal for StateVersion {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(StateVersion)
+            }
+        }
+        impl rt::ToVal for StateVersion {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// A record key inside one (scope, schema); empty for singletons.
         ///
@@ -3079,31 +4064,51 @@ pub mod state {
                 Ok(())
             }
         }
+        impl rt::FromVal for StateError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "conflict" => { cx.enter("conflict"); let r = <StateVersion as rt::FromVal>::from_val(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Conflict(r?)) }
+                    "too-large" => ::core::result::Result::Ok(Self::TooLarge),
+                    "rate-limited" => ::core::result::Result::Ok(Self::RateLimited),
+                    "not-hosted" => ::core::result::Result::Ok(Self::NotHosted),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for StateError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Conflict(x) => rt::e_case("conflict", ::core::option::Option::Some(rt::ToVal::to_val(x))),
+                    Self::TooLarge => rt::e_case("too-large", ::core::option::Option::None),
+                    Self::RateLimited => rt::e_case("rate-limited", ::core::option::Option::None),
+                    Self::NotHosted => rt::e_case("not-hosted", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:state/state`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:state/state`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// The executor-local view (<= 250 ms stale \[INVENTED\]); none if nothing is replicated here.
             ///
             /// `vn:state/state#view`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn cost=cheap payload=result typed=schema`
-            fn view(&mut self, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> ::core::option::Option<::std::vec::Vec<u8>>;
+            fn view(&self, ctx: &Ctx, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> ::core::option::Option<rt::Val>;
             /// The record authority's committed value and version.
             ///
             /// `vn:state/state#version`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn cost=normal typed=schema`
-            fn version(&mut self, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> rt::HostFuture<::core::result::Result<::core::option::Option<StateVersion>, StateError>>;
+            fn version(&self, ctx: &Ctx, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> rt::HostFuture<::core::result::Result<::core::option::Option<StateVersion>, StateError>>;
             /// Authoritative read.
             ///
             /// `vn:state/state#fetch`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn cost=normal payload=result typed=schema`
-            fn fetch(&mut self, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> rt::HostFuture<::core::result::Result<::core::option::Option<::std::vec::Vec<u8>>, StateError>>;
+            fn fetch(&self, ctx: &Ctx, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> rt::HostFuture<::core::result::Result<::core::option::Option<rt::Val>, StateError>>;
             /// Write; with `if-version` only if the record is still at that version.
             ///
             /// `vn:state/state#write`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn cost=normal mutating payload=payload typed=schema`
-            fn write(&mut self, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey, payload: ::std::vec::Vec<u8>, if_version: ::core::option::Option<StateVersion>) -> rt::HostFuture<::core::result::Result<StateVersion, StateError>>;
+            fn write(&self, ctx: &Ctx, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey, payload: rt::Val, if_version: ::core::option::Option<StateVersion>) -> rt::HostFuture<::core::result::Result<StateVersion, StateError>>;
             /// `vn:state/state#delete`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn cost=normal mutating typed=schema`
-            fn delete(&mut self, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> rt::HostFuture<::core::result::Result<(), StateError>>;
-            /// Changes of one record on this executor's view (also opts in to base-Space replication).
-            ///
-            /// `vn:state/state#subscribe`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn handler=fn:state-dispatch.on-change typed=schema`
-            fn subscribe(&mut self, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn delete(&self, ctx: &Ctx, scope: Scope, schema: super::super::types::core::SchemaId, key: StateKey) -> rt::HostFuture<::core::result::Result<(), StateError>>;
         }
 
         /// Validate the arguments of `vn:state/state#view` (ADR-0006 §8).
@@ -3160,7 +4165,7 @@ pub mod state {
             Ok(())
         }
         /// Validate a result of `vn:state/state#fetch` (plugin and service results, ADR-0006 §8).
-        pub fn validate_fetch_result(cx: &mut rt::Cx, result: &::core::result::Result<::core::option::Option<::std::vec::Vec<u8>>, StateError>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_fetch_result(cx: &mut rt::Cx, result: &::core::result::Result<::core::option::Option<rt::Val>, StateError>) -> ::core::result::Result<(), rt::ValidationError> {
             if let ::core::result::Result::Err(v2) = result {
                 rt::Validate::validate_in(v2, cx)?;
             }
@@ -3168,7 +4173,7 @@ pub mod state {
         }
 
         /// Validate the arguments of `vn:state/state#write` (ADR-0006 §8).
-        pub fn validate_write_args(cx: &mut rt::Cx, scope: &Scope, schema: &super::super::types::core::SchemaId, key: &StateKey, payload: &::std::vec::Vec<u8>, if_version: &::core::option::Option<StateVersion>) -> ::core::result::Result<(), rt::ValidationError> {
+        pub fn validate_write_args(cx: &mut rt::Cx, scope: &Scope, schema: &super::super::types::core::SchemaId, key: &StateKey, payload: &rt::Val, if_version: &::core::option::Option<StateVersion>) -> ::core::result::Result<(), rt::ValidationError> {
             cx.enter("scope");
             rt::Validate::validate_in(scope, cx)?;
             cx.leave();
@@ -3262,12 +4267,19 @@ pub mod state {
             ],
         };
 
-        /// Script side of `vn:state/state-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:state/state-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `payload` is none when the record was deleted.
             ///
             /// `vn:state/state-dispatch#on-change`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn payload=payload`
-            fn on_change(&mut self, payload: ::core::option::Option<::std::vec::Vec<u8>>);
+            fn on_change(&self, payload: ::core::option::Option<rt::Val>);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:state/state-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_change(&self, payload: ::core::option::Option<rt::Val>) {
+                let _ = rt::Deliver::deliver(self, "vn:state/state-dispatch#on-change", ::std::vec![rt::e_option(&payload, |v| (v).clone())]);
+            }
         }
     }
 
@@ -3299,12 +4311,10 @@ pub mod state {
             ],
         };
 
-        /// Host side of `vn:state/client-view`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:state/client-view`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:state/client-view#get`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn cost=cheap payload=result typed=schema`
-            fn get(&mut self, schema: super::super::types::core::SchemaId, key: ::std::string::String) -> ::core::option::Option<::std::vec::Vec<u8>>;
-            /// `vn:state/client-view#subscribe`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn handler=fn:client-view-dispatch.on-change typed=schema`
-            fn subscribe(&mut self, schema: super::super::types::core::SchemaId, key: ::std::string::String, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn get(&self, ctx: &Ctx, schema: super::super::types::core::SchemaId, key: ::std::string::String) -> ::core::option::Option<rt::Val>;
         }
 
         /// Validate the arguments of `vn:state/client-view#get` (ADR-0006 §8).
@@ -3357,10 +4367,17 @@ pub mod state {
             ],
         };
 
-        /// Script side of `vn:state/client-view-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:state/client-view-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:state/client-view-dispatch#on-change`, since 0.1.0; delivery: last committed value; may lose <= C; `@vn payload=payload`
-            fn on_change(&mut self, payload: ::core::option::Option<::std::vec::Vec<u8>>);
+            fn on_change(&self, payload: ::core::option::Option<rt::Val>);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:state/client-view-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_change(&self, payload: ::core::option::Option<rt::Val>) {
+                let _ = rt::Deliver::deliver(self, "vn:state/client-view-dispatch#on-change", ::std::vec![rt::e_option(&payload, |v| (v).clone())]);
+            }
         }
     }
 }
@@ -3427,6 +4444,25 @@ pub mod services {
                 Ok(())
             }
         }
+        impl rt::FromVal for CallOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["idem", "fence", "receipt"])?;
+                ::core::result::Result::Ok(CallOpts {
+                    idem: { cx.enter("idem"); let r = rt::d_option(rt::field(f, "idem"), cx, |v, cx| <super::super::types::core::IdemKey as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    fence: { cx.enter("fence"); let r = rt::d_option(rt::field(f, "fence"), cx, |v, cx| <super::super::types::core::Lease as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    receipt: { cx.enter("receipt"); let r = rt::d_option(rt::field(f, "receipt"), cx, |v, cx| <super::super::types::core::Receipt as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for CallOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.idem, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("idem"), v)); }
+                let v = rt::e_option(&self.fence, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("fence"), v)); }
+                let v = rt::e_option(&self.receipt, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("receipt"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// Framework errors of a call (the callee's own errors travel in its result).
         ///
@@ -3465,6 +4501,36 @@ pub mod services {
                 Ok(())
             }
         }
+        impl rt::FromVal for CallError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "timeout" => ::core::result::Result::Ok(Self::Timeout),
+                    "not-permitted" => ::core::result::Result::Ok(Self::NotPermitted),
+                    "unavailable" => ::core::result::Result::Ok(Self::Unavailable),
+                    "invalid-arguments" => ::core::result::Result::Ok(Self::InvalidArguments),
+                    "invalid-result" => ::core::result::Result::Ok(Self::InvalidResult),
+                    "stale-lease" => ::core::result::Result::Ok(Self::StaleLease),
+                    "receipt-rejected" => ::core::result::Result::Ok(Self::ReceiptRejected),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for CallError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Timeout => rt::e_case("timeout", ::core::option::Option::None),
+                    Self::NotPermitted => rt::e_case("not-permitted", ::core::option::Option::None),
+                    Self::Unavailable => rt::e_case("unavailable", ::core::option::Option::None),
+                    Self::InvalidArguments => rt::e_case("invalid-arguments", ::core::option::Option::None),
+                    Self::InvalidResult => rt::e_case("invalid-result", ::core::option::Option::None),
+                    Self::StaleLease => rt::e_case("stale-lease", ::core::option::Option::None),
+                    Self::ReceiptRejected => rt::e_case("receipt-rejected", ::core::option::Option::None),
+                }
+            }
+        }
     }
 
     /// Synchronous exports in one executor (C§5.2), between resources with a declared dependency.
@@ -3499,16 +4565,12 @@ pub mod services {
         /// `@vn max-len=64`
         pub type ExportName = ::std::string::String;
 
-        /// Host side of `vn:services/exports`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:services/exports`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Call `name` of `target` (checked against its `callers` ACL).
             ///
             /// `vn:services/exports#invoke`, since 0.1.0; delivery: synchronous in one executor; `@vn cost=normal`
-            fn invoke(&mut self, target: super::super::types::core::ResourceName, name: ExportName, args: ::std::vec::Vec<u8>) -> ::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>;
-            /// Provide `name`; called by the generated module of this resource's schema.
-            ///
-            /// `vn:services/exports#provide`, since 0.1.0; delivery: synchronous in one executor; `@vn handler=fn:exports-dispatch.on-invoke`
-            fn provide(&mut self, name: ExportName, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn invoke(&self, ctx: &Ctx, target: super::super::types::core::ResourceName, name: ExportName, args: ::std::vec::Vec<u8>) -> ::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>;
         }
 
         /// Validate the arguments of `vn:services/exports#invoke` (ADR-0006 §8).
@@ -3568,10 +4630,20 @@ pub mod services {
             ],
         };
 
-        /// Script side of `vn:services/exports-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:services/exports-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:services/exports-dispatch#on-invoke`, since 0.1.0
-            fn on_invoke(&mut self, caller: super::super::types::core::ResourceName, args: ::std::vec::Vec<u8>) -> ::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>;
+            fn on_invoke(&self, caller: super::super::types::core::ResourceName, args: ::std::vec::Vec<u8>) -> ::core::option::Option<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>;
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:services/exports-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_invoke(&self, caller: super::super::types::core::ResourceName, args: ::std::vec::Vec<u8>) -> ::core::option::Option<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>> {
+                let v = rt::Deliver::deliver(self, "vn:services/exports-dispatch#on-invoke", ::std::vec![rt::Val::Str((&caller).clone()), rt::Val::Bytes((&args).clone())])?;
+                let mut cx = rt::Cx::new("vn:services/exports-dispatch#on-invoke", false);
+                let cx = &mut cx;
+                (::core::result::Result::Err(cx.fail("type", ::std::string::String::from("this type is not accepted from scripts")))).ok()
+            }
         }
 
         /// Validate the arguments of `vn:services/exports-dispatch#on-invoke` (ADR-0006 §8).
@@ -3651,11 +4723,30 @@ pub mod services {
                 Ok(())
             }
         }
+        impl rt::FromVal for ServiceTarget {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["resource", "service", "key"])?;
+                ::core::result::Result::Ok(ServiceTarget {
+                    resource: { cx.enter("resource"); let r = rt::d_string(rt::field(f, "resource"), cx); cx.leave(); r? },
+                    service: { cx.enter("service"); let r = rt::d_string(rt::field(f, "service"), cx); cx.leave(); r? },
+                    key: { cx.enter("key"); let r = rt::d_option(rt::field(f, "key"), cx, |v, cx| rt::d_bytes(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for ServiceTarget {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.resource).clone()); if !v.is_empty() { m.push((::std::string::String::from("resource"), v)); }
+                let v = rt::Val::Str((&self.service).clone()); if !v.is_empty() { m.push((::std::string::String::from("service"), v)); }
+                let v = rt::e_option(&self.key, |v| rt::Val::Bytes((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("key"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:services/services`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:services/services`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:services/services#call`, since 0.1.0; delivery: at-least-once, one CallId, 20 s deadline; `@vn cost=expensive yields`
-            fn call(&mut self, target: ServiceTarget, method: MethodName, args: ::std::vec::Vec<u8>, opts: ::core::option::Option<super::call::CallOpts>) -> rt::HostFuture<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>;
+            fn call(&self, ctx: &Ctx, target: ServiceTarget, method: MethodName, args: ::std::vec::Vec<u8>, opts: ::core::option::Option<super::call::CallOpts>) -> rt::HostFuture<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>;
         }
 
         /// Validate the arguments of `vn:services/services#call` (ADR-0006 §8).
@@ -3712,13 +4803,6 @@ pub mod services {
             ],
         };
 
-        /// Host side of `vn:services/serving`: implemented by the server and the client core.
-        pub trait Host {
-            /// Called by the generated module of this resource's schema.
-            ///
-            /// `vn:services/serving#serve`, since 0.1.0; `@vn handler=fn:services-dispatch.on-call`
-            fn serve(&mut self, service: super::services::ServiceName, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-        }
 
         /// Validate the arguments of `vn:services/serving#serve` (ADR-0006 §8).
         pub fn validate_serve_args(cx: &mut rt::Cx, service: &super::services::ServiceName, r#fn: &super::super::types::core::Handler) -> ::core::result::Result<(), rt::ValidationError> {
@@ -3756,10 +4840,23 @@ pub mod services {
             ],
         };
 
-        /// Script side of `vn:services/services-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:services/services-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:services/services-dispatch#on-call`, since 0.1.0
-            fn on_call(&mut self, method: super::services::MethodName, args: ::std::vec::Vec<u8>, ctx: super::super::types::server::CallerContext) -> rt::HostFuture<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>;
+            fn on_call(&self, method: super::services::MethodName, args: ::std::vec::Vec<u8>, ctx: super::super::types::server::CallerContext) -> rt::HostFuture<::core::option::Option<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>>;
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:services/services-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_call(&self, method: super::services::MethodName, args: ::std::vec::Vec<u8>, ctx: super::super::types::server::CallerContext) -> rt::HostFuture<::core::option::Option<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>> {
+                let fut = rt::Deliver::deliver_async(self, "vn:services/services-dispatch#on-call", ::std::vec![rt::Val::Str((&method).clone()), rt::Val::Bytes((&args).clone()), rt::ToVal::to_val(&ctx)]);
+                ::std::boxed::Box::pin(async move {
+                    let v = fut.await?;
+                    let mut cx = rt::Cx::new("vn:services/services-dispatch#on-call", false);
+                    let cx = &mut cx;
+                    (::core::result::Result::Err(cx.fail("type", ::std::string::String::from("this type is not accepted from scripts")))).ok()
+                })
+            }
         }
 
         /// Validate the arguments of `vn:services/services-dispatch#on-call` (ADR-0006 §8).
@@ -3828,11 +4925,28 @@ pub mod services {
                 Ok(())
             }
         }
+        impl rt::FromVal for PluginTarget {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["plugin", "service"])?;
+                ::core::result::Result::Ok(PluginTarget {
+                    plugin: { cx.enter("plugin"); let r = rt::d_string(rt::field(f, "plugin"), cx); cx.leave(); r? },
+                    service: { cx.enter("service"); let r = rt::d_string(rt::field(f, "service"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for PluginTarget {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.plugin).clone()); if !v.is_empty() { m.push((::std::string::String::from("plugin"), v)); }
+                let v = rt::Val::Str((&self.service).clone()); if !v.is_empty() { m.push((::std::string::String::from("service"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:services/plugins`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:services/plugins`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:services/plugins#call`, since 0.1.0; delivery: at-least-once, one CallId, 20 s deadline; `@vn cost=expensive yields`
-            fn call(&mut self, target: PluginTarget, method: ::std::string::String, args: ::std::vec::Vec<u8>, opts: ::core::option::Option<super::call::CallOpts>) -> rt::HostFuture<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>;
+            fn call(&self, ctx: &Ctx, target: PluginTarget, method: ::std::string::String, args: ::std::vec::Vec<u8>, opts: ::core::option::Option<super::call::CallOpts>) -> rt::HostFuture<::core::result::Result<::std::vec::Vec<u8>, super::call::CallError>>;
         }
 
         /// Validate the arguments of `vn:services/plugins#call` (ADR-0006 §8).
@@ -3924,15 +5038,33 @@ pub mod client {
                 Ok(())
             }
         }
+        impl rt::FromVal for StorageError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "quota" => ::core::result::Result::Ok(Self::Quota),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for StorageError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Quota => rt::e_case("quota", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:client/storage`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:client/storage`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:client/storage#get`, since 0.1.0; `@vn cost=cheap`
-            fn get(&mut self, key: StorageKey) -> ::core::option::Option<::std::vec::Vec<u8>>;
+            fn get(&self, ctx: &Ctx, key: StorageKey) -> ::core::option::Option<::std::vec::Vec<u8>>;
             /// `vn:client/storage#set`, since 0.1.0; `@vn cost=normal`
-            fn set(&mut self, key: StorageKey, value: ::std::vec::Vec<u8>) -> ::core::result::Result<(), StorageError>;
+            fn set(&self, ctx: &Ctx, key: StorageKey, value: ::std::vec::Vec<u8>) -> ::core::result::Result<(), StorageError>;
             /// `vn:client/storage#delete`, since 0.1.0; `@vn cost=cheap`
-            fn delete(&mut self, key: StorageKey) -> bool;
+            fn delete(&self, ctx: &Ctx, key: StorageKey) -> bool;
         }
 
         /// Validate the arguments of `vn:client/storage#get` (ADR-0006 §8).
@@ -4037,12 +5169,26 @@ pub mod mgmt {
                 Ok(())
             }
         }
-
-        /// Host side of `vn:mgmt/commands`: implemented by the server and the client core.
-        pub trait Host {
-            /// `vn:mgmt/commands#register`, since 0.1.0; `@vn handler=fn:commands-dispatch.on-command`
-            fn register(&mut self, name: CommandName, opts: CommandOpts, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+        impl rt::FromVal for CommandOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["permission", "help", "console"])?;
+                ::core::result::Result::Ok(CommandOpts {
+                    permission: { cx.enter("permission"); let r = rt::d_option(rt::field(f, "permission"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    help: { cx.enter("help"); let r = rt::d_option(rt::field(f, "help"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    console: { cx.enter("console"); let r = rt::d_option(rt::field(f, "console"), cx, |v, cx| rt::d_bool(v, cx)); cx.leave(); r? },
+                })
+            }
         }
+        impl rt::ToVal for CommandOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.permission, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("permission"), v)); }
+                let v = rt::e_option(&self.help, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("help"), v)); }
+                let v = rt::e_option(&self.console, |v| rt::Val::Bool(*v)); if !v.is_empty() { m.push((::std::string::String::from("console"), v)); }
+                rt::Val::Map(m)
+            }
+        }
+
 
         /// Validate the arguments of `vn:mgmt/commands#register` (ADR-0006 §8).
         pub fn validate_register_args(cx: &mut rt::Cx, name: &CommandName, opts: &CommandOpts, r#fn: &super::super::types::core::Handler) -> ::core::result::Result<(), rt::ValidationError> {
@@ -4104,11 +5250,35 @@ pub mod mgmt {
                 Ok(())
             }
         }
+        impl rt::FromVal for Invocation {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["player", "args"])?;
+                ::core::result::Result::Ok(Invocation {
+                    player: { cx.enter("player"); let r = rt::d_option(rt::field(f, "player"), cx, |v, cx| <super::super::types::core::PlayerId as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    args: { cx.enter("args"); let r = rt::d_list(rt::field(f, "args"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Invocation {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.player, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("player"), v)); }
+                let v = rt::e_list(&self.args, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("args"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Script side of `vn:mgmt/commands-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:mgmt/commands-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:mgmt/commands-dispatch#on-command`, since 0.1.0
-            fn on_command(&mut self, inv: Invocation);
+            fn on_command(&self, inv: Invocation);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:mgmt/commands-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_command(&self, inv: Invocation) {
+                let _ = rt::Deliver::deliver(self, "vn:mgmt/commands-dispatch#on-command", ::std::vec![rt::ToVal::to_val(&inv)]);
+            }
         }
 
         /// Validate the arguments of `vn:mgmt/commands-dispatch#on-command` (ADR-0006 §8).
@@ -4173,6 +5343,25 @@ pub mod diag {
                 Ok(())
             }
         }
+        impl rt::FromVal for Frame {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["bundle", "chunk", "line"])?;
+                ::core::result::Result::Ok(Frame {
+                    bundle: { cx.enter("bundle"); let r = rt::d_u16(rt::field(f, "bundle"), cx); cx.leave(); r? },
+                    chunk: { cx.enter("chunk"); let r = rt::d_u16(rt::field(f, "chunk"), cx); cx.leave(); r? },
+                    line: { cx.enter("line"); let r = rt::d_u32(rt::field(f, "line"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Frame {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Num(f64::from(*&self.bundle)); if !v.is_empty() { m.push((::std::string::String::from("bundle"), v)); }
+                let v = rt::Val::Num(f64::from(*&self.chunk)); if !v.is_empty() { m.push((::std::string::String::from("chunk"), v)); }
+                let v = rt::Val::Num(f64::from(*&self.line)); if !v.is_empty() { m.push((::std::string::String::from("line"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:diag/report.error-report`, since 0.1.0.
         /// `@vn burst=5 dir=client->service max-bytes=3072 net-event rate=1/s`
@@ -4197,6 +5386,23 @@ pub mod diag {
                 }
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for ErrorReport {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["message", "frames"])?;
+                ::core::result::Result::Ok(ErrorReport {
+                    message: { cx.enter("message"); let r = rt::d_string(rt::field(f, "message"), cx); cx.leave(); r? },
+                    frames: { cx.enter("frames"); let r = rt::d_list(rt::field(f, "frames"), cx, |v, cx| <Frame as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for ErrorReport {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.message).clone()); if !v.is_empty() { m.push((::std::string::String::from("message"), v)); }
+                let v = rt::e_list(&self.frames, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("frames"), v)); }
+                rt::Val::Map(m)
             }
         }
         impl rt::Schema for ErrorReport {
@@ -4273,17 +5479,34 @@ pub mod spatial {
                 Ok(())
             }
         }
+        impl rt::FromVal for QueryOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["kind", "limit"])?;
+                ::core::result::Result::Ok(QueryOpts {
+                    kind: { cx.enter("kind"); let r = rt::d_option(rt::field(f, "kind"), cx, |v, cx| <super::super::entities::entities::EntityKind as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    limit: { cx.enter("limit"); let r = rt::d_option(rt::field(f, "limit"), cx, |v, cx| rt::d_u32(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for QueryOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.kind, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("kind"), v)); }
+                let v = rt::e_option(&self.limit, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("limit"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:spatial/query`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:spatial/query`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Entities mutually visible with `e` within `radius` metres.
             ///
             /// `vn:spatial/query#near`, since 0.1.0; `@vn cost=normal max-results=256 spatial`
-            fn near(&mut self, e: super::super::types::core::EntityId, radius: f32, opts: ::core::option::Option<QueryOpts>) -> ::std::vec::Vec<super::super::types::core::EntityId>;
+            fn near(&self, ctx: &Ctx, e: super::super::types::core::EntityId, radius: f32, opts: ::core::option::Option<QueryOpts>) -> ::std::vec::Vec<super::super::types::core::EntityId>;
             /// Entities hosted here in `space` within `radius` of `center`.
             ///
             /// `vn:spatial/query#in-radius`, since 0.1.0; `@vn cost=expensive max-results=256 spatial`
-            fn in_radius(&mut self, space: super::super::types::server::SpaceRef, center: super::super::types::core::Vec3, radius: f32, opts: ::core::option::Option<QueryOpts>) -> ::std::vec::Vec<super::super::types::core::EntityId>;
+            fn in_radius(&self, ctx: &Ctx, space: super::super::types::server::SpaceRef, center: super::super::types::core::Vec3, radius: f32, opts: ::core::option::Option<QueryOpts>) -> ::std::vec::Vec<super::super::types::core::EntityId>;
         }
 
         /// Validate the arguments of `vn:spatial/query#near` (ADR-0006 §8).
@@ -4383,23 +5606,32 @@ pub mod spatial {
                 Ok(())
             }
         }
+        impl rt::FromVal for AreaFilter {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["set"])?;
+                ::core::result::Result::Ok(AreaFilter {
+                    set: { cx.enter("set"); let r = rt::d_string(rt::field(f, "set"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for AreaFilter {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.set).clone()); if !v.is_empty() { m.push((::std::string::String::from("set"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:spatial/areas`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:spatial/areas`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Static geometry only: is `e` within `radius` of an area of `set` (ADR-0004 §e)?
             ///
             /// `vn:spatial/areas#near`, since 0.1.0; `@vn cost=cheap`
-            fn near(&mut self, e: super::super::types::core::EntityId, set: super::super::types::server::AreaSet, radius: f32) -> bool;
+            fn near(&self, ctx: &Ctx, e: super::super::types::core::EntityId, set: super::super::types::server::AreaSet, radius: f32) -> bool;
             /// The area of `set` containing `pos`, if any.
             ///
             /// `vn:spatial/areas#at`, since 0.1.0; `@vn cost=cheap`
-            fn at(&mut self, set: super::super::types::server::AreaSet, pos: super::super::types::core::Vec3) -> ::core::option::Option<::std::string::String>;
-            /// ~2 Hz; only for subscribed sets.
-            ///
-            /// `vn:spatial/areas#on-enter`, since 0.1.0; `@vn handler=fn:areas-dispatch.on-enter hook=area.enter`
-            fn on_enter(&mut self, r#fn: super::super::types::core::Handler, filter: AreaFilter) -> super::super::types::core::Subscription;
-            /// `vn:spatial/areas#on-leave`, since 0.1.0; `@vn handler=fn:areas-dispatch.on-leave hook=area.leave`
-            fn on_leave(&mut self, r#fn: super::super::types::core::Handler, filter: AreaFilter) -> super::super::types::core::Subscription;
+            fn at(&self, ctx: &Ctx, set: super::super::types::server::AreaSet, pos: super::super::types::core::Vec3) -> ::core::option::Option<::std::string::String>;
         }
 
         /// Validate the arguments of `vn:spatial/areas#near` (ADR-0006 §8).
@@ -4490,13 +5722,42 @@ pub mod spatial {
                 Ok(())
             }
         }
+        impl rt::FromVal for AreaEvent {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["entity", "set", "area"])?;
+                ::core::result::Result::Ok(AreaEvent {
+                    entity: { cx.enter("entity"); let r = <super::super::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "entity"), cx); cx.leave(); r? },
+                    set: { cx.enter("set"); let r = rt::d_string(rt::field(f, "set"), cx); cx.leave(); r? },
+                    area: { cx.enter("area"); let r = rt::d_string(rt::field(f, "area"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for AreaEvent {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.entity); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                let v = rt::Val::Str((&self.set).clone()); if !v.is_empty() { m.push((::std::string::String::from("set"), v)); }
+                let v = rt::Val::Str((&self.area).clone()); if !v.is_empty() { m.push((::std::string::String::from("area"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Script side of `vn:spatial/areas-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:spatial/areas-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:spatial/areas-dispatch#on-enter`, since 0.1.0
-            fn on_enter(&mut self, ev: AreaEvent);
+            fn on_enter(&self, ev: AreaEvent);
             /// `vn:spatial/areas-dispatch#on-leave`, since 0.1.0
-            fn on_leave(&mut self, ev: AreaEvent);
+            fn on_leave(&self, ev: AreaEvent);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:spatial/areas-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_enter(&self, ev: AreaEvent) {
+                let _ = rt::Deliver::deliver(self, "vn:spatial/areas-dispatch#on-enter", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
+            fn on_leave(&self, ev: AreaEvent) {
+                let _ = rt::Deliver::deliver(self, "vn:spatial/areas-dispatch#on-leave", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
         }
 
         /// Validate the arguments of `vn:spatial/areas-dispatch#on-enter` (ADR-0006 §8).
@@ -4545,20 +5806,16 @@ pub mod spatial {
             ],
         };
 
-        /// Host side of `vn:spatial/spaces`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:spatial/spaces`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// The base Space (id 1).
             ///
             /// `vn:spatial/spaces#base`, since 0.1.0; `@vn cost=cheap`
-            fn base(&mut self) -> super::super::types::server::SpaceRef;
+            fn base(&self, ctx: &Ctx) -> super::super::types::server::SpaceRef;
             /// The Space `e` is in (`e.space`, ADR-0004 §d.3).
             ///
             /// `vn:spatial/spaces#of`, unstable (feature `vn-layers`); `@vn cost=cheap`
-            fn of(&mut self, e: super::super::types::core::EntityId) -> ::core::option::Option<super::super::types::server::SpaceRef>;
-            /// `space.closing`: DRAINING started, or an interior copy or Instance closes.
-            ///
-            /// `vn:spatial/spaces#on-closing`, since 0.1.0; `@vn handler=fn:spaces-dispatch.on-closing hook=space.closing`
-            fn on_closing(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn of(&self, ctx: &Ctx, e: super::super::types::core::EntityId) -> ::core::option::Option<super::super::types::server::SpaceRef>;
         }
 
         /// Validate a result of `vn:spatial/spaces#base` (plugin and service results, ADR-0006 §8).
@@ -4627,11 +5884,35 @@ pub mod spatial {
                 Ok(())
             }
         }
+        impl rt::FromVal for SpaceClosing {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["space", "deadline"])?;
+                ::core::result::Result::Ok(SpaceClosing {
+                    space: { cx.enter("space"); let r = <super::super::types::server::SpaceRef as rt::FromVal>::from_val(rt::field(f, "space"), cx); cx.leave(); r? },
+                    deadline: { cx.enter("deadline"); let r = <super::super::types::core::TimeMs as rt::FromVal>::from_val(rt::field(f, "deadline"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for SpaceClosing {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.space); if !v.is_empty() { m.push((::std::string::String::from("space"), v)); }
+                let v = rt::ToVal::to_val(&self.deadline); if !v.is_empty() { m.push((::std::string::String::from("deadline"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Script side of `vn:spatial/spaces-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:spatial/spaces-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:spatial/spaces-dispatch#on-closing`, since 0.1.0
-            fn on_closing(&mut self, ev: SpaceClosing);
+            fn on_closing(&self, ev: SpaceClosing);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:spatial/spaces-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_closing(&self, ev: SpaceClosing) {
+                let _ = rt::Deliver::deliver(self, "vn:spatial/spaces-dispatch#on-closing", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
         }
 
         /// Validate the arguments of `vn:spatial/spaces-dispatch#on-closing` (ADR-0006 §8).
@@ -4696,6 +5977,23 @@ pub mod connect {
                 Ok(())
             }
         }
+        impl rt::FromVal for Claim {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["key", "value"])?;
+                ::core::result::Result::Ok(Claim {
+                    key: { cx.enter("key"); let r = rt::d_string(rt::field(f, "key"), cx); cx.leave(); r? },
+                    value: { cx.enter("value"); let r = rt::d_string(rt::field(f, "value"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Claim {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.key).clone()); if !v.is_empty() { m.push((::std::string::String::from("key"), v)); }
+                let v = rt::Val::Str((&self.value).clone()); if !v.is_empty() { m.push((::std::string::String::from("value"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:connect/identity-provider.identity-error`, since 0.1.0.
         /// `@vn open`
@@ -4725,6 +6023,17 @@ pub mod connect {
                     "expired" => ::core::option::Option::Some(Self::Expired),
                     _ => ::core::option::Option::None,
                 }
+            }
+        }
+        impl rt::FromVal for IdentityError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for IdentityError {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
             }
         }
 
@@ -4787,17 +6096,6 @@ pub mod connect {
             ],
         };
 
-        /// Host side of `vn:connect/connection`: implemented by the server and the client core.
-        pub trait Host {
-            /// Only one handler per world; refused unless world config names this resource (J3).
-            ///
-            /// `vn:connect/connection#on-request`, since 0.1.0; `@vn handler=fn:hooks.on-request`
-            fn on_request(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-            /// Optional; orders deferred joins in a full world (J4).
-            ///
-            /// `vn:connect/connection#on-waitlist`, since 0.1.0; `@vn handler=fn:hooks.on-waitlist`
-            fn on_waitlist(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-        }
     }
 
     /// One handler per world, a service method or a plugin (J3, J4). A handler that throws or exceeds
@@ -4875,6 +6173,24 @@ pub mod connect {
                 Ok(())
             }
         }
+        impl rt::FromVal for Message {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "text" => { cx.enter("text"); let r = rt::d_string(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Text(r?)) }
+                    "card" => { cx.enter("card"); let r = rt::d_string(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Card(r?)) }
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for Message {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Text(x) => rt::e_case("text", ::core::option::Option::Some(rt::Val::Str((x).clone()))),
+                    Self::Card(x) => rt::e_case("card", ::core::option::Option::Some(rt::Val::Str((x).clone()))),
+                }
+            }
+        }
 
         /// A deferred join; decide within 5 min \[INVENTED\].
         ///
@@ -4883,6 +6199,16 @@ pub mod connect {
         pub struct PendingJoin {
             /// The host's handle representation (node-local, never on the wire).
             pub rep: u32,
+        }
+        impl rt::FromVal for PendingJoin {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u32(v, cx).map(|rep| Self { rep })
+            }
+        }
+        impl rt::ToVal for PendingJoin {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(f64::from(self.rep))
+            }
         }
 
         /// `vn:connect/hooks.decision`, since 0.1.0.
@@ -4910,21 +6236,55 @@ pub mod connect {
                 Ok(())
             }
         }
+        impl rt::FromVal for Decision {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "accept" => ::core::result::Result::Ok(Self::Accept),
+                    "deny" => { cx.enter("deny"); let r = <Message as rt::FromVal>::from_val(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Deny(r?)) }
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for Decision {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Accept => rt::e_case("accept", ::core::option::Option::None),
+                    Self::Deny(x) => rt::e_case("deny", ::core::option::Option::Some(rt::ToVal::to_val(x))),
+                }
+            }
+        }
 
-        /// Script side of `vn:connect/hooks`: the binding delivers these into the VM.
+        /// Script side of `vn:connect/hooks`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:connect/hooks#on-request`, since 0.1.0
-            fn on_request(&mut self, player: super::super::types::core::PlayerId, claims: ::std::vec::Vec<super::identity_provider::Claim>, build: ::std::string::String, join: &PendingJoin) -> rt::HostFuture<Decision>;
+            fn on_request(&self, player: super::super::types::core::PlayerId, claims: ::std::vec::Vec<super::identity_provider::Claim>, build: ::std::string::String, join: &PendingJoin) -> rt::HostFuture<::core::option::Option<Decision>>;
             /// Lower rank is admitted first.
             ///
             /// `vn:connect/hooks#on-waitlist`, since 0.1.0
-            fn on_waitlist(&mut self, player: super::super::types::core::PlayerId, since: super::super::types::core::TimeMs) -> rt::HostFuture<i32>;
-            /// `vn:connect/hooks#pending-join.defer`, since 0.1.0
-            fn pending_join_defer(&mut self, this: &PendingJoin, m: Message);
-            /// `vn:connect/hooks#pending-join.update`, since 0.1.0
-            fn pending_join_update(&mut self, this: &PendingJoin, m: Message);
-            /// Release a `pending-join` handle (the script dropped or disposed it).
-            fn pending_join_drop(&mut self, this: PendingJoin);
+            fn on_waitlist(&self, player: super::super::types::core::PlayerId, since: super::super::types::core::TimeMs) -> rt::HostFuture<::core::option::Option<i32>>;
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:connect/hooks` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_request(&self, player: super::super::types::core::PlayerId, claims: ::std::vec::Vec<super::identity_provider::Claim>, build: ::std::string::String, join: &PendingJoin) -> rt::HostFuture<::core::option::Option<Decision>> {
+                let fut = rt::Deliver::deliver_async(self, "vn:connect/hooks#on-request", ::std::vec![rt::ToVal::to_val(&player), rt::e_list(&claims, |v| rt::ToVal::to_val(v)), rt::Val::Str((&build).clone()), rt::Val::Nil]);
+                ::std::boxed::Box::pin(async move {
+                    let v = fut.await?;
+                    let mut cx = rt::Cx::new("vn:connect/hooks#on-request", false);
+                    let cx = &mut cx;
+                    (<Decision as rt::FromVal>::from_val(&v, cx)).ok()
+                })
+            }
+            fn on_waitlist(&self, player: super::super::types::core::PlayerId, since: super::super::types::core::TimeMs) -> rt::HostFuture<::core::option::Option<i32>> {
+                let fut = rt::Deliver::deliver_async(self, "vn:connect/hooks#on-waitlist", ::std::vec![rt::ToVal::to_val(&player), rt::ToVal::to_val(&since)]);
+                ::std::boxed::Box::pin(async move {
+                    let v = fut.await?;
+                    let mut cx = rt::Cx::new("vn:connect/hooks#on-waitlist", false);
+                    let cx = &mut cx;
+                    (rt::d_i32(&v, cx)).ok()
+                })
+            }
         }
 
         /// Validate the arguments of `vn:connect/hooks#on-request` (ADR-0006 §8).
@@ -5010,24 +6370,16 @@ pub mod players {
             ],
         };
 
-        /// Host side of `vn:players/players`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:players/players`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:players/players#is-online`, since 0.1.0; `@vn cost=cheap`
-            fn is_online(&mut self, p: super::super::types::core::PlayerId) -> bool;
+            fn is_online(&self, ctx: &Ctx, p: super::super::types::core::PlayerId) -> bool;
             /// The player's ped, if spawned and hosted or ghosted here.
             ///
             /// `vn:players/players#ped`, since 0.1.0; `@vn cost=cheap`
-            fn ped(&mut self, p: super::super::types::core::PlayerId) -> ::core::option::Option<super::super::types::core::EntityId>;
+            fn ped(&self, ctx: &Ctx, p: super::super::types::core::PlayerId) -> ::core::option::Option<super::super::types::core::EntityId>;
             /// `vn:players/players#session`, since 0.1.0; `@vn cost=cheap`
-            fn session(&mut self, p: super::super::types::core::PlayerId) -> ::core::option::Option<super::super::types::core::SessionId>;
-            /// Once per session.
-            ///
-            /// `vn:players/players#on-joined`, since 0.1.0; `@vn handler=fn:players-dispatch.on-joined hook=player.joined`
-            fn on_joined(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
-            /// Once per session.
-            ///
-            /// `vn:players/players#on-left`, since 0.1.0; `@vn handler=fn:players-dispatch.on-left hook=player.left`
-            fn on_left(&mut self, r#fn: super::super::types::core::Handler) -> super::super::types::core::Subscription;
+            fn session(&self, ctx: &Ctx, p: super::super::types::core::PlayerId) -> ::core::option::Option<super::super::types::core::SessionId>;
         }
 
         /// Validate the arguments of `vn:players/players#is-online` (ADR-0006 §8).
@@ -5114,6 +6466,23 @@ pub mod players {
                 Ok(())
             }
         }
+        impl rt::FromVal for PlayerJoined {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["player", "session"])?;
+                ::core::result::Result::Ok(PlayerJoined {
+                    player: { cx.enter("player"); let r = <super::super::types::core::PlayerId as rt::FromVal>::from_val(rt::field(f, "player"), cx); cx.leave(); r? },
+                    session: { cx.enter("session"); let r = <super::super::types::core::SessionId as rt::FromVal>::from_val(rt::field(f, "session"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for PlayerJoined {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.player); if !v.is_empty() { m.push((::std::string::String::from("player"), v)); }
+                let v = rt::ToVal::to_val(&self.session); if !v.is_empty() { m.push((::std::string::String::from("session"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:players/players-dispatch.left-reason`, since 0.1.0.
         /// `@vn open`
@@ -5151,6 +6520,17 @@ pub mod players {
                 }
             }
         }
+        impl rt::FromVal for LeftReason {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for LeftReason {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
+            }
+        }
 
         /// `vn:players/players-dispatch.player-left`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -5170,13 +6550,42 @@ pub mod players {
                 Ok(())
             }
         }
+        impl rt::FromVal for PlayerLeft {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["player", "session", "reason"])?;
+                ::core::result::Result::Ok(PlayerLeft {
+                    player: { cx.enter("player"); let r = <super::super::types::core::PlayerId as rt::FromVal>::from_val(rt::field(f, "player"), cx); cx.leave(); r? },
+                    session: { cx.enter("session"); let r = <super::super::types::core::SessionId as rt::FromVal>::from_val(rt::field(f, "session"), cx); cx.leave(); r? },
+                    reason: { cx.enter("reason"); let r = <LeftReason as rt::FromVal>::from_val(rt::field(f, "reason"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for PlayerLeft {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.player); if !v.is_empty() { m.push((::std::string::String::from("player"), v)); }
+                let v = rt::ToVal::to_val(&self.session); if !v.is_empty() { m.push((::std::string::String::from("session"), v)); }
+                let v = rt::ToVal::to_val(&self.reason); if !v.is_empty() { m.push((::std::string::String::from("reason"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Script side of `vn:players/players-dispatch`: the binding delivers these into the VM.
+        /// Script side of `vn:players/players-dispatch`: the runtime delivers these into the VM (implemented for every `rt::Deliver`; `None` when no handler ran or its result did not decode).
         pub trait Dispatch {
             /// `vn:players/players-dispatch#on-joined`, since 0.1.0
-            fn on_joined(&mut self, ev: PlayerJoined);
+            fn on_joined(&self, ev: PlayerJoined);
             /// `vn:players/players-dispatch#on-left`, since 0.1.0
-            fn on_left(&mut self, ev: PlayerLeft);
+            fn on_left(&self, ev: PlayerLeft);
+        }
+
+        /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:players/players-dispatch` to the handlers scripts registered.
+        impl<D: rt::Deliver + ?Sized> Dispatch for D {
+            fn on_joined(&self, ev: PlayerJoined) {
+                let _ = rt::Deliver::deliver(self, "vn:players/players-dispatch#on-joined", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
+            fn on_left(&self, ev: PlayerLeft) {
+                let _ = rt::Deliver::deliver(self, "vn:players/players-dispatch#on-left", ::std::vec![rt::ToVal::to_val(&ev)]);
+            }
         }
 
         /// Validate the arguments of `vn:players/players-dispatch#on-joined` (ADR-0006 §8).
@@ -5248,13 +6657,33 @@ pub mod players {
                 Ok(())
             }
         }
+        impl rt::FromVal for KickError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "not-online" => ::core::result::Result::Ok(Self::NotOnline),
+                    "not-permitted" => ::core::result::Result::Ok(Self::NotPermitted),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for KickError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::NotOnline => rt::e_case("not-online", ::core::option::Option::None),
+                    Self::NotPermitted => rt::e_case("not-permitted", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:players/sessions`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:players/sessions`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Plain text <= 512 B shown to the player.
             ///
             /// `vn:players/sessions#kick`, since 0.1.0; delivery: at-least-once, one CallId (P3); `@vn cost=normal mutating`
-            fn kick(&mut self, p: super::super::types::core::PlayerId, reason: ::std::string::String) -> rt::HostFuture<::core::result::Result<(), KickError>>;
+            fn kick(&self, ctx: &Ctx, p: super::super::types::core::PlayerId, reason: ::std::string::String) -> rt::HostFuture<::core::result::Result<(), KickError>>;
         }
 
         /// Validate the arguments of `vn:players/sessions#kick` (ADR-0006 §8).
@@ -5306,18 +6735,18 @@ pub mod players {
             ],
         };
 
-        /// Host side of `vn:players/identity`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:players/identity`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:players/identity#claims`, since 0.1.0; `@vn cost=normal`
-            fn claims(&mut self, p: super::super::types::core::PlayerId) -> rt::HostFuture<::std::vec::Vec<super::super::connect::identity_provider::Claim>>;
+            fn claims(&self, ctx: &Ctx, p: super::super::types::core::PlayerId) -> rt::HostFuture<::std::vec::Vec<super::super::connect::identity_provider::Claim>>;
             /// The connecting address as the gateway saw it.
             ///
             /// `vn:players/identity#ip`, since 0.1.0; `@vn capability=identity.ip cost=normal`
-            fn ip(&mut self, p: super::super::types::core::PlayerId) -> rt::HostFuture<::core::option::Option<::std::string::String>>;
+            fn ip(&self, ctx: &Ctx, p: super::super::types::core::PlayerId) -> rt::HostFuture<::core::option::Option<::std::string::String>>;
             /// The opaque AccountId (J1).
             ///
             /// `vn:players/identity#account`, since 0.1.0; `@vn capability=identity.account cost=normal`
-            fn account(&mut self, p: super::super::types::core::PlayerId) -> rt::HostFuture<::core::option::Option<::std::string::String>>;
+            fn account(&self, ctx: &Ctx, p: super::super::types::core::PlayerId) -> rt::HostFuture<::core::option::Option<::std::string::String>>;
         }
 
         /// Validate the arguments of `vn:players/identity#claims` (ADR-0006 §8).
@@ -5421,6 +6850,23 @@ pub mod leases {
                 Ok(())
             }
         }
+        impl rt::FromVal for Holder {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["scene", "entity"])?;
+                ::core::result::Result::Ok(Holder {
+                    scene: { cx.enter("scene"); let r = rt::d_option(rt::field(f, "scene"), cx, |v, cx| rt::d_list(v, cx, |v, cx| <super::super::types::core::EntityId as rt::FromVal>::from_val(v, cx))); cx.leave(); r? },
+                    entity: { cx.enter("entity"); let r = rt::d_option(rt::field(f, "entity"), cx, |v, cx| <super::super::types::core::EntityId as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Holder {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.scene, |v| rt::e_list(v, |v| rt::ToVal::to_val(v))); if !v.is_empty() { m.push((::std::string::String::from("scene"), v)); }
+                let v = rt::e_option(&self.entity, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("entity"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:leases/leases.acquire-opts`, since 0.1.0.
         /// `@vn options`
@@ -5447,6 +6893,25 @@ pub mod leases {
                 }
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for AcquireOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["holder", "ttlS", "cooldownS"])?;
+                ::core::result::Result::Ok(AcquireOpts {
+                    holder: { cx.enter("holder"); let r = <Holder as rt::FromVal>::from_val(rt::field(f, "holder"), cx); cx.leave(); r? },
+                    ttl_s: { cx.enter("ttl-s"); let r = rt::d_u32(rt::field(f, "ttlS"), cx); cx.leave(); r? },
+                    cooldown_s: { cx.enter("cooldown-s"); let r = rt::d_option(rt::field(f, "cooldownS"), cx, |v, cx| rt::d_u32(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for AcquireOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.holder); if !v.is_empty() { m.push((::std::string::String::from("holder"), v)); }
+                let v = rt::Val::Num(f64::from(*&self.ttl_s)); if !v.is_empty() { m.push((::std::string::String::from("ttlS"), v)); }
+                let v = rt::e_option(&self.cooldown_s, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("cooldownS"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -5482,6 +6947,28 @@ pub mod leases {
                 Ok(())
             }
         }
+        impl rt::FromVal for LeaseError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "denied" => { cx.enter("denied"); let r = <super::super::types::core::TimeMs as rt::FromVal>::from_val(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Denied(r?)) }
+                    "stale-lease" => ::core::result::Result::Ok(Self::StaleLease),
+                    "quota" => ::core::result::Result::Ok(Self::Quota),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for LeaseError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Denied(x) => rt::e_case("denied", ::core::option::Option::Some(rt::ToVal::to_val(x))),
+                    Self::StaleLease => rt::e_case("stale-lease", ::core::option::Option::None),
+                    Self::Quota => rt::e_case("quota", ::core::option::Option::None),
+                }
+            }
+        }
 
         /// The current grant of a key, if any.
         ///
@@ -5506,25 +6993,44 @@ pub mod leases {
                 Ok(())
             }
         }
+        impl rt::FromVal for LeaseView {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["lease", "activeSpace", "expires"])?;
+                ::core::result::Result::Ok(LeaseView {
+                    lease: { cx.enter("lease"); let r = <super::super::types::core::Lease as rt::FromVal>::from_val(rt::field(f, "lease"), cx); cx.leave(); r? },
+                    active_space: { cx.enter("active-space"); let r = <super::super::types::server::SpaceRef as rt::FromVal>::from_val(rt::field(f, "activeSpace"), cx); cx.leave(); r? },
+                    expires: { cx.enter("expires"); let r = <super::super::types::core::TimeMs as rt::FromVal>::from_val(rt::field(f, "expires"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for LeaseView {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::ToVal::to_val(&self.lease); if !v.is_empty() { m.push((::std::string::String::from("lease"), v)); }
+                let v = rt::ToVal::to_val(&self.active_space); if !v.is_empty() { m.push((::std::string::String::from("activeSpace"), v)); }
+                let v = rt::ToVal::to_val(&self.expires); if !v.is_empty() { m.push((::std::string::String::from("expires"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:leases/leases`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:leases/leases`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Acquire `key` (<= 128 B, under this resource's prefix) for `opts.holder`.
             ///
             /// `vn:leases/leases#acquire`, since 0.1.0; delivery: at-least-once, one CallId (P3); `@vn cost=expensive errors=value mutating`
-            fn acquire(&mut self, key: super::super::types::core::LeaseKey, opts: AcquireOpts) -> rt::HostFuture<::core::result::Result<super::super::types::core::Lease, LeaseError>>;
+            fn acquire(&self, ctx: &Ctx, key: super::super::types::core::LeaseKey, opts: AcquireOpts) -> rt::HostFuture<::core::result::Result<super::super::types::core::Lease, LeaseError>>;
             /// Renew within `ttl-s`; refused with `stale-lease` if the epoch moved on.
             ///
             /// `vn:leases/leases#renew`, since 0.1.0; delivery: at-least-once, one CallId (P3); `@vn cost=expensive fenced mutating`
-            fn renew(&mut self, l: super::super::types::core::Lease) -> rt::HostFuture<::core::result::Result<(), LeaseError>>;
+            fn renew(&self, ctx: &Ctx, l: super::super::types::core::Lease) -> rt::HostFuture<::core::result::Result<(), LeaseError>>;
             /// Release now; starts the optional cooldown. Idempotent.
             ///
             /// `vn:leases/leases#release`, since 0.1.0; delivery: at-least-once, one CallId (P3); `@vn cost=expensive fenced mutating`
-            fn release(&mut self, l: super::super::types::core::Lease) -> rt::HostFuture<::core::result::Result<(), LeaseError>>;
+            fn release(&self, ctx: &Ctx, l: super::super::types::core::Lease) -> rt::HostFuture<::core::result::Result<(), LeaseError>>;
             /// The current grant (a linearizable read).
             ///
             /// `vn:leases/leases#view`, since 0.1.0; `@vn cost=normal`
-            fn view(&mut self, key: super::super::types::core::LeaseKey) -> rt::HostFuture<::core::option::Option<LeaseView>>;
+            fn view(&self, ctx: &Ctx, key: super::super::types::core::LeaseKey) -> rt::HostFuture<::core::option::Option<LeaseView>>;
         }
 
         /// Validate the arguments of `vn:leases/leases#acquire` (ADR-0006 §8).
@@ -5641,6 +7147,16 @@ pub mod links {
         /// `@vn safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct LinkId(pub u64);
+        impl rt::FromVal for LinkId {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(LinkId)
+            }
+        }
+        impl rt::ToVal for LinkId {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// `vn:links/links.link-opts`, unstable (feature `vn-layers`).
         /// `@vn options`
@@ -5657,6 +7173,21 @@ pub mod links {
                 }
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for LinkOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["ttlS"])?;
+                ::core::result::Result::Ok(LinkOpts {
+                    ttl_s: { cx.enter("ttl-s"); let r = rt::d_option(rt::field(f, "ttlS"), cx, |v, cx| rt::d_u32(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for LinkOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.ttl_s, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("ttlS"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -5689,15 +7220,39 @@ pub mod links {
                 Ok(())
             }
         }
+        impl rt::FromVal for LinkError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "not-permitted" => ::core::result::Result::Ok(Self::NotPermitted),
+                    "cap-exceeded" => ::core::result::Result::Ok(Self::CapExceeded),
+                    "rate-limited" => ::core::result::Result::Ok(Self::RateLimited),
+                    "invite-pending" => ::core::result::Result::Ok(Self::InvitePending),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for LinkError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::NotPermitted => rt::e_case("not-permitted", ::core::option::Option::None),
+                    Self::CapExceeded => rt::e_case("cap-exceeded", ::core::option::Option::None),
+                    Self::RateLimited => rt::e_case("rate-limited", ::core::option::Option::None),
+                    Self::InvitePending => rt::e_case("invite-pending", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:links/links`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:links/links`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Link `members` (<= 64; members outside the caller's Space receive a per-use invite).
             ///
             /// `vn:links/links#set`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=expensive mutating`
-            fn set(&mut self, kind: LinkKind, members: ::std::vec::Vec<super::super::types::core::EntityId>, opts: LinkOpts) -> rt::HostFuture<::core::result::Result<LinkId, LinkError>>;
+            fn set(&self, ctx: &Ctx, kind: LinkKind, members: ::std::vec::Vec<super::super::types::core::EntityId>, opts: LinkOpts) -> rt::HostFuture<::core::result::Result<LinkId, LinkError>>;
             /// `vn:links/links#clear`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=normal mutating`
-            fn clear(&mut self, id: LinkId) -> rt::HostFuture<::core::result::Result<(), LinkError>>;
+            fn clear(&self, ctx: &Ctx, id: LinkId) -> rt::HostFuture<::core::result::Result<(), LinkError>>;
         }
 
         /// Validate the arguments of `vn:links/links#set` (ADR-0006 §8).
@@ -5797,6 +7352,25 @@ pub mod links {
                 Ok(())
             }
         }
+        impl rt::FromVal for LockOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["ttlS", "pauseOffline", "restoreOnReconnect"])?;
+                ::core::result::Result::Ok(LockOpts {
+                    ttl_s: { cx.enter("ttl-s"); let r = rt::d_option(rt::field(f, "ttlS"), cx, |v, cx| rt::d_u32(v, cx)); cx.leave(); r? },
+                    pause_offline: { cx.enter("pause-offline"); let r = rt::d_option(rt::field(f, "pauseOffline"), cx, |v, cx| rt::d_bool(v, cx)); cx.leave(); r? },
+                    restore_on_reconnect: { cx.enter("restore-on-reconnect"); let r = rt::d_option(rt::field(f, "restoreOnReconnect"), cx, |v, cx| rt::d_bool(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for LockOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.ttl_s, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("ttlS"), v)); }
+                let v = rt::e_option(&self.pause_offline, |v| rt::Val::Bool(*v)); if !v.is_empty() { m.push((::std::string::String::from("pauseOffline"), v)); }
+                let v = rt::e_option(&self.restore_on_reconnect, |v| rt::Val::Bool(*v)); if !v.is_empty() { m.push((::std::string::String::from("restoreOnReconnect"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:links/locks.lock-error`, unstable (feature `vn-layers`).
         /// `@vn open`
@@ -5823,13 +7397,33 @@ pub mod links {
                 Ok(())
             }
         }
+        impl rt::FromVal for LockError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "not-permitted" => ::core::result::Result::Ok(Self::NotPermitted),
+                    "not-found" => ::core::result::Result::Ok(Self::NotFound),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for LockError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::NotPermitted => rt::e_case("not-permitted", ::core::option::Option::None),
+                    Self::NotFound => rt::e_case("not-found", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:links/locks`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:links/locks`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:links/locks#set`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=expensive mutating`
-            fn set(&mut self, e: super::super::types::core::EntityId, kind: LockKind, opts: LockOpts) -> rt::HostFuture<::core::result::Result<(), LockError>>;
+            fn set(&self, ctx: &Ctx, e: super::super::types::core::EntityId, kind: LockKind, opts: LockOpts) -> rt::HostFuture<::core::result::Result<(), LockError>>;
             /// `vn:links/locks#clear`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=normal mutating`
-            fn clear(&mut self, e: super::super::types::core::EntityId, kind: LockKind) -> rt::HostFuture<::core::result::Result<(), LockError>>;
+            fn clear(&self, ctx: &Ctx, e: super::super::types::core::EntityId, kind: LockKind) -> rt::HostFuture<::core::result::Result<(), LockError>>;
         }
 
         /// Validate the arguments of `vn:links/locks#set` (ADR-0006 §8).
@@ -5919,6 +7513,23 @@ pub mod links {
                 Ok(())
             }
         }
+        impl rt::FromVal for Affinity {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["tag", "weight"])?;
+                ::core::result::Result::Ok(Affinity {
+                    tag: { cx.enter("tag"); let r = rt::d_string(rt::field(f, "tag"), cx); cx.leave(); r? },
+                    weight: { cx.enter("weight"); let r = rt::d_f32(rt::field(f, "weight"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Affinity {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.tag).clone()); if !v.is_empty() { m.push((::std::string::String::from("tag"), v)); }
+                let v = rt::Val::Num(f64::from(*&self.weight)); if !v.is_empty() { m.push((::std::string::String::from("weight"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:links/placement.placement-hint`, unstable (feature `vn-layers`).
         /// `@vn options`
@@ -5949,13 +7560,30 @@ pub mod links {
                 Ok(())
             }
         }
+        impl rt::FromVal for PlacementHint {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["affinity", "role"])?;
+                ::core::result::Result::Ok(PlacementHint {
+                    affinity: { cx.enter("affinity"); let r = rt::d_option(rt::field(f, "affinity"), cx, |v, cx| rt::d_list(v, cx, |v, cx| <Affinity as rt::FromVal>::from_val(v, cx))); cx.leave(); r? },
+                    role: { cx.enter("role"); let r = rt::d_option(rt::field(f, "role"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for PlacementHint {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.affinity, |v| rt::e_list(v, |v| rt::ToVal::to_val(v))); if !v.is_empty() { m.push((::std::string::String::from("affinity"), v)); }
+                let v = rt::e_option(&self.role, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("role"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:links/placement`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:links/placement`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Replace the player's hints; read by the placer at its next decision. Never chooses a Space.
             ///
             /// `vn:links/placement#hint`, unstable (feature `vn-layers`); `@vn cost=normal`
-            fn hint(&mut self, player: super::super::types::core::PlayerId, h: PlacementHint);
+            fn hint(&self, ctx: &Ctx, player: super::super::types::core::PlayerId, h: PlacementHint);
         }
 
         /// Validate the arguments of `vn:links/placement#hint` (ADR-0006 §8).
@@ -6027,6 +7655,23 @@ pub mod instances {
                 Ok(())
             }
         }
+        impl rt::FromVal for InstanceOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["label", "capacity"])?;
+                ::core::result::Result::Ok(InstanceOpts {
+                    label: { cx.enter("label"); let r = rt::d_option(rt::field(f, "label"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    capacity: { cx.enter("capacity"); let r = rt::d_option(rt::field(f, "capacity"), cx, |v, cx| rt::d_u32(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for InstanceOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.label, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("label"), v)); }
+                let v = rt::e_option(&self.capacity, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("capacity"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:instances/instances.instance-error`, unstable (feature `vn-layers`).
         /// `@vn open`
@@ -6053,15 +7698,35 @@ pub mod instances {
                 Ok(())
             }
         }
+        impl rt::FromVal for InstanceError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "quota" => ::core::result::Result::Ok(Self::Quota),
+                    "not-permitted" => ::core::result::Result::Ok(Self::NotPermitted),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for InstanceError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Quota => rt::e_case("quota", ::core::option::Option::None),
+                    Self::NotPermitted => rt::e_case("not-permitted", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:instances/instances`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:instances/instances`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:instances/instances#create`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=expensive mutating`
-            fn create(&mut self, opts: InstanceOpts) -> rt::HostFuture<::core::result::Result<super::super::types::server::SpaceRef, InstanceError>>;
+            fn create(&self, ctx: &Ctx, opts: InstanceOpts) -> rt::HostFuture<::core::result::Result<super::super::types::server::SpaceRef, InstanceError>>;
             /// Close the Instance; occupants get `space.closing` and move at their next Space-change moment.
             ///
             /// `vn:instances/instances#close`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=expensive mutating`
-            fn close(&mut self, space: super::super::types::server::SpaceRef) -> rt::HostFuture<::core::result::Result<(), InstanceError>>;
+            fn close(&self, ctx: &Ctx, space: super::super::types::server::SpaceRef) -> rt::HostFuture<::core::result::Result<(), InstanceError>>;
         }
 
         /// Validate the arguments of `vn:instances/instances#create` (ADR-0006 §8).
@@ -6154,17 +7819,39 @@ pub mod instances {
                 Ok(())
             }
         }
+        impl rt::FromVal for MoveError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "locked" => ::core::result::Result::Ok(Self::Locked),
+                    "not-permitted" => ::core::result::Result::Ok(Self::NotPermitted),
+                    "gone" => ::core::result::Result::Ok(Self::Gone),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for MoveError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Locked => rt::e_case("locked", ::core::option::Option::None),
+                    Self::NotPermitted => rt::e_case("not-permitted", ::core::option::Option::None),
+                    Self::Gone => rt::e_case("gone", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:instances/move`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:instances/move`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// Fails with `locked` for an entity in an engagement component or under a lock.
             ///
             /// `vn:instances/move#move`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=expensive mutating`
-            fn r#move(&mut self, e: super::super::types::core::EntityId, to: super::super::types::server::SpaceRef) -> rt::HostFuture<::core::result::Result<(), MoveError>>;
+            fn r#move(&self, ctx: &Ctx, e: super::super::types::core::EntityId, to: super::super::types::server::SpaceRef) -> rt::HostFuture<::core::result::Result<(), MoveError>>;
             /// Moves the whole engagement component of `e`, locked or not (audited).
             ///
             /// `vn:instances/move#move-component`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn capability=instances.move.locked cost=expensive mutating`
-            fn move_component(&mut self, e: super::super::types::core::EntityId, to: super::super::types::server::SpaceRef) -> rt::HostFuture<::core::result::Result<(), MoveError>>;
+            fn move_component(&self, ctx: &Ctx, e: super::super::types::core::EntityId, to: super::super::types::server::SpaceRef) -> rt::HostFuture<::core::result::Result<(), MoveError>>;
         }
 
         /// Validate the arguments of `vn:instances/move#move` (ADR-0006 §8).
@@ -6231,10 +7918,10 @@ pub mod instances {
             ],
         };
 
-        /// Host side of `vn:instances/teleport`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:instances/teleport`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:instances/teleport#teleport`, unstable (feature `vn-layers`); delivery: at-least-once, one CallId (P3); `@vn cost=expensive mutating`
-            fn teleport(&mut self, e: super::super::types::core::EntityId, pos: super::super::types::core::Vec3, space: ::core::option::Option<super::super::types::server::SpaceRef>) -> rt::HostFuture<::core::result::Result<(), super::r#move::MoveError>>;
+            fn teleport(&self, ctx: &Ctx, e: super::super::types::core::EntityId, pos: super::super::types::core::Vec3, space: ::core::option::Option<super::super::types::server::SpaceRef>) -> rt::HostFuture<::core::result::Result<(), super::r#move::MoveError>>;
         }
 
         /// Validate the arguments of `vn:instances/teleport#teleport` (ADR-0006 §8).
@@ -6306,6 +7993,16 @@ pub mod kv {
         /// `@vn safe-int`
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct KvVersion(pub u64);
+        impl rt::FromVal for KvVersion {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                rt::d_u64(v, cx).map(KvVersion)
+            }
+        }
+        impl rt::ToVal for KvVersion {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::Num(*&self.0 as f64)
+            }
+        }
 
         /// `vn:kv/kv.entry`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -6323,6 +8020,23 @@ pub mod kv {
                 rt::int(cx, i128::from(self.version.0), 0_i128, 9007199254740991_i128)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for Entry {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["value", "version"])?;
+                ::core::result::Result::Ok(Entry {
+                    value: { cx.enter("value"); let r = rt::d_bytes(rt::field(f, "value"), cx); cx.leave(); r? },
+                    version: { cx.enter("version"); let r = <KvVersion as rt::FromVal>::from_val(rt::field(f, "version"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Entry {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Bytes((&self.value).clone()); if !v.is_empty() { m.push((::std::string::String::from("value"), v)); }
+                let v = rt::ToVal::to_val(&self.version); if !v.is_empty() { m.push((::std::string::String::from("version"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -6366,6 +8080,36 @@ pub mod kv {
                 Ok(())
             }
         }
+        impl rt::FromVal for KvError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "conflict" => { cx.enter("conflict"); let r = <KvVersion as rt::FromVal>::from_val(val, cx); cx.leave(); ::core::result::Result::Ok(Self::Conflict(r?)) }
+                    "stale-lease" => ::core::result::Result::Ok(Self::StaleLease),
+                    "too-large" => ::core::result::Result::Ok(Self::TooLarge),
+                    "quota" => ::core::result::Result::Ok(Self::Quota),
+                    "rate-limited" => ::core::result::Result::Ok(Self::RateLimited),
+                    "disabled" => ::core::result::Result::Ok(Self::Disabled),
+                    "not-permitted" => ::core::result::Result::Ok(Self::NotPermitted),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for KvError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::Conflict(x) => rt::e_case("conflict", ::core::option::Option::Some(rt::ToVal::to_val(x))),
+                    Self::StaleLease => rt::e_case("stale-lease", ::core::option::Option::None),
+                    Self::TooLarge => rt::e_case("too-large", ::core::option::Option::None),
+                    Self::Quota => rt::e_case("quota", ::core::option::Option::None),
+                    Self::RateLimited => rt::e_case("rate-limited", ::core::option::Option::None),
+                    Self::Disabled => rt::e_case("disabled", ::core::option::Option::None),
+                    Self::NotPermitted => rt::e_case("not-permitted", ::core::option::Option::None),
+                }
+            }
+        }
 
         /// Read options: `of` reads another resource's namespace (needs `kv:<res>/<prefix>:r|rw`).
         ///
@@ -6383,6 +8127,21 @@ pub mod kv {
                 }
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for ReadOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["of"])?;
+                ::core::result::Result::Ok(ReadOpts {
+                    of: { cx.enter("of"); let r = rt::d_option(rt::field(f, "of"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for ReadOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.of, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("of"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -6423,6 +8182,27 @@ pub mod kv {
                 Ok(())
             }
         }
+        impl rt::FromVal for WriteOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["ifVersion", "fence", "idem", "of"])?;
+                ::core::result::Result::Ok(WriteOpts {
+                    if_version: { cx.enter("if-version"); let r = rt::d_option(rt::field(f, "ifVersion"), cx, |v, cx| <KvVersion as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    fence: { cx.enter("fence"); let r = rt::d_option(rt::field(f, "fence"), cx, |v, cx| <super::super::types::core::Lease as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    idem: { cx.enter("idem"); let r = rt::d_option(rt::field(f, "idem"), cx, |v, cx| <super::super::types::core::IdemKey as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    of: { cx.enter("of"); let r = rt::d_option(rt::field(f, "of"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for WriteOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.if_version, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("ifVersion"), v)); }
+                let v = rt::e_option(&self.fence, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("fence"), v)); }
+                let v = rt::e_option(&self.idem, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("idem"), v)); }
+                let v = rt::e_option(&self.of, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("of"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:kv/kv.list-opts`, since 0.1.0.
         /// `@vn options`
@@ -6454,6 +8234,25 @@ pub mod kv {
                 Ok(())
             }
         }
+        impl rt::FromVal for ListOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["cursor", "limit", "of"])?;
+                ::core::result::Result::Ok(ListOpts {
+                    cursor: { cx.enter("cursor"); let r = rt::d_option(rt::field(f, "cursor"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    limit: { cx.enter("limit"); let r = rt::d_option(rt::field(f, "limit"), cx, |v, cx| rt::d_u32(v, cx)); cx.leave(); r? },
+                    of: { cx.enter("of"); let r = rt::d_option(rt::field(f, "of"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for ListOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.cursor, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("cursor"), v)); }
+                let v = rt::e_option(&self.limit, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("limit"), v)); }
+                let v = rt::e_option(&self.of, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("of"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:kv/kv.page`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -6479,21 +8278,38 @@ pub mod kv {
                 Ok(())
             }
         }
+        impl rt::FromVal for Page {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["keys", "cursor"])?;
+                ::core::result::Result::Ok(Page {
+                    keys: { cx.enter("keys"); let r = rt::d_list(rt::field(f, "keys"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    cursor: { cx.enter("cursor"); let r = rt::d_option(rt::field(f, "cursor"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Page {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_list(&self.keys, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("keys"), v)); }
+                let v = rt::e_option(&self.cursor, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("cursor"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
-        /// Host side of `vn:kv/kv`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:kv/kv`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:kv/kv#get`, since 0.1.0; delivery: durable on ack; single-key linearizable; dedupe on CallId; `@vn cost=normal`
-            fn get(&mut self, key: KvKey, opts: ::core::option::Option<ReadOpts>) -> rt::HostFuture<::core::result::Result<::core::option::Option<Entry>, KvError>>;
+            fn get(&self, ctx: &Ctx, key: KvKey, opts: ::core::option::Option<ReadOpts>) -> rt::HostFuture<::core::result::Result<::core::option::Option<Entry>, KvError>>;
             /// Returns the new version.
             ///
             /// `vn:kv/kv#set`, since 0.1.0; delivery: durable on ack; single-key linearizable; dedupe on CallId; `@vn cost=normal fenced mutating`
-            fn set(&mut self, key: KvKey, value: ::std::vec::Vec<u8>, opts: ::core::option::Option<WriteOpts>) -> rt::HostFuture<::core::result::Result<KvVersion, KvError>>;
+            fn set(&self, ctx: &Ctx, key: KvKey, value: ::std::vec::Vec<u8>, opts: ::core::option::Option<WriteOpts>) -> rt::HostFuture<::core::result::Result<KvVersion, KvError>>;
             /// `vn:kv/kv#delete`, since 0.1.0; delivery: durable on ack; single-key linearizable; dedupe on CallId; `@vn cost=normal fenced mutating`
-            fn delete(&mut self, key: KvKey, opts: ::core::option::Option<WriteOpts>) -> rt::HostFuture<::core::result::Result<bool, KvError>>;
+            fn delete(&self, ctx: &Ctx, key: KvKey, opts: ::core::option::Option<WriteOpts>) -> rt::HostFuture<::core::result::Result<bool, KvError>>;
             /// Keys with `prefix`, paged in key order.
             ///
             /// `vn:kv/kv#list`, since 0.1.0; delivery: durable on ack; single-key linearizable; dedupe on CallId; `@vn cost=expensive max-results=1000`
-            fn list(&mut self, prefix: KvKey, opts: ::core::option::Option<ListOpts>) -> rt::HostFuture<::core::result::Result<Page, KvError>>;
+            fn list(&self, ctx: &Ctx, prefix: KvKey, opts: ::core::option::Option<ListOpts>) -> rt::HostFuture<::core::result::Result<Page, KvError>>;
         }
 
         /// Validate the arguments of `vn:kv/kv#get` (ADR-0006 §8).
@@ -6662,6 +8478,17 @@ pub mod http {
                 }
             }
         }
+        impl rt::FromVal for Method {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let s = rt::d_enum(v, cx)?;
+                Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+            }
+        }
+        impl rt::ToVal for Method {
+            fn to_val(&self) -> rt::Val {
+                rt::Val::str(self.as_str())
+            }
+        }
 
         /// `vn:http/http.header`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -6680,6 +8507,23 @@ pub mod http {
                 rt::max_len(cx, self.value.len(), 8192)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for Header {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["name", "value"])?;
+                ::core::result::Result::Ok(Header {
+                    name: { cx.enter("name"); let r = rt::d_string(rt::field(f, "name"), cx); cx.leave(); r? },
+                    value: { cx.enter("value"); let r = rt::d_string(rt::field(f, "value"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Header {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Str((&self.name).clone()); if !v.is_empty() { m.push((::std::string::String::from("name"), v)); }
+                let v = rt::Val::Str((&self.value).clone()); if !v.is_empty() { m.push((::std::string::String::from("value"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -6744,6 +8588,35 @@ pub mod http {
                 Ok(())
             }
         }
+        impl rt::FromVal for FetchOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["method", "headers", "body", "idempotent", "idem", "fence", "receipt", "timeoutMs"])?;
+                ::core::result::Result::Ok(FetchOpts {
+                    method: { cx.enter("method"); let r = rt::d_option(rt::field(f, "method"), cx, |v, cx| <Method as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    headers: { cx.enter("headers"); let r = rt::d_option(rt::field(f, "headers"), cx, |v, cx| rt::d_list(v, cx, |v, cx| <Header as rt::FromVal>::from_val(v, cx))); cx.leave(); r? },
+                    body: { cx.enter("body"); let r = rt::d_option(rt::field(f, "body"), cx, |v, cx| rt::d_bytes(v, cx)); cx.leave(); r? },
+                    idempotent: { cx.enter("idempotent"); let r = rt::d_option(rt::field(f, "idempotent"), cx, |v, cx| rt::d_bool(v, cx)); cx.leave(); r? },
+                    idem: { cx.enter("idem"); let r = rt::d_option(rt::field(f, "idem"), cx, |v, cx| <super::super::types::core::IdemKey as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    fence: { cx.enter("fence"); let r = rt::d_option(rt::field(f, "fence"), cx, |v, cx| <super::super::types::core::Lease as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    receipt: { cx.enter("receipt"); let r = rt::d_option(rt::field(f, "receipt"), cx, |v, cx| <super::super::types::core::Receipt as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    timeout_ms: { cx.enter("timeout-ms"); let r = rt::d_option(rt::field(f, "timeoutMs"), cx, |v, cx| rt::d_u32(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for FetchOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.method, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("method"), v)); }
+                let v = rt::e_option(&self.headers, |v| rt::e_list(v, |v| rt::ToVal::to_val(v))); if !v.is_empty() { m.push((::std::string::String::from("headers"), v)); }
+                let v = rt::e_option(&self.body, |v| rt::Val::Bytes((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("body"), v)); }
+                let v = rt::e_option(&self.idempotent, |v| rt::Val::Bool(*v)); if !v.is_empty() { m.push((::std::string::String::from("idempotent"), v)); }
+                let v = rt::e_option(&self.idem, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("idem"), v)); }
+                let v = rt::e_option(&self.fence, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("fence"), v)); }
+                let v = rt::e_option(&self.receipt, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("receipt"), v)); }
+                let v = rt::e_option(&self.timeout_ms, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("timeoutMs"), v)); }
+                rt::Val::Map(m)
+            }
+        }
 
         /// `vn:http/http.response`, since 0.1.0.
         #[derive(Clone, Debug, PartialEq)]
@@ -6766,6 +8639,25 @@ pub mod http {
                 rt::max_len(cx, self.body.len(), 1048576)?;
                 cx.leave();
                 Ok(())
+            }
+        }
+        impl rt::FromVal for Response {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["status", "headers", "body"])?;
+                ::core::result::Result::Ok(Response {
+                    status: { cx.enter("status"); let r = rt::d_u16(rt::field(f, "status"), cx); cx.leave(); r? },
+                    headers: { cx.enter("headers"); let r = rt::d_list(rt::field(f, "headers"), cx, |v, cx| <Header as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    body: { cx.enter("body"); let r = rt::d_bytes(rt::field(f, "body"), cx); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Response {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::Val::Num(f64::from(*&self.status)); if !v.is_empty() { m.push((::std::string::String::from("status"), v)); }
+                let v = rt::e_list(&self.headers, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("headers"), v)); }
+                let v = rt::Val::Bytes((&self.body).clone()); if !v.is_empty() { m.push((::std::string::String::from("body"), v)); }
+                rt::Val::Map(m)
             }
         }
 
@@ -6804,11 +8696,41 @@ pub mod http {
                 Ok(())
             }
         }
+        impl rt::FromVal for HttpError {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let (tag, val) = rt::d_case(v, cx)?;
+                match tag {
+                    "other" => ::core::result::Result::Ok(Self::Other),
+                    "destination-denied" => ::core::result::Result::Ok(Self::DestinationDenied),
+                    "timeout" => ::core::result::Result::Ok(Self::Timeout),
+                    "too-large" => ::core::result::Result::Ok(Self::TooLarge),
+                    "tls" => ::core::result::Result::Ok(Self::Tls),
+                    "connect" => ::core::result::Result::Ok(Self::Connect),
+                    "rate-limited" => ::core::result::Result::Ok(Self::RateLimited),
+                    "stale-lease" => ::core::result::Result::Ok(Self::StaleLease),
+                    other => ::core::result::Result::Err(rt::unknown_case(cx, other)),
+                }
+            }
+        }
+        impl rt::ToVal for HttpError {
+            fn to_val(&self) -> rt::Val {
+                match self {
+                    Self::Other => rt::e_case("other", ::core::option::Option::None),
+                    Self::DestinationDenied => rt::e_case("destination-denied", ::core::option::Option::None),
+                    Self::Timeout => rt::e_case("timeout", ::core::option::Option::None),
+                    Self::TooLarge => rt::e_case("too-large", ::core::option::Option::None),
+                    Self::Tls => rt::e_case("tls", ::core::option::Option::None),
+                    Self::Connect => rt::e_case("connect", ::core::option::Option::None),
+                    Self::RateLimited => rt::e_case("rate-limited", ::core::option::Option::None),
+                    Self::StaleLease => rt::e_case("stale-lease", ::core::option::Option::None),
+                }
+            }
+        }
 
-        /// Host side of `vn:http/http`: implemented by the server and the client core.
-        pub trait Host {
+        /// Host side of `vn:http/http`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
             /// `vn:http/http#fetch`, since 0.1.0; delivery: at-most-once unless `idempotent`; `@vn cost=expensive errors=value`
-            fn fetch(&mut self, url: ::std::string::String, opts: ::core::option::Option<FetchOpts>) -> rt::HostFuture<::core::result::Result<Response, HttpError>>;
+            fn fetch(&self, ctx: &Ctx, url: ::std::string::String, opts: ::core::option::Option<FetchOpts>) -> rt::HostFuture<::core::result::Result<Response, HttpError>>;
         }
 
         /// Validate the arguments of `vn:http/http#fetch` (ADR-0006 §8).
@@ -6944,6 +8866,1499 @@ pub const WORLDS: &[rt::WorldInfo] = &[
         exports: &[],
     },
 ];
+
+/// The VM-independent script binding (ADR-0006 §5): typed host calls and registrations.
+///
+/// A runtime marshals a VM's arguments into [`rt::Val`]s and calls [`call`] (host functions) or
+/// [`register`] (functions taking a `handler`); both decode every argument against the IDL type,
+/// run the generated `validate_*_args` checks, and only then reach a [`Hosts`] entry.
+pub mod bind {
+    use super::support as rt;
+
+    /// One host function of the API.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct FnRow {
+        /// `iface#fn`, the host-table key of the Luau glue.
+        pub key: &'static str,
+        /// The interface path (`package/interface`).
+        pub iface: &'static str,
+        /// It takes a `handler`: [`register`], not [`call`].
+        pub registration: bool,
+        /// It returns `result<T, E>`: the glue expects `(ok, value_or_error)`.
+        pub returns_result: bool,
+        /// `async func`: [`call`] returns [`rt::Reply::Pending`].
+        pub is_async: bool,
+        /// `@vn errors=value`.
+        pub errors_as_values: bool,
+    }
+
+    /// Every function of every host (`import`) interface, in declaration order.
+    pub const FUNCTIONS: &[FnRow] = &[
+        FnRow { key: "vn:runtime/log#debug", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/log#info", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/log#warn", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/log#error", iface: "vn:runtime/log", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/time#now", iface: "vn:runtime/time", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/time#wall", iface: "vn:runtime/time", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/time#tick", iface: "vn:runtime/time", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/ids#call-id", iface: "vn:runtime/ids", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/ids#durable-key", iface: "vn:runtime/ids", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/config#get", iface: "vn:runtime/config", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#on-start", iface: "vn:runtime/lifecycle", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#on-stop", iface: "vn:runtime/lifecycle", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#on-before-reload", iface: "vn:runtime/lifecycle", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/lifecycle#reload-state", iface: "vn:runtime/lifecycle", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/eval#eval", iface: "vn:runtime/eval", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/events#emit", iface: "vn:events/events", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/events#on", iface: "vn:events/events", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/cluster#publish", iface: "vn:events/cluster", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:events/cluster#subscribe", iface: "vn:events/cluster", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/client#emit", iface: "vn:net/client", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/client#on", iface: "vn:net/client", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#on", iface: "vn:net/server", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-to", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-area", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-space", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:net/server#emit-near", iface: "vn:net/server", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#spawn", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#despawn", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#exists", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#is-authority", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#kind-of", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#position", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#set-position", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#heading", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#set-heading", iface: "vn:entities/entities", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entities#owner", iface: "vn:entities/entities", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#get", iface: "vn:entities/components", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#set", iface: "vn:entities/components", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#has", iface: "vn:entities/components", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/components#remove", iface: "vn:entities/components", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-spawned", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-despawned", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-leaving", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-arrived", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-space-changing", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/entity-hooks#on-space-changed", iface: "vn:entities/entity-hooks", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#exists", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#position", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#component", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#local-player", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:entities/view#local-ped", iface: "vn:entities/view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/timers#after", iface: "vn:timers/timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/timers#every", iface: "vn:timers/timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#tick", iface: "vn:timers/entity-timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#arm", iface: "vn:timers/entity-timers", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#disarm", iface: "vn:timers/entity-timers", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:timers/entity-timers#on-fired", iface: "vn:timers/entity-timers", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/state#view", iface: "vn:state/state", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/state#version", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#fetch", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#write", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#delete", iface: "vn:state/state", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:state/state#subscribe", iface: "vn:state/state", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/client-view#get", iface: "vn:state/client-view", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:state/client-view#subscribe", iface: "vn:state/client-view", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/exports#invoke", iface: "vn:services/exports", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/exports#provide", iface: "vn:services/exports", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/services#call", iface: "vn:services/services", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:services/serving#serve", iface: "vn:services/serving", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:services/plugins#call", iface: "vn:services/plugins", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:client/storage#get", iface: "vn:client/storage", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:client/storage#set", iface: "vn:client/storage", registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:client/storage#delete", iface: "vn:client/storage", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:mgmt/commands#register", iface: "vn:mgmt/commands", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/query#near", iface: "vn:spatial/query", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/query#in-radius", iface: "vn:spatial/query", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#near", iface: "vn:spatial/areas", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#at", iface: "vn:spatial/areas", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#on-enter", iface: "vn:spatial/areas", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/areas#on-leave", iface: "vn:spatial/areas", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/spaces#base", iface: "vn:spatial/spaces", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/spaces#of", iface: "vn:spatial/spaces", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:spatial/spaces#on-closing", iface: "vn:spatial/spaces", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:connect/connection#on-request", iface: "vn:connect/connection", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:connect/connection#on-waitlist", iface: "vn:connect/connection", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#is-online", iface: "vn:players/players", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#ped", iface: "vn:players/players", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#session", iface: "vn:players/players", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#on-joined", iface: "vn:players/players", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/players#on-left", iface: "vn:players/players", registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:players/sessions#kick", iface: "vn:players/sessions", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:players/identity#claims", iface: "vn:players/identity", registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:players/identity#ip", iface: "vn:players/identity", registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:players/identity#account", iface: "vn:players/identity", registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:leases/leases#acquire", iface: "vn:leases/leases", registration: false, returns_result: true, is_async: true, errors_as_values: true },
+        FnRow { key: "vn:leases/leases#renew", iface: "vn:leases/leases", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:leases/leases#release", iface: "vn:leases/leases", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:leases/leases#view", iface: "vn:leases/leases", registration: false, returns_result: false, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/links#set", iface: "vn:links/links", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/links#clear", iface: "vn:links/links", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/locks#set", iface: "vn:links/locks", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/locks#clear", iface: "vn:links/locks", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:links/placement#hint", iface: "vn:links/placement", registration: false, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:instances/instances#create", iface: "vn:instances/instances", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/instances#close", iface: "vn:instances/instances", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/move#move", iface: "vn:instances/move", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/move#move-component", iface: "vn:instances/move", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:instances/teleport#teleport", iface: "vn:instances/teleport", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#get", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#set", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#delete", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:kv/kv#list", iface: "vn:kv/kv", registration: false, returns_result: true, is_async: true, errors_as_values: false },
+        FnRow { key: "vn:http/http#fetch", iface: "vn:http/http", registration: false, returns_result: true, is_async: true, errors_as_values: true },
+    ];
+
+    /// The row of `key`.
+    pub fn function(key: &str) -> ::core::option::Option<&'static FnRow> {
+        FUNCTIONS.iter().find(|r| r.key == key)
+    }
+
+    /// The hosts an embedding provides, one per host interface (`None`: not provided, so the
+    /// interface's functions are absent from the scripts' modules). `Ctx` is the runtime's
+    /// caller context (`vn_runtime_core::host::CallerContext`).
+    pub struct Hosts<Ctx: ?Sized + 'static> {
+        /// `vn:runtime/log`.
+        pub runtime_log: ::core::option::Option<::std::rc::Rc<dyn super::runtime::log::Host<Ctx>>>,
+        /// `vn:runtime/time`.
+        pub runtime_time: ::core::option::Option<::std::rc::Rc<dyn super::runtime::time::Host<Ctx>>>,
+        /// `vn:runtime/ids`.
+        pub runtime_ids: ::core::option::Option<::std::rc::Rc<dyn super::runtime::ids::Host<Ctx>>>,
+        /// `vn:runtime/config`.
+        pub runtime_config: ::core::option::Option<::std::rc::Rc<dyn super::runtime::config::Host<Ctx>>>,
+        /// `vn:runtime/lifecycle`.
+        pub runtime_lifecycle: ::core::option::Option<::std::rc::Rc<dyn super::runtime::lifecycle::Host<Ctx>>>,
+        /// `vn:runtime/eval`.
+        pub runtime_eval: ::core::option::Option<::std::rc::Rc<dyn super::runtime::eval::Host<Ctx>>>,
+        /// `vn:events/events`.
+        pub events_events: ::core::option::Option<::std::rc::Rc<dyn super::events::events::Host<Ctx>>>,
+        /// `vn:events/cluster`.
+        pub events_cluster: ::core::option::Option<::std::rc::Rc<dyn super::events::cluster::Host<Ctx>>>,
+        /// `vn:net/client`.
+        pub net_client: ::core::option::Option<::std::rc::Rc<dyn super::net::client::Host<Ctx>>>,
+        /// `vn:net/server`.
+        pub net_server: ::core::option::Option<::std::rc::Rc<dyn super::net::server::Host<Ctx>>>,
+        /// `vn:entities/entities`.
+        pub entities_entities: ::core::option::Option<::std::rc::Rc<dyn super::entities::entities::Host<Ctx>>>,
+        /// `vn:entities/components`.
+        pub entities_components: ::core::option::Option<::std::rc::Rc<dyn super::entities::components::Host<Ctx>>>,
+        /// `vn:entities/view`.
+        pub entities_view: ::core::option::Option<::std::rc::Rc<dyn super::entities::view::Host<Ctx>>>,
+        /// `vn:timers/entity-timers`.
+        pub timers_entity_timers: ::core::option::Option<::std::rc::Rc<dyn super::timers::entity_timers::Host<Ctx>>>,
+        /// `vn:state/state`.
+        pub state_state: ::core::option::Option<::std::rc::Rc<dyn super::state::state::Host<Ctx>>>,
+        /// `vn:state/client-view`.
+        pub state_client_view: ::core::option::Option<::std::rc::Rc<dyn super::state::client_view::Host<Ctx>>>,
+        /// `vn:services/exports`.
+        pub services_exports: ::core::option::Option<::std::rc::Rc<dyn super::services::exports::Host<Ctx>>>,
+        /// `vn:services/services`.
+        pub services_services: ::core::option::Option<::std::rc::Rc<dyn super::services::services::Host<Ctx>>>,
+        /// `vn:services/plugins`.
+        pub services_plugins: ::core::option::Option<::std::rc::Rc<dyn super::services::plugins::Host<Ctx>>>,
+        /// `vn:client/storage`.
+        pub client_storage: ::core::option::Option<::std::rc::Rc<dyn super::client::storage::Host<Ctx>>>,
+        /// `vn:spatial/query`.
+        pub spatial_query: ::core::option::Option<::std::rc::Rc<dyn super::spatial::query::Host<Ctx>>>,
+        /// `vn:spatial/areas`.
+        pub spatial_areas: ::core::option::Option<::std::rc::Rc<dyn super::spatial::areas::Host<Ctx>>>,
+        /// `vn:spatial/spaces`.
+        pub spatial_spaces: ::core::option::Option<::std::rc::Rc<dyn super::spatial::spaces::Host<Ctx>>>,
+        /// `vn:players/players`.
+        pub players_players: ::core::option::Option<::std::rc::Rc<dyn super::players::players::Host<Ctx>>>,
+        /// `vn:players/sessions`.
+        pub players_sessions: ::core::option::Option<::std::rc::Rc<dyn super::players::sessions::Host<Ctx>>>,
+        /// `vn:players/identity`.
+        pub players_identity: ::core::option::Option<::std::rc::Rc<dyn super::players::identity::Host<Ctx>>>,
+        /// `vn:leases/leases`.
+        pub leases_leases: ::core::option::Option<::std::rc::Rc<dyn super::leases::leases::Host<Ctx>>>,
+        /// `vn:links/links`.
+        pub links_links: ::core::option::Option<::std::rc::Rc<dyn super::links::links::Host<Ctx>>>,
+        /// `vn:links/locks`.
+        pub links_locks: ::core::option::Option<::std::rc::Rc<dyn super::links::locks::Host<Ctx>>>,
+        /// `vn:links/placement`.
+        pub links_placement: ::core::option::Option<::std::rc::Rc<dyn super::links::placement::Host<Ctx>>>,
+        /// `vn:instances/instances`.
+        pub instances_instances: ::core::option::Option<::std::rc::Rc<dyn super::instances::instances::Host<Ctx>>>,
+        /// `vn:instances/move`.
+        pub instances_move: ::core::option::Option<::std::rc::Rc<dyn super::instances::r#move::Host<Ctx>>>,
+        /// `vn:instances/teleport`.
+        pub instances_teleport: ::core::option::Option<::std::rc::Rc<dyn super::instances::teleport::Host<Ctx>>>,
+        /// `vn:kv/kv`.
+        pub kv_kv: ::core::option::Option<::std::rc::Rc<dyn super::kv::kv::Host<Ctx>>>,
+        /// `vn:http/http`.
+        pub http_http: ::core::option::Option<::std::rc::Rc<dyn super::http::http::Host<Ctx>>>,
+    }
+
+    impl<Ctx: ?Sized + 'static> ::core::default::Default for Hosts<Ctx> {
+        fn default() -> Self {
+            Hosts {
+                runtime_log: ::core::option::Option::None,
+                runtime_time: ::core::option::Option::None,
+                runtime_ids: ::core::option::Option::None,
+                runtime_config: ::core::option::Option::None,
+                runtime_lifecycle: ::core::option::Option::None,
+                runtime_eval: ::core::option::Option::None,
+                events_events: ::core::option::Option::None,
+                events_cluster: ::core::option::Option::None,
+                net_client: ::core::option::Option::None,
+                net_server: ::core::option::Option::None,
+                entities_entities: ::core::option::Option::None,
+                entities_components: ::core::option::Option::None,
+                entities_view: ::core::option::Option::None,
+                timers_entity_timers: ::core::option::Option::None,
+                state_state: ::core::option::Option::None,
+                state_client_view: ::core::option::Option::None,
+                services_exports: ::core::option::Option::None,
+                services_services: ::core::option::Option::None,
+                services_plugins: ::core::option::Option::None,
+                client_storage: ::core::option::Option::None,
+                spatial_query: ::core::option::Option::None,
+                spatial_areas: ::core::option::Option::None,
+                spatial_spaces: ::core::option::Option::None,
+                players_players: ::core::option::Option::None,
+                players_sessions: ::core::option::Option::None,
+                players_identity: ::core::option::Option::None,
+                leases_leases: ::core::option::Option::None,
+                links_links: ::core::option::Option::None,
+                links_locks: ::core::option::Option::None,
+                links_placement: ::core::option::Option::None,
+                instances_instances: ::core::option::Option::None,
+                instances_move: ::core::option::Option::None,
+                instances_teleport: ::core::option::Option::None,
+                kv_kv: ::core::option::Option::None,
+                http_http: ::core::option::Option::None,
+            }
+        }
+    }
+
+    impl<Ctx: ?Sized + 'static> ::core::clone::Clone for Hosts<Ctx> {
+        fn clone(&self) -> Self {
+            Hosts {
+                runtime_log: self.runtime_log.clone(),
+                runtime_time: self.runtime_time.clone(),
+                runtime_ids: self.runtime_ids.clone(),
+                runtime_config: self.runtime_config.clone(),
+                runtime_lifecycle: self.runtime_lifecycle.clone(),
+                runtime_eval: self.runtime_eval.clone(),
+                events_events: self.events_events.clone(),
+                events_cluster: self.events_cluster.clone(),
+                net_client: self.net_client.clone(),
+                net_server: self.net_server.clone(),
+                entities_entities: self.entities_entities.clone(),
+                entities_components: self.entities_components.clone(),
+                entities_view: self.entities_view.clone(),
+                timers_entity_timers: self.timers_entity_timers.clone(),
+                state_state: self.state_state.clone(),
+                state_client_view: self.state_client_view.clone(),
+                services_exports: self.services_exports.clone(),
+                services_services: self.services_services.clone(),
+                services_plugins: self.services_plugins.clone(),
+                client_storage: self.client_storage.clone(),
+                spatial_query: self.spatial_query.clone(),
+                spatial_areas: self.spatial_areas.clone(),
+                spatial_spaces: self.spatial_spaces.clone(),
+                players_players: self.players_players.clone(),
+                players_sessions: self.players_sessions.clone(),
+                players_identity: self.players_identity.clone(),
+                leases_leases: self.leases_leases.clone(),
+                links_links: self.links_links.clone(),
+                links_locks: self.links_locks.clone(),
+                links_placement: self.links_placement.clone(),
+                instances_instances: self.instances_instances.clone(),
+                instances_move: self.instances_move.clone(),
+                instances_teleport: self.instances_teleport.clone(),
+                kv_kv: self.kv_kv.clone(),
+                http_http: self.http_http.clone(),
+            }
+        }
+    }
+
+    impl<Ctx: ?Sized + 'static> ::core::fmt::Debug for Hosts<Ctx> {
+        fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+            let provided: ::std::vec::Vec<&str> = PROVIDED.iter().filter(|i| self.provides(i)).copied().collect();
+            f.debug_struct("Hosts").field("provided", &provided).finish()
+        }
+    }
+
+    /// Every interface [`Hosts`] has a field for.
+    pub const PROVIDED: &[&str] = &[
+        "vn:runtime/log",
+        "vn:runtime/time",
+        "vn:runtime/ids",
+        "vn:runtime/config",
+        "vn:runtime/lifecycle",
+        "vn:runtime/eval",
+        "vn:events/events",
+        "vn:events/cluster",
+        "vn:net/client",
+        "vn:net/server",
+        "vn:entities/entities",
+        "vn:entities/components",
+        "vn:entities/view",
+        "vn:timers/entity-timers",
+        "vn:state/state",
+        "vn:state/client-view",
+        "vn:services/exports",
+        "vn:services/services",
+        "vn:services/plugins",
+        "vn:client/storage",
+        "vn:spatial/query",
+        "vn:spatial/areas",
+        "vn:spatial/spaces",
+        "vn:players/players",
+        "vn:players/sessions",
+        "vn:players/identity",
+        "vn:leases/leases",
+        "vn:links/links",
+        "vn:links/locks",
+        "vn:links/placement",
+        "vn:instances/instances",
+        "vn:instances/move",
+        "vn:instances/teleport",
+        "vn:kv/kv",
+        "vn:http/http",
+    ];
+
+    impl<Ctx: ?Sized + 'static> Hosts<Ctx> {
+        /// Whether interface `iface` has a host.
+        pub fn provides(&self, iface: &str) -> bool {
+            match iface {
+                "vn:runtime/log" => self.runtime_log.is_some(),
+                "vn:runtime/time" => self.runtime_time.is_some(),
+                "vn:runtime/ids" => self.runtime_ids.is_some(),
+                "vn:runtime/config" => self.runtime_config.is_some(),
+                "vn:runtime/lifecycle" => self.runtime_lifecycle.is_some(),
+                "vn:runtime/eval" => self.runtime_eval.is_some(),
+                "vn:events/events" => self.events_events.is_some(),
+                "vn:events/cluster" => self.events_cluster.is_some(),
+                "vn:net/client" => self.net_client.is_some(),
+                "vn:net/server" => self.net_server.is_some(),
+                "vn:entities/entities" => self.entities_entities.is_some(),
+                "vn:entities/components" => self.entities_components.is_some(),
+                "vn:entities/view" => self.entities_view.is_some(),
+                "vn:timers/entity-timers" => self.timers_entity_timers.is_some(),
+                "vn:state/state" => self.state_state.is_some(),
+                "vn:state/client-view" => self.state_client_view.is_some(),
+                "vn:services/exports" => self.services_exports.is_some(),
+                "vn:services/services" => self.services_services.is_some(),
+                "vn:services/plugins" => self.services_plugins.is_some(),
+                "vn:client/storage" => self.client_storage.is_some(),
+                "vn:spatial/query" => self.spatial_query.is_some(),
+                "vn:spatial/areas" => self.spatial_areas.is_some(),
+                "vn:spatial/spaces" => self.spatial_spaces.is_some(),
+                "vn:players/players" => self.players_players.is_some(),
+                "vn:players/sessions" => self.players_sessions.is_some(),
+                "vn:players/identity" => self.players_identity.is_some(),
+                "vn:leases/leases" => self.leases_leases.is_some(),
+                "vn:links/links" => self.links_links.is_some(),
+                "vn:links/locks" => self.links_locks.is_some(),
+                "vn:links/placement" => self.links_placement.is_some(),
+                "vn:instances/instances" => self.instances_instances.is_some(),
+                "vn:instances/move" => self.instances_move.is_some(),
+                "vn:instances/teleport" => self.instances_teleport.is_some(),
+                "vn:kv/kv" => self.kv_kv.is_some(),
+                "vn:http/http" => self.http_http.is_some(),
+                _ => false,
+            }
+        }
+        /// Removes the host of `iface` (the runtime filters ungranted interfaces this way).
+        pub fn withdraw(&mut self, iface: &str) {
+            match iface {
+                "vn:runtime/log" => self.runtime_log = ::core::option::Option::None,
+                "vn:runtime/time" => self.runtime_time = ::core::option::Option::None,
+                "vn:runtime/ids" => self.runtime_ids = ::core::option::Option::None,
+                "vn:runtime/config" => self.runtime_config = ::core::option::Option::None,
+                "vn:runtime/lifecycle" => self.runtime_lifecycle = ::core::option::Option::None,
+                "vn:runtime/eval" => self.runtime_eval = ::core::option::Option::None,
+                "vn:events/events" => self.events_events = ::core::option::Option::None,
+                "vn:events/cluster" => self.events_cluster = ::core::option::Option::None,
+                "vn:net/client" => self.net_client = ::core::option::Option::None,
+                "vn:net/server" => self.net_server = ::core::option::Option::None,
+                "vn:entities/entities" => self.entities_entities = ::core::option::Option::None,
+                "vn:entities/components" => self.entities_components = ::core::option::Option::None,
+                "vn:entities/view" => self.entities_view = ::core::option::Option::None,
+                "vn:timers/entity-timers" => self.timers_entity_timers = ::core::option::Option::None,
+                "vn:state/state" => self.state_state = ::core::option::Option::None,
+                "vn:state/client-view" => self.state_client_view = ::core::option::Option::None,
+                "vn:services/exports" => self.services_exports = ::core::option::Option::None,
+                "vn:services/services" => self.services_services = ::core::option::Option::None,
+                "vn:services/plugins" => self.services_plugins = ::core::option::Option::None,
+                "vn:client/storage" => self.client_storage = ::core::option::Option::None,
+                "vn:spatial/query" => self.spatial_query = ::core::option::Option::None,
+                "vn:spatial/areas" => self.spatial_areas = ::core::option::Option::None,
+                "vn:spatial/spaces" => self.spatial_spaces = ::core::option::Option::None,
+                "vn:players/players" => self.players_players = ::core::option::Option::None,
+                "vn:players/sessions" => self.players_sessions = ::core::option::Option::None,
+                "vn:players/identity" => self.players_identity = ::core::option::Option::None,
+                "vn:leases/leases" => self.leases_leases = ::core::option::Option::None,
+                "vn:links/links" => self.links_links = ::core::option::Option::None,
+                "vn:links/locks" => self.links_locks = ::core::option::Option::None,
+                "vn:links/placement" => self.links_placement = ::core::option::Option::None,
+                "vn:instances/instances" => self.instances_instances = ::core::option::Option::None,
+                "vn:instances/move" => self.instances_move = ::core::option::Option::None,
+                "vn:instances/teleport" => self.instances_teleport = ::core::option::Option::None,
+                "vn:kv/kv" => self.kv_kv = ::core::option::Option::None,
+                "vn:http/http" => self.http_http = ::core::option::Option::None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Calls host function `key` with the script's arguments: decodes each against its IDL type,
+    /// runs the generated validators (ADR-0006 §8), then calls the typed host.
+    pub fn call<Ctx: ?Sized + 'static>(
+        hosts: &Hosts<Ctx>,
+        ctx: &Ctx,
+        key: &str,
+        args: &[rt::Val],
+    ) -> ::core::result::Result<rt::Reply, rt::CallError> {
+        let mut root = rt::Cx::new(key, false);
+        let cx = &mut root;
+        match key {
+        "vn:runtime/log#debug" => {
+            let h = hosts.runtime_log.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/log"))?;
+            cx.enter("message"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::runtime::log::validate_debug_args(cx, &a0)?;
+            let v = h.debug(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:runtime/log#info" => {
+            let h = hosts.runtime_log.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/log"))?;
+            cx.enter("message"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::runtime::log::validate_info_args(cx, &a0)?;
+            let v = h.info(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:runtime/log#warn" => {
+            let h = hosts.runtime_log.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/log"))?;
+            cx.enter("message"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::runtime::log::validate_warn_args(cx, &a0)?;
+            let v = h.warn(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:runtime/log#error" => {
+            let h = hosts.runtime_log.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/log"))?;
+            cx.enter("message"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::runtime::log::validate_error_args(cx, &a0)?;
+            let v = h.error(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:runtime/time#now" => {
+            let h = hosts.runtime_time.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/time"))?;
+            let v = h.now(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::ToVal::to_val(&v)))
+        }
+        "vn:runtime/time#wall" => {
+            let h = hosts.runtime_time.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/time"))?;
+            let v = h.wall(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::ToVal::to_val(&v)))
+        }
+        "vn:runtime/time#tick" => {
+            let h = hosts.runtime_time.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/time"))?;
+            let v = h.tick(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::ToVal::to_val(&v)))
+        }
+        "vn:runtime/ids#call-id" => {
+            let h = hosts.runtime_ids.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/ids"))?;
+            let v = h.call_id(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::ToVal::to_val(&v)))
+        }
+        "vn:runtime/ids#durable-key" => {
+            let h = hosts.runtime_ids.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/ids"))?;
+            cx.enter("parts"); let a0 = rt::d_list(rt::item(args, 0), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); let a0 = a0?;
+            super::runtime::ids::validate_durable_key_args(cx, &a0)?;
+            let v = h.durable_key(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::ToVal::to_val(&v)))
+        }
+        "vn:runtime/config#get" => {
+            let h = hosts.runtime_config.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/config"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::runtime::config::validate_get_args(cx, &a0)?;
+            let v = h.get(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:runtime/lifecycle#reload-state" => {
+            let h = hosts.runtime_lifecycle.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/lifecycle"))?;
+            let v = h.reload_state(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::Val::Bytes((v).clone()))))
+        }
+        "vn:runtime/eval#eval" => {
+            let h = hosts.runtime_eval.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/eval"))?;
+            cx.enter("name"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("source"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::runtime::eval::validate_eval_args(cx, &a0, &a1)?;
+            let r = h.eval(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| rt::Val::Str((v).clone()))) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:events/events#emit" => {
+            let h = hosts.events_events.as_ref().ok_or(rt::CallError::Unavailable("vn:events/events"))?;
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("payload"); let a1 = rt::d_payload(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::events::events::validate_emit_args(cx, &a0, &a1)?;
+            let v = h.emit(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:events/cluster#publish" => {
+            let h = hosts.events_cluster.as_ref().ok_or(rt::CallError::Unavailable("vn:events/cluster"))?;
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("payload"); let a1 = rt::d_payload(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::events::cluster::validate_publish_args(cx, &a0, &a1)?;
+            let v = h.publish(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:net/client#emit" => {
+            let h = hosts.net_client.as_ref().ok_or(rt::CallError::Unavailable("vn:net/client"))?;
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("payload"); let a1 = rt::d_payload(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::net::client::validate_emit_args(cx, &a0, &a1)?;
+            let v = h.emit(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:net/server#emit-to" => {
+            let h = hosts.net_server.as_ref().ok_or(rt::CallError::Unavailable("vn:net/server"))?;
+            cx.enter("player"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("payload"); let a2 = rt::d_payload(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::net::server::validate_emit_to_args(cx, &a0, &a1, &a2)?;
+            let v = h.emit_to(ctx, a0, a1, a2);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:net/server#emit-area" => {
+            let h = hosts.net_server.as_ref().ok_or(rt::CallError::Unavailable("vn:net/server"))?;
+            cx.enter("space"); let a0 = <super::types::server::SpaceRef as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("set"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("area"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("schema"); let a3 = rt::d_string(rt::item(args, 3), cx); cx.leave(); let a3 = a3?;
+            cx.enter("payload"); let a4 = rt::d_payload(rt::item(args, 4), cx); cx.leave(); let a4 = a4?;
+            super::net::server::validate_emit_area_args(cx, &a0, &a1, &a2, &a3, &a4)?;
+            let v = h.emit_area(ctx, a0, a1, a2, a3, a4);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:net/server#emit-space" => {
+            let h = hosts.net_server.as_ref().ok_or(rt::CallError::Unavailable("vn:net/server"))?;
+            cx.enter("space"); let a0 = <super::types::server::SpaceRef as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("payload"); let a2 = rt::d_payload(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::net::server::validate_emit_space_args(cx, &a0, &a1, &a2)?;
+            let v = h.emit_space(ctx, a0, a1, a2);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:net/server#emit-near" => {
+            let h = hosts.net_server.as_ref().ok_or(rt::CallError::Unavailable("vn:net/server"))?;
+            cx.enter("origin"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("radius"); let a1 = rt::d_f32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("schema"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("payload"); let a3 = rt::d_payload(rt::item(args, 3), cx); cx.leave(); let a3 = a3?;
+            super::net::server::validate_emit_near_args(cx, &a0, &a1, &a2, &a3)?;
+            let v = h.emit_near(ctx, a0, a1, a2, a3);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:entities/entities#spawn" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("kind"); let a0 = <super::entities::entities::EntityKind as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("pos"); let a1 = <super::types::core::Vec3 as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("opts"); let a2 = <super::entities::entities::SpawnOpts as rt::FromVal>::from_val(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::entities::entities::validate_spawn_args(cx, &a0, &a1, &a2)?;
+            let r = h.spawn(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/entities#despawn" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::entities::validate_despawn_args(cx, &a0)?;
+            let r = h.despawn(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/entities#exists" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::entities::validate_exists_args(cx, &a0)?;
+            let v = h.exists(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Bool(*&v)))
+        }
+        "vn:entities/entities#is-authority" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::entities::validate_is_authority_args(cx, &a0)?;
+            let v = h.is_authority(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Bool(*&v)))
+        }
+        "vn:entities/entities#kind-of" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::entities::validate_kind_of_args(cx, &a0)?;
+            let v = h.kind_of(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:entities/entities#position" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::entities::validate_position_args(cx, &a0)?;
+            let r = h.position(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/entities#set-position" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("pos"); let a1 = <super::types::core::Vec3 as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::entities::entities::validate_set_position_args(cx, &a0, &a1)?;
+            let r = h.set_position(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/entities#heading" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::entities::validate_heading_args(cx, &a0)?;
+            let r = h.heading(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Num(f64::from(*&v))) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/entities#set-heading" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("deg"); let a1 = rt::d_f32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::entities::entities::validate_set_heading_args(cx, &a0, &a1)?;
+            let r = h.set_heading(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/entities#owner" => {
+            let h = hosts.entities_entities.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/entities"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::entities::validate_owner_args(cx, &a0)?;
+            let v = h.owner(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:entities/components#get" => {
+            let h = hosts.entities_components.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/components"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::entities::components::validate_get_args(cx, &a0, &a1)?;
+            let v = h.get(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| (v).clone())))
+        }
+        "vn:entities/components#set" => {
+            let h = hosts.entities_components.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/components"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("payload"); let a2 = rt::d_payload(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::entities::components::validate_set_args(cx, &a0, &a1, &a2)?;
+            let r = h.set(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/components#has" => {
+            let h = hosts.entities_components.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/components"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::entities::components::validate_has_args(cx, &a0, &a1)?;
+            let v = h.has(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Bool(*&v)))
+        }
+        "vn:entities/components#remove" => {
+            let h = hosts.entities_components.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/components"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::entities::components::validate_remove_args(cx, &a0, &a1)?;
+            let r = h.remove(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Bool(*&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:entities/view#exists" => {
+            let h = hosts.entities_view.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/view"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::view::validate_exists_args(cx, &a0)?;
+            let v = h.exists(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Bool(*&v)))
+        }
+        "vn:entities/view#position" => {
+            let h = hosts.entities_view.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/view"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::entities::view::validate_position_args(cx, &a0)?;
+            let v = h.position(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:entities/view#component" => {
+            let h = hosts.entities_view.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/view"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::entities::view::validate_component_args(cx, &a0, &a1)?;
+            let v = h.component(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| (v).clone())))
+        }
+        "vn:entities/view#local-player" => {
+            let h = hosts.entities_view.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/view"))?;
+            let v = h.local_player(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::ToVal::to_val(&v)))
+        }
+        "vn:entities/view#local-ped" => {
+            let h = hosts.entities_view.as_ref().ok_or(rt::CallError::Unavailable("vn:entities/view"))?;
+            let v = h.local_ped(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:timers/entity-timers#arm" => {
+            let h = hosts.timers_entity_timers.as_ref().ok_or(rt::CallError::Unavailable("vn:timers/entity-timers"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("name"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("ms"); let a2 = rt::d_u32(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("repeat"); let a3 = rt::d_bool(rt::item(args, 3), cx); cx.leave(); let a3 = a3?;
+            cx.enter("payload"); let a4 = rt::d_bytes(rt::item(args, 4), cx); cx.leave(); let a4 = a4?;
+            super::timers::entity_timers::validate_arm_args(cx, &a0, &a1, &a2, &a3, &a4)?;
+            let r = h.arm(ctx, a0, a1, a2, a3, a4);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:timers/entity-timers#disarm" => {
+            let h = hosts.timers_entity_timers.as_ref().ok_or(rt::CallError::Unavailable("vn:timers/entity-timers"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("name"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::timers::entity_timers::validate_disarm_args(cx, &a0, &a1)?;
+            let r = h.disarm(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Bool(*&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:state/state#view" => {
+            let h = hosts.state_state.as_ref().ok_or(rt::CallError::Unavailable("vn:state/state"))?;
+            cx.enter("scope"); let a0 = <super::state::state::Scope as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("key"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::state::state::validate_view_args(cx, &a0, &a1, &a2)?;
+            let v = h.view(ctx, a0, a1, a2);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| (v).clone())))
+        }
+        "vn:state/state#version" => {
+            let h = hosts.state_state.as_ref().ok_or(rt::CallError::Unavailable("vn:state/state"))?;
+            cx.enter("scope"); let a0 = <super::state::state::Scope as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("key"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::state::state::validate_version_args(cx, &a0, &a1, &a2)?;
+            let fut = h.version(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| rt::ToVal::to_val(v))) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:state/state#fetch" => {
+            let h = hosts.state_state.as_ref().ok_or(rt::CallError::Unavailable("vn:state/state"))?;
+            cx.enter("scope"); let a0 = <super::state::state::Scope as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("key"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::state::state::validate_fetch_args(cx, &a0, &a1, &a2)?;
+            let fut = h.fetch(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| (v).clone())) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:state/state#write" => {
+            let h = hosts.state_state.as_ref().ok_or(rt::CallError::Unavailable("vn:state/state"))?;
+            cx.enter("scope"); let a0 = <super::state::state::Scope as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("key"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("payload"); let a3 = rt::d_payload(rt::item(args, 3), cx); cx.leave(); let a3 = a3?;
+            cx.enter("if-version"); let a4 = rt::d_option(rt::item(args, 4), cx, |v, cx| <super::state::state::StateVersion as rt::FromVal>::from_val(v, cx)); cx.leave(); let a4 = a4?;
+            super::state::state::validate_write_args(cx, &a0, &a1, &a2, &a3, &a4)?;
+            let fut = h.write(ctx, a0, a1, a2, a3, a4);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:state/state#delete" => {
+            let h = hosts.state_state.as_ref().ok_or(rt::CallError::Unavailable("vn:state/state"))?;
+            cx.enter("scope"); let a0 = <super::state::state::Scope as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("key"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::state::state::validate_delete_args(cx, &a0, &a1, &a2)?;
+            let fut = h.delete(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:state/client-view#get" => {
+            let h = hosts.state_client_view.as_ref().ok_or(rt::CallError::Unavailable("vn:state/client-view"))?;
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("key"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::state::client_view::validate_get_args(cx, &a0, &a1)?;
+            let v = h.get(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| (v).clone())))
+        }
+        "vn:services/exports#invoke" => {
+            let h = hosts.services_exports.as_ref().ok_or(rt::CallError::Unavailable("vn:services/exports"))?;
+            cx.enter("target"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("name"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("args"); let a2 = rt::d_bytes(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::services::exports::validate_invoke_args(cx, &a0, &a1, &a2)?;
+            let r = h.invoke(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Bytes((&v).clone())) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:services/services#call" => {
+            let h = hosts.services_services.as_ref().ok_or(rt::CallError::Unavailable("vn:services/services"))?;
+            cx.enter("target"); let a0 = <super::services::services::ServiceTarget as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("method"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("args"); let a2 = rt::d_bytes(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("opts"); let a3 = rt::d_option(rt::item(args, 3), cx, |v, cx| <super::services::call::CallOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a3 = a3?;
+            super::services::services::validate_call_args(cx, &a0, &a1, &a2, &a3)?;
+            let fut = h.call(ctx, a0, a1, a2, a3);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Bytes((&v).clone())) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:services/plugins#call" => {
+            let h = hosts.services_plugins.as_ref().ok_or(rt::CallError::Unavailable("vn:services/plugins"))?;
+            cx.enter("target"); let a0 = <super::services::plugins::PluginTarget as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("method"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("args"); let a2 = rt::d_bytes(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("opts"); let a3 = rt::d_option(rt::item(args, 3), cx, |v, cx| <super::services::call::CallOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a3 = a3?;
+            super::services::plugins::validate_call_args(cx, &a0, &a1, &a2, &a3)?;
+            let fut = h.call(ctx, a0, a1, a2, a3);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Bytes((&v).clone())) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:client/storage#get" => {
+            let h = hosts.client_storage.as_ref().ok_or(rt::CallError::Unavailable("vn:client/storage"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::client::storage::validate_get_args(cx, &a0)?;
+            let v = h.get(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::Val::Bytes((v).clone()))))
+        }
+        "vn:client/storage#set" => {
+            let h = hosts.client_storage.as_ref().ok_or(rt::CallError::Unavailable("vn:client/storage"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("value"); let a1 = rt::d_bytes(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::client::storage::validate_set_args(cx, &a0, &a1)?;
+            let r = h.set(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:client/storage#delete" => {
+            let h = hosts.client_storage.as_ref().ok_or(rt::CallError::Unavailable("vn:client/storage"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::client::storage::validate_delete_args(cx, &a0)?;
+            let v = h.delete(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Bool(*&v)))
+        }
+        "vn:spatial/query#near" => {
+            let h = hosts.spatial_query.as_ref().ok_or(rt::CallError::Unavailable("vn:spatial/query"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("radius"); let a1 = rt::d_f32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("opts"); let a2 = rt::d_option(rt::item(args, 2), cx, |v, cx| <super::spatial::query::QueryOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a2 = a2?;
+            super::spatial::query::validate_near_args(cx, &a0, &a1, &a2)?;
+            let v = h.near(ctx, a0, a1, a2);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_list(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:spatial/query#in-radius" => {
+            let h = hosts.spatial_query.as_ref().ok_or(rt::CallError::Unavailable("vn:spatial/query"))?;
+            cx.enter("space"); let a0 = <super::types::server::SpaceRef as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("center"); let a1 = <super::types::core::Vec3 as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("radius"); let a2 = rt::d_f32(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("opts"); let a3 = rt::d_option(rt::item(args, 3), cx, |v, cx| <super::spatial::query::QueryOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a3 = a3?;
+            super::spatial::query::validate_in_radius_args(cx, &a0, &a1, &a2, &a3)?;
+            let v = h.in_radius(ctx, a0, a1, a2, a3);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_list(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:spatial/areas#near" => {
+            let h = hosts.spatial_areas.as_ref().ok_or(rt::CallError::Unavailable("vn:spatial/areas"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("set"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("radius"); let a2 = rt::d_f32(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::spatial::areas::validate_near_args(cx, &a0, &a1, &a2)?;
+            let v = h.near(ctx, a0, a1, a2);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Bool(*&v)))
+        }
+        "vn:spatial/areas#at" => {
+            let h = hosts.spatial_areas.as_ref().ok_or(rt::CallError::Unavailable("vn:spatial/areas"))?;
+            cx.enter("set"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("pos"); let a1 = <super::types::core::Vec3 as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::spatial::areas::validate_at_args(cx, &a0, &a1)?;
+            let v = h.at(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::Val::Str((v).clone()))))
+        }
+        "vn:spatial/spaces#base" => {
+            let h = hosts.spatial_spaces.as_ref().ok_or(rt::CallError::Unavailable("vn:spatial/spaces"))?;
+            let v = h.base(ctx);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::ToVal::to_val(&v)))
+        }
+        "vn:spatial/spaces#of" => {
+            let h = hosts.spatial_spaces.as_ref().ok_or(rt::CallError::Unavailable("vn:spatial/spaces"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::spatial::spaces::validate_of_args(cx, &a0)?;
+            let v = h.of(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:players/players#is-online" => {
+            let h = hosts.players_players.as_ref().ok_or(rt::CallError::Unavailable("vn:players/players"))?;
+            cx.enter("p"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::players::players::validate_is_online_args(cx, &a0)?;
+            let v = h.is_online(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Bool(*&v)))
+        }
+        "vn:players/players#ped" => {
+            let h = hosts.players_players.as_ref().ok_or(rt::CallError::Unavailable("vn:players/players"))?;
+            cx.enter("p"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::players::players::validate_ped_args(cx, &a0)?;
+            let v = h.ped(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:players/players#session" => {
+            let h = hosts.players_players.as_ref().ok_or(rt::CallError::Unavailable("vn:players/players"))?;
+            cx.enter("p"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::players::players::validate_session_args(cx, &a0)?;
+            let v = h.session(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::e_option(&v, |v| rt::ToVal::to_val(v))))
+        }
+        "vn:players/sessions#kick" => {
+            let h = hosts.players_sessions.as_ref().ok_or(rt::CallError::Unavailable("vn:players/sessions"))?;
+            cx.enter("p"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("reason"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::players::sessions::validate_kick_args(cx, &a0, &a1)?;
+            let fut = h.kick(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:players/identity#claims" => {
+            let h = hosts.players_identity.as_ref().ok_or(rt::CallError::Unavailable("vn:players/identity"))?;
+            cx.enter("p"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::players::identity::validate_claims_args(cx, &a0)?;
+            let fut = h.claims(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let v = fut.await; let _ = &v; ::core::result::Result::Ok(rt::e_list(&v, |v| rt::ToVal::to_val(v))) })))
+        }
+        "vn:players/identity#ip" => {
+            let h = hosts.players_identity.as_ref().ok_or(rt::CallError::Unavailable("vn:players/identity"))?;
+            cx.enter("p"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::players::identity::validate_ip_args(cx, &a0)?;
+            let fut = h.ip(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let v = fut.await; let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| rt::Val::Str((v).clone()))) })))
+        }
+        "vn:players/identity#account" => {
+            let h = hosts.players_identity.as_ref().ok_or(rt::CallError::Unavailable("vn:players/identity"))?;
+            cx.enter("p"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::players::identity::validate_account_args(cx, &a0)?;
+            let fut = h.account(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let v = fut.await; let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| rt::Val::Str((v).clone()))) })))
+        }
+        "vn:leases/leases#acquire" => {
+            let h = hosts.leases_leases.as_ref().ok_or(rt::CallError::Unavailable("vn:leases/leases"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("opts"); let a1 = <super::leases::leases::AcquireOpts as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::leases::leases::validate_acquire_args(cx, &a0, &a1)?;
+            let fut = h.acquire(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:leases/leases#renew" => {
+            let h = hosts.leases_leases.as_ref().ok_or(rt::CallError::Unavailable("vn:leases/leases"))?;
+            cx.enter("l"); let a0 = <super::types::core::Lease as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::leases::leases::validate_renew_args(cx, &a0)?;
+            let fut = h.renew(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:leases/leases#release" => {
+            let h = hosts.leases_leases.as_ref().ok_or(rt::CallError::Unavailable("vn:leases/leases"))?;
+            cx.enter("l"); let a0 = <super::types::core::Lease as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::leases::leases::validate_release_args(cx, &a0)?;
+            let fut = h.release(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:leases/leases#view" => {
+            let h = hosts.leases_leases.as_ref().ok_or(rt::CallError::Unavailable("vn:leases/leases"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::leases::leases::validate_view_args(cx, &a0)?;
+            let fut = h.view(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let v = fut.await; let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| rt::ToVal::to_val(v))) })))
+        }
+        "vn:links/links#set" => {
+            let h = hosts.links_links.as_ref().ok_or(rt::CallError::Unavailable("vn:links/links"))?;
+            cx.enter("kind"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("members"); let a1 = rt::d_list(rt::item(args, 1), cx, |v, cx| <super::types::core::EntityId as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            cx.enter("opts"); let a2 = <super::links::links::LinkOpts as rt::FromVal>::from_val(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::links::links::validate_set_args(cx, &a0, &a1, &a2)?;
+            let fut = h.set(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:links/links#clear" => {
+            let h = hosts.links_links.as_ref().ok_or(rt::CallError::Unavailable("vn:links/links"))?;
+            cx.enter("id"); let a0 = <super::links::links::LinkId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::links::links::validate_clear_args(cx, &a0)?;
+            let fut = h.clear(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:links/locks#set" => {
+            let h = hosts.links_locks.as_ref().ok_or(rt::CallError::Unavailable("vn:links/locks"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("kind"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("opts"); let a2 = <super::links::locks::LockOpts as rt::FromVal>::from_val(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::links::locks::validate_set_args(cx, &a0, &a1, &a2)?;
+            let fut = h.set(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:links/locks#clear" => {
+            let h = hosts.links_locks.as_ref().ok_or(rt::CallError::Unavailable("vn:links/locks"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("kind"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::links::locks::validate_clear_args(cx, &a0, &a1)?;
+            let fut = h.clear(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:links/placement#hint" => {
+            let h = hosts.links_placement.as_ref().ok_or(rt::CallError::Unavailable("vn:links/placement"))?;
+            cx.enter("player"); let a0 = <super::types::core::PlayerId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("h"); let a1 = <super::links::placement::PlacementHint as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::links::placement::validate_hint_args(cx, &a0, &a1)?;
+            let v = h.hint(ctx, a0, a1);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
+        }
+        "vn:instances/instances#create" => {
+            let h = hosts.instances_instances.as_ref().ok_or(rt::CallError::Unavailable("vn:instances/instances"))?;
+            cx.enter("opts"); let a0 = <super::instances::instances::InstanceOpts as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::instances::instances::validate_create_args(cx, &a0)?;
+            let fut = h.create(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:instances/instances#close" => {
+            let h = hosts.instances_instances.as_ref().ok_or(rt::CallError::Unavailable("vn:instances/instances"))?;
+            cx.enter("space"); let a0 = <super::types::server::SpaceRef as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::instances::instances::validate_close_args(cx, &a0)?;
+            let fut = h.close(ctx, a0);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:instances/move#move" => {
+            let h = hosts.instances_move.as_ref().ok_or(rt::CallError::Unavailable("vn:instances/move"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("to"); let a1 = <super::types::server::SpaceRef as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::instances::r#move::validate_move_args(cx, &a0, &a1)?;
+            let fut = h.r#move(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:instances/move#move-component" => {
+            let h = hosts.instances_move.as_ref().ok_or(rt::CallError::Unavailable("vn:instances/move"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("to"); let a1 = <super::types::server::SpaceRef as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::instances::r#move::validate_move_component_args(cx, &a0, &a1)?;
+            let fut = h.move_component(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:instances/teleport#teleport" => {
+            let h = hosts.instances_teleport.as_ref().ok_or(rt::CallError::Unavailable("vn:instances/teleport"))?;
+            cx.enter("e"); let a0 = <super::types::core::EntityId as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("pos"); let a1 = <super::types::core::Vec3 as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("space"); let a2 = rt::d_option(rt::item(args, 2), cx, |v, cx| <super::types::server::SpaceRef as rt::FromVal>::from_val(v, cx)); cx.leave(); let a2 = a2?;
+            super::instances::teleport::validate_teleport_args(cx, &a0, &a1, &a2)?;
+            let fut = h.teleport(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Nil) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:kv/kv#get" => {
+            let h = hosts.kv_kv.as_ref().ok_or(rt::CallError::Unavailable("vn:kv/kv"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("opts"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::kv::kv::ReadOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::kv::kv::validate_get_args(cx, &a0, &a1)?;
+            let fut = h.get(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| rt::ToVal::to_val(v))) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:kv/kv#set" => {
+            let h = hosts.kv_kv.as_ref().ok_or(rt::CallError::Unavailable("vn:kv/kv"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("value"); let a1 = rt::d_bytes(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("opts"); let a2 = rt::d_option(rt::item(args, 2), cx, |v, cx| <super::kv::kv::WriteOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a2 = a2?;
+            super::kv::kv::validate_set_args(cx, &a0, &a1, &a2)?;
+            let fut = h.set(ctx, a0, a1, a2);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:kv/kv#delete" => {
+            let h = hosts.kv_kv.as_ref().ok_or(rt::CallError::Unavailable("vn:kv/kv"))?;
+            cx.enter("key"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("opts"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::kv::kv::WriteOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::kv::kv::validate_delete_args(cx, &a0, &a1)?;
+            let fut = h.delete(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::Val::Bool(*&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:kv/kv#list" => {
+            let h = hosts.kv_kv.as_ref().ok_or(rt::CallError::Unavailable("vn:kv/kv"))?;
+            cx.enter("prefix"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("opts"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::kv::kv::ListOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::kv::kv::validate_list_args(cx, &a0, &a1)?;
+            let fut = h.list(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+        "vn:http/http#fetch" => {
+            let h = hosts.http_http.as_ref().ok_or(rt::CallError::Unavailable("vn:http/http"))?;
+            cx.enter("url"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("opts"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::http::http::FetchOpts as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::http::http::validate_fetch_args(cx, &a0, &a1)?;
+            let fut = h.fetch(ctx, a0, a1);
+            ::core::result::Result::Ok(rt::Reply::Pending(::std::boxed::Box::pin(async move { let r = fut.await; match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::ToVal::to_val(&v)) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } } })))
+        }
+            _ if function(key).is_some_and(|r| r.registration) => ::core::result::Result::Err(rt::CallError::Registration),
+            _ => ::core::result::Result::Err(rt::CallError::Unknown(::std::string::String::from(key))),
+        }
+    }
+
+    /// Decodes and validates a registration (a function taking a `handler`).
+    pub fn register(key: &str, args: &[rt::Val]) -> ::core::result::Result<rt::Registration, rt::CallError> {
+        let mut root = rt::Cx::new(key, false);
+        let cx = &mut root;
+        match key {
+        "vn:runtime/lifecycle#on-start" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:runtime/lifecycle#on-start",
+                target: "vn:runtime/lifecycle-dispatch#on-start",
+                hook: ::core::option::Option::Some("resource.start"),
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+        "vn:runtime/lifecycle#on-stop" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:runtime/lifecycle#on-stop",
+                target: "vn:runtime/lifecycle-dispatch#on-stop",
+                hook: ::core::option::Option::Some("resource.stop"),
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+        "vn:runtime/lifecycle#on-before-reload" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:runtime/lifecycle#on-before-reload",
+                target: "vn:runtime/lifecycle-dispatch#on-before-reload",
+                hook: ::core::option::Option::Some("resource.beforeReload"),
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+        "vn:events/events#on" => {
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::events::events::validate_on_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:events/events#on",
+                target: "vn:events/events-dispatch#on-event",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("schema", rt::Val::Str((&a0).clone()))],
+            })
+        }
+        "vn:events/cluster#subscribe" => {
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::events::cluster::validate_subscribe_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:events/cluster#subscribe",
+                target: "vn:events/cluster-dispatch#on-message",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("schema", rt::Val::Str((&a0).clone()))],
+            })
+        }
+        "vn:net/client#on" => {
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::net::client::validate_on_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:net/client#on",
+                target: "vn:net/client-dispatch#on-event",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("schema", rt::Val::Str((&a0).clone()))],
+            })
+        }
+        "vn:net/server#on" => {
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::net::server::validate_on_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:net/server#on",
+                target: "vn:net/server-dispatch#on-event",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("schema", rt::Val::Str((&a0).clone()))],
+            })
+        }
+        "vn:entities/entity-hooks#on-spawned" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::entities::entity_hooks::HookFilter as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::entities::entity_hooks::validate_on_spawned_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:entities/entity-hooks#on-spawned",
+                target: "vn:entities/entity-dispatch#on-spawned",
+                hook: ::core::option::Option::Some("entity.spawned"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::e_option(&a1, |v| rt::ToVal::to_val(v)))],
+            })
+        }
+        "vn:entities/entity-hooks#on-despawned" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::entities::entity_hooks::HookFilter as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::entities::entity_hooks::validate_on_despawned_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:entities/entity-hooks#on-despawned",
+                target: "vn:entities/entity-dispatch#on-despawned",
+                hook: ::core::option::Option::Some("entity.despawned"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::e_option(&a1, |v| rt::ToVal::to_val(v)))],
+            })
+        }
+        "vn:entities/entity-hooks#on-leaving" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::entities::entity_hooks::HookFilter as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::entities::entity_hooks::validate_on_leaving_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:entities/entity-hooks#on-leaving",
+                target: "vn:entities/entity-dispatch#on-leaving",
+                hook: ::core::option::Option::Some("entity.leaving"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::e_option(&a1, |v| rt::ToVal::to_val(v)))],
+            })
+        }
+        "vn:entities/entity-hooks#on-arrived" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::entities::entity_hooks::HookFilter as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::entities::entity_hooks::validate_on_arrived_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:entities/entity-hooks#on-arrived",
+                target: "vn:entities/entity-dispatch#on-arrived",
+                hook: ::core::option::Option::Some("entity.arrived"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::e_option(&a1, |v| rt::ToVal::to_val(v)))],
+            })
+        }
+        "vn:entities/entity-hooks#on-space-changing" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::entities::entity_hooks::HookFilter as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::entities::entity_hooks::validate_on_space_changing_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:entities/entity-hooks#on-space-changing",
+                target: "vn:entities/entity-dispatch#on-space-changing",
+                hook: ::core::option::Option::Some("entity.spaceChanging"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::e_option(&a1, |v| rt::ToVal::to_val(v)))],
+            })
+        }
+        "vn:entities/entity-hooks#on-space-changed" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = rt::d_option(rt::item(args, 1), cx, |v, cx| <super::entities::entity_hooks::HookFilter as rt::FromVal>::from_val(v, cx)); cx.leave(); let a1 = a1?;
+            super::entities::entity_hooks::validate_on_space_changed_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:entities/entity-hooks#on-space-changed",
+                target: "vn:entities/entity-dispatch#on-space-changed",
+                hook: ::core::option::Option::Some("entity.spaceChanged"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::e_option(&a1, |v| rt::ToVal::to_val(v)))],
+            })
+        }
+        "vn:timers/timers#after" => {
+            cx.enter("ms"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::timers::timers::validate_after_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:timers/timers#after",
+                target: "vn:timers/timers-dispatch#on-timer",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("ms", rt::Val::Num(f64::from(*&a0)))],
+            })
+        }
+        "vn:timers/timers#every" => {
+            cx.enter("ms"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::timers::timers::validate_every_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:timers/timers#every",
+                target: "vn:timers/timers-dispatch#on-timer",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("ms", rt::Val::Num(f64::from(*&a0)))],
+            })
+        }
+        "vn:timers/entity-timers#tick" => {
+            cx.enter("hz"); let a0 = rt::d_u8(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::timers::entity_timers::validate_tick_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:timers/entity-timers#tick",
+                target: "vn:timers/entity-timers-dispatch#on-tick",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("hz", rt::Val::Num(f64::from(*&a0)))],
+            })
+        }
+        "vn:timers/entity-timers#on-fired" => {
+            cx.enter("name"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::timers::entity_timers::validate_on_fired_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:timers/entity-timers#on-fired",
+                target: "vn:timers/entity-timers-dispatch#on-entity-timer",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("name", rt::Val::Str((&a0).clone()))],
+            })
+        }
+        "vn:state/state#subscribe" => {
+            cx.enter("scope"); let a0 = <super::state::state::Scope as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("schema"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("key"); let a2 = rt::d_string(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            cx.enter("fn"); let a3 = rt::d_u32(rt::item(args, 3), cx); cx.leave(); let a3 = a3?;
+            super::state::state::validate_subscribe_args(cx, &a0, &a1, &a2, &a3)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:state/state#subscribe",
+                target: "vn:state/state-dispatch#on-change",
+                hook: ::core::option::Option::None,
+                handler: a3,
+                args: ::std::vec![("scope", rt::ToVal::to_val(&a0)), ("schema", rt::Val::Str((&a1).clone())), ("key", rt::Val::Str((&a2).clone()))],
+            })
+        }
+        "vn:state/client-view#subscribe" => {
+            cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("key"); let a1 = rt::d_string(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("fn"); let a2 = rt::d_u32(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::state::client_view::validate_subscribe_args(cx, &a0, &a1, &a2)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:state/client-view#subscribe",
+                target: "vn:state/client-view-dispatch#on-change",
+                hook: ::core::option::Option::None,
+                handler: a2,
+                args: ::std::vec![("schema", rt::Val::Str((&a0).clone())), ("key", rt::Val::Str((&a1).clone()))],
+            })
+        }
+        "vn:services/exports#provide" => {
+            cx.enter("name"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::services::exports::validate_provide_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:services/exports#provide",
+                target: "vn:services/exports-dispatch#on-invoke",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("name", rt::Val::Str((&a0).clone()))],
+            })
+        }
+        "vn:services/serving#serve" => {
+            cx.enter("service"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::services::serving::validate_serve_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:services/serving#serve",
+                target: "vn:services/services-dispatch#on-call",
+                hook: ::core::option::Option::None,
+                handler: a1,
+                args: ::std::vec![("service", rt::Val::Str((&a0).clone()))],
+            })
+        }
+        "vn:mgmt/commands#register" => {
+            cx.enter("name"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("opts"); let a1 = <super::mgmt::commands::CommandOpts as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("fn"); let a2 = rt::d_u32(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::mgmt::commands::validate_register_args(cx, &a0, &a1, &a2)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:mgmt/commands#register",
+                target: "vn:mgmt/commands-dispatch#on-command",
+                hook: ::core::option::Option::None,
+                handler: a2,
+                args: ::std::vec![("name", rt::Val::Str((&a0).clone())), ("opts", rt::ToVal::to_val(&a1))],
+            })
+        }
+        "vn:spatial/areas#on-enter" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = <super::spatial::areas::AreaFilter as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::spatial::areas::validate_on_enter_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:spatial/areas#on-enter",
+                target: "vn:spatial/areas-dispatch#on-enter",
+                hook: ::core::option::Option::Some("area.enter"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::ToVal::to_val(&a1))],
+            })
+        }
+        "vn:spatial/areas#on-leave" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("filter"); let a1 = <super::spatial::areas::AreaFilter as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            super::spatial::areas::validate_on_leave_args(cx, &a0, &a1)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:spatial/areas#on-leave",
+                target: "vn:spatial/areas-dispatch#on-leave",
+                hook: ::core::option::Option::Some("area.leave"),
+                handler: a0,
+                args: ::std::vec![("filter", rt::ToVal::to_val(&a1))],
+            })
+        }
+        "vn:spatial/spaces#on-closing" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:spatial/spaces#on-closing",
+                target: "vn:spatial/spaces-dispatch#on-closing",
+                hook: ::core::option::Option::Some("space.closing"),
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+        "vn:connect/connection#on-request" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:connect/connection#on-request",
+                target: "vn:connect/hooks#on-request",
+                hook: ::core::option::Option::None,
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+        "vn:connect/connection#on-waitlist" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:connect/connection#on-waitlist",
+                target: "vn:connect/hooks#on-waitlist",
+                hook: ::core::option::Option::None,
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+        "vn:players/players#on-joined" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:players/players#on-joined",
+                target: "vn:players/players-dispatch#on-joined",
+                hook: ::core::option::Option::Some("player.joined"),
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+        "vn:players/players#on-left" => {
+            cx.enter("fn"); let a0 = rt::d_u32(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:players/players#on-left",
+                target: "vn:players/players-dispatch#on-left",
+                hook: ::core::option::Option::Some("player.left"),
+                handler: a0,
+                args: ::std::vec![],
+            })
+        }
+            _ => ::core::result::Result::Err(rt::CallError::Unknown(::std::string::String::from(key))),
+        }
+    }
+}
 
 /// Schema hashes per package from `api.lock.json`, checked at Hello (ADR-0006 §5).
 pub const SCHEMA_HASHES: &[(&str, &str)] = &[

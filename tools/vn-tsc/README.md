@@ -45,7 +45,7 @@ same integrity and TypeScript 6.0.2. The tarball is never modified; the fork is 
 
 ## The patches
 
-ADR-0004 TP1-TP10, plus TF1-TF5: upstream Luau-target bugs found by the differential suite (to be offered
+ADR-0004 TP1-TP10, plus TF1-TF6: upstream Luau-target bugs found by the differential suite (to be offered
 upstream; ids proposed for the ADR). Every patch is a strict diff (each hunk's old text must occur exactly
 once) and has regression tests in `test/patches/` and behavioural cases in `test/diff/`.
 
@@ -66,6 +66,7 @@ once) and has regression tests in `test/patches/` and behavioural cases in `test
 | TF3 `Math.max/min/round/pow`, `**`, `Math.log10/log2` differ from JS | `0007`, lualib `VnMath*`, `VnPow` | done |
 | TF4 try/catch in async functions reordered jobs (promise-chain lowering); pcall lowering on Luau | `0008` | done |
 | TF5 `arr.push(x)` computed the slot before `x` (await, side effects) | `0009` | done |
+| TF6 `continue` inside a `switch` only left the switch (rest of the loop body ran; a later `break` acted as continue) on every loop kind; now a per-switch flag continues the loop after the switch (T4code-15) | `0010` | done |
 
 The driver also forces module semantics for every file (`moduleDetection: force`; otherwise TSTL makes the
 top-level declarations of a file without import/export globals shared across modules), turns any transpiler

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Emission regression tests for the upstream TypeScriptToLua Luau-target bugs fixed by vn-tsc
-// (TF1-TF5, patches 0006-0009) and the module/crash hardening of the driver.
+// (TF1-TF6, patches 0006-0010) and the module/crash hardening of the driver.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -17,6 +17,31 @@ test("TF1: continue in a for statement leaves the body through repeat/break, not
 test("TF1: while and for-of keep the native continue", () => {
     const code = luau("let n = 0; while (n < 3) { n++; if (n === 1) continue; } for (const x of [1]) { if (x === 1) continue; } export { n };");
     assert.match(code, /\bcontinue\b/);
+});
+
+test("TF6: continue inside a switch sets the switch flag, breaks out of it and continues after it", () => {
+    for (const loop of [
+        "for (let i = 0; i < 3; i++) {", "let i = 0; while (i < 3) { i++;", "for (const i of [1, 2]) {",
+        "let i = 0; do { i++;",
+    ]) {
+        const close = loop.startsWith("let i = 0; do") ? "} while (i < 3);" : "}";
+        const code = luau(`export const r: number[] = []; ${loop} switch (i) { case 1: continue; default: r.push(i); } r.push(-1); ${close}`);
+        assert.match(code, /local ____vn_continue(\d+) = false[\s\S]*____vn_continue\1 = true\s+break[\s\S]*until true\s+if ____vn_continue\1 then/, loop);
+        // the switch's own repeat never holds a loop continue
+        assert.doesNotMatch(code, /____cond\d+ then\s+continue/, loop);
+    }
+});
+
+test("TF6: nested switches propagate the continue through each switch", () => {
+    const code = luau("export const r: number[] = []; for (let i = 0; i < 3; i++) { switch (i) { case 1: switch (i) { case 1: continue; } break; } r.push(i); }");
+    const flags = [...code.matchAll(/local (____vn_continue\d+) = false/g)].map(m => m[1]);
+    assert.equal(flags.length, 2);
+    for (const f of flags) assert.match(code, new RegExp(`if ${f} then`));
+});
+
+test("TF6: a switch without a loop continue keeps the plain repeat", () => {
+    const code = luau("export const r: number[] = []; for (let i = 0; i < 3; i++) { switch (i) { case 1: break; default: r.push(i); } }");
+    assert.doesNotMatch(code, /____vn_continue/);
 });
 
 test("TF2: a captured for-let variable gets a per-iteration local", () => {

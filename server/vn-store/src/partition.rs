@@ -28,6 +28,7 @@ use crate::checkpoint::{
 };
 use crate::security;
 use crate::storage::network::SingleVoterNetwork;
+use crate::storage::raft_log::{load_replica_id, store_replica_id};
 use crate::storage::{
     DataLayout, DurablePolicy, Engine, EngineOptions, EngineReleaseGuard, GroupCommitConfig,
     LogStore, LogWriter, RedbEngine, SmStore, StorageError, TagKey,
@@ -236,25 +237,26 @@ fn raft_err(e: impl std::fmt::Display) -> StoreError {
 }
 
 impl Partition {
-    /// Opens partition `id` as the only voter `node`, initializing the group on first start, with a log writer of
-    /// its own (prefer [`Partition::open_on`] with the process's shared writer).
+    /// Opens partition `id` as the only voter `replica` (the store replica's persisted Raft voter id, never a
+    /// per-spawn bus NodeId: [`Store::replica_id`]), initializing the group on first start, with a log writer of its
+    /// own (prefer [`Partition::open_on`] with the process's shared writer).
     pub async fn open(
         id: u16,
-        node: NodeId,
+        replica: u64,
         log_engine: Arc<dyn Engine>,
         sm_engine: Arc<dyn Engine>,
         tag_key: TagKey,
         config: Arc<Config>,
     ) -> Result<Self, StoreError> {
         let writer = LogWriter::spawn(log_engine, GroupCommitConfig::default());
-        Self::open_on(id, node, writer, sm_engine, tag_key, config).await
+        Self::open_on(id, replica, writer, sm_engine, tag_key, config).await
     }
 
     /// Opens partition `id` on the process's group-commit log `writer` (ADR-0008 §D2: one writer per process
-    /// batches every partition's appends).
+    /// batches every partition's appends), as the only voter `replica`.
     pub async fn open_on(
         id: u16,
-        node: NodeId,
+        replica: u64,
         writer: LogWriter,
         sm_engine: Arc<dyn Engine>,
         tag_key: TagKey,
@@ -269,7 +271,10 @@ impl Partition {
             CheckpointCore::new(),
             DurablePolicy::default(),
         )?;
-        let raft_id = u64::from(node.get());
+        let raft_id = replica;
+        if raft_id == 0 {
+            return Err(StoreError::Options("the replica id must be non-zero"));
+        }
         let raft = Raft::new(raft_id, config, SingleVoterNetwork, log, sm.clone())
             .await
             .map_err(raft_err)?;
@@ -323,7 +328,8 @@ impl Partition {
 /// Store options.
 #[derive(Debug, Clone, Copy)]
 pub struct StoreOptions {
-    /// This store node (the Raft voter id of every hosted partition).
+    /// This store's bus node (per spawn; logs only). The Raft voter id of the hosted partitions is the replica id
+    /// persisted in the shared log DB ([`Store::replica_id`]), never this NodeId (T4code-2).
     pub node: NodeId,
     /// Partition count P_s (power of two, 4..=256).
     pub partitions: u16,
@@ -350,6 +356,56 @@ impl StoreOptions {
     }
 }
 
+/// Domain of the store replica's identity record in the shared log DB: `PARTITION_GROUP_BASE + 0xFFFF`, a group id
+/// no partition uses (P_s ≤ 256).
+pub const REPLICA_DOMAIN: u64 = PARTITION_GROUP_BASE | 0xFFFF;
+
+/// A fresh non-zero replica id (OS randomness; `[INVENTED]` 63-bit space so it never collides with the bus NodeIds
+/// of older data directories, which are below 2^32).
+fn fresh_replica_id() -> u64 {
+    (rand::random::<u64>() >> 1) | (1 << 32)
+}
+
+/// The store replica's Raft voter id: the persisted one; else, for a data directory initialised before it was
+/// persisted, the voter its partition groups already have (each one-voter group's vote names it); else a fresh one.
+/// It is written durably before any group opens, so every partition of this log DB shares one voter id forever.
+async fn replica_identity(
+    log: &Arc<dyn Engine>,
+    tag_key: &TagKey,
+    partitions: u16,
+) -> Result<u64, StoreError> {
+    use openraft::storage::RaftLogReader;
+    use openraft::vote::RaftLeaderId;
+    if let Some(id) = load_replica_id(log.as_ref(), tag_key, REPLICA_DOMAIN)? {
+        return Ok(id);
+    }
+    let mut legacy = None;
+    for p in 0..partitions {
+        let group = PARTITION_GROUP_BASE.saturating_add(u64::from(p));
+        let mut store = LogStore::<StoreConfig>::new(Arc::clone(log), group, tag_key.clone());
+        let vote = store.read_vote().await.map_err(|e| {
+            StoreError::Storage(StorageError::Io(std::io::Error::new(e.kind(), e.to_string())))
+        })?;
+        if let Some(v) = vote {
+            legacy = Some(*v.leader_id().node_id());
+            break;
+        }
+    }
+    let id = match legacy {
+        Some(id) if id != 0 => {
+            tracing::warn!(
+                replica = id,
+                "store replica id adopted from the existing partition votes (data directory from before T4code-2)"
+            );
+            id
+        }
+        _ => fresh_replica_id(),
+    };
+    store_replica_id(log.as_ref(), tag_key, REPLICA_DOMAIN, id)?;
+    tracing::info!(replica = id, "store replica identity persisted");
+    Ok(id)
+}
+
 /// The partition key of an identity link: its first 8 bytes (already a keyed hash).
 fn identity_partition_key(key: &[u8; 32]) -> u64 {
     let mut b = [0u8; 8];
@@ -369,6 +425,7 @@ pub const fn stable_hash(x: u64) -> u64 {
 #[derive(Debug)]
 pub struct Store {
     node: NodeId,
+    replica: u64,
     partitions: Vec<Partition>,
     view: ControlView,
     /// Waits for our engine handles to close at shutdown.
@@ -411,6 +468,7 @@ impl Store {
             ));
         }
         let config = raft_config("vn-store")?;
+        let replica = replica_identity(&log_engine, &tag_key, options.partitions).await?;
         let mut engines = EngineReleaseGuard::default();
         engines.track(&log_engine);
         for sm in &sm_engines {
@@ -423,7 +481,7 @@ impl Store {
             partitions.push(
                 Partition::open_on(
                     p,
-                    options.node,
+                    replica,
                     writer.clone(),
                     sm,
                     tag_key.clone(),
@@ -434,20 +492,28 @@ impl Store {
         }
         tracing::info!(
             node = options.node.get(),
+            replica,
             partitions = partitions.len(),
             "framework store open"
         );
         Ok(Self {
             node: options.node,
+            replica,
             partitions,
             view: ControlView::default(),
             engines,
         })
     }
 
-    /// This store node.
+    /// This store's bus node (this spawn).
     pub fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// The store replica's Raft voter id: persisted in the shared log DB at the first initialisation and stable
+    /// across restarts, whatever NodeId the store is enrolled under (T4code-2).
+    pub fn replica_id(&self) -> u64 {
+        self.replica
     }
 
     /// The followed lease table and id-block grants.

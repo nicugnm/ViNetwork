@@ -89,6 +89,71 @@ impl core::fmt::Display for AdapterError {
     }
 }
 
+/// A native argument or result (`vn_value`, ADR-0005 §9), owned on the Rust side.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NativeValue {
+    /// `VN_VALUE_NONE`.
+    None,
+    /// `VN_VALUE_BOOL`.
+    Bool(bool),
+    /// `VN_VALUE_I64`.
+    I64(i64),
+    /// `VN_VALUE_F64`.
+    F64(f64),
+    /// `VN_VALUE_VEC3`.
+    Vec3([f32; 3]),
+    /// `VN_VALUE_STR` (copied out of the adapter at once).
+    Str(String),
+    /// `VN_VALUE_HANDLE` (never handed to script code).
+    Handle(u64),
+}
+
+/// A consent-gated client capability (`VN_CONSENT_*`, contracts §5.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConsentKind {
+    /// Microphone.
+    Microphone,
+    /// Clipboard.
+    Clipboard,
+    /// Open a URL outside the game.
+    OpenUrl,
+    /// Screen capture.
+    ScreenCapture,
+}
+
+impl ConsentKind {
+    /// The ABI value.
+    pub fn to_abi(self) -> vn_consent_kind {
+        match self {
+            ConsentKind::Microphone => VN_CONSENT_MICROPHONE,
+            ConsentKind::Clipboard => VN_CONSENT_CLIPBOARD,
+            ConsentKind::OpenUrl => VN_CONSENT_OPEN_URL,
+            ConsentKind::ScreenCapture => VN_CONSENT_SCREEN_CAPTURE,
+        }
+    }
+    /// The `VN_CONSENT_KIND_BIT` of this kind.
+    pub fn bit(self) -> u32 {
+        consent_kind_bit(self.to_abi())
+    }
+}
+
+/// The state of a consent prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsentPoll {
+    /// Still up.
+    Pending,
+    /// Confirmed after `after_us` from the prompt becoming visible.
+    Granted {
+        /// Decision latency the adapter measured.
+        after_us: u64,
+    },
+    /// Refused, dismissed or impossible.
+    Denied,
+}
+
+/// Most native arguments (the mock's bound; ADR-0005 §9 leaves it to the adapter) [INVENTED].
+pub const MAX_NATIVE_ARGS: usize = 16;
+
 /// World functions the core needs.
 pub trait GameAdapter {
     /// Capability masks.
@@ -109,6 +174,36 @@ pub trait GameAdapter {
     fn set_transform(&mut self, h: Handle, t: &Transform) -> Result<(), AdapterError>;
     /// The local player's ped.
     fn local_player(&mut self) -> Result<Handle, AdapterError>;
+    /// The adapter's natives file (ADR-0006 §7, adapter ABI v1.1). Default: none.
+    fn natives_file(&self) -> Result<String, AdapterError> {
+        Err(AdapterError(VN_E_UNSUPPORTED))
+    }
+    /// Invoke a native by its adapter id (ADR-0005 §9; a world function). Default: unsupported.
+    fn natives_invoke(
+        &mut self,
+        _id: u64,
+        _args: &[NativeValue],
+    ) -> Result<NativeValue, AdapterError> {
+        Err(AdapterError(VN_E_UNSUPPORTED))
+    }
+    /// Show a consent prompt (adapter ABI v1.1; a world function); returns its ticket. Default: cannot prompt.
+    fn consent_prompt(
+        &mut self,
+        _kind: ConsentKind,
+        _world_id: u64,
+        _resource: &str,
+        _world_name: &str,
+    ) -> Result<u64, AdapterError> {
+        Err(AdapterError(VN_E_UNSUPPORTED))
+    }
+    /// Poll a consent prompt. Default: unsupported.
+    fn consent_poll(&mut self, _ticket: u64) -> Result<ConsentPoll, AdapterError> {
+        Err(AdapterError(VN_E_UNSUPPORTED))
+    }
+    /// Show which consent kinds are in use (mask of [`ConsentKind::bit`]). Default: unsupported.
+    fn consent_indicator(&mut self, _mask: u32) -> Result<(), AdapterError> {
+        Err(AdapterError(VN_E_UNSUPPORTED))
+    }
 }
 
 /// Identity of an adapter (from `get_info`).
@@ -128,6 +223,7 @@ pub struct AdapterInfo {
 pub struct FfiAdapter {
     api: *const vn_adapter_api,
     inst: *mut vn_adapter_instance,
+    size: u32,
     caps: Caps,
     info: AdapterInfo,
 }
@@ -210,6 +306,7 @@ impl FfiAdapter {
         Ok(FfiAdapter {
             api,
             inst,
+            size,
             caps: Caps {
                 supported: caps.supported & VN_CAP_MASK_V1,
                 confirmed: caps.confirmed & caps.supported & VN_CAP_MASK_V1,
@@ -231,6 +328,112 @@ impl FfiAdapter {
         // SAFETY: validated in `new`; the host keeps the table alive while the core lives (ADR-0005 §10).
         unsafe { &*self.api }
     }
+
+    /// The table has the v1.1 entries (natives file, consent); each is still checked for NULL.
+    pub fn has_v1_1(&self) -> bool {
+        table_has_v1_1(self.size)
+    }
+
+    /// A copy of the table pointer and instance (for the natives and consent hosts, which call the same adapter
+    /// at the same safe point).
+    pub fn raw(&self) -> (*const vn_adapter_api, *mut vn_adapter_instance) {
+        (self.api, self.inst)
+    }
+}
+
+macro_rules! require_v1_1 {
+    ($self:expr, $field:ident) => {
+        if !$self.has_v1_1() {
+            return Err(AdapterError(VN_E_UNSUPPORTED));
+        }
+        let $field = require_fn!($self.table(), $field);
+    };
+}
+
+/// Borrowed `vn_value`s for one call; owns nothing (the strings live in the caller's `args`).
+fn to_vn_values(args: &[NativeValue]) -> Result<Vec<vn_value>, AdapterError> {
+    if args.len() > MAX_NATIVE_ARGS {
+        return Err(AdapterError(VN_E_INVALID_ARGUMENT));
+    }
+    args.iter()
+        .map(|a| {
+            let mut v = vn_value::default();
+            match a {
+                NativeValue::None => v.type_ = VN_VALUE_NONE,
+                NativeValue::Bool(b) => {
+                    v.type_ = VN_VALUE_BOOL;
+                    v.bits = u64::from(*b);
+                }
+                NativeValue::I64(n) => {
+                    v.type_ = VN_VALUE_I64;
+                    v.bits = u64::from_ne_bytes(n.to_ne_bytes());
+                }
+                NativeValue::F64(x) => {
+                    if !x.is_finite() {
+                        return Err(AdapterError(VN_E_INVALID_ARGUMENT));
+                    }
+                    v.type_ = VN_VALUE_F64;
+                    v.bits = x.to_bits();
+                }
+                NativeValue::Vec3([x, y, z]) => {
+                    v.type_ = VN_VALUE_VEC3;
+                    v.vec3 = vn_vec3 {
+                        x: *x,
+                        y: *y,
+                        z: *z,
+                    };
+                    if !v.vec3.is_finite() {
+                        return Err(AdapterError(VN_E_INVALID_ARGUMENT));
+                    }
+                }
+                NativeValue::Str(s) => {
+                    v.type_ = VN_VALUE_STR;
+                    v.str_ = vn_str::of(s);
+                }
+                NativeValue::Handle(h) => {
+                    v.type_ = VN_VALUE_HANDLE;
+                    v.bits = *h;
+                }
+            }
+            Ok(v)
+        })
+        .collect()
+}
+
+/// Copy a native result out of the adapter (strings are valid only until the next call on the instance).
+///
+/// # Safety
+/// A `VN_VALUE_STR` result's `str_` must point to `len` readable bytes (ADR-0005 §9).
+unsafe fn from_vn_value(v: &vn_value) -> Result<NativeValue, AdapterError> {
+    Ok(match v.type_ {
+        VN_VALUE_NONE => NativeValue::None,
+        VN_VALUE_BOOL => match v.bits {
+            0 => NativeValue::Bool(false),
+            1 => NativeValue::Bool(true),
+            _ => return Err(AdapterError(VN_E_INTERNAL)),
+        },
+        VN_VALUE_I64 => NativeValue::I64(i64::from_ne_bytes(v.bits.to_ne_bytes())),
+        VN_VALUE_F64 => {
+            let x = f64::from_bits(v.bits);
+            if !x.is_finite() {
+                return Err(AdapterError(VN_E_INTERNAL));
+            }
+            NativeValue::F64(x)
+        }
+        VN_VALUE_VEC3 => {
+            if !v.vec3.is_finite() {
+                return Err(AdapterError(VN_E_INTERNAL));
+            }
+            NativeValue::Vec3([v.vec3.x, v.vec3.y, v.vec3.z])
+        }
+        VN_VALUE_STR => {
+            // SAFETY: forwarded contract; the bytes are copied before returning.
+            let s = unsafe { v.str_.as_str() }.ok_or(AdapterError(VN_E_INTERNAL))?;
+            NativeValue::Str(s.to_owned())
+        }
+        VN_VALUE_HANDLE => NativeValue::Handle(v.bits),
+        _ => return Err(AdapterError(VN_E_INTERNAL)),
+    })
 }
 
 fn check(s: vn_status) -> Result<(), AdapterError> {
@@ -305,5 +508,83 @@ impl GameAdapter for FfiAdapter {
             return Err(AdapterError(VN_E_NOT_FOUND));
         }
         Ok(h)
+    }
+
+    fn natives_file(&self) -> Result<String, AdapterError> {
+        require_v1_1!(self, natives_file);
+        let mut out = vn_str::EMPTY;
+        // SAFETY: live instance; valid out slot.
+        check(unsafe { natives_file(self.inst, &raw mut out) })?;
+        // SAFETY: the file is static in the adapter until unload (header contract); copied here.
+        let text = unsafe { out.as_str() }.ok_or(AdapterError(VN_E_INTERNAL))?;
+        Ok(text.to_owned())
+    }
+
+    fn natives_invoke(
+        &mut self,
+        id: u64,
+        args: &[NativeValue],
+    ) -> Result<NativeValue, AdapterError> {
+        let f = require_fn!(self.table(), natives_invoke);
+        let raw = to_vn_values(args)?;
+        let n = u32::try_from(raw.len()).map_err(|_| AdapterError(VN_E_INVALID_ARGUMENT))?;
+        let mut out = vn_value::default();
+        let ptr = if raw.is_empty() {
+            core::ptr::null()
+        } else {
+            raw.as_ptr()
+        };
+        // SAFETY: live instance; `raw` (and the strings in `args` it borrows) outlive the call; valid result slot.
+        check(unsafe { f(self.inst, id, ptr, n, &raw mut out) })?;
+        // SAFETY: the adapter wrote a valid vn_value whose string (if any) is valid until the next call.
+        unsafe { from_vn_value(&out) }
+    }
+
+    fn consent_prompt(
+        &mut self,
+        kind: ConsentKind,
+        world_id: u64,
+        resource: &str,
+        world_name: &str,
+    ) -> Result<u64, AdapterError> {
+        require_v1_1!(self, consent_prompt);
+        let req = vn_consent_request {
+            struct_size: size_of::<vn_consent_request>() as u32,
+            kind: kind.to_abi(),
+            world_id,
+            resource: vn_str::of(resource),
+            world_name: vn_str::of(world_name),
+        };
+        let mut ticket = 0u64;
+        // SAFETY: live instance; `req` and its borrowed strings outlive the call; valid out slot.
+        check(unsafe { consent_prompt(self.inst, &raw const req, &raw mut ticket) })?;
+        if ticket == 0 {
+            return Err(AdapterError(VN_E_INTERNAL));
+        }
+        Ok(ticket)
+    }
+
+    fn consent_poll(&mut self, ticket: u64) -> Result<ConsentPoll, AdapterError> {
+        require_v1_1!(self, consent_poll);
+        let mut r = vn_consent_result {
+            struct_size: size_of::<vn_consent_result>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: live instance; valid out struct with struct_size set.
+        check(unsafe { consent_poll(self.inst, ticket, &raw mut r) })?;
+        Ok(match r.state {
+            VN_CONSENT_PENDING => ConsentPoll::Pending,
+            VN_CONSENT_GRANTED => ConsentPoll::Granted {
+                after_us: r.decided_after_us,
+            },
+            // DENIED, and any value this core does not know (fail closed).
+            _ => ConsentPoll::Denied,
+        })
+    }
+
+    fn consent_indicator(&mut self, mask: u32) -> Result<(), AdapterError> {
+        require_v1_1!(self, consent_indicator);
+        // SAFETY: live instance.
+        check(unsafe { consent_indicator(self.inst, mask) })
     }
 }

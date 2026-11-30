@@ -330,8 +330,16 @@ fn epoch_inflation_is_a_gap_and_the_record_refutes_it() {
     let verdict = v.on_authority_changed(&w, w.token(4), &claim, Tick::new(10));
     assert_eq!(verdict.outcome, Outcome::Gap);
     assert!(verdict.event.is_none(), "a gap alone raises nothing");
+    // The first record older than the claim may have raced an honest handoff (T4code-9): stale, refetched without
+    // an event, and nothing is verified yet.
     let rec = w.record(ent(), 0, 1, verdict.fetch.unwrap());
     let verdict = v.on_record(&w, &rec, Tick::new(11));
+    assert_eq!(verdict.outcome, Outcome::Gap);
+    assert!(verdict.event.is_none(), "a possibly raced record raises nothing");
+    assert!(v.verified(ent()).is_none(), "nothing verified on a stale record");
+    // The refetch's answer still names the old holder: the claim is refuted.
+    let rec = w.record(ent(), 0, 1, verdict.fetch.expect("refetched at once"));
+    let verdict = v.on_record(&w, &rec, Tick::new(12));
     assert_eq!(verdict.outcome, Outcome::Accepted);
     assert_eq!(
         verdict.event.map(|e| e.kind),
@@ -633,11 +641,15 @@ proptest! {
                 }
                 Step::Answer => {
                     v.due_fetches(Tick::new(t), &mut fetches);
+                    let mut refetched = Vec::new();
                     for f in fetches.drain(..) {
                         let verdict = v.on_record(&w, &w.record(ent(), epoch, holder, f), Tick::new(t));
                         // A refutation event may only concern a Byzantine claim; it never changes the outcome.
                         prop_assert!(verdict.outcome != Outcome::WaitForMap);
+                        // A record older than a pending claim is refetched (T4code-9).
+                        refetched.extend(verdict.fetch);
                     }
+                    fetches = refetched;
                 }
                 Step::Wait(n) => t += u64::from(n),
             }
@@ -657,8 +669,13 @@ proptest! {
             let verdict = v.observe(ent(), w.token(holder), Some(AuthorityEpoch::new(epoch)), pos, 3.0, Tick::new(t), Tick::new(t));
             fetches.extend(verdict.fetch);
         }
-        for f in fetches.drain(..) {
-            v.on_record(&w, &w.record(ent(), epoch, holder, f), Tick::new(t));
+        // The cm answers every fetch, including the refetches a stale record triggers (bounded: T4code-9).
+        for _ in 0..4 {
+            let mut refetched = Vec::new();
+            for f in fetches.drain(..) {
+                refetched.extend(v.on_record(&w, &w.record(ent(), epoch, holder, f), Tick::new(t)).fetch);
+            }
+            fetches = refetched;
         }
         let r = v.verified(ent());
         prop_assert!(r.is_some_and(|r| r.epoch.get() == epoch && r.holder.cell.get() == holder),
@@ -773,4 +790,29 @@ fn offer_digest_matches_the_bus_definition() {
     h.update([0u8]);
     let expected: [u8; 32] = h.finalize().into();
     assert_eq!(none.digest().0, expected);
+}
+
+/// T4code-9: a fetch that races an honest handoff. The receiver saw the target's `AuthorityChanged{k+1}` as a gap
+/// (here: it missed the source's last update for > 2 s), and the cm walked the chain while the source was still
+/// OFFERING, so the record names the source at *k*. That is not a refutation of the honest claim: no event, refetch,
+/// and the next answer (the target at *k* + 1) is accepted without an event either.
+#[test]
+fn a_record_racing_an_honest_handoff_is_refetched_without_an_event() {
+    let w = World::new();
+    let mut v = spawned_view(&w);
+    // Honest 1 → 2 at epoch 1, arriving after the stale window: a gap with a fetch.
+    let msg = transfer(&w, ent(), 0, 1, 2, center(2), 200);
+    let verdict = v.on_authority_changed(&w, w.token(2), &msg, Tick::new(200));
+    assert_eq!(verdict.outcome, Outcome::Gap);
+    let f = verdict.fetch.expect("fetch");
+    // The raced record: the source at epoch 0.
+    let verdict = v.on_record(&w, &w.record(ent(), 0, 1, f), Tick::new(201));
+    assert_eq!(verdict.outcome, Outcome::Gap);
+    assert!(verdict.event.is_none(), "no A3.refuted against the honest target");
+    // The refetch's answer after the Accept: the target at epoch 1.
+    let verdict = v.on_record(&w, &w.record(ent(), 1, 2, verdict.fetch.unwrap()), Tick::new(202));
+    assert_eq!(verdict.outcome, Outcome::Accepted);
+    assert!(verdict.event.is_none());
+    let r = v.verified(ent()).unwrap();
+    assert_eq!((r.epoch, r.holder.cell), (AuthorityEpoch::new(1), CellId::new(2)));
 }

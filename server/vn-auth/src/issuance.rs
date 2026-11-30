@@ -202,6 +202,27 @@ impl IssuanceGuard {
         Ok(())
     }
 
+    /// Counts a `/resume` for `account` against the per-account attempt rate only. A resume replaces its
+    /// session's token (the previous one can no longer bind, T4), so it does not count against the unexpired-token
+    /// cap and is not recorded with [`IssuanceGuard::record_token`].
+    pub fn check_account_rate(
+        &mut self,
+        account: &AccountId,
+        now: UnixMillis,
+    ) -> Result<(), Limited> {
+        if !self.accounts.contains_key(account) && !self.make_room_accounts(now) {
+            return Err(Limited::Saturated);
+        }
+        let limits = self.limits;
+        let a = self.accounts.entry(*account).or_default();
+        let w = a.window.get_or_insert(Window {
+            start: now,
+            count: 0,
+        });
+        w.hit(now, limits.joins_per_account)
+            .map_err(|retry_after| Limited::Account { retry_after })
+    }
+
     /// Records an issued token for `account`.
     pub fn record_token(&mut self, account: &AccountId, expires: UnixMillis, now: UnixMillis) {
         let max = self.limits.tokens_per_account;

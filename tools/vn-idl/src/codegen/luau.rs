@@ -3,7 +3,7 @@
 //! (through `vn-tsc`) run on.
 //!
 //! - `luau/prelude.luau`: errors (`VnError`), result helpers, the handler registry, `on` dispatch,
-//!   schema values and `sleep`;
+//!   schema values and async calls (`prelude.await`: yield in Luau, a promise in TS);
 //! - `luau/<side>.d.luau`: strict-mode type stubs for luau-lsp (types, namespaces, `Module`);
 //! - `luau/<side>.luau`: the glue chunk the runtime calls as `glue(host, prelude)` to build the
 //!   `@vn/<side>` module table from the host's raw functions (absent when ungranted);
@@ -11,9 +11,12 @@
 //!
 //! The host table contract (implemented by vn-runtime-luau's mlua glue): `host["<iface>#<fn>"]` is the
 //! raw host function, present only if the capability is granted; functions returning `result<T, E>`
-//! return `(ok, value_or_error)`; `handler` arguments are prelude tokens; `typed` schema arguments are
-//! schema ids; `host["@call"](kind, path, key, opts, ...)` performs typed export, service and plugin
-//! calls with the host encoding and validating arguments from the IR.
+//! return `(ok, value_or_error)`; `async func` raw functions start the call and return a pending id
+//! that `prelude.await(mode, pending)` turns into the value (yield mode) or a promise (promise mode);
+//! `host["@sleep"](ms)` is the scheduler's sleep (a pending id too); `handler` arguments are prelude
+//! tokens; `typed` schema arguments are schema ids; `host["@call"](kind, path, key, opts, ...)`
+//! performs typed export, service and plugin calls with the host encoding and validating arguments
+//! from the IR.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -27,10 +30,24 @@ use crate::names;
 
 /// The static prelude (`@vn/prelude`).
 pub const PRELUDE: &str = r#"--!strict
--- The ViNetwork Luau prelude (ADR-0006 §5): errors, results, handlers, hooks, schemas, sleep.
--- Loaded once per VM by the runtime and passed to every generated glue chunk.
+-- The ViNetwork Luau prelude (ADR-0006 §5): errors, results, handlers, hooks, schemas, async calls.
+-- The runtime loads it once per VM as `prelude(rt)` and passes the result to every generated glue
+-- chunk; scripts never see this table (only the members the glue copies into `@vn/<side>`).
+--
+-- `rt.mode` says how `async func` host calls complete: "yield" (Luau: the calling task suspends and
+-- the call returns its value) or "promise" (TypeScript through vn-tsc: the call returns a promise
+-- that settles from the runtime's job queue, X13). `rt.take(pending)` returns a finished call's
+-- `(ok, value)` in yield mode. Without `rt` (tests) the mode is "yield".
 
 export type VnResult<T, E> = { ok: true, value: T } | { ok: false, error: E }
+
+local rt: any = ...
+if type(rt) ~= "table" then
+	rt = {}
+end
+local promiseMode = rt.mode == "promise"
+local take = rt.take
+local microtask = rt.microtask
 
 local Prelude = {}
 
@@ -40,7 +57,8 @@ VnError.__tostring = function(e: any): string
 	return "VnError: " .. tostring(e.message)
 end
 
--- A thrown host error: `err.error` is the WIT error value (an enum string or a `{ tag, val }` table).
+-- A thrown host error: `err.error` is the WIT error value (an enum string or a `{ tag, val }` table),
+-- or the runtime's error kind ("validation", "capability", "budget", "timeout", ...).
 function Prelude.error(value: any, message: string?): any
 	local text = message
 	if text == nil then
@@ -50,7 +68,7 @@ function Prelude.error(value: any, message: string?): any
 			text = tostring(value)
 		end
 	end
-	return setmetatable({ error = value, message = text }, VnError)
+	return table.freeze(setmetatable({ error = value, message = text }, VnError))
 end
 
 function Prelude.isError(e: any): boolean
@@ -137,20 +155,172 @@ function Prelude.schemaId(s: any): string
 	return s.id
 end
 
--- Yield the current coroutine for `ms` (needs the timers capability). Provisional: the runtime's
--- scheduler resumes the coroutine when the timer fires (ADR-0004 SR10).
-function Prelude.sleep(after: any, ms: number)
-	if after == nil then
-		error(Prelude.error("not-permitted", "sleep needs vn:timers/timers"), 2)
+-- How a settled call becomes a value: "unwrap" (result, throws), "value" (`errors=value`), "plain".
+local function finish(mode: string, ok: boolean, v: any): (boolean, any)
+	if mode == "value" then
+		return true, Prelude.value(ok, v)
 	end
-	local co = coroutine.running()
-	local token = 0
-	token = Prelude.handler(function()
-		Prelude.release(token)
-		coroutine.resume(co)
+	if ok then
+		return true, v
+	end
+	return false, Prelude.error(v)
+end
+
+-- A host promise (promise mode): a thenable the vn-tsc lualib adopts (`then(self, f, r)` calls
+-- `f(nil, value)`), with `then`, `catch` and `finally` for direct use. Callbacks run as jobs on the
+-- runtime's queue, after the current job, as in JS.
+local HostPromise = {}
+HostPromise.__index = HostPromise
+
+local function newPromise(): any
+	return setmetatable({ state = "pending", value = nil, waiters = {} }, HostPromise)
+end
+
+local resolvePromise: (any, any) -> ()
+
+local function schedule(job: () -> ())
+	if microtask ~= nil then
+		microtask(job)
+	else
+		job()
+	end
+end
+
+local function settlePromise(p: any, state: string, value: any)
+	if p.state ~= "pending" then
+		return
+	end
+	p.state = state
+	p.value = value
+	local waiters = p.waiters
+	p.waiters = {}
+	for _, w in waiters do
+		schedule(function()
+			w(state, value)
+		end)
+	end
+end
+
+function resolvePromise(p: any, value: any)
+	if value == p then
+		settlePromise(p, "rejected", Prelude.error("type", "a promise cannot resolve to itself"))
+		return
+	end
+	local okThen, thenFn = pcall(function()
+		return (type(value) == "table" or type(value) == "userdata") and value["then"] or nil
 	end)
-	after(ms, token)
+	if not okThen then
+		settlePromise(p, "rejected", thenFn)
+		return
+	end
+	if type(thenFn) == "function" then
+		local called = false
+		schedule(function()
+			local ok, err = pcall(thenFn, value, function(_, v)
+				if not called then
+					called = true
+					resolvePromise(p, v)
+				end
+			end, function(_, r)
+				if not called then
+					called = true
+					settlePromise(p, "rejected", r)
+				end
+			end)
+			if not ok and not called then
+				called = true
+				settlePromise(p, "rejected", err)
+			end
+		end)
+		return
+	end
+	settlePromise(p, "fulfilled", value)
+end
+
+local function subscribe(p: any, w: (string, any) -> ())
+	if p.state == "pending" then
+		table.insert(p.waiters, w)
+	else
+		local state, value = p.state, p.value
+		schedule(function()
+			w(state, value)
+		end)
+	end
+end
+
+HostPromise["then"] = function(self: any, onFulfilled: any, onRejected: any): any
+	local nextP = newPromise()
+	subscribe(self, function(state: string, value: any)
+		local cb = if state == "fulfilled" then onFulfilled else onRejected
+		if type(cb) ~= "function" then
+			if state == "fulfilled" then
+				resolvePromise(nextP, value)
+			else
+				settlePromise(nextP, "rejected", value)
+			end
+			return
+		end
+		local ok, r = pcall(cb, nil, value)
+		if ok then
+			resolvePromise(nextP, r)
+		else
+			settlePromise(nextP, "rejected", r)
+		end
+	end)
+	return nextP
+end
+
+HostPromise["catch"] = function(self: any, onRejected: any): any
+	return HostPromise["then"](self, nil, onRejected)
+end
+
+HostPromise["finally"] = function(self: any, onFinally: any): any
+	return HostPromise["then"](self, function(_, v)
+		if type(onFinally) == "function" then
+			onFinally(nil)
+		end
+		return v
+	end, function(_, r)
+		if type(onFinally) == "function" then
+			onFinally(nil)
+		end
+		error(r, 0)
+	end)
+end
+table.freeze(HostPromise)
+
+local pendingCalls: { [number]: { p: any, mode: string } } = {}
+
+-- An `async func` host call: `pending` is what the raw host function returned. Yield mode suspends
+-- the task until the runtime resumes it; promise mode returns a promise.
+function Prelude.await(mode: string, pending: any): any
+	if promiseMode then
+		local p = newPromise()
+		pendingCalls[pending] = { p = p, mode = mode }
+		return p
+	end
 	coroutine.yield()
+	local ok, v = take(pending)
+	local fine, out = finish(mode, ok, v)
+	if fine then
+		return out
+	end
+	error(out, 2)
+end
+
+-- Runtime only (promise mode): a call finished; settle its promise.
+function Prelude.settle(pending: number, ok: boolean, v: any)
+	local entry = pendingCalls[pending]
+	if entry == nil then
+		return
+	end
+	pendingCalls[pending] = nil
+	local fine, out = finish(entry.mode, ok, v)
+	if fine then
+		resolvePromise(entry.p, out)
+	else
+		settlePromise(entry.p, "rejected", out)
+	end
 end
 
 return table.freeze(Prelude)
@@ -489,10 +659,14 @@ fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &st
         })
         .collect();
     let call = format!("raw({})", args.join(", "));
-    let body = match mode(f) {
-        "plain" => format!("return {call}"),
-        "value" => format!("return prelude.value({call})"),
-        _ => format!("return prelude.unwrap({call})"),
+    let body = if f.is_async {
+        format!("return prelude.await({}, {call})", names::luau_quote(mode(f)))
+    } else {
+        match mode(f) {
+            "plain" => format!("return {call}"),
+            "value" => format!("return prelude.value({call})"),
+            _ => format!("return prelude.unwrap({call})"),
+        }
     };
     let _ = writeln!(out, "{indent}do");
     let _ = writeln!(
@@ -713,9 +887,14 @@ fn side_glue(index: &Index<'_>, side: &SideModel<'_>) -> String {
         let _ = writeln!(out, "\t}})");
     }
     if side.imports.iter().any(|i| i.path == "vn:timers/timers") {
-        let _ = writeln!(out, "\tlocal after = host[\"vn:timers/timers#after\"]");
-        let _ = writeln!(out, "\tM.sleep = function(ms)");
-        let _ = writeln!(out, "\t\treturn prelude.sleep(after, ms)");
+        let _ = writeln!(out, "\t-- sleep (prelude, on the runtime's scheduler)");
+        let _ = writeln!(out, "\tdo");
+        let _ = writeln!(out, "\t\tlocal raw = host[\"@sleep\"]");
+        let _ = writeln!(out, "\t\tif raw ~= nil then");
+        let _ = writeln!(out, "\t\t\tM.sleep = function(ms)");
+        let _ = writeln!(out, "\t\t\t\treturn prelude.await(\"plain\", raw(ms))");
+        let _ = writeln!(out, "\t\t\tend");
+        let _ = writeln!(out, "\t\tend");
         let _ = writeln!(out, "\tend");
     }
     let _ = writeln!(out, "\tM.isError = prelude.isError");
@@ -846,10 +1025,14 @@ fn resource_files(fw: &LuauMapper<'_>, index: &Index<'_>, p: &Package) -> Vec<(S
         ];
         all.extend(params.iter().cloned());
         let raw = format!("host[\"@call\"]({})", all.join(", "));
-        let body = match mode(f) {
-            "plain" => format!("return {raw}"),
-            "value" => format!("return prelude.value({raw})"),
-            _ => format!("return prelude.unwrap({raw})"),
+        let body = if f.is_async {
+            format!("return prelude.await({}, {raw})", names::luau_quote(mode(f)))
+        } else {
+            match mode(f) {
+                "plain" => format!("return {raw}"),
+                "value" => format!("return prelude.value({raw})"),
+                _ => format!("return prelude.unwrap({raw})"),
+            }
         };
         let mut sig = params;
         if with_opts {

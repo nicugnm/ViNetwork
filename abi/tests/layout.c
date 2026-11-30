@@ -42,10 +42,20 @@ _Static_assert(sizeof(vn_spawn_desc) == 64, "vn_spawn_desc");
 _Static_assert(offsetof(vn_spawn_desc, model) == 8, "spawn_desc.model");
 _Static_assert(offsetof(vn_spawn_desc, transform) == 16, "spawn_desc.transform");
 _Static_assert(offsetof(vn_spawn_desc, flags) == 56, "spawn_desc.flags");
-_Static_assert(sizeof(vn_adapter_api) == 112, "vn_adapter_api");
+_Static_assert(sizeof(vn_adapter_api) == 144, "vn_adapter_api (v1.1)");
 _Static_assert(offsetof(vn_adapter_api, get_info) == 8, "api.get_info");
 _Static_assert(offsetof(vn_adapter_api, step) == 56, "api.step");
 _Static_assert(offsetof(vn_adapter_api, natives_invoke) == 104, "api.natives_invoke");
+_Static_assert(offsetof(vn_adapter_api, natives_file) == 112, "api.natives_file (v1.1: the v1.0 table ends here)");
+_Static_assert(offsetof(vn_adapter_api, consent_prompt) == 120, "api.consent_prompt");
+_Static_assert(offsetof(vn_adapter_api, consent_poll) == 128, "api.consent_poll");
+_Static_assert(offsetof(vn_adapter_api, consent_indicator) == 136, "api.consent_indicator");
+_Static_assert(sizeof(vn_consent_request) == 48, "vn_consent_request");
+_Static_assert(offsetof(vn_consent_request, world_id) == 8, "consent_request.world_id");
+_Static_assert(offsetof(vn_consent_request, resource) == 16, "consent_request.resource");
+_Static_assert(offsetof(vn_consent_request, world_name) == 32, "consent_request.world_name");
+_Static_assert(sizeof(vn_consent_result) == 16, "vn_consent_result");
+_Static_assert(offsetof(vn_consent_result, decided_after_us) == 8, "consent_result.decided_after_us");
 
 _Static_assert(sizeof(vn_core_config) == 48, "vn_core_config");
 _Static_assert(offsetof(vn_core_config, client_build) == 16, "core_config.client_build");
@@ -59,7 +69,8 @@ _Static_assert(sizeof(vn_core_event) == 24, "vn_core_event");
 _Static_assert(sizeof(vn_core_entity) == 24, "vn_core_entity");
 #endif
 
-_Static_assert(VN_ADAPTER_ABI_VERSION == 0x10000u, "adapter ABI v1.0");
+_Static_assert(VN_ADAPTER_ABI_VERSION == 0x10001u, "adapter ABI v1.1");
+_Static_assert(VN_CONSENT_KIND_BIT(VN_CONSENT_SCREEN_CAPTURE) == 0x10u, "consent kind bits");
 _Static_assert(VN_CORE_ABI_VERSION == 0x10001, "core ABI v1.1 (vn_core_connect_token)");
 _Static_assert(VN_CORE_CONNECT_TOKEN_BYTES == 2048, "netcode 1.03 connect token");
 _Static_assert(VN_CORE_DISCONNECT_SERVER_CLOSED == 9, "disconnect reasons 7-9 (ABI 1.1)");
@@ -75,5 +86,15 @@ int main(void) {
         return 1; // null entry: not present
     }
     api.struct_size = (uint32_t)offsetof(vn_adapter_api, natives_invoke);
-    return VN_ADAPTER_HAS(&api, get_info) ? 1 : 0; // get_info is NULL too
+    if (VN_ADAPTER_HAS(&api, get_info)) {
+        return 1; // get_info is NULL too
+    }
+    // A v1.0 table (112 bytes) has no v1.1 entry even when the memory behind it is non-null.
+    api.consent_poll = (vn_status(*)(vn_adapter_instance*, uint64_t, vn_consent_result*))(uintptr_t)1;
+    api.struct_size = 112u;
+    if (VN_ADAPTER_HAS(&api, consent_poll)) {
+        return 1;
+    }
+    api.struct_size = (uint32_t)sizeof(vn_adapter_api);
+    return VN_ADAPTER_HAS(&api, consent_poll) ? 0 : 1;
 }

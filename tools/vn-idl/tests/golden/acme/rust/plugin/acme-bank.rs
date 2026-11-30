@@ -8,6 +8,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::ptr_arg, clippy::module_inception)]
 #![allow(clippy::enum_variant_names, clippy::large_enum_variant, clippy::new_without_default)]
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
+#![allow(clippy::redundant_closure, clippy::needless_borrow, clippy::deref_addrof, clippy::let_unit_value)]
 
 /// `acme:bank`.
 pub const PACKAGE: &str = "acme:bank";
@@ -55,6 +56,23 @@ pub mod types {
             Ok(())
         }
     }
+    impl rt::FromVal for Purchase {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let f = rt::d_record(v, cx, &["item", "count"])?;
+            ::core::result::Result::Ok(Purchase {
+                item: { cx.enter("item"); let r = rt::d_u16(rt::field(f, "item"), cx); cx.leave(); r? },
+                count: { cx.enter("count"); let r = rt::d_u8(rt::field(f, "count"), cx); cx.leave(); r? },
+            })
+        }
+    }
+    impl rt::ToVal for Purchase {
+        fn to_val(&self) -> rt::Val {
+            let mut m = ::std::vec::Vec::new();
+            let v = rt::Val::Num(f64::from(*&self.item)); if !v.is_empty() { m.push((::std::string::String::from("item"), v)); }
+            let v = rt::Val::Num(f64::from(*&self.count)); if !v.is_empty() { m.push((::std::string::String::from("count"), v)); }
+            rt::Val::Map(m)
+        }
+    }
 
     /// `acme:bank/types.bank-error`, ungated.
     /// `@vn open`
@@ -87,6 +105,17 @@ pub mod types {
                 "nothing-due" => ::core::option::Option::Some(Self::NothingDue),
                 _ => ::core::option::Option::None,
             }
+        }
+    }
+    impl rt::FromVal for BankError {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let s = rt::d_enum(v, cx)?;
+            Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+        }
+    }
+    impl rt::ToVal for BankError {
+        fn to_val(&self) -> rt::Val {
+            rt::Val::str(self.as_str())
         }
     }
 }

@@ -1,0 +1,93 @@
+vn-tsc fork patch for typescript-to-lua 1.37.3 (npm tarball, dist/ JavaScript).
+Licence: MIT OR Apache-2.0 for the ViNetwork changes; offered upstream under MIT (ADR-0004 b.1).
+Paths are relative to the package root. Applied by scripts/build.mjs: every hunk's old text must
+occur exactly once in the target file (no fuzz).
+
+TF6 (T4code-15, wave-2 code review): a `switch` is lowered to `repeat ... until true`, so a
+`continue` inside a switch inside a loop only left the switch: TF1's `__continue = true; break` and
+Luau's native `continue` both stop at the switch's repeat, the rest of the loop body still ran, and
+after TF1 a later real `break` in that iteration acted as a continue. A continue whose innermost
+enclosing construct is a switch now sets a flag of that switch and breaks out of it; after the
+switch's repeat, `if <flag> then <continue> end` continues the loop from outside the switch (and
+propagates again through every further enclosing switch or try statement).
+
+--- a/dist/transformation/visitors/break-continue.js
++++ b/dist/transformation/visitors/break-continue.js
+@@ -84,6 +84,22 @@
+     if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau && scope && scope.node && ts.isForStatement(scope.node)) {
+         continuedWith = scope_1.LoopContinued.WithRepeatBreak;
+     }
++    // vn-tsc TF6 (ADR-0004 b.1, T4code-15): a switch is a `repeat ... until true`, so neither a Luau
++    // `continue` nor TF1's repeat/break can leave the loop body from inside it. When the innermost
++    // construct between here and the loop is a switch, set that switch's flag and break out of it;
++    // the switch statement continues the loop after its repeat (see switch.js).
++    if (context.luaTarget === CompilerOptions_1.LuaTarget.Luau) {
++        const switchScope = vnInnermostSwitchBeforeLoop(context);
++        if (switchScope !== undefined) {
++            switchScope.vnContinued = true;
++            return [
++                lua.createAssignmentStatement(lua.createIdentifier(vnSwitchContinueFlag(switchScope)), lua.createBooleanLiteral(true), node),
++                lua.createBreakStatement(node),
++            ];
++        }
++    }
+     if (scope) {
+         scope.loopContinued = continuedWith;
+     }
+@@ -105,6 +121,30 @@
+             ];
+     }
+ }
++/**
++ * vn-tsc TF6: the switch scope a `continue` must leave first, if the innermost of the enclosing
++ * switch, loop, try, catch and function scopes is a switch (try and catch blocks are Lua functions
++ * and keep their own `____hasContinued` exit).
++ */
++function vnInnermostSwitchBeforeLoop(context) {
++    for (let i = context.scopeStack.length - 1; i >= 0; --i) {
++        const scope = context.scopeStack[i];
++        if (scope.type & (scope_1.ScopeType.Function | scope_1.ScopeType.Loop | scope_1.ScopeType.Try | scope_1.ScopeType.Catch)) {
++            return undefined;
++        }
++        if (scope.type & scope_1.ScopeType.Switch) {
++            return scope;
++        }
++    }
++    return undefined;
++}
++/** vn-tsc TF6: the name of a switch's continue flag. */
++function vnSwitchContinueFlag(switchScope) {
++    return `____vn_continue${switchScope.id}`;
++}
++exports.vnSwitchContinueFlag = vnSwitchContinueFlag;
+ function leaveTryFunction(flag, node, flagIsSet) {
+     const statements = [];
+     if (!flagIsSet) {
+--- a/dist/transformation/visitors/switch.js
++++ b/dist/transformation/visitors/switch.js
+@@ -38,6 +38,7 @@
+ const lua = __importStar(require("../../LuaAST"));
+ const preceding_statements_1 = require("../utils/preceding-statements");
+ const scope_1 = require("../utils/scope");
++const break_continue_1 = require("./break-continue");
+ const binary_expression_1 = require("./binary-expression");
+ const containsBreakOrReturn = (nodes) => {
+     for (const s of nodes) {
+@@ -210,6 +211,20 @@
+     const expression = context.transformExpression(statement.expression);
+     statements.unshift(lua.createVariableDeclarationStatement(switchVariable, expression));
+     // Wrap the statements in a repeat until true statement to facilitate dynamic break/returns
++    if (scope.vnContinued) {
++        // vn-tsc TF6 (T4code-15): a `continue` of an enclosing loop set this switch's flag and broke
++        // out of the repeat; continue the loop from here, outside the switch (createContinue sees
++        // the scopes around the switch, so it propagates through further switches and try blocks).
++        const flag = lua.createIdentifier((0, break_continue_1.vnSwitchContinueFlag)(scope));
++        return lua.createDoStatement([
++            lua.createVariableDeclarationStatement(flag, lua.createBooleanLiteral(false)),
++            lua.createRepeatStatement(lua.createBlock(statements), lua.createBooleanLiteral(true)),
++            lua.createIfStatement(lua.cloneIdentifier(flag), lua.createBlock((0, break_continue_1.createContinue)(context, statement))),
++        ], statement);
++    }
+     return lua.createRepeatStatement(lua.createBlock(statements), lua.createBooleanLiteral(true));
+ };
+ exports.transformSwitchStatement = transformSwitchStatement;

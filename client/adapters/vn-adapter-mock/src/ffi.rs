@@ -19,6 +19,7 @@ use std::thread::ThreadId;
 
 use crate::abi::*;
 use crate::config;
+use crate::natives::{self, NativeAction, NativeState};
 use crate::world::{Kind, MockWorld, Quat, Transform, Vec3, WorldError};
 
 /// Adapter id reported by `get_info`.
@@ -26,12 +27,7 @@ pub const ADAPTER_ID: &str = "mock";
 /// Adapter version reported by `get_info`.
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Synthetic natives (ADR-0005 §9; TODO(M2): natives file per ADR-0006 §7).
-pub const NATIVE_ECHO: u64 = 1;
-/// Returns the live entity count as I64.
-pub const NATIVE_ENTITY_COUNT: u64 = 2;
-/// Panics on purpose when the config sets `allow_debug_panic=1` (fault-injection tests).
-pub const NATIVE_DEBUG_PANIC: u64 = 0xFFFF_0001;
+pub use crate::natives::{NATIVE_DEBUG_PANIC, NATIVE_ECHO, NATIVE_ENTITY_COUNT};
 
 /// Capabilities: every one the mock offers is CONFIRMED by construction (it is the mock's own documented behaviour).
 const CAPS_SUPPORTED: u64 = cap_bit(VN_CAP_ENTITY_PED)
@@ -69,6 +65,9 @@ struct Instance {
     log: Option<LogCallback>,
     world: RefCell<MockWorld>,
     native_result: RefCell<String>,
+    natives: RefCell<NativeState>,
+    /// Adapter time of the current (or last) frame, for consent timing.
+    now_us: Cell<u64>,
 }
 
 impl Instance {
@@ -296,6 +295,8 @@ unsafe extern "C" fn create(
             log: ci.log.map(|f| (f, ci.log_user)),
             world: RefCell::new(world),
             native_result: RefCell::new(String::new()),
+            natives: RefCell::new(NativeState::default()),
+            now_us: Cell::new(0),
         });
         inst.log(
             VN_LOG_INFO,
@@ -421,6 +422,7 @@ unsafe extern "C" fn step(inst: *mut vn_adapter_instance, dt_us: u32) -> vn_stat
             Ok(mut w) => w.advance(dt_us),
             Err(_) => return VN_E_STATE,
         };
+        i.now_us.set(info.time_us);
         if let Some((f, user)) = i.callback.get() {
             let frame = vn_adapter_frame {
                 struct_size: V1_SIZE_FRAME,
@@ -577,9 +579,12 @@ unsafe extern "C" fn natives_invoke(
             // SAFETY: non-null `args` points to `arg_count` values borrowed for the call (header contract).
             unsafe { core::slice::from_raw_parts(args, arg_count as usize) }
         };
+        let Some(action) = natives::action(native_id) else {
+            return VN_E_NOT_FOUND;
+        };
         let mut out = vn_value::default();
-        match native_id {
-            NATIVE_ECHO => {
+        match action {
+            NativeAction::Echo => {
                 let Some(a) = args.first() else {
                     return VN_E_INVALID_ARGUMENT;
                 };
@@ -598,7 +603,7 @@ unsafe extern "C" fn natives_invoke(
                     out.str_ = vn_str::of(buf.as_str());
                 }
             }
-            NATIVE_ENTITY_COUNT => {
+            NativeAction::EntityCount => {
                 let n = match i.world.try_borrow() {
                     Ok(w) => w.live(),
                     Err(_) => return VN_E_STATE,
@@ -606,7 +611,25 @@ unsafe extern "C" fn natives_invoke(
                 out.type_ = VN_VALUE_I64;
                 out.bits = u64::from(n);
             }
-            NATIVE_DEBUG_PANIC => {
+            NativeAction::Noop | NativeAction::Forbidden => {}
+            NativeAction::Counter(id) => {
+                let Ok(st) = i.natives.try_borrow() else {
+                    return VN_E_STATE;
+                };
+                out.type_ = VN_VALUE_I64;
+                out.bits = st.counter(id);
+            }
+            NativeAction::Calls => {
+                let Some(a) = args.first().filter(|a| a.type_ == VN_VALUE_I64) else {
+                    return VN_E_INVALID_ARGUMENT;
+                };
+                let Ok(st) = i.natives.try_borrow() else {
+                    return VN_E_STATE;
+                };
+                out.type_ = VN_VALUE_I64;
+                out.bits = st.calls(a.bits);
+            }
+            NativeAction::DebugPanic => {
                 let allowed = i
                     .world
                     .try_borrow()
@@ -620,10 +643,138 @@ unsafe extern "C" fn natives_invoke(
                     panic!("vn-adapter-mock: deliberate debug panic (fault-injection test)");
                 }
             }
-            _ => return VN_E_NOT_FOUND,
+        }
+        if let Ok(mut st) = i.natives.try_borrow_mut() {
+            st.count(native_id);
         }
         // SAFETY: `result` checked non-null; vn_value is a frozen value type.
         unsafe { result.write(out) };
+        VN_OK
+    })
+}
+
+unsafe extern "C" fn natives_file(
+    inst: *const vn_adapter_instance,
+    out: *mut vn_str,
+) -> vn_status {
+    // SAFETY: as in `get_capabilities`.
+    let i = try_status!(unsafe { instance(inst) });
+    guard(Some(i), || {
+        if out.is_null() {
+            return VN_E_INVALID_ARGUMENT;
+        }
+        // SAFETY: `out` is non-null; the file is a static string, valid until the library is unloaded.
+        unsafe { out.write(vn_str::of(natives::NATIVES_FILE)) };
+        VN_OK
+    })
+}
+
+fn consent_config(i: &Instance) -> Option<(config::ConsentMode, u32)> {
+    i.world
+        .try_borrow()
+        .ok()
+        .map(|w| (w.config().consent, w.config().consent_after_ms))
+}
+
+unsafe extern "C" fn consent_prompt(
+    inst: *mut vn_adapter_instance,
+    req: *const vn_consent_request,
+    out_ticket: *mut u64,
+) -> vn_status {
+    // SAFETY: as in `get_capabilities`.
+    let i = try_status!(unsafe { world_instance(inst) });
+    guard(Some(i), || {
+        if req.is_null() || out_ticket.is_null() {
+            return VN_E_INVALID_ARGUMENT;
+        }
+        // SAFETY: `req` is non-null; read the leading u32 to learn how much the host provided.
+        let size = unsafe { req.cast::<u32>().read() };
+        if size < V1_1_SIZE_CONSENT_REQUEST {
+            return VN_E_INVALID_ARGUMENT;
+        }
+        // SAFETY: at least the v1.1 struct is present (checked above).
+        let r = unsafe { req.read() };
+        if !(VN_CONSENT_MICROPHONE..=VN_CONSENT_SCREEN_CAPTURE).contains(&r.kind) {
+            return VN_E_INVALID_ARGUMENT;
+        }
+        // SAFETY: borrowed strings of the request, valid for this call.
+        let (Some(resource), Some(world)) = (unsafe { r.resource.as_str() }, unsafe {
+            r.world_name.as_str()
+        }) else {
+            return VN_E_INVALID_ARGUMENT;
+        };
+        let Some((mode, _)) = consent_config(i) else {
+            return VN_E_STATE;
+        };
+        if mode == config::ConsentMode::None {
+            return VN_E_UNSUPPORTED;
+        }
+        let Ok(mut st) = i.natives.try_borrow_mut() else {
+            return VN_E_STATE;
+        };
+        let Some(t) = st.prompt(i.now_us.get()) else {
+            return VN_E_LIMIT;
+        };
+        drop(st);
+        i.log(
+            VN_LOG_INFO,
+            &format!(
+                "vn-adapter-mock: consent prompt {t}: kind {} for resource {resource:?} of world {world:?} ({:#x})",
+                r.kind, r.world_id
+            ),
+        );
+        // SAFETY: `out_ticket` checked non-null.
+        unsafe { out_ticket.write(t) };
+        VN_OK
+    })
+}
+
+unsafe extern "C" fn consent_poll(
+    inst: *mut vn_adapter_instance,
+    ticket: u64,
+    out: *mut vn_consent_result,
+) -> vn_status {
+    // SAFETY: as in `get_capabilities`.
+    let i = try_status!(unsafe { world_instance(inst) });
+    guard(Some(i), || {
+        if out.is_null() {
+            return VN_E_INVALID_ARGUMENT;
+        }
+        let Some((mode, after_ms)) = consent_config(i) else {
+            return VN_E_STATE;
+        };
+        let Ok(mut st) = i.natives.try_borrow_mut() else {
+            return VN_E_STATE;
+        };
+        let Some((state, after)) = st.poll(ticket, i.now_us.get(), mode, after_ms) else {
+            return VN_E_NOT_FOUND;
+        };
+        drop(st);
+        let r = vn_consent_result {
+            struct_size: 0,
+            state,
+            decided_after_us: after,
+        };
+        // SAFETY: `out` is non-null and caller-sized (header contract).
+        unsafe { write_out(out, r, V1_1_SIZE_CONSENT_RESULT, |v, n| v.struct_size = n) }
+    })
+}
+
+unsafe extern "C" fn consent_indicator(inst: *mut vn_adapter_instance, active_mask: u32) -> vn_status {
+    // SAFETY: as in `get_capabilities`.
+    let i = try_status!(unsafe { world_instance(inst) });
+    guard(Some(i), || {
+        let valid = consent_kind_bit(VN_CONSENT_MICROPHONE)
+            | consent_kind_bit(VN_CONSENT_CLIPBOARD)
+            | consent_kind_bit(VN_CONSENT_OPEN_URL)
+            | consent_kind_bit(VN_CONSENT_SCREEN_CAPTURE);
+        if active_mask & !valid != 0 {
+            return VN_E_INVALID_ARGUMENT;
+        }
+        let Ok(mut st) = i.natives.try_borrow_mut() else {
+            return VN_E_STATE;
+        };
+        st.set_indicator(active_mask);
         VN_OK
     })
 }
@@ -645,6 +796,10 @@ pub static API: vn_adapter_api = vn_adapter_api {
     entity_set_transform: Some(entity_set_transform),
     get_local_player: Some(get_local_player),
     natives_invoke: Some(natives_invoke),
+    natives_file: Some(natives_file),
+    consent_prompt: Some(consent_prompt),
+    consent_poll: Some(consent_poll),
+    consent_indicator: Some(consent_indicator),
 };
 
 /// Safe Rust access to the table for in-process consumers (no FFI loading needed).

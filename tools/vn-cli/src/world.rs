@@ -13,12 +13,18 @@
 //!     ca/                            intermediate.key.pem 0600, intermediate.crt.pem, root.crt.pem (vn_ca::Ca)
 //!   run/mgmt/                  0700  the management socket directory (vn_mgmt::default_socket_path)
 //!   logs/                      0700  [INVENTED]
-//!   offline/root-ca.key.pem    0600  the root CA key, unless --root-key-out says otherwise: MOVE IT OFFLINE
+//!   offline/root-ca.key.pem    0600  dev profile only, by default: the root CA key (`vn doctor` warns until it moves)
 //! ```
 //!
 //! The running world never reads the root key: `ca` signs with the intermediate in `secrets/ca/` (vn-ca). Nothing is
 //! overwritten: an existing `world.toml`, `secrets/`, `data/` or `run/` refuses the command, and every file is created
 //! with `O_EXCL`. Secrets never go into the config (contracts §5.7).
+//!
+//! **Root key placement (T4secu-13, T-35).** A production world has no default: `--root-key-out` must name a new file
+//! outside the world directory (removable media, a vault mount) or `-` (stdout, printed once). Anything that later
+//! reaches the world uid outside Landlock (the supervisor, a backup job) must not find the key that signs
+//! intermediates. Only the dev profile keeps the old default `<world>/offline/root-ca.key.pem`, which `vn doctor`
+//! reports.
 
 use std::fs;
 use std::io::{self, Write};
@@ -71,9 +77,9 @@ impl Profile {
 /// Where the root CA key goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootKeyOut {
-    /// `<world>/offline/root-ca.key.pem`.
+    /// `<world>/offline/root-ca.key.pem` (dev profile only; production refuses it).
     Default,
-    /// A file that must not exist yet (created 0600).
+    /// A file that must not exist yet (created 0600). Production refuses a path inside the world directory.
     File(PathBuf),
     /// The PEM is returned to the caller (printed on stdout, e.g. piped into a vault); nothing on disk.
     Stdout,
@@ -400,10 +406,76 @@ pub fn default_config(world: WorldId, opts: &InitOptions) -> Result<String, Init
     ))
 }
 
+/// `path` resolved through every existing ancestor (symlinks included) and made absolute; the missing tail is
+/// appended lexically. `..` in the missing tail is refused (returns `None`).
+fn resolve_prefix(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            let mut out = c;
+            for t in tail.iter().rev() {
+                out.push(t);
+            }
+            return Some(out);
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                if name == ".." {
+                    return None;
+                }
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Production root-key rule (T4secu-13): an explicit destination, never inside the world directory.
+fn check_root_key_destination(opts: &InitOptions) -> Result<(), InitError> {
+    if opts.profile != Profile::Production {
+        return Ok(());
+    }
+    match &opts.root_key {
+        RootKeyOut::Stdout => Ok(()),
+        RootKeyOut::Default => Err(InitError::Invalid(
+            "a production world needs --root-key-out: a new file outside the world directory (offline storage, \
+             removable media) or - to print the key once on stdout. The root CA key signs intermediates; it must not \
+             stay on the host the world runs on (T-35)"
+                .to_owned(),
+        )),
+        RootKeyOut::File(p) => {
+            let (Some(key), Some(world)) = (resolve_prefix(p), resolve_prefix(&opts.world_dir)) else {
+                return Err(InitError::Invalid(format!(
+                    "--root-key-out {}: cannot resolve the path",
+                    p.display()
+                )));
+            };
+            if key.starts_with(&world) {
+                Err(InitError::Invalid(format!(
+                    "--root-key-out {} is inside the world directory {}: a production world's root CA key must \
+                     live outside it (T-35)",
+                    p.display(),
+                    opts.world_dir.display()
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// `vn world init`.
 pub fn init(opts: &InitOptions) -> Result<InitReport, InitError> {
     validate_name(&opts.name).map_err(InitError::Invalid)?;
     validate_partitions(opts.partitions).map_err(InitError::Invalid)?;
+    check_root_key_destination(opts)?;
     let root = opts.world_dir.as_path();
     let key_file = match &opts.root_key {
         RootKeyOut::Default => Some(

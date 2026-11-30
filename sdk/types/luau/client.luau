@@ -334,9 +334,14 @@ return function(host, prelude)
 		["resource.stop"] = host["vn:runtime/lifecycle#on-stop"],
 		["resource.beforeReload"] = host["vn:runtime/lifecycle#on-before-reload"],
 	})
-	local after = host["vn:timers/timers#after"]
-	M.sleep = function(ms)
-		return prelude.sleep(after, ms)
+	-- sleep (prelude, on the runtime's scheduler)
+	do
+		local raw = host["@sleep"]
+		if raw ~= nil then
+			M.sleep = function(ms)
+				return prelude.await("plain", raw(ms))
+			end
+		end
 	end
 	M.isError = prelude.isError
 	M.kind = prelude.kind

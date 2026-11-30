@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-api"
+description = "ViNetwork host API generated from sdk/api by vn-idl: types, typed Host traits, validators, metadata and the VM-independent script binding (ADR-0006 §5, contracts §4.1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# No dependencies: the generated file is standalone (vn-idl's tests compile the same file).
+[dependencies]
+
+[lints]
+workspace = true

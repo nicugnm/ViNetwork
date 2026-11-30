@@ -8,6 +8,7 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::ptr_arg, clippy::module_inception)]
 #![allow(clippy::enum_variant_names, clippy::large_enum_variant, clippy::new_without_default)]
 #![allow(clippy::collapsible_if, clippy::collapsible_match)]
+#![allow(clippy::redundant_closure, clippy::needless_borrow, clippy::deref_addrof, clippy::let_unit_value)]
 
 /// `acme:shop`.
 pub const PACKAGE: &str = "acme:shop";
@@ -63,6 +64,23 @@ pub mod types {
             Ok(())
         }
     }
+    impl rt::FromVal for BuyRequest {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let f = rt::d_record(v, cx, &["item", "count"])?;
+            ::core::result::Result::Ok(BuyRequest {
+                item: { cx.enter("item"); let r = rt::d_u16(rt::field(f, "item"), cx); cx.leave(); r? },
+                count: { cx.enter("count"); let r = rt::d_u8(rt::field(f, "count"), cx); cx.leave(); r? },
+            })
+        }
+    }
+    impl rt::ToVal for BuyRequest {
+        fn to_val(&self) -> rt::Val {
+            let mut m = ::std::vec::Vec::new();
+            let v = rt::Val::Num(f64::from(*&self.item)); if !v.is_empty() { m.push((::std::string::String::from("item"), v)); }
+            let v = rt::Val::Num(f64::from(*&self.count)); if !v.is_empty() { m.push((::std::string::String::from("count"), v)); }
+            rt::Val::Map(m)
+        }
+    }
     impl rt::Schema for BuyRequest {
         const INFO: rt::SchemaInfo = rt::SchemaInfo {
             id: "acme:shop/types.buy-request",
@@ -113,6 +131,17 @@ pub mod types {
             }
         }
     }
+    impl rt::FromVal for Shelf {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let s = rt::d_enum(v, cx)?;
+            Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+        }
+    }
+    impl rt::ToVal for Shelf {
+        fn to_val(&self) -> rt::Val {
+            rt::Val::str(self.as_str())
+        }
+    }
 
     /// Open the counter the player stands at.
     ///
@@ -153,6 +182,29 @@ pub mod types {
             Ok(())
         }
     }
+    impl rt::FromVal for OpenCounter {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let f = rt::d_record(v, cx, &["counter", "zoom", "note", "shelves", "discount"])?;
+            ::core::result::Result::Ok(OpenCounter {
+                counter: { cx.enter("counter"); let r = <super::super::vn_api::types::core::EntityId as rt::FromVal>::from_val(rt::field(f, "counter"), cx); cx.leave(); r? },
+                zoom: { cx.enter("zoom"); let r = rt::d_f32(rt::field(f, "zoom"), cx); cx.leave(); r? },
+                note: { cx.enter("note"); let r = rt::d_string(rt::field(f, "note"), cx); cx.leave(); r? },
+                shelves: { cx.enter("shelves"); let r = rt::d_list(rt::field(f, "shelves"), cx, |v, cx| <Shelf as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                discount: { cx.enter("discount"); let r = rt::d_option(rt::field(f, "discount"), cx, |v, cx| rt::d_u8(v, cx)); cx.leave(); r? },
+            })
+        }
+    }
+    impl rt::ToVal for OpenCounter {
+        fn to_val(&self) -> rt::Val {
+            let mut m = ::std::vec::Vec::new();
+            let v = rt::ToVal::to_val(&self.counter); if !v.is_empty() { m.push((::std::string::String::from("counter"), v)); }
+            let v = rt::Val::Num(f64::from(*&self.zoom)); if !v.is_empty() { m.push((::std::string::String::from("zoom"), v)); }
+            let v = rt::Val::Str((&self.note).clone()); if !v.is_empty() { m.push((::std::string::String::from("note"), v)); }
+            let v = rt::e_list(&self.shelves, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("shelves"), v)); }
+            let v = rt::e_option(&self.discount, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("discount"), v)); }
+            rt::Val::Map(m)
+        }
+    }
     impl rt::Schema for OpenCounter {
         const INFO: rt::SchemaInfo = rt::SchemaInfo {
             id: "acme:shop/types.open-counter",
@@ -186,6 +238,23 @@ pub mod types {
         fn validate_in(&self, cx: &mut rt::Cx) -> ::core::result::Result<(), rt::ValidationError> {
             let _ = cx;
             Ok(())
+        }
+    }
+    impl rt::FromVal for Menu {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let f = rt::d_record(v, cx, &["items", "title"])?;
+            ::core::result::Result::Ok(Menu {
+                items: { cx.enter("items"); let r = rt::d_list(rt::field(f, "items"), cx, |v, cx| rt::d_u16(v, cx)); cx.leave(); r? },
+                title: { cx.enter("title"); let r = rt::d_string(rt::field(f, "title"), cx); cx.leave(); r? },
+            })
+        }
+    }
+    impl rt::ToVal for Menu {
+        fn to_val(&self) -> rt::Val {
+            let mut m = ::std::vec::Vec::new();
+            let v = rt::e_list(&self.items, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("items"), v)); }
+            let v = rt::Val::Str((&self.title).clone()); if !v.is_empty() { m.push((::std::string::String::from("title"), v)); }
+            rt::Val::Map(m)
         }
     }
     impl rt::Schema for Menu {
@@ -223,6 +292,21 @@ pub mod types {
             rt::max_len(cx, self.items.len(), 16)?;
             cx.leave();
             Ok(())
+        }
+    }
+    impl rt::FromVal for Stock {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let f = rt::d_record(v, cx, &["items"])?;
+            ::core::result::Result::Ok(Stock {
+                items: { cx.enter("items"); let r = rt::d_list(rt::field(f, "items"), cx, |v, cx| rt::d_u16(v, cx)); cx.leave(); r? },
+            })
+        }
+    }
+    impl rt::ToVal for Stock {
+        fn to_val(&self) -> rt::Val {
+            let mut m = ::std::vec::Vec::new();
+            let v = rt::e_list(&self.items, |v| rt::Val::Num(f64::from(*v))); if !v.is_empty() { m.push((::std::string::String::from("items"), v)); }
+            rt::Val::Map(m)
         }
     }
     impl rt::Schema for Stock {
@@ -265,6 +349,23 @@ pub mod types {
             rt::int(cx, i128::from(self.close), 0_i128, 23_i128)?;
             cx.leave();
             Ok(())
+        }
+    }
+    impl rt::FromVal for Hours {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let f = rt::d_record(v, cx, &["open", "close"])?;
+            ::core::result::Result::Ok(Hours {
+                open: { cx.enter("open"); let r = rt::d_u8(rt::field(f, "open"), cx); cx.leave(); r? },
+                close: { cx.enter("close"); let r = rt::d_u8(rt::field(f, "close"), cx); cx.leave(); r? },
+            })
+        }
+    }
+    impl rt::ToVal for Hours {
+        fn to_val(&self) -> rt::Val {
+            let mut m = ::std::vec::Vec::new();
+            let v = rt::Val::Num(f64::from(*&self.open)); if !v.is_empty() { m.push((::std::string::String::from("open"), v)); }
+            let v = rt::Val::Num(f64::from(*&self.close)); if !v.is_empty() { m.push((::std::string::String::from("close"), v)); }
+            rt::Val::Map(m)
         }
     }
     impl rt::Schema for Hours {
@@ -388,6 +489,17 @@ pub mod shops {
                 "full" => ::core::option::Option::Some(Self::Full),
                 _ => ::core::option::Option::None,
             }
+        }
+    }
+    impl rt::FromVal for RestockError {
+        fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+            let s = rt::d_enum(v, cx)?;
+            Self::parse(s).ok_or_else(|| rt::unknown_case(cx, s))
+        }
+    }
+    impl rt::ToVal for RestockError {
+        fn to_val(&self) -> rt::Val {
+            rt::Val::str(self.as_str())
         }
     }
 

@@ -2239,8 +2239,13 @@ name = "vn-adapter-mock"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "serde_json",
  "vn-mockworld",
 ]
+
+[[package]]
+name = "vn-api"
+version = "0.0.0"
 
 [[package]]
 name = "vn-assets"
@@ -2271,14 +2276,19 @@ dependencies = [
 name = "vn-auth"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "blake3",
  "chacha20poly1305",
  "criterion",
+ "ed25519-dalek",
  "hkdf",
  "hmac",
  "proptest",
  "rand",
+ "ring",
  "rustix",
+ "serde",
+ "serde_json",
  "sha2 0.11.2",
  "thiserror",
  "tokio",
@@ -2399,15 +2409,22 @@ name = "vn-cli"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "ed25519-dalek",
+ "landlock",
+ "mlua",
  "rand",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "tempfile",
  "tokio",
  "toml",
  "vn-ca",
+ "vn-idl",
  "vn-mgmt",
+ "vn-runtime-core",
+ "vn-runtime-luau",
  "vn-types",
  "zeroize",
 ]
@@ -2416,14 +2433,22 @@ dependencies = [
 name = "vn-client-core"
 version = "0.0.0"
 dependencies = [
+ "ed25519-dalek",
  "proptest",
  "rand",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "sha2 0.11.2",
  "vn-adapter-mock",
  "vn-client-core",
  "vn-net",
  "vn-proto",
  "vn-repl",
+ "vn-runtime-core",
+ "vn-runtime-luau",
  "vn-types",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2448,6 +2473,32 @@ dependencies = [
  "vn-types",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "vn-front"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "criterion",
+ "ed25519-dalek",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "proptest",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "vn-auth",
+ "vn-types",
 ]
 
 [[package]]
@@ -2743,6 +2794,7 @@ dependencies = [
  "openraft",
  "postcard",
  "proptest",
+ "rand",
  "redb",
  "serde",
  "tempfile",

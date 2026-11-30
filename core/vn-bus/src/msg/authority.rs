@@ -276,6 +276,17 @@ pub enum AnswerKind {
     },
     /// This Cell has no record.
     Unknown,
+    /// `Offering{e, k, Y, sig}`: this Cell still holds the entity at `epoch` (*k*) but has offered it to `to` and no
+    /// Accept has arrived yet. The target may already be ACTIVE at *k* + 1 and announcing it, so the cell manager
+    /// also asks `to` and prefers a `Holder` at *k* + 1 there; otherwise this Cell is the holder at *k* (T4code-9).
+    Offering {
+        /// The epoch still held here (*k*).
+        epoch: AuthorityEpoch,
+        /// The Offer's target Cell.
+        to: CellId,
+        /// This Cell's signed Offer naming `to`.
+        link: SignedOffer,
+    },
 }
 
 impl vn_types::Encode for AnswerKind {
@@ -292,6 +303,12 @@ impl vn_types::Encode for AnswerKind {
                 link.encode(w)
             }
             AnswerKind::Unknown => w.write_u8(2),
+            AnswerKind::Offering { epoch, to, link } => {
+                w.write_u8(3)?;
+                epoch.encode(w)?;
+                to.encode(w)?;
+                link.encode(w)
+            }
         }
     }
 }
@@ -307,6 +324,11 @@ impl<'de> vn_types::Decode<'de> for AnswerKind {
                 link: SignedOffer::decode(r)?,
             }),
             2 => Ok(AnswerKind::Unknown),
+            3 => Ok(AnswerKind::Offering {
+                epoch: AuthorityEpoch::decode(r)?,
+                to: CellId::decode(r)?,
+                link: SignedOffer::decode(r)?,
+            }),
             _ => Err(vn_types::DecodeError::InvalidValue { what: "AnswerKind" }),
         }
     }
@@ -332,7 +354,7 @@ bus_message!(AuthorityAnswer {
     stream: None,
     monotonic: false,
     delivery: Rpc,
-    clause: "ADR-0003 §D7 Holder/Moved",
+    clause: "ADR-0003 §D7 Holder/Moved/Offering",
 });
 
 /// Entities named in one `CellFenced` (the fenced Cell's last committed batch): ≤65,536 `[INVENTED]`.

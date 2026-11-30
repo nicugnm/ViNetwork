@@ -5,10 +5,15 @@
 //! message they belong to). The child inherits its end as the only extra descriptor; the number is passed in argv
 //! (not a secret). Every bus link descriptor, certificate and command arrives over it.
 //!
-//! Encoding (`[INVENTED]` v1): `type u8` then fixed fields, little-endian; byte strings are `u32 len ‖ bytes`;
+//! Encoding (`[INVENTED]` v2): `type u8` then fixed fields, little-endian; byte strings are `u32 len ‖ bytes`;
 //! at most [`MAX_MESSAGE`] bytes and [`MAX_FDS`] descriptors per message. [`Msg::decode`] is total (never panics,
 //! never allocates more than its input) because the supervisor parses child messages and children are not trusted.
 //! `Start` carries the child's specification as JSON; only children parse it (the supervisor is trusted by them).
+//!
+//! v2 (wave 3): requests the supervisor relays (`AllocNode`, `Issue`) carry a request id that their answers
+//! (`NodeAllocated`, `Issued`, `Failed`) echo, so a late or lost answer can never reach another child (T4code-16).
+//! The supervisor sends with `MSG_DONTWAIT` ([`Sender::try_send`]): a child that stops reading is killed, never
+//! waited for (T4secu-6).
 
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -27,6 +32,62 @@ pub const MAX_FDS: usize = 4;
 const MAX_BYTES: usize = 128 * 1024;
 /// Most certificates in a chain.
 const MAX_CHAIN: usize = 4;
+/// Most rows in a [`Msg::Children`] table.
+pub const MAX_CHILD_ROWS: usize = 256;
+/// Longest child name in a [`Msg::Children`] row.
+pub const MAX_CHILD_NAME: usize = 32;
+/// Most NodeIds in one [`Msg::Deny`].
+pub const MAX_DENY: usize = 4096;
+
+/// One row of the supervisor's child table, as the `mgmt` child receives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRow {
+    /// Name (`cm`, `sim-0`, ...; ≤ [`MAX_CHILD_NAME`] bytes).
+    pub name: Vec<u8>,
+    /// Kind code ([`crate::plan::ChildKind::code`]).
+    pub kind: u8,
+    /// OS pid (0 when not running).
+    pub pid: u32,
+    /// [`ChildState`] code.
+    pub state: u8,
+    /// Restarts since the world started.
+    pub restarts: u32,
+}
+
+/// A child's state in [`ChildRow::state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChildState {
+    /// Spawned, not ready yet.
+    Starting = 0,
+    /// Ready.
+    Ready = 1,
+    /// Dead, being restarted.
+    Restarting = 2,
+    /// Not restarted again (scoped safe mode) or failed to restart.
+    Failed = 3,
+}
+
+impl ChildState {
+    /// From a wire code.
+    pub const fn from_code(c: u8) -> Option<Self> {
+        Some(match c {
+            0 => ChildState::Starting,
+            1 => ChildState::Ready,
+            2 => ChildState::Restarting,
+            3 => ChildState::Failed,
+            _ => return None,
+        })
+    }
+    /// The spelling `vn admin status` shows.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ChildState::Starting => "starting",
+            ChildState::Ready => "ready",
+            ChildState::Restarting => "restarting",
+            ChildState::Failed => "failed",
+        }
+    }
+}
 
 /// One control message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,11 +115,15 @@ pub enum Msg {
     Stop,
     /// (to `cm`) allocate a NodeId for a new child of `kind`.
     AllocNode {
+        /// Request id (echoed by the answer).
+        req: u32,
         /// Child kind code.
         kind: u8,
     },
     /// (to `ca`) issue a per-spawn child certificate for `node` of `kind` answering `csr`.
     Issue {
+        /// Request id (echoed by the answer).
+        req: u32,
         /// Node.
         node: u32,
         /// Child kind code.
@@ -66,13 +131,37 @@ pub enum Msg {
         /// The child's CSR (DER).
         csr: Vec<u8>,
     },
-    /// (to `cm`, `ca`) a child exited: deny-list its NodeId everywhere (contracts B11).
+    /// (to `cm`, `ca`) a child exited: deny-list its NodeId everywhere (contracts B11). To `cm`, a script child's
+    /// crash ring rides along as one descriptor (ADR-0001 I3; the supervisor never reads it).
     ChildExited {
         /// Node.
         node: u32,
+        /// Child kind code.
+        kind: u8,
     },
     /// (to `edge`) every self-test passed: public listeners may open (contracts TD4).
     GoPublic,
+    /// (to `cm`) the store is `store`: start the bus endpoint (leases, sweeps) once its link is up (T4code-1).
+    Serve {
+        /// The store's node.
+        store: u32,
+    },
+    /// (to `mgmt`) the supervisor's child table (`vn admin status`, and the pids refused as peers, §5.18).
+    Children(Vec<ChildRow>),
+    /// (to every bus child) these NodeIds exited: merge them into the CA peer verifier's deny-list (B11).
+    Deny {
+        /// Denied nodes.
+        nodes: Vec<u32>,
+    },
+    /// (to `auth`) quarantine `session` (Q2: disconnect, rejoin delay), attributed by `cm` from a crash ring (Q5).
+    Quarantine {
+        /// The session.
+        session: u64,
+        /// Why (1 = crash-ring attribution).
+        reason: u8,
+    },
+    /// (test hook, `--seed-abort`) abort the process while handling the next attributed input (ADR-0001 I3).
+    SeedAbort,
     // --- child → supervisor -------------------------------------------------------------------------------
     /// The child's CSR for `node`.
     Csr {
@@ -94,11 +183,15 @@ pub enum Msg {
     },
     /// (from `cm`) the allocated node.
     NodeAllocated {
+        /// The request.
+        req: u32,
         /// Node.
         node: u32,
     },
     /// (from `ca`) the issued chain.
     Issued {
+        /// The request.
+        req: u32,
         /// Leaf, then intermediates.
         chain: Vec<Vec<u8>>,
         /// Root.
@@ -124,9 +217,33 @@ pub enum Msg {
         cell_changes: u64,
         /// Overrunning ticks.
         overruns: u64,
+        /// XOR of a hash of every hosted EntityId (the entity census: 0 lost, 0 duplicated).
+        census_xor: u64,
+        /// Wrapping sum of the same hashes.
+        census_sum: u64,
+    },
+    /// (from `edge`) the client listener: bound (`ok`) or the bind failed.
+    Listening {
+        /// Bound.
+        ok: bool,
+    },
+    /// (from `cm`) the bus endpoint runs (answer to [`Msg::Serve`]).
+    Serving,
+    /// (from `cm`) a dead child's crash ring attributed the fault to `session` and the Cell was the child's (Q5).
+    Attributed {
+        /// The dead child's node.
+        node: u32,
+        /// The session.
+        session: u64,
+        /// The entity whose input was being applied.
+        entity: u64,
+        /// The Cell (held by `node` at its exit).
+        cell: u32,
     },
     /// A request failed.
     Failed {
+        /// The request (0: none).
+        req: u32,
         /// Code.
         code: u16,
         /// Message (UTF-8, ≤ 1 KiB, control characters stripped by the reader).
@@ -173,6 +290,13 @@ impl<'a> R<'a> {
             s.try_into().map_err(|_| Malformed("u64"))?,
         ))
     }
+    fn bool(&mut self) -> Result<bool, Malformed> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Malformed("bool")),
+        }
+    }
     fn bytes(&mut self, max: usize) -> Result<Vec<u8>, Malformed> {
         let n = usize::try_from(self.u32()?).map_err(|_| Malformed("length"))?;
         if n > max {
@@ -217,6 +341,8 @@ impl Msg {
     /// Encodes the message.
     pub fn encode(&self) -> Vec<u8> {
         let mut o = Vec::new();
+        let u32le = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+        let u64le = |o: &mut Vec<u8>, v: u64| o.extend_from_slice(&v.to_le_bytes());
         match self {
             Msg::Start(spec) => {
                 o.push(1);
@@ -233,29 +359,69 @@ impl Msg {
                 client,
             } => {
                 o.push(3);
-                o.extend_from_slice(&peer.to_le_bytes());
+                u32le(&mut o, *peer);
                 o.push(*peer_kind);
                 o.push(u8::from(*client));
             }
             Msg::Stop => o.push(4),
-            Msg::AllocNode { kind } => {
+            Msg::AllocNode { req, kind } => {
                 o.push(5);
+                u32le(&mut o, *req);
                 o.push(*kind);
             }
-            Msg::Issue { node, kind, csr } => {
+            Msg::Issue {
+                req,
+                node,
+                kind,
+                csr,
+            } => {
                 o.push(6);
-                o.extend_from_slice(&node.to_le_bytes());
+                u32le(&mut o, *req);
+                u32le(&mut o, *node);
                 o.push(*kind);
                 put_bytes(&mut o, csr);
             }
-            Msg::ChildExited { node } => {
+            Msg::ChildExited { node, kind } => {
                 o.push(7);
-                o.extend_from_slice(&node.to_le_bytes());
+                u32le(&mut o, *node);
+                o.push(*kind);
             }
             Msg::GoPublic => o.push(8),
+            Msg::Serve { store } => {
+                o.push(9);
+                u32le(&mut o, *store);
+            }
+            Msg::Children(rows) => {
+                o.push(10);
+                let n = rows.len().min(MAX_CHILD_ROWS);
+                o.extend_from_slice(&u16::try_from(n).unwrap_or(0).to_le_bytes());
+                for r in rows.iter().take(n) {
+                    let name = r.name.get(..r.name.len().min(MAX_CHILD_NAME)).unwrap_or_default();
+                    o.push(u8::try_from(name.len()).unwrap_or(0));
+                    o.extend_from_slice(name);
+                    o.push(r.kind);
+                    u32le(&mut o, r.pid);
+                    o.push(r.state);
+                    u32le(&mut o, r.restarts);
+                }
+            }
+            Msg::Deny { nodes } => {
+                o.push(11);
+                let n = nodes.len().min(MAX_DENY);
+                o.extend_from_slice(&u16::try_from(n).unwrap_or(0).to_le_bytes());
+                for v in nodes.iter().take(n) {
+                    u32le(&mut o, *v);
+                }
+            }
+            Msg::Quarantine { session, reason } => {
+                o.push(12);
+                u64le(&mut o, *session);
+                o.push(*reason);
+            }
+            Msg::SeedAbort => o.push(13),
             Msg::Csr { node, der } => {
                 o.push(16);
-                o.extend_from_slice(&node.to_le_bytes());
+                u32le(&mut o, *node);
                 put_bytes(&mut o, der);
             }
             Msg::Ready {
@@ -265,19 +431,30 @@ impl Msg {
                 barriers,
             } => {
                 o.push(17);
-                o.extend_from_slice(&node.to_le_bytes());
-                o.extend_from_slice(&t0_ms.to_le_bytes());
-                o.extend_from_slice(&selftest_failed.to_le_bytes());
-                o.extend_from_slice(&barriers.to_le_bytes());
+                u32le(&mut o, *node);
+                u64le(&mut o, *t0_ms);
+                u32le(&mut o, *selftest_failed);
+                u32le(&mut o, *barriers);
             }
-            Msg::NodeAllocated { node } => {
+            Msg::NodeAllocated { req, node } => {
                 o.push(18);
-                o.extend_from_slice(&node.to_le_bytes());
+                u32le(&mut o, *req);
+                u32le(&mut o, *node);
             }
-            Msg::Issued { chain, root } => {
+            Msg::Issued { req, chain, root } => {
                 o.push(19);
+                u32le(&mut o, *req);
                 put_chain(&mut o, chain);
                 put_bytes(&mut o, root);
+            }
+            Msg::Failed { req, code, message } => {
+                o.push(20);
+                u32le(&mut o, *req);
+                o.extend_from_slice(&code.to_le_bytes());
+                put_bytes(
+                    &mut o,
+                    message.get(..message.len().min(1024)).unwrap_or_default(),
+                );
             }
             Msg::TickStats {
                 ticks,
@@ -289,23 +466,34 @@ impl Msg {
                 avatars,
                 cell_changes,
                 overruns,
+                census_xor,
+                census_sum,
             } => {
                 o.push(21);
-                o.extend_from_slice(&ticks.to_le_bytes());
+                u64le(&mut o, *ticks);
                 for v in [p50_us, p99_us, p999_us, max_us, entities] {
-                    o.extend_from_slice(&v.to_le_bytes());
+                    u32le(&mut o, *v);
                 }
-                for v in [avatars, cell_changes, overruns] {
-                    o.extend_from_slice(&v.to_le_bytes());
+                for v in [avatars, cell_changes, overruns, census_xor, census_sum] {
+                    u64le(&mut o, *v);
                 }
             }
-            Msg::Failed { code, message } => {
-                o.push(20);
-                o.extend_from_slice(&code.to_le_bytes());
-                put_bytes(
-                    &mut o,
-                    message.get(..message.len().min(1024)).unwrap_or_default(),
-                );
+            Msg::Listening { ok } => {
+                o.push(22);
+                o.push(u8::from(*ok));
+            }
+            Msg::Serving => o.push(23),
+            Msg::Attributed {
+                node,
+                session,
+                entity,
+                cell,
+            } => {
+                o.push(24);
+                u32le(&mut o, *node);
+                u64le(&mut o, *session);
+                u64le(&mut o, *entity);
+                u32le(&mut o, *cell);
             }
         }
         o
@@ -326,21 +514,63 @@ impl Msg {
             3 => Msg::Link {
                 peer: r.u32()?,
                 peer_kind: r.u8()?,
-                client: match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(Malformed("bool")),
-                },
+                client: r.bool()?,
             },
             4 => Msg::Stop,
-            5 => Msg::AllocNode { kind: r.u8()? },
+            5 => Msg::AllocNode {
+                req: r.u32()?,
+                kind: r.u8()?,
+            },
             6 => Msg::Issue {
+                req: r.u32()?,
                 node: r.u32()?,
                 kind: r.u8()?,
                 csr: r.bytes(MAX_BYTES)?,
             },
-            7 => Msg::ChildExited { node: r.u32()? },
+            7 => Msg::ChildExited {
+                node: r.u32()?,
+                kind: r.u8()?,
+            },
             8 => Msg::GoPublic,
+            9 => Msg::Serve { store: r.u32()? },
+            10 => {
+                let n = usize::from(r.u16()?);
+                if n > MAX_CHILD_ROWS {
+                    return Err(Malformed("too many child rows"));
+                }
+                // Each row is at least 11 bytes: never reserve more than the input can hold.
+                let mut rows = Vec::with_capacity(n.min(r.b.len() / 11));
+                for _ in 0..n {
+                    let len = usize::from(r.u8()?);
+                    if len > MAX_CHILD_NAME {
+                        return Err(Malformed("child name too long"));
+                    }
+                    rows.push(ChildRow {
+                        name: r.take(len)?.to_vec(),
+                        kind: r.u8()?,
+                        pid: r.u32()?,
+                        state: r.u8()?,
+                        restarts: r.u32()?,
+                    });
+                }
+                Msg::Children(rows)
+            }
+            11 => {
+                let n = usize::from(r.u16()?);
+                if n > MAX_DENY {
+                    return Err(Malformed("deny list too long"));
+                }
+                let mut nodes = Vec::with_capacity(n.min(r.b.len() / 4));
+                for _ in 0..n {
+                    nodes.push(r.u32()?);
+                }
+                Msg::Deny { nodes }
+            }
+            12 => Msg::Quarantine {
+                session: r.u64()?,
+                reason: r.u8()?,
+            },
+            13 => Msg::SeedAbort,
             16 => Msg::Csr {
                 node: r.u32()?,
                 der: r.bytes(MAX_BYTES)?,
@@ -351,10 +581,19 @@ impl Msg {
                 selftest_failed: r.u32()?,
                 barriers: r.u32()?,
             },
-            18 => Msg::NodeAllocated { node: r.u32()? },
+            18 => Msg::NodeAllocated {
+                req: r.u32()?,
+                node: r.u32()?,
+            },
             19 => Msg::Issued {
+                req: r.u32()?,
                 chain: r.chain()?,
                 root: r.bytes(MAX_BYTES)?,
+            },
+            20 => Msg::Failed {
+                req: r.u32()?,
+                code: r.u16()?,
+                message: r.bytes(1024)?,
             },
             21 => Msg::TickStats {
                 ticks: r.u64()?,
@@ -366,10 +605,16 @@ impl Msg {
                 avatars: r.u64()?,
                 cell_changes: r.u64()?,
                 overruns: r.u64()?,
+                census_xor: r.u64()?,
+                census_sum: r.u64()?,
             },
-            20 => Msg::Failed {
-                code: r.u16()?,
-                message: r.bytes(1024)?,
+            22 => Msg::Listening { ok: r.bool()? },
+            23 => Msg::Serving,
+            24 => Msg::Attributed {
+                node: r.u32()?,
+                session: r.u64()?,
+                entity: r.u64()?,
+                cell: r.u32()?,
             },
             _ => return Err(Malformed("unknown type")),
         };
@@ -387,6 +632,9 @@ pub enum CtlError {
     /// The peer closed the channel.
     #[error("control channel closed")]
     Closed,
+    /// The peer's receive queue is full (non-blocking send).
+    #[error("control channel full: the peer is not reading")]
+    Full,
     /// A malformed message.
     #[error(transparent)]
     Malformed(#[from] Malformed),
@@ -414,8 +662,23 @@ pub fn stream_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
     .map_err(std::io::Error::from)
 }
 
-/// Sends `msg` with `fds` attached.
+/// Sends `msg` with `fds` attached (blocking while the peer's receive queue is full).
 pub fn send(sock: BorrowedFd<'_>, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
+    send_with(sock, msg, fds, SendFlags::NOSIGNAL)
+}
+
+/// Sends `msg` with `fds` without waiting: a full receive queue is [`CtlError::Full`] (the supervisor kills a child
+/// that stops reading instead of blocking its only event thread, T4secu-6).
+pub fn try_send(sock: BorrowedFd<'_>, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
+    send_with(sock, msg, fds, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)
+}
+
+fn send_with(
+    sock: BorrowedFd<'_>,
+    msg: &Msg,
+    fds: &[BorrowedFd<'_>],
+    flags: SendFlags,
+) -> Result<(), CtlError> {
     let bytes = msg.encode();
     if bytes.len() > MAX_MESSAGE || fds.len() > MAX_FDS {
         return Err(CtlError::Malformed(Malformed("too large to send")));
@@ -425,8 +688,11 @@ pub fn send(sock: BorrowedFd<'_>, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(
     if !fds.is_empty() && !anc.push(SendAncillaryMessage::ScmRights(fds)) {
         return Err(CtlError::Malformed(Malformed("ancillary space")));
     }
-    let n = rustix::net::sendmsg(sock, &[IoSlice::new(&bytes)], &mut anc, SendFlags::NOSIGNAL)
-        .map_err(std::io::Error::from)?;
+    let n = match rustix::net::sendmsg(sock, &[IoSlice::new(&bytes)], &mut anc, flags) {
+        Ok(n) => n,
+        Err(rustix::io::Errno::AGAIN) => return Err(CtlError::Full),
+        Err(e) => return Err(CtlError::Io(e.into())),
+    };
     if n != bytes.len() {
         return Err(CtlError::Malformed(Malformed("short send")));
     }
@@ -478,6 +744,10 @@ impl Sender {
     pub fn send(&self, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
         send(self.0.as_fd(), msg, fds)
     }
+    /// Sends `msg` with `fds` without waiting ([`try_send`]).
+    pub fn try_send(&self, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
+        try_send(self.0.as_fd(), msg, fds)
+    }
 }
 
 #[cfg(test)]
@@ -497,14 +767,40 @@ mod tests {
                 client: true,
             },
             Msg::Stop,
-            Msg::AllocNode { kind: 2 },
+            Msg::AllocNode { req: 3, kind: 2 },
             Msg::Issue {
+                req: 4,
                 node: 9,
                 kind: 1,
                 csr: vec![5; 10],
             },
-            Msg::ChildExited { node: 4 },
+            Msg::ChildExited { node: 4, kind: 7 },
             Msg::GoPublic,
+            Msg::Serve { store: 5 },
+            Msg::Children(vec![
+                ChildRow {
+                    name: b"sim-0".to_vec(),
+                    kind: 7,
+                    pid: 1234,
+                    state: 1,
+                    restarts: 2,
+                },
+                ChildRow {
+                    name: Vec::new(),
+                    kind: 1,
+                    pid: 0,
+                    state: 3,
+                    restarts: 0,
+                },
+            ]),
+            Msg::Deny {
+                nodes: vec![3, 4, 9],
+            },
+            Msg::Quarantine {
+                session: 77,
+                reason: 1,
+            },
+            Msg::SeedAbort,
             Msg::Csr {
                 node: 3,
                 der: vec![1],
@@ -515,14 +811,24 @@ mod tests {
                 selftest_failed: 0,
                 barriers: 3,
             },
-            Msg::NodeAllocated { node: 11 },
+            Msg::NodeAllocated { req: 3, node: 11 },
             Msg::Issued {
+                req: 4,
                 chain: vec![vec![9]],
                 root: vec![8],
             },
             Msg::Failed {
+                req: 4,
                 code: 3,
                 message: b"no".to_vec(),
+            },
+            Msg::Listening { ok: true },
+            Msg::Serving,
+            Msg::Attributed {
+                node: 9,
+                session: 42,
+                entity: 1 << 40,
+                cell: 3,
             },
             Msg::TickStats {
                 ticks: 1,
@@ -534,6 +840,8 @@ mod tests {
                 avatars: 7,
                 cell_changes: 8,
                 overruns: 9,
+                census_xor: 10,
+                census_sum: 11,
             },
         ]
     }
@@ -569,6 +877,29 @@ mod tests {
         let mut huge = vec![1u8];
         huge.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(Msg::decode(&huge).is_err());
+        // Row and deny counts above the caps are refused before anything is read.
+        assert!(Msg::decode(&[10, 0xFF, 0xFF]).is_err(), "too many rows");
+        assert!(Msg::decode(&[11, 0xFF, 0xFF]).is_err(), "deny list too long");
+        assert!(Msg::decode(&[10, 1, 0, 33]).is_err(), "child name too long");
+    }
+
+    #[test]
+    fn a_child_that_stops_reading_is_reported_full_not_waited_for() {
+        let (a, _b) = pair().unwrap();
+        // Nobody reads `_b`: the queue fills and the non-blocking send reports it instead of blocking.
+        let big = Msg::Start(vec![0u8; 64 * 1024]);
+        let mut full = false;
+        for _ in 0..10_000 {
+            match try_send(a.as_fd(), &big, &[]) {
+                Ok(()) => {}
+                Err(CtlError::Full) => {
+                    full = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected error {e}"),
+            }
+        }
+        assert!(full, "the queue never filled");
     }
 
     #[test]

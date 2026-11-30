@@ -9,3 +9,4 @@
 0007-tf3-math.patch
 0008-tf4-luau-async-try.patch
 0009-tf5-push-evaluation-order.patch
+0010-tf6-continue-in-switch.patch

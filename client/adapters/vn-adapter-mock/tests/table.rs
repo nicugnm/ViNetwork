@@ -81,7 +81,8 @@ fn version_negotiation() {
     let status = unsafe { vn_adapter_query(VN_ADAPTER_ABI_VERSION, core::ptr::null_mut()) };
     assert_eq!(status, VN_E_INVALID_ARGUMENT);
     let api = table();
-    assert_eq!(api.struct_size, V1_SIZE_API);
+    assert_eq!(api.struct_size, V1_1_SIZE_API);
+    assert!(table_has_v1_1(api.struct_size));
     assert_eq!(abi_major(api.abi_version), VN_ADAPTER_ABI_MAJOR);
     let mut info = vn_adapter_info {
         struct_size: size_of::<vn_adapter_info>() as u32,
@@ -308,4 +309,148 @@ fn bad_create_inputs() {
     // SAFETY: null pointers are refused.
     let status = unsafe { (api.create.unwrap())(core::ptr::null(), &raw mut inst) };
     assert_eq!(status, VN_E_INVALID_ARGUMENT);
+}
+
+struct ConsentProbe {
+    api: &'static vn_adapter_api,
+    inst: *mut vn_adapter_instance,
+    ticket: u64,
+    polls: Vec<(vn_status, vn_consent_result)>,
+    prompt_status: vn_status,
+    indicator_status: vn_status,
+    short_request: vn_status,
+}
+
+unsafe extern "C" fn consent_frame(user: *mut c_void, _frame: *const vn_adapter_frame) {
+    // SAFETY: the registered ConsentProbe, alive for the step call.
+    let p = unsafe { &mut *user.cast::<ConsentProbe>() };
+    let api = p.api;
+    if p.ticket == 0 {
+        let req = vn_consent_request {
+            struct_size: size_of::<vn_consent_request>() as u32,
+            kind: VN_CONSENT_MICROPHONE,
+            world_id: 7,
+            resource: vn_str::of("voice"),
+            world_name: vn_str::of("test world"),
+        };
+        // SAFETY: inside the safe point; valid request and out slot.
+        p.prompt_status =
+            unsafe { (api.consent_prompt.unwrap())(p.inst, &raw const req, &raw mut p.ticket) };
+        let short = vn_consent_request {
+            struct_size: 8,
+            ..req
+        };
+        let mut t = 0;
+        // SAFETY: as above; a request below the v1.1 size must be refused.
+        p.short_request =
+            unsafe { (api.consent_prompt.unwrap())(p.inst, &raw const short, &raw mut t) };
+        // SAFETY: as above; bit 1 is VN_CONSENT_MICROPHONE.
+        p.indicator_status = unsafe {
+            (api.consent_indicator.unwrap())(p.inst, consent_kind_bit(VN_CONSENT_MICROPHONE))
+        };
+        return;
+    }
+    let mut r = vn_consent_result {
+        struct_size: size_of::<vn_consent_result>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: inside the safe point; valid out struct.
+    let s = unsafe { (api.consent_poll.unwrap())(p.inst, p.ticket, &raw mut r) };
+    p.polls.push((s, r));
+}
+
+#[test]
+fn v1_1_natives_file_and_consent_prompt() {
+    let api = table();
+    let (s, inst) = create(api, "consent=grant;consent_after_ms=600");
+    assert_eq!(s, VN_OK);
+    let mut file = vn_str::EMPTY;
+    // SAFETY: valid instance and out slot; natives_file is legal outside the callback.
+    assert_eq!(
+        unsafe { (api.natives_file.unwrap())(inst, &raw mut file) },
+        VN_OK
+    );
+    // SAFETY: static string from the adapter.
+    let text = unsafe { file.as_str() }.unwrap();
+    assert!(text.contains("\"world-owned-write\"") && text.contains("mock.echo"));
+    let mut probe = ConsentProbe {
+        api,
+        inst,
+        ticket: 0,
+        polls: Vec::new(),
+        prompt_status: VN_E_INTERNAL,
+        indicator_status: VN_E_INTERNAL,
+        short_request: VN_OK,
+    };
+    // Outside the callback the consent entries are world functions and refuse.
+    let mut t = 0u64;
+    let req = vn_consent_request {
+        struct_size: size_of::<vn_consent_request>() as u32,
+        kind: VN_CONSENT_CLIPBOARD,
+        ..Default::default()
+    };
+    // SAFETY: valid instance, request and out slot.
+    assert_eq!(
+        unsafe { (api.consent_prompt.unwrap())(inst, &raw const req, &raw mut t) },
+        VN_E_NOT_SAFE_POINT
+    );
+    // SAFETY: `probe` outlives the steps; the instance is destroyed before it drops.
+    let s = unsafe {
+        (api.set_frame_callback.unwrap())(inst, Some(consent_frame), (&raw mut probe).cast())
+    };
+    assert_eq!(s, VN_OK);
+    // 100 ms frames: prompt at frame 1, then polls; the mock answers once 600 ms of adapter time have passed.
+    for _ in 0..9 {
+        // SAFETY: valid instance, not inside the callback.
+        assert_eq!(unsafe { (api.step.unwrap())(inst, 100_000) }, VN_OK);
+    }
+    assert_eq!(probe.prompt_status, VN_OK);
+    assert_ne!(probe.ticket, 0);
+    assert_eq!(probe.short_request, VN_E_INVALID_ARGUMENT);
+    assert_eq!(probe.indicator_status, VN_OK);
+    let states: Vec<(vn_status, u32)> = probe.polls.iter().map(|(s, r)| (*s, r.state)).collect();
+    let granted_at = states
+        .iter()
+        .position(|&(s, st)| s == VN_OK && st == VN_CONSENT_GRANTED)
+        .expect("granted after 600 ms");
+    assert!(
+        states[..granted_at]
+            .iter()
+            .all(|&(s, st)| s == VN_OK && st == VN_CONSENT_PENDING)
+    );
+    assert_eq!(probe.polls[granted_at].1.decided_after_us, 600_000);
+    assert!(
+        states[granted_at + 1..]
+            .iter()
+            .all(|&(s, _)| s == VN_E_NOT_FOUND),
+        "a final answer forgets the ticket: {states:?}"
+    );
+    // SAFETY: valid instance, not inside the callback.
+    unsafe { (api.destroy.unwrap())(inst) };
+}
+
+#[test]
+fn consent_none_cannot_prompt() {
+    let api = table();
+    let (s, inst) = create(api, "consent=none");
+    assert_eq!(s, VN_OK);
+    let mut probe = ConsentProbe {
+        api,
+        inst,
+        ticket: 0,
+        polls: Vec::new(),
+        prompt_status: VN_OK,
+        indicator_status: VN_E_INTERNAL,
+        short_request: VN_OK,
+    };
+    // SAFETY: as in v1_1_natives_file_and_consent_prompt.
+    let s = unsafe {
+        (api.set_frame_callback.unwrap())(inst, Some(consent_frame), (&raw mut probe).cast())
+    };
+    assert_eq!(s, VN_OK);
+    // SAFETY: valid instance, not inside the callback.
+    assert_eq!(unsafe { (api.step.unwrap())(inst, 1000) }, VN_OK);
+    assert_eq!(probe.prompt_status, VN_E_UNSUPPORTED);
+    // SAFETY: valid instance, not inside the callback.
+    unsafe { (api.destroy.unwrap())(inst) };
 }

@@ -1,0 +1,2 @@
+phase1: start executor end x-sync after-parent-call a1 b2 c3 x-after1 p1 b-next x-after2 thenable-then p2 parent-got-x adopted-T p3 caught-boom finally p4
+phase2: all=1,2,3 F:ok,R:no race=slow any=any-ok any-rejected=true 2 fin chained=20 recovered-late order=123

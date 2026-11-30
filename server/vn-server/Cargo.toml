@@ -40,6 +40,8 @@ rand = { workspace = true }
 ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
 rustls-pki-types = { workspace = true }
+# The self-test's scratch world (mkdtemp, T4secu-12); crash rings where memfd is unavailable.
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["net", "fs", "thread", "process", "stdio", "pipe"] }
@@ -50,7 +52,6 @@ seccompiler = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 # End-to-end tests drive real clients (vn-client-core over vn-net) with the bot harness (a tool crate; dev edge only).
 vn-bot = { path = "../../tools/vn-bot" }
 vn-mockworld = { workspace = true }

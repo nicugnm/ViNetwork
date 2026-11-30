@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "vn-auth"
-description = "ViNetwork auth role: connect tokens (netcode 1.03), key separation and rotation, identity providers, owner connection hooks, capacity and wait-list (contracts §5.7, §5.20)"
+description = "ViNetwork auth role: connect tokens (netcode 1.03), key separation and rotation, identity providers (device-key, oidc), proof-of-possession resume, owner connection hooks, capacity and wait-list, session lifecycle (contracts §5.7, §5.20)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,8 +23,14 @@ rand = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
-# New crate (not yet in [workspace.dependencies]; checked on crates.io 2026-11-29, D10):
-zeroize = "1.9.2" # Apache-2.0 OR MIT
+zeroize = { workspace = true }
+# Identity proofs (J1) and proof-of-possession resume (T5): Ed25519 (device-key, resume keys, OIDC EdDSA), ring for
+# OIDC RS256 / ES256, base64url and JSON for JWS / JWKS.
+ed25519-dalek = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] } # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT

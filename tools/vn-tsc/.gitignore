@@ -2,3 +2,7 @@
 # Build output goes to $VN_TSC_HOME (default ~/.cache/vinetwork/vn-tsc), never into the tree.
 node_modules/
 build/
+# The differential suite's expected outputs are inputs, not build products: re-include them under the
+# root .gitignore's `*.out` rule (cargo test -p vn-tsc-runner fails without them).
+!/test/diff/cases/*.out
+!/test/diff/dialect/*.out

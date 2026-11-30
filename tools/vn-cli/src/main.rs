@@ -3,8 +3,14 @@
 //!
 //! | Subcommand | State |
 //! |---|---|
+//! | `vn new <template> <name>` | a resource from `sdk/templates` (`luau-basic`, `ts-basic`, `mixed`; [`template`]) |
+//! | `vn build [dir]` | a deterministic source-only bundle: vn-tsc per TS side, Luau compile check, toolchain digests, operator signature when a key is configured ([`bundle`]) |
+//! | `vn check [dir]` | manifest, capabilities, API version, schema lint, TS types and lints, Luau check, without writing ([`bundle`]) |
+//! | `vn verify [dir]` | rebuilds from source, requires the shipped bundle byte for byte, attests it in `resources.lock` ([`verify`]) |
 //! | `vn world init` | creates a world: WorldId, offline root CA, secrets and data directories, default config ([`world`]) |
 //! | `vn dev` | starts `vn-server run --profile dev`; reports clearly when that profile does not exist yet |
+//! | `vn doctor` | local checks: permissions, root key placement, bind exposure, env secrets, Landlock ABI, `vn-server self-test` ([`doctor`]) |
+//! | `vn backup`, `vn restore` | client side and preconditions; TODO(M2) while vn-mgmt/vn-store lack the backup API ([`backup`]) |
 //! | `vn admin status`, `top`, `sessions [list\|kick]`, `leases`, `partitions` | `vn_mgmt::MgmtClient` over the local socket ([`admin`]) |
 //! | `vn admin logs`, `vn admin stop` | client side done; reported as TODO(M2) while the world's vn-mgmt does not serve them |
 //! | everything else | explicit `TODO(Mx)` message naming the milestone and the spec section ([`todo`]) |
@@ -12,8 +18,21 @@
 //! Exit codes: 0 success, 1 failure, 2 usage error, 3 not implemented yet.
 
 mod admin;
+mod backup;
+mod bundle;
+mod codec;
 mod dev;
+mod diag;
+mod doctor;
+mod luau;
+mod resource;
+mod sdk;
+mod sign;
+mod template;
 mod todo;
+mod tsc;
+mod typings;
+mod verify;
 mod world;
 
 use std::ffi::OsString;
@@ -65,28 +84,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Create a resource from a template (TODO(M2)).
-    New {
-        /// Template (e.g. luau, typescript).
-        template: Option<String>,
-        /// Resource name.
-        name: Option<String>,
-    },
-    /// Build a resource bundle (TODO(M2)).
-    Build {
-        /// Resource directory.
-        path: Option<PathBuf>,
-    },
-    /// Check a resource (TODO(M2)).
-    Check {
-        /// Resource directory.
-        path: Option<PathBuf>,
-    },
-    /// Reproduce and verify a bundle (TODO(M2)).
-    Verify {
-        /// Bundle or resource directory.
-        path: Option<PathBuf>,
-    },
+    /// Create a resource from a template (sdk/templates: luau-basic, ts-basic, mixed).
+    New(NewArgs),
+    /// Build a resource bundle: vn-tsc for TypeScript, the Luau compile check, toolchain digests, operator signature.
+    Build(BuildArgs),
+    /// Check a resource: manifest, capabilities, API version, schema, TypeScript types and lints, Luau.
+    Check(CheckArgs),
+    /// Rebuild a bundle from its source, require it byte for byte, and attest it in resources.lock.
+    Verify(VerifyArgs),
     /// Start vn-server in the dev profile (loopback only unless --lan).
     Dev(DevArgs),
     /// Deploy a world (TODO(M3)).
@@ -101,23 +106,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ClusterCmd,
     },
-    /// Online consistent snapshot of the framework store (TODO(M2)).
-    Backup {
-        /// Output path, or - for stdout.
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Include secrets (encrypted to an operator key).
-        #[arg(long)]
-        secrets: bool,
-        /// Include plugin data.
-        #[arg(long)]
-        plugin_data: bool,
-    },
-    /// Restore a stopped world from a backup (TODO(M2)).
-    Restore {
-        /// Backup to restore.
-        from: Option<PathBuf>,
-    },
+    /// Online consistent snapshot of the framework store (needs the world's vn-mgmt `backup`, TODO(M2)).
+    Backup(BackupArgs),
+    /// Restore a stopped world from a backup (checks preconditions; the restore itself is TODO(M2) in vn-store).
+    Restore(RestoreArgs),
     /// Management commands over the local socket.
     Admin(AdminArgs),
     /// Native plugin tooling.
@@ -125,15 +117,120 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PluginCmd,
     },
-    /// Check isolation, exposure and hosting setup (TODO(M2)).
-    Doctor {
-        /// Multi-tenant hosting checks.
-        #[arg(long)]
-        hosting: bool,
-        /// Public exposure checks.
-        #[arg(long)]
-        exposure: bool,
-    },
+    /// Local checks: permissions, root key placement, bind exposure, secrets in the environment, sandbox self-test.
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Args)]
+struct NewArgs {
+    /// Template: luau-basic, ts-basic or mixed.
+    template: Option<String>,
+    /// Resource name, <namespace>-<name> (e.g. acme-hello).
+    name: Option<String>,
+    /// Parent directory of the new resource (default: the current directory).
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Publisher id written into the manifest (default: the name's namespace).
+    #[arg(long)]
+    publisher: Option<String>,
+    /// Read templates from this directory instead of the ones built into `vn`.
+    #[arg(long)]
+    templates: Option<PathBuf>,
+    /// List the templates.
+    #[arg(long)]
+    list: bool,
+    /// SDK root (default: $VN_SDK_DIR, else the checkout `vn` was built from).
+    #[arg(long)]
+    sdk: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct BuildArgs {
+    /// Resource directory (default: .).
+    path: Option<PathBuf>,
+    /// Output directory (default: <resource>/dist).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Operator key (Ed25519 PKCS#8 PEM, mode 0600) to sign the bundle (default: $VN_OPERATOR_KEY_FILE).
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// SDK root (default: $VN_SDK_DIR, else the checkout `vn` was built from).
+    #[arg(long)]
+    sdk: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct CheckArgs {
+    /// Resource directory (default: .).
+    path: Option<PathBuf>,
+    /// SDK root (default: $VN_SDK_DIR, else the checkout `vn` was built from).
+    #[arg(long)]
+    sdk: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    /// Resource source directory (default: .).
+    path: Option<PathBuf>,
+    /// The shipped bundle (default: <resource>/dist).
+    #[arg(long)]
+    bundle: Option<PathBuf>,
+    /// Operator key that signs the attestation (default: $VN_OPERATOR_KEY_FILE); without one nothing is attested.
+    #[arg(long)]
+    key: Option<PathBuf>,
+    /// The resources.lock to write the attestation into (default: ./resources.lock).
+    #[arg(long)]
+    lock: Option<PathBuf>,
+    /// SDK root (default: $VN_SDK_DIR, else the checkout `vn` was built from).
+    #[arg(long)]
+    sdk: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct BackupArgs {
+    /// Output path, or - for stdout (default: keep the archive in <world>/data/backups/ only).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Include secrets (encrypted to an operator key; refused with --plaintext).
+    #[arg(long)]
+    secrets: bool,
+    /// Include plugin data.
+    #[arg(long)]
+    plugin_data: bool,
+    /// Write without encryption (backups hold personal data; `vn doctor` warns).
+    #[arg(long)]
+    plaintext: bool,
+    /// Management socket (default: $VN_MGMT_SOCKET, else <data dir>/run/mgmt/mgmt.sock).
+    #[arg(long)]
+    socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct RestoreArgs {
+    /// Backup to restore.
+    from: Option<PathBuf>,
+    /// An old data directory whose id high-water marks also count (ADR-0008 §D6).
+    #[arg(long)]
+    from_live: Option<PathBuf>,
+    /// Management socket that must not answer (default: <data dir>/run/mgmt/mgmt.sock).
+    #[arg(long)]
+    socket: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct DoctorArgs {
+    /// Multi-tenant hosting checks (TODO(M3)).
+    #[arg(long)]
+    hosting: bool,
+    /// Public exposure checks.
+    #[arg(long)]
+    exposure: bool,
+    /// vn-server binary for the sandbox self-test (default: $VN_SERVER_BIN, next to `vn`, then $PATH).
+    #[arg(long)]
+    server_bin: Option<PathBuf>,
+    /// Skip `vn-server self-test`.
+    #[arg(long)]
+    no_self_test: bool,
 }
 
 #[derive(Debug, Args)]
@@ -168,7 +265,8 @@ struct WorldInitArgs {
     /// Profile written into the config.
     #[arg(long, value_enum, default_value_t = ProfileArg::Production)]
     profile: ProfileArg,
-    /// Where the offline root CA key goes: a new file, or - for stdout (default: <world>/offline/root-ca.key.pem).
+    /// Where the offline root CA key goes: a new file outside the world directory, or - to print it once on stdout.
+    /// Required for production worlds; dev worlds default to <world>/offline/root-ca.key.pem.
     #[arg(long)]
     root_key_out: Option<PathBuf>,
 }
@@ -607,8 +705,9 @@ fn cmd_world_init(cli_data_dir: Option<&PathBuf>, a: &WorldInitArgs) -> Result<(
     }
     let summary = format!(
         "world {} ({}, {}) created in {}\n  config:      {}\n  root cert:   {}\n  root key:    {}\n\
-         The root CA key signs only intermediates; the running world never reads it. Move it to offline storage\n\
-         now and keep it secret: whoever holds it can impersonate every node of this world.\n",
+         The root CA key signs only intermediates; the running world never reads it. Keep it offline and secret:\n\
+         whoever holds it can impersonate every node of this world. `vn doctor` reports a key left in the world\n\
+         directory (a failure for production worlds).\n",
         world::world_id_hex(r.world),
         opts.name,
         opts.profile.as_str(),
@@ -631,12 +730,216 @@ fn cmd_world_init(cli_data_dir: Option<&PathBuf>, a: &WorldInitArgs) -> Result<(
     Ok(())
 }
 
+/// Prints findings to stderr (notes only with `notes`).
+fn report(d: &diag::Diags, notes: bool) {
+    for line in d.render().lines() {
+        if notes || !line.starts_with("note:") {
+            eprintln!("{line}");
+        }
+    }
+}
+
+fn locate_sdk(cmd: &str, flag: Option<&PathBuf>) -> Result<sdk::Sdk, Failure> {
+    sdk::Sdk::locate(flag.map(PathBuf::as_path)).map_err(|e| Failure::Error(format!("vn {cmd}: {e}")))
+}
+
+fn work_dir(cmd: &str) -> Result<tempfile::TempDir, Failure> {
+    tempfile::Builder::new()
+        .prefix(&format!("vn-{cmd}-"))
+        .tempdir()
+        .map_err(|e| Failure::Error(format!("vn {cmd}: work directory: {e}")))
+}
+
+fn load_resource(cmd: &str, dir: &std::path::Path, exclude: &std::path::Path) -> Result<resource::Resource, Failure> {
+    resource::Resource::load(dir, Some(exclude)).map_err(|d| {
+        report(&d, false);
+        Failure::Error(format!("vn {cmd}: {} is not a buildable resource", dir.display()))
+    })
+}
+
+fn cmd_new(a: &NewArgs) -> Result<(), Failure> {
+    let names = template::names().join(", ");
+    if a.list {
+        for n in template::names() {
+            outln!("{n}");
+        }
+        return Ok(());
+    }
+    let (Some(t), Some(name)) = (&a.template, &a.name) else {
+        return Err(Failure::Error(format!(
+            "vn new: usage: vn new <template> <name>  (templates: {names}; names are <namespace>-<name>)"
+        )));
+    };
+    let api = match sdk::Sdk::locate(a.sdk.as_deref()).and_then(|s| s.api_version()) {
+        Ok(v) => v.to_string(),
+        Err(_) => template::embedded_api(),
+    };
+    let vars = template::Vars::new(name, a.publisher.as_deref(), &api)
+        .map_err(|e| Failure::Error(format!("vn new: {e}")))?;
+    let target = a.dir.clone().unwrap_or_else(|| PathBuf::from(".")).join(name);
+    let written = template::create(t, a.templates.as_deref(), &vars, &target)
+        .map_err(|e| Failure::Error(format!("vn new: {e}")))?;
+    outln!("created {} from template {t} ({} files)", target.display(), written.len());
+    outln!("next: vn check {0} && vn build {0}", target.display());
+    Ok(())
+}
+
+fn cmd_build(a: &BuildArgs) -> Result<(), Failure> {
+    let sdk = locate_sdk("build", a.sdk.as_ref())?;
+    let dir = a.path.clone().unwrap_or_else(|| PathBuf::from("."));
+    let out = a.out.clone().unwrap_or_else(|| dir.join("dist"));
+    let key = sign::OperatorKey::configured(a.key.as_deref())
+        .map_err(|e| Failure::Error(format!("vn build: {e}")))?;
+    let res = load_resource("build", &dir, &out)?;
+    let work = work_dir("build")?;
+    let mut diags = diag::Diags::default();
+    let built = bundle::build(&sdk, &res, work.path(), &mut diags);
+    report(&diags, false);
+    let Some(built) = built else {
+        return Err(Failure::Error(format!(
+            "vn build: failed ({} errors)",
+            diags.count(diag::Level::Error)
+        )));
+    };
+    bundle::write(&built, &out, key.as_ref()).map_err(|e| Failure::Error(format!("vn build: {e}")))?;
+    let signed = key
+        .as_ref()
+        .map_or_else(|| ", unsigned".to_owned(), |k| format!(", signed by {}", k.key_id()));
+    outln!(
+        "built {} -> {} ({} files{signed})",
+        built.display_ref(),
+        out.display(),
+        built.files.len()
+    );
+    Ok(())
+}
+
+fn cmd_check(a: &CheckArgs) -> Result<(), Failure> {
+    let sdk = locate_sdk("check", a.sdk.as_ref())?;
+    let dir = a.path.clone().unwrap_or_else(|| PathBuf::from("."));
+    let res = load_resource("check", &dir, &dir.join("dist"))?;
+    let work = work_dir("check")?;
+    let mut diags = diag::Diags::default();
+    bundle::manifest_notes(&res.manifest, &mut diags);
+    let built = bundle::build(&sdk, &res, work.path(), &mut diags);
+    report(&diags, true);
+    match built {
+        Some(b) => {
+            outln!(
+                "check passed: {} (api {}, {} warnings)",
+                b.reference,
+                res.manifest.api,
+                diags.count(diag::Level::Warning)
+            );
+            Ok(())
+        }
+        None => Err(Failure::Error(format!(
+            "vn check: {} errors",
+            diags.count(diag::Level::Error)
+        ))),
+    }
+}
+
+fn cmd_verify(a: &VerifyArgs) -> Result<(), Failure> {
+    let sdk = locate_sdk("verify", a.sdk.as_ref())?;
+    let dir = a.path.clone().unwrap_or_else(|| PathBuf::from("."));
+    if dir.join(bundle::RECORD_FILE).is_file() {
+        return Err(Failure::Error(format!(
+            "vn verify: {} is a bundle; verify needs the resource source: vn verify <source dir> --bundle {}",
+            dir.display(),
+            dir.display()
+        )));
+    }
+    let bundle_dir = a.bundle.clone().unwrap_or_else(|| dir.join("dist"));
+    let key = sign::OperatorKey::configured(a.key.as_deref())
+        .map_err(|e| Failure::Error(format!("vn verify: {e}")))?;
+    let lock = a.lock.clone().unwrap_or_else(|| PathBuf::from("resources.lock"));
+    let res = load_resource("verify", &dir, &bundle_dir)?;
+    let mut diags = diag::Diags::default();
+    let v = verify::verify(&sdk, &res, &bundle_dir, key.as_ref(), &lock, &mut diags);
+    report(&diags, true);
+    match v {
+        Some(v) => {
+            let att = v
+                .attested
+                .map_or_else(|| "; not attested".to_owned(), |p| format!("; attested in {}", p.display()));
+            outln!("verified {} ({} files byte-identical{att})", v.reference, v.files);
+            Ok(())
+        }
+        None => Err(Failure::Error(format!(
+            "vn verify: FAILED ({} errors)",
+            diags.count(diag::Level::Error)
+        ))),
+    }
+}
+
+fn mgmt_socket(cli_data_dir: Option<&PathBuf>, flag: Option<&PathBuf>) -> PathBuf {
+    let env_sock = std::env::var("VN_MGMT_SOCKET").ok();
+    let env_dir = std::env::var("VN_DATA_DIR").ok();
+    admin::socket_path(
+        flag.map(PathBuf::as_path),
+        env_sock.as_deref(),
+        cli_data_dir.map(PathBuf::as_path),
+        env_dir.as_deref(),
+    )
+}
+
+fn backup_fail(e: backup::BackupError) -> Failure {
+    match e {
+        backup::BackupError::Todo(m) => Failure::Todo(m),
+        backup::BackupError::Usage(m) | backup::BackupError::Failed(m) => Failure::Error(m),
+    }
+}
+
+fn cmd_backup(cli_data_dir: Option<&PathBuf>, a: &BackupArgs) -> Result<(), Failure> {
+    let o = backup::BackupOptions {
+        world: world_dir(cli_data_dir, None),
+        socket: mgmt_socket(cli_data_dir, a.socket.as_ref()),
+        out: a.out.clone(),
+        secrets: a.secrets,
+        plugin_data: a.plugin_data,
+        plaintext: a.plaintext,
+    };
+    let msg = backup::backup(&o).map_err(backup_fail)?;
+    eprintln!("{msg}");
+    Ok(())
+}
+
+fn cmd_restore(cli_data_dir: Option<&PathBuf>, a: &RestoreArgs) -> Result<(), Failure> {
+    let o = backup::RestoreOptions {
+        from: a.from.clone(),
+        world: world_dir(cli_data_dir, None),
+        socket: mgmt_socket(cli_data_dir, a.socket.as_ref()),
+        from_live: a.from_live.clone(),
+    };
+    let msg = backup::restore(&o).map_err(backup_fail)?;
+    outln!("{msg}");
+    Ok(())
+}
+
+fn cmd_doctor(cli_data_dir: Option<&PathBuf>, a: &DoctorArgs) -> Result<(), Failure> {
+    let o = doctor::Options {
+        world: world_dir(cli_data_dir, None),
+        server_bin: a.server_bin.clone(),
+        self_test: !a.no_self_test,
+        hosting: a.hosting,
+        exposure: a.exposure,
+    };
+    let checks = doctor::run(&o);
+    out!("{}", doctor::render(&checks));
+    if doctor::failed(&checks) {
+        Err(Failure::Error("vn doctor: checks failed".to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
 fn dispatch(cli: &Cli) -> Result<(), Failure> {
     match &cli.cmd {
-        Cmd::New { .. } => Err(todo("new")),
-        Cmd::Build { .. } => Err(todo("build")),
-        Cmd::Check { .. } => Err(todo("check")),
-        Cmd::Verify { .. } => Err(todo("verify")),
+        Cmd::New(a) => cmd_new(a),
+        Cmd::Build(a) => cmd_build(a),
+        Cmd::Check(a) => cmd_check(a),
+        Cmd::Verify(a) => cmd_verify(a),
         Cmd::Deploy => Err(todo("deploy")),
         Cmd::World {
             cmd: WorldCmd::Init(w),
@@ -647,12 +950,12 @@ fn dispatch(cli: &Cli) -> Result<(), Failure> {
         Cmd::Cluster {
             cmd: ClusterCmd::Voters { .. },
         } => Err(todo("cluster voters")),
-        Cmd::Backup { .. } => Err(todo("backup")),
-        Cmd::Restore { .. } => Err(todo("restore")),
+        Cmd::Backup(a) => cmd_backup(cli.data_dir.as_ref(), a),
+        Cmd::Restore(a) => cmd_restore(cli.data_dir.as_ref(), a),
         Cmd::Plugin {
             cmd: PluginCmd::Fuzz { .. },
         } => Err(todo("plugin fuzz")),
-        Cmd::Doctor { .. } => Err(todo("doctor")),
+        Cmd::Doctor(a) => cmd_doctor(cli.data_dir.as_ref(), a),
         Cmd::Dev(d) => {
             let opts = dev::DevOptions {
                 lan: d.lan,
@@ -760,17 +1063,10 @@ mod tests {
     #[test]
     fn placeholders_say_todo_with_a_milestone() {
         for args in [
-            &["new"][..],
-            &["build"],
-            &["check"],
-            &["verify"],
-            &["deploy"],
+            &["deploy"][..],
             &["cluster", "enroll"],
             &["cluster", "voters", "add", "x"],
-            &["backup"],
-            &["restore"],
             &["plugin", "fuzz"],
-            &["doctor"],
             &["admin", "kv", "purge", "r"],
             &["admin", "resources", "list"],
         ] {
@@ -785,6 +1081,13 @@ mod tests {
         assert!(matches!(
             dispatch(&parse(&["admin", "frobnicate"])),
             Err(Failure::Error(_))
+        ));
+        // Implemented commands are not TODOs any more: with missing arguments they are usage errors.
+        assert!(matches!(dispatch(&parse(&["new"])), Err(Failure::Error(m)) if m.contains("usage")));
+        assert!(matches!(dispatch(&parse(&["new", "luau-basic"])), Err(Failure::Error(_))));
+        assert!(matches!(
+            dispatch(&parse(&["restore"])),
+            Err(Failure::Error(m)) if m.contains("archive")
         ));
     }
 
@@ -911,12 +1214,19 @@ mod tests {
         assert!(dir.join("offline/root-ca.key.pem").is_file());
         // Second run: refused, nothing changed.
         assert!(matches!(
-            dispatch(&parse(&["world", "init", "demo", "--dir", d])),
+            dispatch(&parse(&["world", "init", "demo", "--dir", d, "--profile", "dev"])),
             Err(Failure::Error(m)) if m.contains("already")
         ));
-        // --data-dir is the default world directory.
+        // --data-dir is the default world directory. A production world needs --root-key-out (T4secu-13).
         let other = tmp.path().join("o");
         let o = other.to_str().unwrap();
+        assert!(matches!(
+            dispatch(&parse(&["--data-dir", o, "world", "init", "--partitions", "8"])),
+            Err(Failure::Error(m)) if m.contains("--root-key-out")
+        ));
+        assert!(!other.exists(), "a refused init creates nothing");
+        let key = tmp.path().join("offline-media").join("root.key.pem");
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
         assert!(
             dispatch(&parse(&[
                 "--data-dir",
@@ -924,11 +1234,15 @@ mod tests {
                 "world",
                 "init",
                 "--partitions",
-                "8"
+                "8",
+                "--root-key-out",
+                key.to_str().unwrap()
             ]))
             .is_ok()
         );
         assert!(other.join("world.toml").is_file());
+        assert!(key.is_file());
+        assert!(!other.join("offline").exists());
         assert!(matches!(
             dispatch(&parse(&[
                 "world",

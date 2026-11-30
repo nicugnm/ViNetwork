@@ -1,0 +1,29 @@
+{
+  "spdx-license-identifier": "MIT OR Apache-2.0",
+  "format": 1,
+  "adapter": "mock",
+  "build": "synthetic",
+  "provenance": "[INVENTED] synthetic natives of vn-adapter-mock; no game facts (D1). One native per ADR-0006 sec. 7 safety class, so the client ceiling is tested on every class.",
+  "natives": [
+    { "name": "mock.echo", "id": 1, "class": "pure", "thread": "game", "params": ["any"], "result": "any", "provenance": "synthetic" },
+    { "name": "mock.entity_count", "id": 2, "class": "world-read", "thread": "game", "params": [], "result": "i64", "provenance": "synthetic" },
+    { "name": "mock.hud_text", "id": 3, "class": "hud", "thread": "game", "params": ["str"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.camera_shake", "id": 4, "class": "camera", "thread": "game", "params": ["f64"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.play_sound", "id": 5, "class": "audio", "thread": "game", "params": ["str"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.input_state", "id": 6, "class": "input-local", "thread": "game", "params": [], "result": "bool", "provenance": "synthetic" },
+    { "name": "mock.local_effect", "id": 7, "class": "world-local", "thread": "game", "params": ["vec3"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.set_owned_velocity", "id": 8, "class": "world-owned-write", "thread": "game", "params": ["vec3"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.warp_player", "id": 9, "class": "player-control", "thread": "game", "params": ["vec3"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.write_file", "id": 10, "class": "file-system", "thread": "game", "params": ["str"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.open_socket", "id": 11, "class": "network", "thread": "game", "params": ["str"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.friends_list", "id": 12, "class": "online-services", "thread": "game", "params": [], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.save_game", "id": 13, "class": "save-data", "thread": "game", "params": [], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.telemetry_ping", "id": 14, "class": "telemetry", "thread": "game", "params": [], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.spawn_process", "id": 15, "class": "process", "thread": "game", "params": ["str"], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.mystery", "id": 16, "class": "not-a-class", "thread": "game", "params": [], "result": "none", "provenance": "synthetic" },
+    { "name": "mock.forbidden_calls", "id": 17, "class": "world-read", "thread": "game", "params": [], "result": "i64", "provenance": "synthetic" },
+    { "name": "mock.consent_indicator", "id": 18, "class": "world-read", "thread": "game", "params": [], "result": "i64", "provenance": "synthetic" },
+    { "name": "mock.consent_prompts", "id": 19, "class": "world-read", "thread": "game", "params": [], "result": "i64", "provenance": "synthetic" },
+    { "name": "mock.calls", "id": 20, "class": "world-read", "thread": "game", "params": ["i64"], "result": "i64", "provenance": "synthetic" }
+  ]
+}

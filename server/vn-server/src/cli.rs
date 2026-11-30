@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! vn-server run [--profile dev|production] [--data-dir DIR] [--lan] [--bind ADDR] [--workers N]
-//!               [--dev-tokens] [--children] [--duration SECS] [--stats-out FILE]
+//!               [--dev-tokens] [--children] [--duration SECS] [--stats-out FILE] [--seed-abort CHILD@SECS]
 //! vn-server self-test [--json]          # the I5 sandbox probe (Linux), fail closed
 //! vn-server child ...                   # internal: a child of the supervisor (never run by hand)
 //! ```
@@ -76,6 +76,10 @@ pub struct RunArgs {
     /// Write a JSON summary (tick statistics, counters) here at exit.
     #[arg(long)]
     stats_out: Option<PathBuf>,
+    /// Test hook (child layout only): abort CHILD (e.g. `sim-0`) inside its next owner update, SECS seconds after
+    /// every child is ready. The crash ring attributes the abort; `cm` quarantines the session (ADR-0001 I3).
+    #[arg(long, value_name = "CHILD@SECS")]
+    seed_abort: Option<String>,
 }
 
 fn init_tracing(filter: Option<&str>) {
@@ -86,6 +90,7 @@ fn init_tracing(filter: Option<&str>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(f))
         .with_writer(std::io::stderr)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .try_init();
 }
 
@@ -158,6 +163,15 @@ fn resolve(a: &RunArgs) -> Result<RunConfig, RunError> {
 
 fn run(a: RunArgs) -> Result<(), RunError> {
     let cfg = resolve(&a)?;
+    let seed_abort = match a.seed_abort.as_deref() {
+        None => None,
+        Some(_) if cfg.single_process => {
+            return Err(RunError::Usage(
+                "--seed-abort needs the child layout (--children or the production profile)".to_owned(),
+            ));
+        }
+        Some(s) => Some(crate::supervisor::parse_seed_abort(s).map_err(RunError::Usage)?),
+    };
     let duration = match a.duration {
         Some(d) if d.is_finite() && d > 0.0 && d <= 30.0 * 86_400.0 => {
             Some(Duration::from_secs_f64(d))
@@ -168,7 +182,13 @@ fn run(a: RunArgs) -> Result<(), RunError> {
     if cfg.single_process {
         run_single(&cfg, duration, a.stats_out.as_deref())
     } else {
-        crate::supervisor::run(&cfg, duration, a.stats_out.as_deref()).map_err(RunError::Failed)
+        crate::supervisor::run(
+            &cfg,
+            duration,
+            a.stats_out.as_deref(),
+            crate::supervisor::Options { seed_abort },
+        )
+        .map_err(RunError::Failed)
     }
 }
 

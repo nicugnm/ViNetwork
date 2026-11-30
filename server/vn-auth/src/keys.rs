@@ -21,7 +21,7 @@
 //! | Purpose | Holders | Rotation | Storage |
 //! |---|---|---|---|
 //! | [`ConnectToken`] | `auth` + one gateway group | 24 h, overlap, destroyed | per boot, memory only |
-//! | [`ResumeTicket`] | `auth` | 24 h and on `front` suspicion | `secrets/auth/` (M2, T5) |
+//! | [`ResumeTicket`] | `auth` | 24 h (24 h overlap) and on `front` suspicion | per boot, memory only (sessions are in memory too; TODO(M3): with the session table in the store) |
 //! | [`RouteTicket`] | `auth`, gateways, game relays | per `auth` boot, then 24 h | per boot, memory only |
 //! | [`RelayEpoch`] (`k_epoch`) | `auth` | per relay epoch | per boot, memory only |
 //! | [`GatewayRank`] (`k_gw = HKDF(k_epoch, "gw")`) | relays, gateways | with `k_epoch` | derived |
@@ -67,7 +67,7 @@ pub fn os_random(buf: &mut [u8]) -> Result<(), RngError> {
 pub enum KeyPurpose {
     /// Seals netcode private connect tokens.
     ConnectToken,
-    /// Seals resume tickets (M2).
+    /// Seals resume tickets (T5, [`crate::resume`]).
     ResumeTicket,
     /// Seals route tickets (REBIND steering).
     RouteTicket,
@@ -112,7 +112,8 @@ pub const KEY_TABLE: [KeySpec; 7] = [
         label: "resume-ticket",
         holders: &["auth"],
         rotation: Some(DAY),
-        persisted: true,
+        // Per boot: a restarted `auth` has no session table to resume against (TODO(M3): persist both together).
+        persisted: false,
     },
     KeySpec {
         purpose: KeyPurpose::RouteTicket,
@@ -191,7 +192,7 @@ purpose!(
     ConnectToken
 );
 purpose!(
-    /// Marker: resume-ticket key (M2).
+    /// Marker: resume-ticket key (T5).
     ResumeTicket
 );
 purpose!(
@@ -328,11 +329,31 @@ fn hmac_sha256(key: &[u8; KEY_BYTES], parts: &[&[u8]]) -> [u8; 32] {
     mac.finalize().into_bytes().into()
 }
 
-/// Gateway rank score for token address selection (T7): `HMAC-SHA-256(k_gw, nonce ‖ gateway_id)`; the request on
-/// slot *j* goes to the gateway of rank *j* mod *n* by descending score. Reference definition: relays implement the
-/// same function (ADR-0002 §D2.3).
+/// Gateway rank digest for token address selection (T7): `HMAC-SHA-256(k_gw, nonce ‖ gateway_id LE)`. The request
+/// on token address *j* goes to the gateway of rank *j* mod *n*, where rank 0 is the **smallest** digest
+/// (ascending, `[INVENTED]` order). The one definition is `vn_net::select` (ADR-0002 §D2.3), which relays use; this
+/// delegates to it so `auth` and relays cannot disagree.
 pub fn gateway_rank_score(k_gw: &Key<GatewayRank>, nonce: &[u8; 24], gateway_id: u32) -> [u8; 32] {
-    hmac_sha256(k_gw.expose(), &[nonce, &gateway_id.to_le_bytes()])
+    vn_net::select::gateway_rank_digest(
+        &vn_net::crypto::Key::from_bytes(*k_gw.expose()),
+        nonce,
+        gateway_id,
+    )
+}
+
+/// The gateway that token address `slot` reaches among `live` gateways (T7), by `vn_net::select`'s ranking.
+pub fn gateway_for_slot(
+    k_gw: &Key<GatewayRank>,
+    nonce: &[u8; 24],
+    slot: u8,
+    live: impl IntoIterator<Item = u32>,
+) -> Option<u32> {
+    vn_net::select::select_gateway(
+        &vn_net::crypto::Key::from_bytes(*k_gw.expose()),
+        nonce,
+        slot,
+        live,
+    )
 }
 
 /// The account's relay subset (T6): the top `n` of `pool` by `HMAC(k_sel, PlayerId ‖ relay_id)`, stable within an
@@ -588,6 +609,26 @@ mod tests {
         let n = [7u8; 24];
         assert_ne!(gateway_rank_score(&a, &n, 1), gateway_rank_score(&b, &n, 1));
         assert_ne!(gateway_rank_score(&a, &n, 1), gateway_rank_score(&a, &n, 2));
+    }
+
+    #[test]
+    fn slot_zero_is_the_smallest_digest() {
+        let k = RelayEpochKeys::generate(1).unwrap().k_gw();
+        let n = [9u8; 24];
+        let live = [10u32, 20, 30, 40];
+        let mut by_digest: Vec<([u8; 32], u32)> = live
+            .iter()
+            .map(|g| (gateway_rank_score(&k, &n, *g), *g))
+            .collect();
+        by_digest.sort_unstable();
+        for (slot, (_, g)) in by_digest.iter().enumerate() {
+            assert_eq!(
+                gateway_for_slot(&k, &n, u8::try_from(slot).unwrap(), live),
+                Some(*g),
+                "rank {slot} is the {slot}-th smallest digest (ascending)"
+            );
+        }
+        assert_eq!(gateway_for_slot(&k, &n, 0, []), None);
     }
 
     #[test]

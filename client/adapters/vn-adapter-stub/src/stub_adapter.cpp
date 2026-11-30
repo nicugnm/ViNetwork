@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// vn-adapter-stub: a C++23 Game Adapter that implements abi/vn_adapter.h v1.0 (ADR-0005) over a trivial in-memory
+// vn-adapter-stub: a C++23 Game Adapter that implements abi/vn_adapter.h v1.1 (ADR-0005) over a trivial in-memory
 // world. Its purpose is to prove the header from C++ (contracts rev 3 sec. 4.1: "vn-adapter-stub C++, conformance"),
 // not to simulate anything: entities are stored, never integrated.
 //
 // Deliberate differences from the mock, so the conformance suite exercises more paths:
 //   * VN_CAP_ENTITY_OBJECT is not offered (spawning an object returns VN_E_UNSUPPORTED);
 //   * VN_CAP_VELOCITY is offered as [ASSUMED] (exercises the provenance path, ADR-0005 sec. 8);
-//   * VN_CAP_NATIVES_INVOKE is not offered (natives_invoke returns VN_E_UNSUPPORTED).
+//   * VN_CAP_NATIVES_INVOKE is not offered (natives_invoke and natives_file return VN_E_UNSUPPORTED);
+//   * no consent prompt (the v1.1 consent entries are NULL), so the core never grants consent-gated capabilities.
 //
 // Dialect (contracts sec. 4.3): C++23 compile mode, C++20 idioms plus std::expected; built with -fno-exceptions and
 // -fno-rtti; every ABI entry point is noexcept (the header's noexcept function-pointer types enforce it). RAII owns
@@ -434,7 +435,20 @@ vn_status get_local_player(vn_adapter_instance* p, vn_adapter_handle* out) noexc
 
 vn_status natives_invoke(vn_adapter_instance* p, uint64_t, const vn_value*, uint32_t, vn_value*) noexcept {
     auto inst = checked(p, true);
-    return inst ? VN_E_UNSUPPORTED : inst.error(); // TODO(M2): natives file per ADR-0006 sec. 7 (stub has none)
+    return inst ? VN_E_UNSUPPORTED : inst.error(); // natives_file says the stub has none (ADR-0006 sec. 7)
+}
+
+// v1.1: the stub offers no natives (no VN_CAP_NATIVES_INVOKE), so it has no natives file either.
+vn_status natives_file(const vn_adapter_instance* p, vn_str* out) noexcept {
+    auto inst = checked(p, false);
+    if (!inst) {
+        return inst.error();
+    }
+    if (out == nullptr) {
+        return VN_E_INVALID_ARGUMENT;
+    }
+    *out = vn_str{nullptr, 0};
+    return VN_E_UNSUPPORTED;
 }
 
 constexpr vn_adapter_api kApi{
@@ -453,6 +467,11 @@ constexpr vn_adapter_api kApi{
     &entity_set_transform,
     &get_local_player,
     &natives_invoke,
+    // v1.1
+    &natives_file,
+    nullptr, // consent_prompt: the stub cannot show a prompt, so consent-gated capabilities are never granted
+    nullptr, // consent_poll
+    nullptr, // consent_indicator
 };
 
 } // namespace

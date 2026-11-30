@@ -16,7 +16,7 @@ return function(host, prelude)
 	local function shopsProxy(key)
 		return table.freeze({
 			["restock"] = function(shop, item, count, opts)
-				return prelude.unwrap(host["@call"]("service", "acme:shop/shops#restock", key, opts, shop, item, count))
+				return prelude.await("unwrap", host["@call"]("service", "acme:shop/shops#restock", key, opts, shop, item, count))
 			end,
 		})
 	end

@@ -1,0 +1,11 @@
+for: d0,e0,d2,e2,d3,e3
+for+break: z0,o1,after1,t2,after2,z3,o4
+while: d1,e1,d3,e3,d5,e5
+do-while: m1,m2,m4,m5
+for-of: a|b|!|c|
+nested: outer0,tail0,inner1,outer2,tail2
+inner loop: 00 02 / 10 12 / 20 22 /
+grouped: low0,low1,two,end2,high3,end3
+try: x0,try1,fin1,x3
+captured: c0,c2,c4
+async: v0,v1,skip2,v3

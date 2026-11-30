@@ -4,23 +4,26 @@
 //! A provider verifies a proof and returns `(subject, claims)`; `auth` then maps `(provider, subject)` to an
 //! AccountId and a per-world PlayerId ([`crate::accounts`]). Every proof must bind the single-use `auth` nonce,
 //! the world audience and the session's resume key ([`ProofContext`]), so a proof seen at `front` can be neither
-//! replayed nor re-bound (T5).
+//! replayed nor re-bound (T5, threat model F-2 / TMR-6).
 //!
 //! Built in here:
 //! - [`DevLoopbackProvider`]: **dev profile only, loopback peers only**; the proof is a bot or developer name.
 //!   It exists for `vn dev`, `vn-mock-client` and `vn-bot`, and refuses to be constructed in production.
-//! - [`DeviceKeyProvider`]: skeleton of the built-in `device-key` provider (M2). The signed-message layout is
-//!   fixed here; signature verification is TODO(M2) (contracts §6 M2 "`device-key`, `oidc`").
+//! - [`DeviceKeyProvider`]: the built-in `device-key` provider: a client-held Ed25519 key per install and world
+//!   signs the challenge [`device_key_message`] (domain tag ‖ nonce ‖ WorldId ‖ resume key). Strict verification
+//!   (canonical signatures, no small-order keys); the subject is the lowercase hex public key.
+//! - [`crate::oidc::OidcProvider`]: owner-configured OIDC issuer, ID-token validation (`iss`, `aud`/`azp`, `exp`,
+//!   `iat`, `nbf`, the derived `nonce`) with a JWKS fetched through `egress` or provided by the owner.
 //!
-//! TODO(M2): the `oidc` provider (`aud` and a `nonce` derived from the nonce, world and resume key, J1); plugin
-//! providers through `vn-plugin-host` (P8, M3).
+//! TODO(M3): plugin providers through `vn-plugin-host` (P8); per-key rate limits and the probation pool for fresh
+//! device keys (threat model T-10, F-7).
 
 use core::future::Future;
 use core::pin::Pin;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use vn_types::WorldId;
+use vn_types::{UnixMillis, WorldId};
 
 use crate::nonce::AuthNonce;
 
@@ -68,8 +71,8 @@ pub enum IdentityError {
     /// The provider may not be used here (profile or peer address).
     #[error("identity provider not permitted for this request")]
     NotPermitted,
-    /// The provider is not implemented yet (M2 skeleton).
-    #[error("identity provider not available until M2")]
+    /// The provider is not implemented yet.
+    #[error("identity provider not available")]
     Unsupported,
 }
 
@@ -86,6 +89,8 @@ pub struct ProofContext<'a> {
     pub peer: IpAddr,
     /// The world's profile.
     pub profile: Profile,
+    /// Wall-clock time of the check (expiry checks, e.g. OIDC `exp`).
+    pub now: UnixMillis,
 }
 
 /// One claim (`identity.claims` grants decide which reach the hook, J3).
@@ -224,11 +229,23 @@ impl IdentityProvider for DevLoopbackProvider {
 /// Id of the built-in device-key provider.
 pub const DEVICE_KEY_PROVIDER: &str = "device-key";
 
-/// The message a device key signs (J1: "device-key signatures over nonce ‖ WorldId ‖ key"): the 32-byte nonce,
-/// the WorldId as u64 little-endian, the 32-byte resume public key.
-pub fn device_key_message(nonce: &AuthNonce, world: WorldId, resume_key: &[u8; 32]) -> [u8; 72] {
-    let mut m = [0u8; 72];
-    let (a, rest) = m.split_at_mut(32);
+/// Domain tag of the device-key challenge `[INVENTED]` (keeps the signature from meaning anything elsewhere).
+pub const DEVICE_KEY_DOMAIN: &[u8; 24] = b"vinetwork/v1/device-key\0";
+
+/// Length of [`device_key_message`].
+pub const DEVICE_KEY_MESSAGE_LEN: usize = 24 + 32 + 8 + 32;
+
+/// The challenge a device key signs (J1: "device-key signatures over nonce ‖ WorldId ‖ key"): the domain tag
+/// [`DEVICE_KEY_DOMAIN`], the 32-byte `auth` nonce, the WorldId as u64 little-endian, the 32-byte resume public key.
+pub fn device_key_message(
+    nonce: &AuthNonce,
+    world: WorldId,
+    resume_key: &[u8; 32],
+) -> [u8; DEVICE_KEY_MESSAGE_LEN] {
+    let mut m = [0u8; DEVICE_KEY_MESSAGE_LEN];
+    let (d, rest) = m.split_at_mut(DEVICE_KEY_DOMAIN.len());
+    d.copy_from_slice(DEVICE_KEY_DOMAIN);
+    let (a, rest) = rest.split_at_mut(32);
     a.copy_from_slice(&nonce.0);
     let (b, c) = rest.split_at_mut(8);
     b.copy_from_slice(&world.get().to_le_bytes());
@@ -236,10 +253,31 @@ pub fn device_key_message(nonce: &AuthNonce, world: WorldId, resume_key: &[u8; 3
     m
 }
 
-/// Skeleton of the built-in `device-key` provider (a client-held Ed25519 key per install and world).
+/// Parses an Ed25519 public key and refuses invalid encodings and small-order (weak) points.
+pub fn ed25519_public_key(bytes: &[u8; 32]) -> Result<ed25519_dalek::VerifyingKey, IdentityError> {
+    let k = ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|_| IdentityError::Invalid)?;
+    if k.is_weak() {
+        return Err(IdentityError::Invalid);
+    }
+    Ok(k)
+}
+
+/// Strict Ed25519 verification (canonical `s`, no small-order `R` or key) of `sig` over `msg` by `key`.
+pub fn ed25519_verify_strict(
+    key: &[u8; 32],
+    msg: &[u8],
+    sig: &[u8; 64],
+) -> Result<(), IdentityError> {
+    let k = ed25519_public_key(key)?;
+    let s = ed25519_dalek::Signature::from_bytes(sig);
+    k.verify_strict(msg, &s).map_err(|_| IdentityError::Invalid)
+}
+
+/// The built-in `device-key` provider (a client-held Ed25519 key per install and world, J1).
 ///
-/// Proof layout (fixed now so clients can be written against it): `public key (32) ‖ signature (64)` over
-/// [`device_key_message`]. The subject will be the hex public key.
+/// Proof layout: `public key (32) ‖ signature (64)` over [`device_key_message`]`(nonce, world, resume key)`. The
+/// subject is the lowercase hex public key (64 characters), so the same install keeps its PlayerId in this world
+/// and is unlinkable across worlds as long as the client uses one key per world (threat model T-20).
 #[derive(Debug, Default)]
 pub struct DeviceKeyProvider {
     _private: (),
@@ -253,6 +291,21 @@ impl DeviceKeyProvider {
     pub fn new() -> Self {
         Self { _private: () }
     }
+
+    /// Verifies a proof against `ctx` (synchronous core of [`IdentityProvider::verify`]).
+    pub fn check(ctx: &ProofContext<'_>, proof: &[u8]) -> Result<VerifiedIdentity, IdentityError> {
+        let (pk, sig) = proof
+            .split_first_chunk::<32>()
+            .ok_or(IdentityError::Invalid)?;
+        let sig: &[u8; 64] = sig.try_into().map_err(|_| IdentityError::Invalid)?;
+        let msg = device_key_message(ctx.nonce, ctx.world, ctx.resume_key);
+        ed25519_verify_strict(pk, &msg, sig)?;
+        Ok(VerifiedIdentity {
+            provider: DEVICE_KEY_PROVIDER.to_owned(),
+            subject: crate::util::hex_lower(pk),
+            claims: Vec::new(),
+        })
+    }
 }
 
 impl IdentityProvider for DeviceKeyProvider {
@@ -264,18 +317,10 @@ impl IdentityProvider for DeviceKeyProvider {
     }
     fn verify<'a>(
         &'a self,
-        _ctx: ProofContext<'a>,
+        ctx: ProofContext<'a>,
         proof: &'a [u8],
     ) -> BoxFuture<'a, Result<VerifiedIdentity, IdentityError>> {
-        // TODO(M2): verify the Ed25519 signature over `device_key_message(ctx.nonce, ctx.world, ctx.resume_key)`
-        // with the key in the proof (ed25519-dalek, strict verification), subject = hex(public key); per-key
-        // rate limits and the probation pool (contracts §5.20 J1, §6 M2; threat model T-10, F-7).
-        let r = if proof.len() == Self::PROOF_LEN {
-            Err(IdentityError::Unsupported)
-        } else {
-            Err(IdentityError::Invalid)
-        };
-        Box::pin(core::future::ready(r))
+        Box::pin(core::future::ready(Self::check(&ctx, proof)))
     }
 }
 
@@ -370,6 +415,7 @@ mod tests {
             resume_key: rk,
             peer: peer.parse().unwrap(),
             profile,
+            now: UnixMillis::new(1_800_000_000_000),
         }
     }
 
@@ -442,19 +488,82 @@ mod tests {
         );
     }
 
+    fn signer(seed: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn proof(k: &ed25519_dalek::SigningKey, msg: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer;
+        let mut p = k.verifying_key().to_bytes().to_vec();
+        p.extend_from_slice(&k.sign(msg).to_bytes());
+        p
+    }
+
     #[tokio::test]
-    async fn device_key_skeleton() {
+    async fn device_key_verifies_the_bound_challenge() {
         let mut reg = ProviderRegistry::new(Profile::Production);
         reg.enable(Arc::new(DeviceKeyProvider::new())).unwrap();
         let n = AuthNonce([1; 32]);
         let rk = [2; 32];
         let c = ctx(&n, &rk, "203.0.113.1", Profile::Production);
+        let k = signer(9);
+        let good = proof(&k, &device_key_message(&n, c.world, &rk));
+        let id = reg.verify(DEVICE_KEY_PROVIDER, c, &good).await.unwrap();
+        assert_eq!(
+            id.subject,
+            crate::util::hex_lower(&k.verifying_key().to_bytes())
+        );
+        assert_eq!(id.subject.len(), 64);
+        // Bound to the nonce, the world and the resume key: change any and the same proof fails.
+        let other_n = AuthNonce([3; 32]);
+        assert_eq!(
+            reg.verify(
+                DEVICE_KEY_PROVIDER,
+                ctx(&other_n, &rk, "203.0.113.1", Profile::Production),
+                &good
+            )
+            .await,
+            Err(IdentityError::Invalid)
+        );
+        let other_rk = [4; 32];
+        assert_eq!(
+            reg.verify(
+                DEVICE_KEY_PROVIDER,
+                ctx(&n, &other_rk, "203.0.113.1", Profile::Production),
+                &good
+            )
+            .await,
+            Err(IdentityError::Invalid)
+        );
+        let mut other_world = c;
+        other_world.world = WorldId::new(2);
+        assert_eq!(
+            reg.verify(DEVICE_KEY_PROVIDER, other_world, &good).await,
+            Err(IdentityError::Invalid)
+        );
+        // A signature by another key under the claimed key fails; so do short, long and all-zero proofs.
+        let mut swapped = good.clone();
+        swapped[..32].copy_from_slice(&signer(10).verifying_key().to_bytes());
+        assert_eq!(
+            reg.verify(DEVICE_KEY_PROVIDER, c, &swapped).await,
+            Err(IdentityError::Invalid)
+        );
         assert_eq!(
             reg.verify(DEVICE_KEY_PROVIDER, c, &[0; 96]).await,
-            Err(IdentityError::Unsupported)
+            Err(IdentityError::Invalid)
         );
         assert_eq!(
             reg.verify(DEVICE_KEY_PROVIDER, c, &[0; 5]).await,
+            Err(IdentityError::Invalid)
+        );
+        assert_eq!(
+            reg.verify(DEVICE_KEY_PROVIDER, c, &good[..95]).await,
+            Err(IdentityError::Invalid)
+        );
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(
+            reg.verify(DEVICE_KEY_PROVIDER, c, &long).await,
             Err(IdentityError::Invalid)
         );
         assert_eq!(
@@ -462,13 +571,48 @@ mod tests {
                 .await,
             Err(IdentityError::Invalid)
         );
+        // The message layout is fixed.
         let m = device_key_message(&n, WorldId::new(0x0102), &rk);
-        assert_eq!(&m[..32], &[1; 32]);
-        assert_eq!(&m[32..40], &[2, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(&m[40..], &[2; 32]);
+        assert_eq!(&m[..24], DEVICE_KEY_DOMAIN);
+        assert_eq!(&m[24..56], &[1; 32]);
+        assert_eq!(&m[56..64], &[2, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&m[64..], &[2; 32]);
         assert!(
             reg.enable(Arc::new(DeviceKeyProvider::new())).is_err(),
             "ids are unique"
+        );
+    }
+
+    #[test]
+    fn weak_and_non_canonical_keys_are_refused() {
+        // The identity point (small order) and a non-canonical encoding of it.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        assert_eq!(
+            ed25519_public_key(&identity).map(|_| ()),
+            Err(IdentityError::Invalid)
+        );
+        assert!(ed25519_public_key(&signer(1).verifying_key().to_bytes()).is_ok());
+        // A non-canonical signature scalar (s + L) is refused by strict verification.
+        use ed25519_dalek::Signer;
+        let k = signer(5);
+        let msg = b"m";
+        let mut sig = k.sign(msg).to_bytes();
+        assert!(ed25519_verify_strict(&k.verifying_key().to_bytes(), msg, &sig).is_ok());
+        // Add L (the group order) to s, little-endian.
+        const L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9,
+            0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ];
+        let mut carry = 0u16;
+        for (i, l) in L.iter().enumerate() {
+            let v = u16::from(sig[32 + i]) + u16::from(*l) + carry;
+            sig[32 + i] = (v & 0xff) as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(
+            ed25519_verify_strict(&k.verifying_key().to_bytes(), msg, &sig),
+            Err(IdentityError::Invalid)
         );
     }
 

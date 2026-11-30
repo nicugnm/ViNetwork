@@ -74,12 +74,64 @@ fn record(
     .unwrap()
 }
 
+/// The runtime half of the prelude in yield mode: `take(pending)` returns the mocked result of the
+/// call that returned `pending` (here always the leases `acquire` result, or `(true, nil)`).
+fn yield_rt(lua: &Lua) -> Table {
+    let rt = lua.create_table().unwrap();
+    rt.set("mode", "yield").unwrap();
+    let take = lua
+        .create_function(|lua, pending: i64| {
+            if pending == 7 {
+                let lease = lua.create_table()?;
+                lease.set("key", "door")?;
+                lease.set("epoch", 3)?;
+                Ok(MultiValue::from_vec(vec![
+                    Value::Boolean(true),
+                    Value::Table(lease),
+                ]))
+            } else {
+                Ok(MultiValue::from_vec(vec![Value::Boolean(true), Value::Nil]))
+            }
+        })
+        .unwrap();
+    rt.set("take", take).unwrap();
+    rt
+}
+
+fn load_prelude(lua: &Lua, text: &str) -> Table {
+    lua.load(text)
+        .set_name("prelude.luau")
+        .into_function()
+        .unwrap()
+        .call(yield_rt(lua))
+        .unwrap()
+}
+
+/// Calls `f(args...)` the way the runtime runs a task: on its own coroutine, resumed once more
+/// after an async host call yielded.
+fn run_task(lua: &Lua, f: &Function, args: MultiValue) -> mlua::Result<MultiValue> {
+    let runner: Function = lua
+        .load(
+            r#"
+            local f = ...
+            local co = coroutine.create(f)
+            local function step(ok, ...)
+                if not ok then error((...), 0) end
+                if coroutine.status(co) == "dead" then return ... end
+                return step(coroutine.resume(co))
+            end
+            return function(...) return step(coroutine.resume(co, ...)) end
+            "#,
+        )
+        .into_function()?
+        .call(f.clone())?;
+    runner.call(args)
+}
+
 fn sim_module(granted: &[&'static str]) -> (Lua, Table, Table, Calls) {
     let lua = Lua::new();
-    let prelude: Table = match load(&lua, "prelude.luau") {
-        Value::Table(t) => t,
-        other => panic!("prelude returned {other:?}"),
-    };
+    let path = common::root().join("sdk/types/luau/prelude.luau");
+    let prelude = load_prelude(&lua, &std::fs::read_to_string(path).unwrap());
     let glue: Function = match load(&lua, "sim.luau") {
         Value::Function(f) => f,
         other => panic!("glue returned {other:?}"),
@@ -88,14 +140,9 @@ fn sim_module(granted: &[&'static str]) -> (Lua, Table, Table, Calls) {
     let host = lua.create_table().unwrap();
     for key in granted {
         let f = match *key {
-            "vn:leases/leases#acquire" => record(&lua, &calls, key, |lua| {
-                let lease = lua.create_table()?;
-                lease.set("key", "door")?;
-                lease.set("epoch", 3)?;
-                Ok(MultiValue::from_vec(vec![
-                    Value::Boolean(true),
-                    Value::Table(lease),
-                ]))
+            // async: the raw function starts the call and returns its pending id
+            "vn:leases/leases#acquire" => record(&lua, &calls, key, |_| {
+                Ok(MultiValue::from_vec(vec![Value::Integer(7)]))
             }),
             "vn:entities/entities#position" => record(&lua, &calls, key, |lua| {
                 Ok(MultiValue::from_vec(vec![
@@ -146,7 +193,24 @@ fn results_unwrap_or_become_values() {
     // `@vn errors=value`: { ok = true, value = ... }
     let leases: Table = m.get("leases").unwrap();
     let acquire: Function = leases.get("acquire").unwrap();
-    let r: Table = acquire.call(("door", lua.create_table().unwrap())).unwrap();
+    assert!(
+        acquire
+            .call::<Value>(("door", lua.create_table().unwrap()))
+            .is_err(),
+        "an async call outside a task cannot suspend"
+    );
+    let out = run_task(
+        &lua,
+        &acquire,
+        MultiValue::from_vec(vec![
+            Value::String(lua.create_string("door").unwrap()),
+            Value::Table(lua.create_table().unwrap()),
+        ]),
+    )
+    .unwrap();
+    let Some(Value::Table(r)) = out.into_iter().next() else {
+        panic!("acquire returned no table")
+    };
     assert!(r.get::<bool>("ok").unwrap());
     let lease: Table = r.get("value").unwrap();
     assert_eq!(lease.get::<i64>("epoch").unwrap(), 3);
@@ -211,10 +275,10 @@ fn modules_are_frozen() {
 fn generated_resource_modules_route_through_call() {
     let lua = Lua::new();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/acme/luau");
-    let prelude: Table = lua
-        .load(std::fs::read_to_string(dir.join("prelude.luau")).unwrap())
-        .eval()
-        .unwrap();
+    let prelude = load_prelude(
+        &lua,
+        &std::fs::read_to_string(dir.join("prelude.luau")).unwrap(),
+    );
     let glue: Function = lua
         .load(std::fs::read_to_string(dir.join("gen/acme-shop.luau")).unwrap())
         .eval()
@@ -224,7 +288,9 @@ fn generated_resource_modules_route_through_call() {
     host.set(
         "@call",
         record(&lua, &calls, "@call", |_| {
-            Ok(MultiValue::from_vec(vec![Value::Boolean(true), Value::Nil]))
+            // the service call is async (this is its pending id), the export synchronous (a
+            // truthy `ok`); `take` then reports `(true, nil)`
+            Ok(MultiValue::from_vec(vec![Value::Integer(1), Value::Nil]))
         }),
     )
     .unwrap();
@@ -245,7 +311,7 @@ fn generated_resource_modules_route_through_call() {
         )
         .into_function()
         .unwrap();
-    script.call::<()>(m).unwrap();
+    run_task(&lua, &script, MultiValue::from_vec(vec![Value::Table(m)])).unwrap();
     assert_eq!(
         calls.lock().unwrap().as_slice(),
         [

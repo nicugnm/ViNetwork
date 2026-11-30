@@ -18,10 +18,13 @@
 //! | [`msgs`] | CONTROL messages (vn-proto), SNAPSHOT / OWNER records (vn-repl), TIMESYNC / BUDGET bodies |
 //! | [`net`] | datagram I/O under the vn-net endpoint (UDP, in-memory) |
 //! | [`headless`] | a pure-Rust [`GameAdapter`] for bots and tests |
+//! | [`script`] | the client script host: one client executor (Luau VMs), budgets, the client ceiling, consent, natives |
+//! | [`assets`] | HTTPS asset download, signed-manifest and per-file hash verification, the local cache |
+//! | [`scriptwire`] | the resource list and script net events on the wire ([INVENTED] provisional layouts) |
 //! | `devserver` (feature `dev-server`) | a test double of the server side on the real vn-net server endpoint |
 //!
-//! Not yet here (milestone markers in code): `/resume` through `auth` (M2), relay failover (M3, vn-net); client
-//! Luau host (M2, ADR-0004); HTTPS assets (M2).
+//! Not yet here (milestone markers in code): `/resume` through `auth` (M2), relay failover (M3, vn-net); script
+//! delivery of server net events and client → server emits from scripts (runtime gap, see [`script`]).
 #![cfg_attr(
     not(test),
     deny(
@@ -35,6 +38,9 @@
 #[path = "../../../../abi/rust/vn_adapter.rs"]
 pub mod abi;
 pub mod adapter;
+pub mod assets;
+#[cfg(feature = "dev-server")]
+pub mod devassets;
 #[cfg(feature = "dev-server")]
 pub mod devserver;
 pub mod ffi;
@@ -44,9 +50,14 @@ pub mod math;
 pub mod msgs;
 pub mod net;
 pub mod reconcile;
+pub mod script;
+pub mod scriptwire;
 pub mod session;
 
-pub use adapter::{AdapterError, Caps, EntityKind, FfiAdapter, GameAdapter, Handle};
+pub use adapter::{
+    AdapterError, Caps, ConsentKind, ConsentPoll, EntityKind, FfiAdapter, GameAdapter, Handle,
+    NativeValue,
+};
 pub use headless::HeadlessAdapter;
 pub use math::{Quat, Transform};
 pub use net::{DatagramIo, MemIo, MemNet, UdpIo};
@@ -54,6 +65,4 @@ pub use session::{
     ClientCore, ConnState, CoreConfig, CoreError, DisconnectReason, EntityView, Event, PumpInput,
     PumpOutput, Stats,
 };
-
-// TODO(M2): client Luau host (one VM per resource on the client executor, contracts §5.1, ADR-0004), budgets
-// (contracts §5.10: 2 ms per frame soft, 8 ms per entry hard) and the client capability ceiling (§5.12).
+pub use script::{ClientScripts, ResourceStatus, ScriptStats, ScriptsConfig};

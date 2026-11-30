@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Shared helpers: a free loopback port and a bot fleet against a running vn-server.
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+//! Shared helpers: a free loopback port, a bot fleet against a running vn-server, and a supervised `vn-server`
+//! process with its relayed log, entity census and process tree.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::Read;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use vn_bot::fleet::FleetConfig;
 use vn_bot::vnnet::{Target, Tokens, VnNetConfig, VnNetReport, run_vn_net};
@@ -51,4 +56,330 @@ pub fn fleet(
 /// Reads a hex key file.
 pub fn read_key(path: &std::path::Path) -> [u8; 32] {
     vn_server::roles::parse_hex32(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// Polls `f` every 50 ms until it is true or `limit` passed; returns the time it took.
+pub fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> Option<Duration> {
+    let t = Instant::now();
+    loop {
+        if f() {
+            return Some(t.elapsed());
+        }
+        if t.elapsed() >= limit {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Direct children of `parent`: `(pid, cmdline)`.
+pub fn children_of(parent: u32) -> Vec<(u32, String)> {
+    let mut v = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return v;
+    };
+    for e in rd.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // pid (comm) state ppid ...
+        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r.to_owned()) else {
+            continue;
+        };
+        let mut it = rest.split_whitespace();
+        let state = it.next().unwrap_or("");
+        let ppid: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if ppid == parent && state != "Z" {
+            let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            v.push((pid, String::from_utf8_lossy(&cmd).replace('\0', " ")));
+        }
+    }
+    v
+}
+
+/// True while `pid` exists and is not a zombie.
+pub fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+}
+
+/// `kill -<sig> pid`.
+pub fn signal(pid: u32, sig: &str) {
+    let _ = Command::new("kill").args([sig, &pid.to_string()]).status();
+}
+
+/// One entity census line of the supervisor (`vn_server::census`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Census {
+    /// Hosted entities over every ready worker.
+    pub entities: u64,
+    /// XOR of the entity hashes.
+    pub xor: u64,
+    /// Sum of the entity hashes.
+    pub sum: u64,
+    /// Reporting workers.
+    pub workers: u64,
+    /// `sim-N:entities/avatars spawned`.
+    pub per_worker: String,
+}
+
+impl Census {
+    /// The same set of EntityIds (count, XOR and sum of their hashes).
+    pub fn same_set(&self, o: &Census) -> bool {
+        (self.entities, self.xor, self.sum) == (o.entities, o.xor, o.sum)
+    }
+    /// Avatars spawned by worker `name` (process lifetime), if it reported.
+    pub fn avatars_of(&self, name: &str) -> Option<u64> {
+        self.per_worker.split(',').find_map(|w| {
+            let (n, rest) = w.split_once(':')?;
+            (n == name).then(|| rest.split_once('/')?.1.parse().ok())?
+        })
+    }
+}
+
+fn field(line: &str, key: &str) -> Option<String> {
+    let pat = format!(" {key}=");
+    let i = line.find(&pat)? + pat.len();
+    let rest = &line[i..];
+    if let Some(r) = rest.strip_prefix('"') {
+        return Some(r.split('"').next()?.to_owned());
+    }
+    Some(rest.split_whitespace().next()?.to_owned())
+}
+
+/// A supervised `vn-server run --profile dev --children` with its stderr captured.
+pub struct Server {
+    pub child: Child,
+    pub pid: u32,
+    pub addr: SocketAddr,
+    pub dir: PathBuf,
+    pub stats: PathBuf,
+    log: Arc<Mutex<String>>,
+}
+
+/// Cap on the captured log (the tail is kept).
+const LOG_CAP: usize = 32 << 20;
+
+impl Server {
+    /// Starts the child layout in `dir` (a world directory) on `addr`; `extra` are more `run` arguments.
+    pub fn start(dir: &Path, addr: SocketAddr, duration_s: u32, extra: &[&str]) -> Server {
+        let stats = dir.with_extension(format!("stats-{}.json", rand_suffix()));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_vn-server"))
+            .args(["--log", "info,vn_server::census=debug"])
+            .args([
+                "run",
+                "--profile",
+                "dev",
+                "--children",
+                "--workers",
+                "2",
+                "--duration",
+                &duration_s.to_string(),
+            ])
+            .arg("--data-dir")
+            .arg(dir)
+            .arg("--bind")
+            .arg(addr.to_string())
+            .arg("--stats-out")
+            .arg(&stats)
+            .args(extra)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let log = Arc::new(Mutex::new(String::new()));
+        {
+            let mut err = child.stderr.take().unwrap();
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut b = [0u8; 16384];
+                loop {
+                    let n = err.read(&mut b).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let mut s = log.lock().unwrap();
+                    s.push_str(&String::from_utf8_lossy(&b[..n]));
+                    if s.len() > LOG_CAP {
+                        let cut = s.len() - LOG_CAP / 2;
+                        let mut c = cut;
+                        while !s.is_char_boundary(c) {
+                            c += 1;
+                        }
+                        s.drain(..c);
+                    }
+                }
+            });
+        }
+        Server {
+            child,
+            pid,
+            addr,
+            dir: dir.to_path_buf(),
+            stats,
+            log,
+        }
+    }
+
+    /// The captured log so far.
+    pub fn log(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// The last `n` lines of the log (for failure messages).
+    pub fn tail(&self, n: usize) -> String {
+        let l = self.log();
+        let lines: Vec<&str> = l.lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
+    }
+
+    /// Lines containing `pat`.
+    pub fn count(&self, pat: &str) -> usize {
+        self.log().matches(pat).count()
+    }
+
+    /// Waits for "every child ready" and both workers; panics with the log otherwise.
+    pub fn wait_ready(&self, limit: Duration) {
+        let ok = wait_for(limit, || {
+            self.log().contains("every child ready")
+                && children_of(self.pid)
+                    .iter()
+                    .filter(|(_, c)| c.contains("--kind sim"))
+                    .count()
+                    == 2
+        });
+        assert!(ok.is_some(), "the world did not start:\n{}", self.tail(80));
+    }
+
+    /// The world id from the banner.
+    pub fn world_id(&self) -> u64 {
+        self.log()
+            .split("--world-id ")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse().ok())
+            .expect("world id in the banner")
+    }
+
+    /// The current dev token key (a restarted edge writes a new one).
+    pub fn key(&self) -> [u8; 32] {
+        read_key(&self.dir.join("run/dev/token.key"))
+    }
+
+    /// The pid of the child named `name` (`cm`, `sim-0`, ...).
+    pub fn pid_of(&self, name: &str) -> Option<u32> {
+        let (kind, index) = match name.strip_prefix("sim-") {
+            Some(i) => ("sim", i),
+            None => (name, "0"),
+        };
+        let want = format!("--kind {kind} --index {index} ");
+        children_of(self.pid)
+            .into_iter()
+            .find(|(_, c)| c.contains(&want))
+            .map(|(p, _)| p)
+    }
+
+    /// The last census line, if any.
+    pub fn census(&self) -> Option<Census> {
+        let l = self.log();
+        let line = l
+            .lines()
+            .rev()
+            .find(|x| x.contains("vn_server::census") && x.contains(" entities="))?;
+        Some(Census {
+            entities: field(line, "entities")?.parse().ok()?,
+            xor: field(line, "xor")?.parse().ok()?,
+            sum: field(line, "sum")?.parse().ok()?,
+            workers: field(line, "workers")?.parse().ok()?,
+            per_worker: field(line, "per_worker").unwrap_or_default(),
+        })
+    }
+
+    /// Waits until two census lines in a row show `entities` entities from both workers with the same set.
+    pub fn stable_census(&self, entities: u64, limit: Duration) -> Census {
+        let mut prev: Option<Census> = None;
+        let mut got = None;
+        let ok = wait_for(limit, || {
+            let Some(c) = self.census() else {
+                return false;
+            };
+            if prev.as_ref() == Some(&c) {
+                return false; // the same line again: wait for the next one
+            }
+            let stable = c.entities == entities
+                && c.workers == 2
+                && prev.as_ref().is_some_and(|p| p.same_set(&c));
+            prev = Some(c.clone());
+            if stable {
+                got = Some(c);
+            }
+            stable
+        });
+        assert!(
+            ok.is_some(),
+            "no stable census of {entities} entities (last {prev:?}):\n{}",
+            self.tail(60)
+        );
+        got.unwrap()
+    }
+
+    /// Waits until the census shows exactly `want`'s set again from both workers; returns how long it took.
+    pub fn census_back(&self, want: &Census, limit: Duration) -> Option<Duration> {
+        wait_for(limit, || {
+            self.census()
+                .is_some_and(|c| c.workers == 2 && c.same_set(want))
+        })
+    }
+
+    /// Stops the supervisor (SIGTERM), waits for it and checks no child outlives it. Returns its exit code and
+    /// the `--stats-out` summary.
+    pub fn stop(mut self) -> (Option<i32>, serde_json::Value) {
+        let all: Vec<u32> = children_of(self.pid).into_iter().map(|(p, _)| p).collect();
+        signal(self.pid, "-TERM");
+        let st = self.child.wait().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let left: Vec<u32> = all.iter().copied().filter(|p| alive(*p)).collect();
+        assert!(left.is_empty(), "orphans after the supervisor exited: {left:?}");
+        let text = std::fs::read_to_string(&self.stats)
+            .unwrap_or_else(|_| panic!("no --stats-out summary:\n{}", self.tail(80)));
+        (st.code(), serde_json::from_str(&text).unwrap())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn rand_suffix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// The recovery rows of a summary: `(child, rto_ms, target_ms, cascade)`.
+pub fn recoveries(v: &serde_json::Value) -> Vec<(String, u64, u64, bool)> {
+    v["recoveries"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|r| {
+                    (
+                        r["child"].as_str().unwrap_or("").to_owned(),
+                        r["rto_ms"].as_u64().unwrap_or(u64::MAX),
+                        r["target_ms"].as_u64().unwrap_or(0),
+                        r["cascade"].as_bool().unwrap_or(false),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }

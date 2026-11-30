@@ -8,6 +8,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish.workspace = true
+build = "build.rs"
 
 [[bin]]
 name = "vn"
@@ -18,23 +19,41 @@ vn-types = { workspace = true }
 # `vn admin`: vn_mgmt::client::MgmtClient over the 0600 management socket (contracts §5.18).
 vn-mgmt = { workspace = true }
 # `vn world init`: the per-world root CA, the intermediate in secrets/ca/ and the secrets-directory rules
-# (ADR-0001 rev 4 §8, contracts §5.7 "Secrets").
+# (ADR-0001 rev 4 §8, contracts §5.7 "Secrets"); `vn build`/`vn verify`: Ed25519 operator keys from PKCS#8 PEM.
 vn-ca = { workspace = true }
+# `vn check`/`vn build`: the manifest parser, capability model, module paths and ingestion caps the loader applies
+# (ADR-0004 §g, §h; contracts §5.12, §5.17), so the CLI refuses exactly what a node would refuse.
+vn-runtime-core = { workspace = true }
+# The runtime's own source-ingestion pre-checks (bytecode, NUL, nesting ≤200) before the Luau compile check.
+vn-runtime-luau = { workspace = true }
+# Per-resource typings and the resource-schema lint (ADR-0006 §5): `@gen/<resource>` and grant-filtered `@vn/<side>`.
+vn-idl = { workspace = true }
+# The pinned Luau compiler (Luau only, ADR-0004 F01) for the `vn build` syntax and register-limit check (X14).
+mlua = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 rand = { workspace = true }
 zeroize = { workspace = true }
+# Bundle and source digests (contracts §2.5 "Resource ref: name@semver + bundle SHA-256").
+sha2 = { workspace = true }
+# DSSE signatures of bundles and `vn verify` attestations (ADR-0004 §g: Ed25519 in DSSE).
+ed25519-dalek = { workspace = true }
+# Private (0700, O_EXCL) work directories for vn-tsc requests and outputs and the staging directory of a bundle.
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # geteuid for the ownership checks of `vn world init` (same version and features as vn-ca and vn-mgmt).
 rustix = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `vn doctor`: probes the kernel's Landlock ABI by creating (never applying) rulesets (MIT OR Apache-2.0).
+landlock = { workspace = true }
+
 [dev-dependencies]
 # A real vn-mgmt server in the `vn admin` tests (tokio runtime on a thread).
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
-tempfile = { workspace = true }
 
 [lints]
 workspace = true
