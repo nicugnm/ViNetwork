@@ -1,0 +1,11 @@
+FZ-22 reproducer (fuzz/fuzz_targets/fz22_client_stream.rs, value mode), found 2026-11-30, minimized:
+value-depth-above-MAX_DEPTH.bin (116 bytes). Run: <fuzz build dir>/fz22_client_stream fuzz/artifacts/fz22_client_stream/value-depth-above-MAX_DEPTH.bin
+
+vn_client_core::scriptwire::decode_value accepts a payload value nested 40 deep, although the payload codec documents
+"depth <= MAX_DEPTH" (32) and encode_value refuses anything deeper. decode_value reads with vn_types::Reader::new,
+whose default nesting ceiling is the codec's 64 (vn_types::codec::MAX_DEPTH), not scriptwire::MAX_DEPTH. The same
+holds for ScriptEvent payloads (decode_body reads the payload from the envelope reader). Effect: a server (or a
+peer resource) can hand the client's script runtime values twice as deep as the documented bound, and decode and
+encode disagree (a decoded value cannot be re-encoded). Bounded (64), so no unbounded recursion.
+Fix: read payload values with Reader::with_max_depth(bytes, MAX_DEPTH as u16) (and the same bound inside
+ScriptEvent::decode_body), plus a regression test at depth 33.

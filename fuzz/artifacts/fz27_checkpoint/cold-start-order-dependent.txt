@@ -1,0 +1,17 @@
+FZ-27 reproducer (fuzz/fuzz_targets/fz27_checkpoint.rs, merge mode), found 2026-11-30, minimized:
+cold-start-order-dependent.bin. Run: <fuzz build dir>/fz27_checkpoint fuzz/artifacts/fz27_checkpoint/cold-start-order-dependent.bin
+
+vn_cell_manager::cold_start::plan depends on the order of its candidates.
+
+  leases: Cells 1..=4 committed at lease epoch 2
+  Candidate { entity: 2, cell: 1, lease_epoch: 1, batch_tick: 261, epoch: 2, kind: OfferCopy { target: 3 } }
+  Candidate { entity: 2, cell: 1, lease_epoch: 1, batch_tick: 261, epoch: 3, kind: Tombstone }
+  in this order -> {EntityId(2): Dead}
+  reversed      -> {EntityId(2): Resolve { cell: CellId(1), epoch: AuthorityEpoch(5), reason: Contested }}
+
+Both candidates come from one batch of Cell 1. vn_repl::checkpoint::validate_batch accepts that batch from the
+lease holder: the Offer copy is "carried" (the previous batch held the entity at epoch 2) and the tombstone names an
+entity of the previous batch; nothing cross-checks tombstones against Offer copies. Neither candidate beats the
+other, both survive, `decide` takes the contested branch and picks `newest` with max_by(batch_tick, then cell),
+whose tie is broken by iteration order. Fix: a total final tie-break in `decide` (e.g. kind, then epoch), and/or
+refuse a tombstone beside an Offer copy of the same entity in validate_batch.

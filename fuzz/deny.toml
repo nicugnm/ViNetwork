@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# cargo-deny for the fuzz workspace (fuzz/Cargo.toml is its own workspace; the root deny.toml does not see it).
+# Same policy as the root deny.toml (D10), plus one exception: libfuzzer-sys declares
+# "(MIT OR Apache-2.0) AND NCSA" for the libFuzzer sources it vendors. NCSA (University of Illinois/NCSA, the
+# pre-relicensing LLVM licence) is a permissive BSD-style licence. The crate is linked only into fuzz binaries,
+# which are never shipped or published. Pending human/chief-architect confirmation (NEEDS, wave 3).
+[graph]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "CC0-1.0",
+]
+exceptions = [
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "cxx", reason = "ADR-0001 §3: C ABI headers only, not cxx" },
+    { crate = "autocxx", reason = "ADR-0001 §3: C ABI headers only; autocxx is unmaintained" },
+    { crate = "v8", reason = "D8: no V8 runtime (vn-runtime-v8 is reserved, not built)" },
+]
+
+[[bans.features]]
+crate = "mlua"
+deny = ["lua51", "lua52", "lua53", "lua54", "lua55", "luajit", "luajit52"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

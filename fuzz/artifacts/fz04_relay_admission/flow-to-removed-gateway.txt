@@ -1,0 +1,8 @@
+FZ-4 reproducer (fuzz/fuzz_targets/fz04_relay_admission.rs), found 2026-11-30 in the M1 smoke run, minimized:
+flow-to-removed-gateway.bin. Reproduce: VN_FUZZ_STRICT_LIVE=1 <fuzz build dir>/fz04_relay_admission fuzz/artifacts/fz04_relay_admission/flow-to-removed-gateway.bin
+
+vn_relay::Relay forwards session packets of an established flow to the flow's gateway after that gateway has left
+the live set (a membership snapshot without it, or set_live_gateways). FlowTable::upstream returns flow.gateway
+with no liveness check, and set_live_gateways / apply_snapshot prune only the per-gateway budgets, not flows.
+Requests and REBINDs are checked against the live set. Open question (network-architect): should a membership
+removal evict that gateway's flows (a deny-listed / revoked gateway, B11), or is draining them intended?

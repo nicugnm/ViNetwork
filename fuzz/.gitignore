@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# cargo-fuzz output stays out of the repo (build output and corpora live on the Linux disk, fuzz/run-smoke.sh).
+target/
+corpus/
+coverage/
+# Raw libFuzzer crash files are minimized and renamed before they are kept (artifacts/<target>/*.bin + .txt).
+artifacts/**/crash-*
+artifacts/**/leak-*
+artifacts/**/timeout-*
+artifacts/**/oom-*
+artifacts/**/slow-unit-*

@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# ViNetwork cargo-fuzz targets (threat model spec/threat-model.md §10; ADR-0001 rev 4 §4 I0).
+#
+# Its own workspace (the `[workspace]` table below): the root workspace never builds it, `cargo +nightly fuzz` does.
+# Run one target:   cd fuzz && cargo +nightly fuzz run fz01_vnp_payload -- -max_total_time=60
+# Run the M1 smoke: fuzz/run-smoke.sh [seconds]   (build output, corpora and logs stay off the repo disk)
+# Crash reproducers go to fuzz/artifacts/<target>/ and become regression inputs (§10: "every crash joins the
+# regression corpus"). Licences: libfuzzer-sys is `(MIT OR Apache-2.0) AND NCSA`; NCSA is allowed for this
+# fuzz-only crate by fuzz/deny.toml (never linked into a shipped artefact, D10).
+[package]
+name = "vn-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"                                   # (MIT OR Apache-2.0) AND NCSA (fuzz/deny.toml)
+arbitrary = { version = "1.5.0", features = ["derive"] }  # MIT OR Apache-2.0
+# Same versions as the root [workspace.dependencies] (their trait bounds meet ours).
+rand = { version = "0.10.4", optional = true }             # MIT OR Apache-2.0
+sha2 = "0.11.2"                                            # MIT OR Apache-2.0
+ed25519-dalek = { version = "3.0.0", optional = true, default-features = false, features = ["alloc", "fast", "zeroize", "rand_core"] } # BSD-3-Clause
+serde_json = { version = "1.0.154", optional = true }      # MIT OR Apache-2.0
+tokio = { version = "1.54.1", optional = true, default-features = false, features = ["rt", "net", "io-util", "time", "macros"] } # MIT
+
+vn-types = { path = "../core/vn-types" }
+vn-proto = { path = "../core/vn-proto" }
+vn-net = { path = "../core/vn-net", optional = true }
+vn-repl = { path = "../core/vn-repl", optional = true }
+vn-bus = { path = "../core/vn-bus", optional = true }
+vn-relay = { path = "../server/vn-relay", optional = true }
+vn-cell-manager = { path = "../server/vn-cell-manager", optional = true }
+vn-store = { path = "../server/vn-store", optional = true }
+vn-mgmt = { path = "../server/vn-mgmt", optional = true }
+vn-server = { path = "../server/vn-server", optional = true }
+vn-client-core = { path = "../client/core/vn-client-core", optional = true }
+vn-runtime-core = { path = "../runtime/vn-runtime-core", optional = true }
+
+# One feature per crate group, so a target builds only what it fuzzes (a broken crate elsewhere in the tree never
+# blocks the others). fuzz/run-smoke.sh passes each target's feature; `--features all` builds everything.
+[features]
+default = []
+proto = []
+net = ["dep:vn-net", "dep:rand"]
+relay = ["dep:vn-relay", "dep:ed25519-dalek"]
+bus = ["dep:vn-bus", "dep:tokio"]
+repl = ["dep:vn-repl"]
+cm = ["dep:vn-cell-manager", "dep:vn-repl"]
+store = ["dep:vn-store", "dep:vn-repl", "dep:vn-cell-manager"]
+server = ["dep:vn-server"]
+mgmt = ["dep:vn-mgmt", "dep:tokio", "dep:serde_json"]
+client = ["dep:vn-client-core", "dep:vn-runtime-core", "dep:vn-repl"]
+all = ["proto", "net", "relay", "bus", "repl", "cm", "store", "server", "mgmt", "client"]
+
+# Release with debug assertions and overflow checks (threat model §10, ADR-0001 I0).
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "fz01_vnp_payload"
+path = "fuzz_targets/fz01_vnp_payload.rs"
+required-features = ["proto"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz02_netcode_handshake"
+path = "fuzz_targets/fz02_netcode_handshake.rs"
+required-features = ["net"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz03_rebind_path"
+path = "fuzz_targets/fz03_rebind_path.rs"
+required-features = ["net"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz04_relay_admission"
+path = "fuzz_targets/fz04_relay_admission.rs"
+required-features = ["relay"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz06_bus_frames"
+path = "fuzz_targets/fz06_bus_frames.rs"
+required-features = ["bus"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz07_authority"
+path = "fuzz_targets/fz07_authority.rs"
+required-features = ["repl"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz12_cm_commands"
+path = "fuzz_targets/fz12_cm_commands.rs"
+required-features = ["cm"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz13_crash_ring"
+path = "fuzz_targets/fz13_crash_ring.rs"
+required-features = ["server"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz22_client_stream"
+path = "fuzz_targets/fz22_client_stream.rs"
+required-features = ["client"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz25_control_pipe"
+path = "fuzz_targets/fz25_control_pipe.rs"
+required-features = ["server"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz26_mgmt"
+path = "fuzz_targets/fz26_mgmt.rs"
+required-features = ["mgmt"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz27_checkpoint"
+path = "fuzz_targets/fz27_checkpoint.rs"
+required-features = ["store"]
+test = false
+doc = false
+bench = false
