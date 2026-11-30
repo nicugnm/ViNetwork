@@ -36,6 +36,35 @@ fn canaries_are_foreign_only() {
 }
 
 #[test]
+fn canaries_of_edge_kinds_that_never_ran_are_not_probed_but_core_canaries_always_are() {
+    // A world without `[front]` has no `secrets/front/`: probing its canary was "missing (inconclusive)" and failed
+    // every edge and script self-test. Once the directory exists (front ran once) it is probed.
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path();
+    let c = foreign_canaries(ChildKind::Sim, w);
+    assert!(!c.iter().any(|(p, _)| p.ends_with("secrets/front/canary")));
+    assert!(!c.iter().any(|(p, _)| p.ends_with("run/front/canary")));
+    // Core kinds are probed whether or not their directory exists (fail closed).
+    assert!(c.iter().any(|(p, _)| p.ends_with("secrets/auth/canary")));
+    std::fs::create_dir_all(w.join("secrets/front")).unwrap();
+    let c = foreign_canaries(ChildKind::Sim, w);
+    assert!(c.iter().any(|(p, s)| *s && p.ends_with("secrets/front/canary")));
+    assert!(c.iter().any(|(p, s)| !*s && p.ends_with("run/front/canary")));
+    // The front probes the edge only once the edge has run in this world.
+    assert!(
+        !foreign_canaries(ChildKind::Front, w)
+            .iter()
+            .any(|(p, _)| p.ends_with("secrets/edge/canary"))
+    );
+    std::fs::create_dir_all(w.join("secrets/edge")).unwrap();
+    assert!(
+        foreign_canaries(ChildKind::Front, w)
+            .iter()
+            .any(|(p, _)| p.ends_with("secrets/edge/canary"))
+    );
+}
+
+#[test]
 fn public_needs_every_check_and_barrier() {
     let ok = hardened(6);
     let core = Barriers(Barriers::NON_DUMPABLE);

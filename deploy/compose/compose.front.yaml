@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Adds the HTTPS front ([front] bind in world.toml) to compose.yaml, for worlds that serve /join themselves:
+#   docker compose --env-file .env -f compose.yaml -f compose.front.yaml up -d
+# Port 80 is never published (contracts T11: certificates only via ACME DNS-01 or the operator's PKI). A production
+# front needs secrets/front/chain.pem and key.pem in the world volume, or it does not start.
+services:
+  world:
+    ports:
+      - "${VN_FRONT_PUBLISH:-443}:${VN_FRONT_PORT:-47443}/tcp"

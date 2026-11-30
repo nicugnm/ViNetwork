@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Test-only plugin package of vn-plugin-host's integration tests (not an example; see sdk/templates for those).
+/// The plugin host's fault-injection probe.
+package acme:probe@0.1.0;
+
+/// Each function exercises one host behaviour.
+/// @vn plugin-service
+interface probe {
+  /// @vn range=1..10
+  type level = u8;
+
+  /// Echoes its argument (the IPC round trip).
+  /// @vn param=text max-len=64
+  echo: async func(text: string) -> string;
+
+  /// Answers bytes that are not a canonical `u32` (a malformed response).
+  malformed: async func() -> u32;
+
+  /// Answers 0, outside the result type's `@vn range` (the result validators).
+  out-of-range: async func() -> level;
+
+  /// Aborts the worker process (crash containment).
+  crash: async func() -> u32;
+
+  /// Never completes (deadlines).
+  hang: async func() -> u32;
+
+  /// Blocks the worker's dispatcher thread (hang detection by missing pongs).
+  stall: async func() -> u32;
+
+  /// Calls host function `name` (`<interface>#<function>`) and answers its status (0 for success).
+  /// @vn param=name max-len=128
+  host-call: async func(name: string) -> s32;
+
+  /// Writes garbage on the worker's IPC socket (a hostile worker).
+  garbage: async func() -> u32;
+
+  /// Counts the calls this worker process served.
+  count: async func() -> u32;
+}

@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! The fault-injection probe plugin of vn-plugin-host's integration tests (test-only). It implements
+//! `acme:probe/probe` with a hand-written dispatcher so it can misbehave on purpose: malformed results, crashes,
+//! hangs, stalls, garbage on the IPC socket and arbitrary host calls.
+#![allow(unsafe_code)]
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use vn_plugin_sdk::rt::{self, Completion, Ctx, Reader, Reply, Status, Wire};
+
+mod generated {
+    include!(concat!(env!("OUT_DIR"), "/probe.rs"));
+}
+
+pub use generated::{FUNCTIONS, SCHEMA_HASH};
+
+/// The interface path.
+pub const IFACE: &str = "acme:probe/probe";
+
+static COUNT: AtomicU32 = AtomicU32::new(0);
+static HUNG: Mutex<Vec<Completion>> = Mutex::new(Vec::new());
+
+struct Probe;
+
+fn decode_one<T: Wire>(args: &[u8]) -> Option<T> {
+    let mut r = Reader::new(args);
+    let v = T::decode(&mut r).ok()?;
+    r.finish().ok()?;
+    Some(v)
+}
+
+impl rt::Dispatch for Probe {
+    fn invoke(&self, fn_index: u32, ctx: Ctx, args: &[u8], done: Completion) -> Status {
+        let Some(name) = FUNCTIONS.get(usize::try_from(fn_index).unwrap_or(usize::MAX)).copied() else {
+            done.cancel();
+            return Status::NOT_FOUND;
+        };
+        COUNT.fetch_add(1, Ordering::SeqCst);
+        match name {
+            "echo" => {
+                let Some(text) = decode_one::<String>(args) else {
+                    done.cancel();
+                    return Status::INVALID;
+                };
+                Reply::<String>::new(done).send(text);
+            }
+            "malformed" => done.complete(Status::OK, &[1, 2]),
+            "out-of-range" => Reply::<u8>::new(done).send(0),
+            "crash" => std::process::abort(),
+            "hang" => {
+                if let Ok(mut h) = HUNG.lock() {
+                    h.push(done);
+                }
+            }
+            "stall" => loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            },
+            "host-call" => {
+                let Some(func) = decode_one::<String>(args) else {
+                    done.cancel();
+                    return Status::INVALID;
+                };
+                let st = match rt::host().call(Some(&ctx), &func, &[]) {
+                    Ok(_) => 0,
+                    Err(s) => s.0,
+                };
+                Reply::<i32>::new(done).send(st);
+            }
+            "garbage" => {
+                let junk = [0x10u8, 0, 0, 0, 0xEE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                let fd = std::env::var("VN_PLUGIN_WORKER_FD")
+                    .ok()
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .unwrap_or(3);
+                // SAFETY: a test plugin deliberately writing to its worker's socket descriptor; `junk` is valid
+                // for reads of its length.
+                let _ = unsafe { libc::write(fd, junk.as_ptr().cast(), junk.len()) };
+                Reply::<u32>::new(done).send(1);
+            }
+            "count" => Reply::<u32>::new(done).send(COUNT.load(Ordering::SeqCst)),
+            _ => {
+                done.cancel();
+                return Status::NOT_FOUND;
+            }
+        }
+        Status::OK
+    }
+}
+
+vn_plugin_sdk::export_plugin! {
+    id: "probe",
+    version: "0.1.0",
+    init: |_host: &rt::Host| vec![rt::Service::new(IFACE, SCHEMA_HASH, FUNCTIONS, Probe)],
+}

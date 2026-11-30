@@ -337,6 +337,7 @@ fn start_wait(lua: &Lua, sh: &Shared, sleep: Option<Duration>) -> Result<u64, Vn
             Some((ctx, call_id, _)) => (ctx, Some(call_id)),
             None => (EntryContext::default(), None),
         };
+        let turn = sh.running_turn();
         let tid = sh.next_id();
         sh.settles.borrow_mut().insert(
             tid,
@@ -344,6 +345,7 @@ fn start_wait(lua: &Lua, sh: &Shared, sleep: Option<Duration>) -> Result<u64, Vn
                 pending: pending.0,
                 ctx,
                 call_id,
+                turn,
             },
         );
         svc.wait(&sh.key, task_id(tid), wait);
@@ -805,13 +807,14 @@ pub(crate) fn microtask_fn(lua: &Lua, sh: &Rc<Shared>) -> mlua::Result<Function>
             Some((ctx, call_id, _)) => (ctx, Some(call_id)),
             None => (EntryContext::default(), None),
         };
+        let turn = sh2.running_turn();
         let mut q = sh2.microtasks.borrow_mut();
         if q.len() >= MAX_MICROTASKS {
             return Err(mlua::Error::runtime(format!(
                 "budget: more than {MAX_MICROTASKS} pending microtasks"
             )));
         }
-        q.push_back((job, ctx, call_id));
+        q.push_back((job, ctx, call_id, turn));
         Ok(())
     })
 }

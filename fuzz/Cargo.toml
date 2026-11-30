@@ -58,7 +58,8 @@ store = ["dep:vn-store", "dep:vn-repl", "dep:vn-cell-manager"]
 server = ["dep:vn-server"]
 mgmt = ["dep:vn-mgmt", "dep:tokio", "dep:serde_json"]
 client = ["dep:vn-client-core", "dep:vn-runtime-core", "dep:vn-repl"]
-all = ["proto", "net", "relay", "bus", "repl", "cm", "store", "server", "mgmt", "client"]
+assets = ["dep:vn-client-core", "dep:ed25519-dalek"]
+all = ["proto", "net", "relay", "bus", "repl", "cm", "store", "server", "mgmt", "client", "assets"]
 
 # Release with debug assertions and overflow checks (threat model §10, ADR-0001 I0).
 [profile.release]
@@ -126,6 +127,14 @@ bench = false
 name = "fz13_crash_ring"
 path = "fuzz_targets/fz13_crash_ring.rs"
 required-features = ["server"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz21_client_assets"
+path = "fuzz_targets/fz21_client_assets.rs"
+required-features = ["assets"]
 test = false
 doc = false
 bench = false

@@ -48,6 +48,11 @@ impl ServiceName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// A framework name known to be valid (a unit test checks every caller's constant).
+    pub(crate) fn framework(s: &'static str) -> Self {
+        Self(s.to_owned())
+    }
 }
 
 impl fmt::Debug for ServiceName {

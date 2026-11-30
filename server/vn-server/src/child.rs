@@ -104,6 +104,12 @@ pub struct ChildSpec {
     /// `[resources]` of `world.toml` (the edge and the sim children load `<world>/resources/` under it, M2).
     #[serde(default)]
     pub resources: crate::resources::ResourcesSection,
+    /// `[front]` and `[identity]` (`auth` builds `JoinService`, `front` serves HTTPS), if `[front] bind` is set.
+    #[serde(default)]
+    pub front: Option<crate::front::FrontChildSpec>,
+    /// This supervisor run (a world boot): `auth` keeps its connect-token key for the boot only.
+    #[serde(default)]
+    pub boot: u64,
 }
 
 /// Per-spawn credentials (the private key was generated here).
@@ -188,6 +194,18 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
             .ok()
     })
     .flatten();
+    // `front`'s HTTPS listener: Landlock refuses TCP binds to edge children, so it is bound here. A loopback front
+    // listens at once; a public one only after `GoPublic` (TD4: no public listener before every self-test passed).
+    let front_socket = match (kind, &spec.front) {
+        (ChildKind::Front, Some(f)) => match crate::front_child::bind(&f.bind) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!(bind = %f.bind, error = %e, "front bind failed");
+                return ExitCode::from(1);
+            }
+        },
+        _ => None,
+    };
     // Landlock on the main thread before any other thread exists (rulesets are per thread until TSYNC).
     barriers.0 |= sandbox::landlock(kind, &a.world_dir).0;
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -226,6 +244,7 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
         failed,
         ring: std::sync::Mutex::new(ring),
         assets_listener: std::sync::Mutex::new(assets_listener),
+        front_socket: std::sync::Mutex::new(front_socket),
     };
     let (tx, rx) = mpsc::channel::<(Msg, Vec<OwnedFd>)>(256);
     let reader = ctl.clone();
@@ -273,6 +292,8 @@ struct Ctx {
     ring: std::sync::Mutex<Option<OwnedFd>>,
     /// The edge's dev assets listener, bound before Landlock closed TCP binds (dev profile with resources).
     assets_listener: std::sync::Mutex<Option<std::net::TcpListener>>,
+    /// `front`'s bound TCP socket (listening unless public).
+    front_socket: std::sync::Mutex<Option<crate::front_child::BoundSocket>>,
 }
 
 impl Ctx {
@@ -298,8 +319,8 @@ fn wall() -> UnixMillis {
     UnixMillis::from_system_time(std::time::SystemTime::now()).unwrap_or(UnixMillis::new(0))
 }
 
-type CtlRx = mpsc::Receiver<(Msg, Vec<OwnedFd>)>;
-type Backlog = Vec<(Msg, Vec<OwnedFd>)>;
+pub(crate) type CtlRx = mpsc::Receiver<(Msg, Vec<OwnedFd>)>;
+pub(crate) type Backlog = Vec<(Msg, Vec<OwnedFd>)>;
 
 /// Waits for `Credentials`, handing other messages back.
 async fn credentials(
@@ -439,7 +460,7 @@ fn link(b: &BusCtx, peer: u32, peer_kind: u8, client: bool, fd: OwnedFd) {
 }
 
 /// The next control message: the backlog first, then the channel.
-async fn next(rx: &mut CtlRx, backlog: &mut Backlog) -> Option<(Msg, Vec<OwnedFd>)> {
+pub(crate) async fn next(rx: &mut CtlRx, backlog: &mut Backlog) -> Option<(Msg, Vec<OwnedFd>)> {
     if !backlog.is_empty() {
         return Some(backlog.remove(0));
     }
@@ -552,7 +573,9 @@ async fn control_loop(
 async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
     let mut backlog = Vec::new();
     let world = Arc::new(World::build(ctx.spec.map.clone())?);
-    let clock = crate::dev::tick_clock(UnixMillis::new(ctx.spec.t0_ms));
+    // W3code-1: the tick clock comes from the cell manager's published cluster epoch (carried in `t0_ms`), never
+    // from a one-time `wall − t0` reading.
+    let clock = crate::clock::child_clock(ctx.kind, ctx.spec.t0_ms)?;
     let (stop_tx, stop) = watch::channel(false);
     match ctx.kind {
         ChildKind::Ca => run_ca(&ctx, &mut rx).await?,
@@ -594,36 +617,104 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                 assignment: Arc::new(DenyAll),
             };
             let (b, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
-            let state = Arc::new(crate::roles::auth::AuthState::default());
+            // The session table survives this child's restarts (W3code-3: live sessions continue, avatars stay):
+            // restored from and snapshotted to `secrets/auth/`; gateways that exited meanwhile linger theirs.
+            let denied: Vec<NodeId> = ctx.spec.denied.iter().map(|n| NodeId::new(*n)).collect();
+            let state = Arc::new(crate::roles::auth::AuthState::persistent(
+                ctx.world_dir
+                    .join("secrets")
+                    .join("auth")
+                    .join(crate::roles::auth::SNAPSHOT_FILE),
+                &denied,
+            ));
+            if let Some(api) = crate::front::child_api(&ctx.world_dir, &ctx.spec)? {
+                state.set_front_api(api);
+            }
+            let (lanes_tx, lanes_rx) = mpsc::channel(16);
             tokio::spawn(crate::roles::auth::run(
                 crate::roles::auth::AuthSpec {
                     dev_tokens: ctx.spec.dev_tokens,
                 },
                 b.bus.clone(),
                 state.clone(),
+                lanes_rx,
                 stop.clone(),
             ));
             ctx.ready(node.get(), 0);
             let bus = b.bus.clone();
-            control_loop(&ctx, Some(&b), &mut rx, backlog, |m| {
-                if let Msg::Quarantine { session, reason } = m {
-                    match vn_types::SessionId::new(session) {
-                        Ok(s) => {
-                            tracing::info!(
-                                session,
-                                reason,
-                                "auth: quarantine from the cell manager"
-                            );
-                            crate::roles::auth::quarantine(&bus, &state, s);
+            while let Some((m, fds)) = next(&mut rx, &mut backlog).await {
+                match common(Some(&b), m, fds) {
+                    None => break,
+                    Some(None) => {}
+                    Some(Some((Msg::Quarantine { session, reason }, _))) => {
+                        match vn_types::SessionId::new(session) {
+                            Ok(s) => {
+                                tracing::info!(
+                                    session,
+                                    reason,
+                                    "auth: quarantine from the cell manager"
+                                );
+                                crate::roles::auth::quarantine(&bus, &state, s);
+                            }
+                            Err(_) => tracing::warn!("auth: quarantine of session 0 ignored"),
                         }
-                        Err(_) => tracing::warn!("auth: quarantine of session 0 ignored"),
                     }
+                    Some(Some((Msg::Lane { peer, peer_kind }, fds))) => {
+                        let peer = match ChildKind::from_code(peer_kind) {
+                            Some(ChildKind::Edge) => {
+                                crate::roles::auth::LanePeer::Gateway(NodeId::new(peer))
+                            }
+                            Some(ChildKind::Front) => crate::roles::auth::LanePeer::Front,
+                            _ => continue,
+                        };
+                        let Some(fd) = fds.into_iter().next() else {
+                            continue;
+                        };
+                        match crate::lane::from_fd(fd, &format!("auth-{peer:?}")) {
+                            Ok(lane) => {
+                                if lanes_tx
+                                    .try_send(crate::roles::auth::AuthLane { peer, lane })
+                                    .is_err()
+                                {
+                                    tracing::error!("auth: lane queue full; lane dropped");
+                                }
+                            }
+                            Err(e) => tracing::error!(error = %e, "auth: lane reader not started"),
+                        }
+                    }
+                    Some(Some(_)) => {}
                 }
-                None
-            })
-            .await;
+            }
         }
         ChildKind::Edge => run_edge(&ctx, world, &mut rx, backlog, stop.clone()).await?,
+        ChildKind::Front => {
+            let socket = ctx
+                .front_socket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let Some(socket) = socket else {
+                anyhow::bail!("front: no [front] bind in the spec");
+            };
+            crate::front_child::run(
+                crate::front_child::FrontChild {
+                    world_dir: &ctx.world_dir,
+                    dev: ctx.spec.profile == "dev",
+                    socket,
+                    ctl: &ctx.ctl,
+                    ready: Msg::Ready {
+                        node: 0,
+                        t0_ms: 0,
+                        selftest_failed: ctx.failed,
+                        barriers: ctx.barriers.0,
+                    },
+                },
+                &mut rx,
+                backlog,
+                stop.clone(),
+            )
+            .await?;
+        }
         ChildKind::Sim => {
             let node = NodeId::new(ctx.spec.node);
             let key = vn_ca::NodeKey::generate().map_err(|e| anyhow::anyhow!("key: {e}"))?;
@@ -904,6 +995,9 @@ async fn run_cm(
     let cmgr = crate::roles::cm::open(ctx.world(), &data, tag, &seed, 16)
         .await
         .map_err(|e| anyhow::anyhow!("cell manager: {e}"))?;
+    // W3code-1: the cluster timeline is settled (the running children's epoch adopted on a restart) before anything
+    // is logged at a tick; `Ready` publishes it to every child started later.
+    let epoch = crate::clock::cm_epoch(&cmgr, ctx.spec.t0_ms).await?;
     crate::roles::cm::define_world(&cmgr, &world)
         .await
         .map_err(|e| anyhow::anyhow!("cells: {e}"))?;
@@ -917,8 +1011,7 @@ async fn run_cm(
         assignment: Arc::new(Assignments::new()),
     };
     let (b, _) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
-    let t0 = cmgr.world().map_or(0, |w| w.t0.get());
-    ctx.ready(node.get(), t0);
+    ctx.ready(node.get(), epoch);
     let (cmd_tx, cmd_rx) = mpsc::channel::<CmCmd>(1024);
     tokio::spawn(cm_service(
         cmgr.clone(),
@@ -1241,10 +1334,13 @@ async fn run_edge(
         up_hz: ctx.spec.up_hz,
         map: world.clone(),
         scripts: hub.as_ref().map(|h| h.edge()),
-        // No front in the child layout yet (`crate::front`: one-process only until the bus carries /join).
+        // `/join` tokens: `auth` sends its connect-token keys on the lane before the transport starts.
         recover_token_mac: false,
+        wait_join_keys: ctx.spec.front.is_some(),
     };
-    let serve = |sock: std::net::UdpSocket| {
+    let (lanes_tx, lanes_rx) = mpsc::channel::<crate::lane::Lane>(4);
+    let mut lanes_rx = Some(lanes_rx);
+    let mut serve = |sock: std::net::UdpSocket| {
         let (spec, bus, mirror, counters, stop) = (
             spec.clone(),
             b.bus.clone(),
@@ -1252,8 +1348,12 @@ async fn run_edge(
             counters.clone(),
             stop.clone(),
         );
+        let Some(lanes) = lanes_rx.take() else {
+            return;
+        };
         tokio::spawn(async move {
-            if let Err(e) = crate::edge::run(spec, bus, mirror, sock, counters, stop).await {
+            if let Err(e) = crate::edge::run(spec, bus, mirror, sock, counters, lanes, stop).await
+            {
                 tracing::error!(error = %e, "edge failed");
             }
         });
@@ -1296,6 +1396,20 @@ async fn run_edge(
             }
             Some(Some((Msg::Reload { req, only }, _))) => {
                 spawn_reload(ctx, hub.as_ref(), req, &only);
+            }
+            Some(Some((Msg::Lane { peer_kind, .. }, fds)))
+                if peer_kind == ChildKind::Auth.code() =>
+            {
+                if let Some(fd) = fds.into_iter().next() {
+                    match crate::lane::from_fd(fd, "edge-auth") {
+                        Ok(l) => {
+                            if lanes_tx.try_send(l).is_err() {
+                                tracing::error!("edge: lane queue full; lane dropped");
+                            }
+                        }
+                        Err(e) => tracing::error!(error = %e, "edge: lane reader not started"),
+                    }
+                }
             }
             Some(Some(_)) => {}
         }

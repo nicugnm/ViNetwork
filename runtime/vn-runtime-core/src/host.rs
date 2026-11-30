@@ -563,6 +563,23 @@ pub trait EntityDirectory {
     fn entities_with_components_of(&self, resource: &ResourceId) -> Vec<EntityId>;
 }
 
+/// The P4 verdict on a recovered entity copy ([`LeaseRecheck`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecheckVerdict {
+    /// No live fenced lease names the entity with another active Space: scripts may run on this copy.
+    MayRun,
+    /// A live lease names the entity with another active Space: this copy is stale and must not act.
+    Stale,
+}
+
+/// The entity-lease re-check of contracts §5.3 P4: "on `entity.arrived{reason: "recovered"}` the runtime re-checks an
+/// entity lease before scripts run and despawns a stale copy". Implemented by the embedder over the lease authority
+/// (`vn_services::fence_host::AuthorityRecheck`); used by [`crate::executor::Executor::arrive_recovered`].
+pub trait LeaseRecheck {
+    /// May the copy of `entity` restored into `space` run scripts?
+    fn recheck(&self, entity: EntityId, space: SpaceRef) -> crate::idl::HostFuture<RecheckVerdict>;
+}
+
 /// An entity directory with no entities.
 #[derive(Debug, Default)]
 pub struct NoEntities;

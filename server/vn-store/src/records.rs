@@ -246,6 +246,14 @@ impl FrameworkRecords {
     pub fn counts(&self) -> (usize, usize, usize) {
         (self.sessions.len(), self.identities.len(), self.locks.len())
     }
+    /// Every identity link, in key order (backup restore).
+    pub fn identities(&self) -> impl Iterator<Item = (&[u8; 32], &IdentityLink)> {
+        self.identities.iter()
+    }
+    /// The highest SessionId recorded (backup high-water mark).
+    pub fn max_session(&self) -> Option<SessionId> {
+        self.sessions.keys().map(|(_, s)| *s).max()
+    }
 }
 
 // --- codecs -------------------------------------------------------------------------------------------------

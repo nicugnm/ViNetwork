@@ -55,7 +55,7 @@ use crate::guard::{
 };
 use crate::host::{
     Attested, CallerContext, Clock, CompletionQueue, CompletionSink, EntityDirectory, Hosts,
-    PendingIds, Receipt, TraceId,
+    LeaseRecheck, PendingIds, Receipt, RecheckVerdict, TraceId,
 };
 use crate::idem::{CallId, CallIdGen, TokenBucket};
 use crate::idl::{self, ApiHosts, Deliver, HostFuture, Registration, Val, val_bytes, value_to_val};
@@ -93,18 +93,49 @@ pub struct EntryContext {
 }
 
 /// Where an async dispatch's first handler result goes ([`Deliver::deliver_async`]).
+///
+/// The handler task that took the reply answers when it **finishes**, also after yielding (a service handler that
+/// awaits KV or sleeps). When the last holder is dropped without answering (no handler matched, the task died with
+/// its VM, the entry was cancelled) the reply completes with `None`. Before wave 4 `deliver_async` answered `None`
+/// as soon as the handlers had *started*, so every handler that yielded lost its result.
+///
+/// **Cancellation.** When the caller drops the future [`Deliver::deliver_async`] returned (a service turn cancelled at
+/// its deadline or by a lost partition, contracts §5.2 "then no turn commits"), the reply is
+/// [abandoned](ReplyTo::is_abandoned): a VM must not resume any task of that dispatch again (its handler and, in
+/// promise mode, the continuations of its awaits), so nothing it would do afterwards takes effect.
 #[derive(Clone)]
-pub struct ReplyTo(Rc<RefCell<Option<crate::calls::HostCompleter<Option<Val>>>>>);
+pub struct ReplyTo(Rc<ReplySlot>);
+
+struct ReplySlot(RefCell<Option<crate::calls::HostCompleter<Option<Val>>>>);
+
+impl Drop for ReplySlot {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.get_mut().take() {
+            done.complete(None);
+        }
+    }
+}
 
 impl ReplyTo {
     fn new(done: crate::calls::HostCompleter<Option<Val>>) -> Self {
-        Self(Rc::new(RefCell::new(Some(done))))
+        Self(Rc::new(ReplySlot(RefCell::new(Some(done)))))
     }
     /// Delivers the result (only the first call has an effect).
     pub fn send(&self, v: Option<Val>) {
-        if let Some(done) = self.0.borrow_mut().take() {
+        if let Some(done) = self.0.0.borrow_mut().take() {
             done.complete(v);
         }
+    }
+
+    /// True once the caller stopped waiting (it dropped the dispatch's future) before an answer was sent: the
+    /// dispatch was cancelled and none of its tasks may run again. False after an answer was sent (the dispatch
+    /// completed normally).
+    pub fn is_abandoned(&self) -> bool {
+        self.0
+            .0
+            .borrow()
+            .as_ref()
+            .is_some_and(crate::calls::HostCompleter::is_abandoned)
     }
 }
 
@@ -582,7 +613,20 @@ struct Core {
     scope: RefCell<Option<BTreeSet<(ResourceId, VmUnit)>>>,
     depth: Cell<u32>,
     on_escalation: RefCell<Option<EscalationHook>>,
+    lease_recheck: RefCell<Option<Rc<dyn LeaseRecheck>>>,
     me: Weak<Core>,
+}
+
+/// What became of a recovered entity copy ([`Executor::arrive_recovered`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveredArrival {
+    /// The P4 re-check passed (or no re-check host is set): `entity.arrived{reason: "recovered"}` was delivered.
+    Delivered,
+    /// A live fenced lease names the entity with another active Space: no script saw this copy, and the embedder
+    /// must despawn it (contracts P4 "despawns a stale copy").
+    Stale,
+    /// The executor was dropped before the re-check answered.
+    Gone,
 }
 
 /// The executor (see the module docs and [`crate::embed`]).
@@ -664,9 +708,54 @@ impl Executor {
             scope: RefCell::new(None),
             depth: Cell::new(0),
             on_escalation: RefCell::new(None),
+            lease_recheck: RefCell::new(None),
             me: me.clone(),
         });
         Self { core }
+    }
+
+    /// The P4 entity-lease re-check host used by [`Executor::arrive_recovered`] (sim executors of worlds that grant
+    /// `leases`).
+    pub fn set_lease_recheck(&self, recheck: Rc<dyn LeaseRecheck>) {
+        *self.core.lease_recheck.borrow_mut() = Some(recheck);
+    }
+
+    /// Delivers `entity.arrived{reason: "recovered"}` for an entity copy the embedder restored into this executor from
+    /// a checkpoint (a Cell crash, a migration through the store), **after** the P4 re-check (contracts §5.3 P4: "on
+    /// `entity.arrived{reason: "recovered"}` the runtime re-checks an entity lease before scripts run and despawns a
+    /// stale copy"):
+    ///
+    /// - the re-check host says the copy may run (no live lease names the entity with another active Space): the hook
+    ///   runs on every resource's handlers with the entity and `space` as context → [`RecoveredArrival::Delivered`];
+    /// - it says the copy is stale → no handler runs, [`RecoveredArrival::Stale`]: the embedder despawns the copy.
+    ///
+    /// Without a re-check host the hook is delivered at once (worlds without fenced leases). The future completes when
+    /// the authority answers; poll it from the executor's thread (it runs the handlers). A6 restarts of a VM
+    /// re-deliver `recovered` to the **same** live copy and need no re-check.
+    pub fn arrive_recovered(
+        &self,
+        entity: EntityId,
+        space: SpaceRef,
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = RecoveredArrival>>> {
+        let verdict = self
+            .core
+            .lease_recheck
+            .borrow()
+            .as_ref()
+            .map(|r| r.recheck(entity, space));
+        let core = self.core.me.clone();
+        Box::pin(async move {
+            if let Some(v) = verdict
+                && v.await == RecheckVerdict::Stale
+            {
+                return RecoveredArrival::Stale;
+            }
+            let Some(core) = core.upgrade() else {
+                return RecoveredArrival::Gone;
+            };
+            core.deliver_recovered(entity, space);
+            RecoveredArrival::Delivered
+        })
     }
 
     /// The executor's side.
@@ -1302,8 +1391,9 @@ impl Deliver for Delivery<'_> {
                 self.deadline,
             );
         }
-        // No handler took the reply: nothing will answer.
-        reply.send(None);
+        // A handler task that is still running (it yielded) keeps a clone and answers when it finishes; if none
+        // took the reply, dropping this last clone answers `None`.
+        drop(reply);
         fut
     }
 }
@@ -1388,6 +1478,29 @@ impl Core {
             .filter(|l| !l.suspended)
             .flat_map(|l| l.units.values().cloned())
             .collect()
+    }
+
+    /// `entity.arrived{reason: "recovered"}` for a restored copy, on every resource's handlers (after the P4
+    /// re-check, [`Executor::arrive_recovered`]).
+    fn deliver_recovered(&self, entity: EntityId, space: SpaceRef) {
+        let hook = HookName::EntityArrived;
+        if !hook.fires_on(self.cfg.side) {
+            return;
+        }
+        for slot in self.slots_for(None) {
+            let entry = Entry::Dispatch(
+                Dispatch::new(
+                    targets::ON_ARRIVED,
+                    vec![arrived_record(entity, ArrivedReason::Recovered)],
+                )
+                .context(EntryContext {
+                    entity: Some(entity),
+                    space: Some(space),
+                    ..EntryContext::default()
+                }),
+            );
+            let _ = self.top_level(&slot, entry, hook.deadline());
+        }
     }
 
     fn create_vm(&self, id: &ResourceId, unit: &VmUnit) -> Result<Rc<Slot>, VnError> {

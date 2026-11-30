@@ -1,11 +1,16 @@
-FZ-22 reproducer (fuzz/fuzz_targets/fz22_client_stream.rs, value mode), found 2026-11-30, minimized:
+FZ-22 regression input (fuzz/fuzz_targets/fz22_client_stream.rs, value mode), found 2026-11-30, minimized:
 value-depth-above-MAX_DEPTH.bin (116 bytes). Run: <fuzz build dir>/fz22_client_stream fuzz/artifacts/fz22_client_stream/value-depth-above-MAX_DEPTH.bin
 
-vn_client_core::scriptwire::decode_value accepts a payload value nested 40 deep, although the payload codec documents
-"depth <= MAX_DEPTH" (32) and encode_value refuses anything deeper. decode_value reads with vn_types::Reader::new,
-whose default nesting ceiling is the codec's 64 (vn_types::codec::MAX_DEPTH), not scriptwire::MAX_DEPTH. The same
-holds for ScriptEvent payloads (decode_body reads the payload from the envelope reader). Effect: a server (or a
-peer resource) can hand the client's script runtime values twice as deep as the documented bound, and decode and
-encode disagree (a decoded value cannot be re-encoded). Bounded (64), so no unbounded recursion.
-Fix: read payload values with Reader::with_max_depth(bytes, MAX_DEPTH as u16) (and the same bound inside
-ScriptEvent::decode_body), plus a regression test at depth 33.
+Status 2026-11-30 (wave 4): fixed by the owner of vn-runtime-core (uncommitted when this note was written). It was
+removed from KNOWN_OPEN in fuzz/run-smoke.sh, so the smoke replays it as a regression input. If it crashes again,
+the depth rule below is back. Fixed by code reading: the replay was not run after the fix because the build host's
+Linux disk failed (read-only, then I/O errors). The first smoke run on a working host must show it "ok".
+
+The finding: the client accepted a payload value of 33 nested containers (with an empty innermost one), although
+the payload codec documents "depth <= MAX_DEPTH" (32). read_value and write_value in
+runtime/vn-runtime-core/src/wire.rs bounded node depth at 32, so 33 nested containers with an empty innermost one
+passed both. The harness counts containers (a scalar is depth 0). The original analysis blamed
+vn_types::Reader::new's codec ceiling of 64; the wave-3 review (W3secu-7) traced the cause to wire.rs.
+
+Root fix (landed by the owner): wire.rs container_fits refuses an array or map at container depth >= MAX_DEPTH on
+both encode and decode, so at most 32 nested containers pass and decode and encode agree.

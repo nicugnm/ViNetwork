@@ -370,6 +370,10 @@ pub struct AuthorityView {
     seen_order: VecDeque<DecisionId>,
     fetch_bucket: TokenBucket,
     fetches: Vec<FetchRequest>,
+    /// When each Cell (under which lease) last delivered an accepted stream frame. A Cell's delta leaves out
+    /// unchanged entities, so for an idle entity "an update" (the gap rule's "> 2 s without an update", ADR-0002
+    /// §D9) is any frame of its verified holder under the verified lease (W3code-4).
+    cells_heard: HashMap<CellId, (LeaseEpoch, Instant)>,
 }
 
 impl AuthorityView {
@@ -377,6 +381,7 @@ impl AuthorityView {
     pub fn new(cfg: AuthorityConfig) -> Self {
         Self {
             fetch_bucket: TokenBucket::full(cfg.fetch_rate),
+            cells_heard: HashMap::new(),
             cfg,
             entries: HashMap::new(),
             seen_decisions: HashSet::new(),
@@ -791,6 +796,25 @@ impl AuthorityView {
         }
     }
 
+    /// `cell` delivered an accepted stream frame under `lease` now (its lease is current in the partition map): every
+    /// entity it holds under that lease and did not report as changed is unchanged, so not a gap (W3code-4).
+    pub fn heard_from(&mut self, cell: CellId, lease: LeaseEpoch, now: Instant) {
+        self.cells_heard.insert(cell, (lease, now));
+    }
+
+    /// The newest sign of life of `e`: its own last update, or a frame of its verified holder under the verified
+    /// lease.
+    fn last_heard(cells: &HashMap<CellId, (LeaseEpoch, Instant)>, e: &Entry) -> Instant {
+        e.last
+            .and_then(|l| {
+                cells
+                    .get(&l.holder)
+                    .filter(|(lease, _)| *lease == l.holder_lease)
+                    .map(|(_, t)| *t)
+            })
+            .map_or(e.last_update, |t| t.max(e.last_update))
+    }
+
     /// Forgets an entity (despawned by its verified holder).
     pub fn forget(&mut self, entity: EntityId) {
         self.entries.remove(&entity);
@@ -800,10 +824,11 @@ impl AuthorityView {
     pub fn sweep(&mut self, now: Instant) {
         let gap_timeout = self.cfg.gap_timeout;
         let mut refetch = Vec::new();
+        let cells = &self.cells_heard;
         self.entries.retain(|id, e| {
             if e.interested
                 && e.verified
-                && now.saturating_duration_since(e.last_update) > gap_timeout
+                && now.saturating_duration_since(Self::last_heard(cells, e)) > gap_timeout
             {
                 e.verified = false;
                 refetch.push(*id);
@@ -829,6 +854,9 @@ impl AuthorityView {
         for id in refetch {
             self.try_fetch(id, now);
         }
+        // Cells silent for 30 s are forgotten (bounded by the partition's Cells in any case).
+        self.cells_heard
+            .retain(|_, (_, t)| now.saturating_duration_since(*t) < Duration::from_secs(30));
     }
 }
 
@@ -1209,6 +1237,35 @@ pub(crate) mod tests {
         assert_eq!(v.take_fetches().len(), 1, "retried after 1 s");
         v.sweep(t + Duration::from_millis(4300));
         assert!(v.take_fetches().is_empty(), "backoff doubled to 2 s");
+    }
+
+    #[test]
+    fn an_idle_entity_of_a_streaming_holder_is_no_gap_but_a_silent_or_relet_holder_is() {
+        // W3code-4: a Cell's delta omits unchanged entities, so an idle entity's "update" is its holder's frame.
+        let w = world();
+        let t = Instant::now();
+        let mut v = AuthorityView::new(AuthorityConfig::default());
+        let (idle, other) = (eid(70), eid(71));
+        seeded(&mut v, &w, idle, 1, Vec3::new(1.0, 1.0, 0.0), t);
+        seeded(&mut v, &w, other, 2, Vec3::new(300.0, 1.0, 0.0), t);
+        // Cell 1 streams (empty frames) under the verified lease for 10 s; Cell 2 is silent.
+        let mut now = t;
+        for _ in 0..100 {
+            now += Duration::from_millis(100);
+            v.heard_from(CellId::new(1), LeaseEpoch::new(1), now);
+            v.sweep(now);
+        }
+        assert!(v.holder(idle).is_some(), "an idle entity of a live holder is not a gap");
+        assert!(v.holder(other).is_none(), "an entity of a silent holder is a gap");
+        let fetched: Vec<EntityId> = v.take_fetches().iter().map(|f| f.entity).collect();
+        assert!(fetched.contains(&other) && !fetched.contains(&idle), "{fetched:?}");
+        // The same Cell under another lease (re-let after a crash) does not vouch for the old holder's entities.
+        for _ in 0..30 {
+            now += Duration::from_millis(100);
+            v.heard_from(CellId::new(1), LeaseEpoch::new(2), now);
+            v.sweep(now);
+        }
+        assert!(v.holder(idle).is_none(), "a re-let Cell's frames are no update");
     }
 
     #[test]

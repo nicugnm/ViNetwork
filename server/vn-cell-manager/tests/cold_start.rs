@@ -76,6 +76,30 @@ fn decide(cands: &[Candidate]) -> EntityDecision {
     p.decisions[&e(7)]
 }
 
+/// FZ-27 reproducer `cold-start-order-dependent` (wave-3 hand-off): an Offer copy and a tombstone of one entity in
+/// one batch (same Cell, same tick). Before the fix the contested branch broke the (tick, Cell) tie by iteration
+/// order: `Dead` in one order, a contested `Resolve` in the other. The decision must not depend on the order.
+#[test]
+fn a_tick_and_cell_tie_is_decided_the_same_in_every_order() {
+    let copy = Candidate {
+        lease_epoch: LeaseEpoch::new(1),
+        ..offer_copy(A, 2, C, 9, 261)
+    };
+    let tomb = Candidate {
+        lease_epoch: LeaseEpoch::new(1),
+        ..cand(A, 3, 261, CandidateKind::Tombstone)
+    };
+    let forward = decide(&[copy, tomb]);
+    let reversed = decide(&[tomb, copy]);
+    assert_eq!(forward, reversed, "order-dependent cold start");
+    // The tombstone is the holder's later decision (epoch 3 over the copy's 2): the entity stays despawned.
+    assert_eq!(forward, EntityDecision::Dead);
+    // Two records of one batch tie on (tick, Cell, epoch): the link kind decides, in every order.
+    let held = record(B, 4, 300, LinkKind::Held);
+    let fresh = record(B, 4, 300, LinkKind::Fresh);
+    assert_eq!(decide(&[held, fresh]), decide(&[fresh, held]));
+}
+
 #[test]
 fn a_single_record_keeps_its_cell_and_epoch() {
     assert_eq!(

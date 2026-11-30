@@ -13,7 +13,8 @@
 //! | [`stats`] | tick-duration histograms (M1 gate: tick p99 < 15 ms) | contracts §5.18 |
 //! | [`ring`] | crash rings: attribution of uncatchable faults, read by `cm` (Q5) | ADR-0001 rev 4 §4 I3 |
 //! | [`supervisor`], [`child`], [`control`] | the production layout: death table, enrollment relay, TD4 gate | ADR-0001 rev 4 §4 I5 |
-//! | [`front`] | the HTTPS `/join` front (`vn-front`) over `auth`'s `JoinService` and the identity providers | contracts §3.1, §5.20 J1, T4, T5 |
+//! | [`front`], [`front_child`] | the HTTPS `/join` front (`vn-front`) over `auth`'s `JoinService` and the identity providers (one process, or the `front` child over an auth lane) | contracts §3.1, §5.20 J1, T4, T5 |
+//! | [`lane`] | auth lanes: session ends and live reports (gateway → `auth`), connect-token keys, `front` → `auth` requests | ADR-0001 I5; W3secu-1 |
 //! | [`resources`], [`scripts`], [`assets`] | resources in the live world: built bundles, sim executors, client bundles over HTTPS, hot reload | contracts §5.1, §5.6; ADR-0004 |
 //!
 //! Dependency rule (B2): only this crate depends on every role crate.
@@ -28,12 +29,16 @@ pub mod assets;
 #[allow(unsafe_code)]
 pub mod child;
 pub mod cli;
+pub mod clock;
 pub mod config;
 #[cfg(unix)]
 pub mod control;
 pub mod dev;
 pub mod edge;
 pub mod front;
+#[cfg(unix)]
+pub mod front_child;
+pub mod lane;
 pub mod plan;
 pub mod resources;
 #[cfg(unix)]

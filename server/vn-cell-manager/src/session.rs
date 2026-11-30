@@ -7,9 +7,12 @@
 //!   revocations and expiries are. After a cell-manager restart every session is unknown, so the restart instant
 //!   counts as every node's last acknowledgement: nothing is reassigned until 6 s after the restart, by which time
 //!   every old holder has fenced itself (4 s).
+//! - A node whose **process exited** (the supervisor's report, B11) can no longer act on a lease, so its Cells are
+//!   reassignable at once, also right after a cell-manager restart ([`NodeSessions::exited`]). A node removed for
+//!   any other reason (deny-listed while possibly alive) keeps its last acknowledgement for the 6 s rule.
 //! - Leases use **local monotonic time** (B8); [`Clock`] makes it injectable so tests are deterministic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,7 +38,8 @@ pub fn must_self_fence(last_ack: Instant, now: Instant) -> bool {
 pub trait Clock: Send + Sync + std::fmt::Debug + 'static {
     /// Local monotonic time (leases, B8).
     fn now(&self) -> Instant;
-    /// Wall-clock time (ticks are derived from it and the world's t0).
+    /// Wall-clock time: t0 (display), expiries. Never ticks (W3code-1: ticks run on the cluster timeline, local
+    /// monotonic time from the logged clock mark or the adopted epoch).
     fn wall(&self) -> UnixMillis;
 }
 
@@ -58,6 +62,8 @@ pub struct ManualClock {
     base: Instant,
     wall_base: UnixMillis,
     offset: Mutex<Duration>,
+    /// Wall-clock steps (ms, signed) that the monotonic clock does not see.
+    wall_step: Mutex<i64>,
 }
 
 impl ManualClock {
@@ -67,7 +73,16 @@ impl ManualClock {
             base: Instant::now(),
             wall_base: wall,
             offset: Mutex::new(Duration::ZERO),
+            wall_step: Mutex::new(0),
         }
+    }
+    /// Steps only the wall clock by `ms` (negative: back), as NTP or a hypervisor does (W3code-1 tests).
+    pub fn step_wall(&self, ms: i64) {
+        let mut s = self
+            .wall_step
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *s = s.saturating_add(ms);
     }
     /// Advances both clocks by `d`.
     pub fn advance(&self, d: Duration) {
@@ -77,6 +92,10 @@ impl ManualClock {
     fn offset(&self) -> Duration {
         *self.offset.lock().unwrap_or_else(PoisonError::into_inner)
     }
+    /// Monotonic time advanced so far.
+    pub fn elapsed(&self) -> Duration {
+        self.offset()
+    }
 }
 
 impl Clock for ManualClock {
@@ -84,7 +103,12 @@ impl Clock for ManualClock {
         self.base.checked_add(self.offset()).unwrap_or(self.base)
     }
     fn wall(&self) -> UnixMillis {
-        self.wall_base.saturating_add(self.offset())
+        let w = self.wall_base.saturating_add(self.offset());
+        let step = *self
+            .wall_step
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        UnixMillis::new(w.get().saturating_add_signed(step))
     }
 }
 
@@ -115,6 +139,10 @@ struct Session {
 pub struct NodeSessions {
     started_at: Instant,
     sessions: BTreeMap<NodeId, Session>,
+    /// Last acknowledgements of removed nodes (bounded by [`MAX_SESSIONS`]; the oldest NodeId goes first).
+    gone: BTreeMap<NodeId, Instant>,
+    /// Nodes whose process is known to have exited (bounded by [`MAX_SESSIONS`]).
+    exited: BTreeSet<NodeId>,
 }
 
 impl NodeSessions {
@@ -123,6 +151,8 @@ impl NodeSessions {
         Self {
             started_at,
             sessions: BTreeMap::new(),
+            gone: BTreeMap::new(),
+            exited: BTreeSet::new(),
         }
     }
 
@@ -147,6 +177,7 @@ impl NodeSessions {
         if self.sessions.len() >= MAX_SESSIONS {
             return Err(HeartbeatError::Full);
         }
+        self.gone.remove(&node);
         self.sessions.insert(
             node,
             Session {
@@ -157,11 +188,13 @@ impl NodeSessions {
         Ok(())
     }
 
-    /// The last acknowledgement of `node`; the cell manager's start if it never heartbeated since.
+    /// The last acknowledgement of `node` (also of a removed node); the cell manager's start if it never
+    /// heartbeated since.
     pub fn last_ack(&self, node: NodeId) -> Instant {
-        self.sessions
-            .get(&node)
-            .map_or(self.started_at, |s| s.last_ack)
+        self.sessions.get(&node).map_or_else(
+            || self.gone.get(&node).copied().unwrap_or(self.started_at),
+            |s| s.last_ack,
+        )
     }
 
     /// True while `node`'s leases are renewed (`now − last_ack ≤ TTL`).
@@ -171,9 +204,10 @@ impl NodeSessions {
             .is_some_and(|s| now.saturating_duration_since(s.last_ack) <= LEASE_TTL)
     }
 
-    /// True once `node`'s leases may be given to another node (`now − last_ack ≥ 6 s`).
+    /// True once `node`'s leases may be given to another node: its process exited, or `now − last_ack ≥ 6 s`.
     pub fn may_reassign(&self, node: NodeId, now: Instant) -> bool {
-        now.saturating_duration_since(self.last_ack(node)) >= REASSIGN_AFTER
+        self.exited.contains(&node)
+            || now.saturating_duration_since(self.last_ack(node)) >= REASSIGN_AFTER
     }
 
     /// Nodes in `candidates` whose TTL ran out at `now` (never acknowledged since the start counts from the start).
@@ -189,9 +223,25 @@ impl NodeSessions {
             .collect()
     }
 
-    /// Forgets `node` (deny-listed or expired).
+    /// Forgets `node`'s session (deny-listed or expired). Its last acknowledgement is kept for the reassignment
+    /// rule: a deny-listed node may still be running until it fences itself.
     pub fn remove(&mut self, node: NodeId) {
-        self.sessions.remove(&node);
+        if let Some(s) = self.sessions.remove(&node) {
+            if self.gone.len() >= MAX_SESSIONS {
+                self.gone.pop_first();
+            }
+            self.gone.insert(node, s.last_ack);
+        }
+    }
+
+    /// `node`'s process exited (the supervisor saw it, B11): its session ends and its leases are reassignable at
+    /// once, whenever this cell manager started.
+    pub fn exited(&mut self, node: NodeId) {
+        self.remove(node);
+        if self.exited.len() >= MAX_SESSIONS {
+            self.exited.pop_first();
+        }
+        self.exited.insert(node);
     }
 
     /// Number of sessions.
@@ -222,6 +272,38 @@ mod tests {
         assert!(must_self_fence(t0, at(4)));
         assert!(!s.may_reassign(n, at(5)));
         assert!(s.may_reassign(n, at(6)));
+    }
+
+    /// F1 NEEDS (wave-3 hand-off): after a cell-manager restart, a node the supervisor reported as exited was only
+    /// reassignable 6 s after the restart (no session, so the restart counted as its last acknowledgement); the
+    /// cm/store-kill entity restore waited for it. Its process is gone, so its Cells are reassignable at once.
+    #[test]
+    fn an_exited_node_is_reassignable_at_once_even_right_after_a_restart() {
+        let t0 = Instant::now();
+        let mut s = NodeSessions::new(t0);
+        let n = NodeId::new(9);
+        assert!(!s.may_reassign(n, t0 + Duration::from_secs(1)));
+        s.exited(n);
+        assert!(s.may_reassign(n, t0));
+        assert!(!s.is_live(n, t0));
+    }
+
+    /// A node removed while possibly alive (deny-listed) keeps its last acknowledgement: before, removing the session
+    /// made the cell manager's start its last acknowledgement, so a long-running cell manager reassigned its Cells at
+    /// once, before the node had fenced itself (4 s).
+    #[test]
+    fn a_removed_node_keeps_its_last_ack_for_reassignment() {
+        let t0 = Instant::now();
+        let mut s = NodeSessions::new(t0);
+        let n = NodeId::new(4);
+        let ack = t0 + Duration::from_secs(100);
+        s.heartbeat(n, 1, ack).unwrap();
+        s.remove(n);
+        assert!(!s.may_reassign(n, ack + Duration::from_secs(1)));
+        assert!(s.may_reassign(n, ack + REASSIGN_AFTER));
+        // A later session of the same node starts over.
+        s.heartbeat(n, 2, ack + Duration::from_secs(2)).unwrap();
+        assert_eq!(s.last_ack(n), ack + Duration::from_secs(2));
     }
 
     #[test]

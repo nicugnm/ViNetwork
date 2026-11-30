@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `vn doctor`: local checks of a world directory and this host (contracts TD4, §5.7, RES-6; T4secu-13).
+//! `vn doctor`: local checks of a world directory and this host (contracts TD4, §5.7, B10, RES-6, RES-9; T4secu-13).
 //!
 //! | Check | Fails when |
 //! |---|---|
 //! | `world.dir` | the world directory is missing, a symlink, not owned by this user, or open to group/others |
-//! | `world.config` | `world.toml` does not parse |
+//! | `world.config` | `world.toml` does not parse (the sections `vn doctor` reads; vn-server validates the rest at start) |
 //! | `perm.secrets`, `perm.data`, `perm.run` | an entry is a symlink, not owned by this user, or open to group/others |
 //! | `root-key` | the offline root CA key (`offline/root-ca.key.pem`) or another private key lies in the world directory outside `secrets/` (production: fail; dev: warning) |
-//! | `exposure.bind` | (warnings only) the edge listens beyond loopback, or `public` disagrees with the bind |
+//! | `exposure.bind` | (warnings only) the edge listens beyond loopback, `public` disagrees with the bind, or a dev world is reachable beyond loopback (`vn dev --lan` has no barrier, W3secu-8) |
 //! | `env.secrets` | an environment variable carries key material (contracts §5.7: never in config, environment or argv) |
-//! | `sandbox.landlock` | (Linux) no Landlock: a fail for public worlds, a warning otherwise; ABI < 3 / < 6 warn (truncate, signals) |
+//! | `ca.expiry` | the intermediate (`secrets/ca/`) or root CA certificate has expired (warning 30 / 180 days ahead) ([`cert`]) |
+//! | `sandbox.landlock` | (Linux) no Landlock, or an ABI below 3, on a public world (vn-server refuses its public exposure); a warning otherwise and below ABI 6 |
 //! | `sandbox.self-test` | `vn-server self-test` refuses public exposure on a public world (warning on a loopback world) |
+//! | `hosting.*` | `--hosting`: uid, groups, other tenants, filesystem, secret modes, Yama, seccomp, cgroup ([`hosting`]) |
+//! | `exposure.*` | `--exposure`: front, live listeners, relay pools, direct egress, DNS and CAA from `deploy.toml` ([`exposure`]) |
 //!
-//! Exit status 1 when any check fails. Values of environment variables are never printed.
+//! Exit status 1 when any check fails. Values of environment variables are never printed. The host facts come from
+//! [`host::Host`], which tests point at fixture trees.
+
+mod cert;
+mod dns;
+mod exposure;
+pub mod host;
+mod hosting;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -20,6 +30,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::world;
+use host::Host;
 
 /// A check's outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +110,138 @@ pub fn render(checks: &[Check]) -> String {
 /// True if any check failed.
 pub fn failed(checks: &[Check]) -> bool {
     checks.iter().any(|c| c.status == Status::Fail)
+}
+
+/// The parts of `world.toml` `vn doctor` reads. vn-server's config has more sections (`[map]`, `[cluster]`,
+/// `[resources]`, `[front]`, `[identity]`, ...), so this view ignores what it does not need instead of refusing it
+/// (the strict reader is vn-server's, at start).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorldView {
+    /// `[world] id`.
+    pub id: String,
+    /// `[world] name`.
+    pub name: String,
+    /// `[world] profile`.
+    pub profile: world::Profile,
+    /// `[edge] bind` (vn-server's default when absent).
+    pub edge_bind: Option<SocketAddr>,
+    /// `[edge] bind` as written.
+    pub edge_bind_raw: String,
+    /// `[edge] public`: the operator's intent (TD4 decides from the bind).
+    pub edge_public: bool,
+    /// `[front] bind` (absent or empty: no front).
+    pub front_bind: Option<SocketAddr>,
+    /// Resources granted `http` in `[resources.grants]`.
+    pub http_resources: Vec<String>,
+    /// Resources granted a `plugin:` capability.
+    pub plugin_resources: Vec<String>,
+}
+
+/// `[edge] bind` when `world.toml` names none (vn-server's `DEFAULT_EDGE_BIND`).
+const DEFAULT_EDGE_BIND: &str = world::DEFAULT_EDGE_BIND;
+/// Largest `world.toml` read (vn-server's limit).
+const MAX_CONFIG_BYTES: u64 = 1 << 20;
+/// The lowest Landlock ABI vn-server accepts as a barrier for public exposure (vn-server
+/// `sandbox::MIN_PUBLIC_LANDLOCK_ABI`: `truncate(2)` is mediated from ABI 3).
+pub const MIN_PUBLIC_LANDLOCK_ABI: u32 = 3;
+
+impl WorldView {
+    /// Parses `world.toml` text.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let v: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+        let format = v
+            .get("format")
+            .and_then(toml::Value::as_integer)
+            .ok_or("format is missing")?;
+        if format != i64::from(world::CONFIG_FORMAT) {
+            return Err(format!("unsupported config format {format}"));
+        }
+        let section = |name: &str| -> Result<Option<&toml::Table>, String> {
+            match v.get(name) {
+                None => Ok(None),
+                Some(toml::Value::Table(t)) => Ok(Some(t)),
+                Some(_) => Err(format!("[{name}] is not a table")),
+            }
+        };
+        let w = section("world")?.ok_or("[world] is missing")?;
+        let text_of =
+            |t: &toml::Table, k: &str| t.get(k).and_then(toml::Value::as_str).map(str::to_owned);
+        let id = text_of(w, "id").ok_or("world.id is missing")?;
+        world::parse_world_id(&id).ok_or("world.id must be 16 hex digits")?;
+        let name = text_of(w, "name").ok_or("world.name is missing")?;
+        world::validate_name(&name)?;
+        let profile = match text_of(w, "profile").as_deref() {
+            Some("dev") => world::Profile::Dev,
+            Some("production") => world::Profile::Production,
+            other => return Err(format!("world.profile {other:?} is not dev or production")),
+        };
+        let edge = section("edge")?;
+        let edge_bind_raw = edge
+            .and_then(|e| text_of(e, "bind"))
+            .unwrap_or_else(|| DEFAULT_EDGE_BIND.to_owned());
+        let edge_bind = edge_bind_raw.parse::<SocketAddr>().ok();
+        let edge_public = edge
+            .and_then(|e| e.get("public"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false);
+        let front_bind = match section("front")?.and_then(|f| text_of(f, "bind")) {
+            None => None,
+            Some(b) if b.trim().is_empty() => None,
+            Some(b) => Some(
+                b.trim()
+                    .parse::<SocketAddr>()
+                    .map_err(|e| format!("front.bind {b:?}: {e}"))?,
+            ),
+        };
+        let mut http_resources = Vec::new();
+        let mut plugin_resources = Vec::new();
+        if let Some(g) = section("resources")?
+            .and_then(|r| r.get("grants"))
+            .and_then(toml::Value::as_table)
+        {
+            for (res, caps) in g {
+                let caps: Vec<&str> = caps
+                    .as_array()
+                    .map(|a| a.iter().filter_map(toml::Value::as_str).collect())
+                    .unwrap_or_default();
+                if caps.contains(&"http") {
+                    http_resources.push(res.clone());
+                }
+                if caps.iter().any(|c| c.starts_with("plugin:")) {
+                    plugin_resources.push(res.clone());
+                }
+            }
+        }
+        Ok(Self {
+            id,
+            name,
+            profile,
+            edge_bind,
+            edge_bind_raw,
+            edge_public,
+            front_bind,
+            http_resources,
+            plugin_resources,
+        })
+    }
+
+    /// Reads `<world>/world.toml` (bounded).
+    pub fn load(world_dir: &Path) -> Result<Self, String> {
+        let path = world_dir.join(world::CONFIG_FILE);
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if meta.len() > MAX_CONFIG_BYTES {
+            return Err(format!("larger than {MAX_CONFIG_BYTES} bytes"));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        Self::parse(&text)
+    }
+
+    /// TD4: the internet reaches the world when any listener is beyond loopback.
+    #[must_use]
+    pub fn is_public(&self) -> bool {
+        self.edge_bind.is_some_and(|a| !a.ip().is_loopback())
+            || self.front_bind.is_some_and(|a| !a.ip().is_loopback())
+    }
 }
 
 #[cfg(unix)]
@@ -225,17 +368,34 @@ fn stray_private_keys(world_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-fn bind_check(cfg: &world::WorldConfig) -> Check {
-    let Ok(addr) = cfg.edge.bind.parse::<SocketAddr>() else {
+fn bind_check(view: &WorldView) -> Check {
+    let Some(addr) = view.edge_bind else {
         return check(
             "exposure.bind",
             Status::Fail,
-            format!("edge.bind {:?} is not an address", cfg.edge.bind),
+            format!("edge.bind {:?} is not an address", view.edge_bind_raw),
         );
     };
+    // W3secu-8: `vn dev --lan` runs a dev world as one process with no sandbox and no self-test, so the TD4 gate the
+    // production wording below promises does not exist for it.
+    if view.profile == world::Profile::Dev && view.is_public() {
+        let front = view
+            .front_bind
+            .map_or_else(String::new, |f| format!(", front {f}"));
+        return check(
+            "exposure.bind",
+            Status::Warn,
+            format!(
+                "dev world reachable beyond loopback (edge {addr}{front}): `vn dev --lan` runs it as one unsandboxed \
+                 process without the self-test, so a bug reachable from the network gets every key of the world \
+                 (W3secu-8). Use it only on a trusted network, or start the child layout (`vn dev --lan -- \
+                 --children`) so the TD4 gate applies"
+            ),
+        );
+    }
     let ip = addr.ip();
     if ip.is_loopback() {
-        if cfg.edge.public {
+        if view.edge_public {
             check(
                 "exposure.bind",
                 Status::Warn,
@@ -259,7 +419,7 @@ fn bind_check(cfg: &world::WorldConfig) -> Check {
                  a barrier; prefer one address"
             ),
         )
-    } else if cfg.edge.public {
+    } else if view.edge_public {
         check(
             "exposure.bind",
             Status::Ok,
@@ -276,10 +436,16 @@ fn bind_check(cfg: &world::WorldConfig) -> Check {
     }
 }
 
-/// Environment variables that look like key material (names only).
-pub fn secret_env_names(vars: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
+/// Environment variables that look like key material (names only, lossy UTF-8). Takes `OsString`s because the
+/// environment is not ours: `std::env::vars()` panics on a name or value that is not UTF-8, so `run` passes
+/// `std::env::vars_os()`.
+pub fn secret_env_names(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for (k, v) in vars {
+        let k = k.to_string_lossy().into_owned();
+        let v = v.to_string_lossy();
         let up = k.to_ascii_uppercase();
         let pointer = ["_FILE", "_PATH", "_DIR", "_SOCKET", "_HOME", "_BIN"]
             .iter()
@@ -296,83 +462,56 @@ pub fn secret_env_names(vars: impl IntoIterator<Item = (String, String)>) -> Vec
     out
 }
 
-/// The kernel's Landlock ABI, probed by creating (never applying) a ruleset per ABI level.
-#[cfg(target_os = "linux")]
-pub fn landlock_abi() -> Option<u8> {
-    use landlock::{
-        ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr, Scope,
-    };
-    let fs = |abi: ABI| {
-        Ruleset::default()
-            .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(AccessFs::from_all(abi))
-            .and_then(|r| r.create())
-            .is_ok()
-    };
-    let net = || {
-        Ruleset::default()
-            .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(AccessNet::from_all(ABI::V4))
-            .and_then(|r| r.create())
-            .is_ok()
-    };
-    let scope = || {
-        Ruleset::default()
-            .set_compatibility(CompatLevel::HardRequirement)
-            .scope(Scope::from_all(ABI::V6))
-            .and_then(|r| r.create())
-            .is_ok()
-    };
-    if !fs(ABI::V1) {
-        return None;
+/// Landlock on this host. A public world needs ABI >= [`MIN_PUBLIC_LANDLOCK_ABI`]: below it vn-server refuses
+/// public exposure (fail closed), so `vn doctor` fails instead of only warning.
+fn landlock_check(host: &Host, public: bool) -> Check {
+    if !cfg!(target_os = "linux") && host.is_live() {
+        return check("sandbox.landlock", Status::Skip, "not Linux");
     }
-    let mut abi = 1;
-    if fs(ABI::V2) {
-        abi = 2;
-    }
-    if abi == 2 && fs(ABI::V3) {
-        abi = 3;
-    }
-    if abi == 3 && net() {
-        abi = 4;
-    }
-    if abi == 4 && fs(ABI::V5) {
-        abi = 5;
-    }
-    if abi == 5 && scope() {
-        abi = 6;
-    }
-    Some(abi)
-}
-
-fn landlock_check(public: bool) -> Check {
-    #[cfg(target_os = "linux")]
-    {
-        match landlock_abi() {
-            None => check(
-                "sandbox.landlock",
-                if public { Status::Fail } else { Status::Warn },
-                "Landlock is not available: without it (or distinct uids) public exposure is refused (TD4)",
-            ),
-            Some(n) if n < 3 => check(
-                "sandbox.landlock",
-                Status::Warn,
-                format!(
-                    "Landlock ABI {n}: truncate(2) is not mediated (ABI 3) and signals are not scoped (ABI 6)"
-                ),
-            ),
-            Some(n) if n < 6 => check(
-                "sandbox.landlock",
-                Status::Warn,
-                format!("Landlock ABI {n}: signals to siblings are not scoped (ABI 6)"),
-            ),
-            Some(n) => check("sandbox.landlock", Status::Ok, format!("Landlock ABI {n}")),
+    let lsm_hint = match host.read("/sys/kernel/security/lsm", 4096) {
+        Some(l) if !l.split(',').any(|m| m.trim() == "landlock") => {
+            format!(
+                " (the active LSMs are {:?}: add landlock to the lsm= boot parameter)",
+                l.trim()
+            )
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = public;
-        check("sandbox.landlock", Status::Skip, "not Linux")
+        _ => String::new(),
+    };
+    let sev = |public_fails: bool| {
+        if public && public_fails {
+            Status::Fail
+        } else {
+            Status::Warn
+        }
+    };
+    match host.landlock_abi {
+        None => check(
+            "sandbox.landlock",
+            sev(true),
+            format!(
+                "Landlock is not available{lsm_hint}: without it (or distinct uids) public exposure is refused (TD4)"
+            ),
+        ),
+        Some(n) if n < MIN_PUBLIC_LANDLOCK_ABI => check(
+            "sandbox.landlock",
+            sev(true),
+            format!(
+                "Landlock ABI {n}: truncate(2) is not mediated before ABI {MIN_PUBLIC_LANDLOCK_ABI} (Linux 6.2), so \
+                 vn-server refuses public exposure (TD4)"
+            ),
+        ),
+        Some(n) if n < 6 => check(
+            "sandbox.landlock",
+            Status::Warn,
+            format!(
+                "Landlock ABI {n}: signals to siblings are not scoped (ABI 6); seccomp's own-pid rules cover them"
+            ),
+        ),
+        Some(n) => check(
+            "sandbox.landlock",
+            Status::Ok,
+            format!("Landlock ABI {n} or later"),
+        ),
     }
 }
 
@@ -483,8 +622,20 @@ fn run_with_timeout(
     }
 }
 
-/// Runs every check.
+/// Wall-clock seconds now (day-granular checks only, so a stepped clock does not matter).
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Runs every check on this machine.
 pub fn run(o: &Options) -> Vec<Check> {
+    run_with(o, &Host::live())
+}
+
+/// Runs every check against `host`.
+pub fn run_with(o: &Options, host: &Host) -> Vec<Check> {
     let mut out = Vec::new();
     let w = &o.world;
     match std::fs::symlink_metadata(w) {
@@ -505,22 +656,20 @@ pub fn run(o: &Options) -> Vec<Check> {
             )),
         },
     }
-    let cfg = std::fs::read_to_string(w.join(world::CONFIG_FILE))
-        .map_err(|e| e.to_string())
-        .and_then(|t| world::WorldConfig::parse(&t));
-    let (profile, public) = match &cfg {
-        Ok(c) => {
+    let view = WorldView::load(w);
+    let (profile, public) = match &view {
+        Ok(v) => {
             out.push(check(
                 "world.config",
                 Status::Ok,
                 format!(
                     "world {} ({}), profile {}",
-                    c.world.id,
-                    c.world.name,
-                    c.world.profile.as_str()
+                    v.id,
+                    v.name,
+                    v.profile.as_str()
                 ),
             ));
-            (Some(c.world.profile), c.edge.public)
+            (Some(v.profile), v.is_public())
         }
         Err(e) => {
             out.push(check(
@@ -554,10 +703,10 @@ pub fn run(o: &Options) -> Vec<Check> {
             ),
         ));
     }
-    if let Ok(c) = &cfg {
-        out.push(bind_check(c));
+    if let Ok(v) = &view {
+        out.push(bind_check(v));
     }
-    let leaked = secret_env_names(std::env::vars());
+    let leaked = secret_env_names(std::env::vars_os());
     if leaked.is_empty() {
         out.push(check(
             "env.secrets",
@@ -575,21 +724,18 @@ pub fn run(o: &Options) -> Vec<Check> {
             ),
         ));
     }
-    out.push(landlock_check(public));
-    out.push(self_test_check(o, public));
-    if o.exposure {
-        out.push(check(
-            "exposure.paths",
-            Status::Skip,
-            "relay links, web pool, DNS and port-forward checks: TODO(M3) (contracts RES-9)",
-        ));
-    }
+    out.push(cert::expiry_check(w, unix_now()));
+    out.push(landlock_check(host, public));
+    let self_test = self_test_check(o, public);
+    // The self-test ran as this process's child, under the same seccomp filter: a pass proves an outer filter
+    // (a container or service profile) lets the children sandbox themselves.
+    let self_test_passed = self_test.status == Status::Ok;
+    out.push(self_test);
     if o.hosting {
-        out.push(check(
-            "hosting",
-            Status::Skip,
-            "multi-tenant hosting checks (cgroups, shared caches, tenant separation): TODO(M3) (contracts §3.3)",
-        ));
+        out.extend(hosting::checks(host, w, self_test_passed));
+    }
+    if o.exposure {
+        out.extend(exposure::checks(host, w, view.as_ref().ok()));
     }
     out
 }
@@ -600,25 +746,104 @@ mod tests {
 
     #[test]
     fn secret_like_environment_is_named_never_printed() {
-        let vars = vec![
-            (
-                "VN_OPERATOR_KEY_FILE".to_owned(),
-                "/home/op/key.pem".to_owned(),
-            ),
-            (
-                "VN_TOKEN_KEY".to_owned(),
-                "0123456789abcdef0123456789abcdef".to_owned(),
-            ),
-            (
-                "ROOT".to_owned(),
-                "-----BEGIN PRIVATE KEY-----\nabc".to_owned(),
-            ),
-            ("PATH".to_owned(), "/usr/bin".to_owned()),
-            ("KEYBOARD".to_owned(), "us".to_owned()),
-        ];
+        let vars = [
+            ("VN_OPERATOR_KEY_FILE", "/home/op/key.pem"),
+            ("VN_TOKEN_KEY", "0123456789abcdef0123456789abcdef"),
+            ("ROOT", "-----BEGIN PRIVATE KEY-----\nabc"),
+            ("PATH", "/usr/bin"),
+            ("KEYBOARD", "us"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()));
         assert_eq!(
             secret_env_names(vars),
             vec!["ROOT".to_owned(), "VN_TOKEN_KEY".to_owned()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_environment_is_read_not_a_panic() {
+        // Before the fix `run` fed `std::env::vars()`, which panics on a name or value that is not UTF-8, so one
+        // such variable in the operator's environment aborted `vn doctor`. Names are reported lossily.
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+        let vars = vec![
+            (
+                OsString::from_vec(b"LANG_\xff".to_vec()),
+                OsString::from_vec(b"\xfe\xff".to_vec()),
+            ),
+            (
+                OsString::from_vec(b"VN_\xffSECRET".to_vec()),
+                OsString::from_vec(b"0123456789abcdef0123\xff".to_vec()),
+            ),
+            (
+                OsString::from("X"),
+                OsString::from_vec(b"\xff-----BEGIN PRIVATE KEY-----".to_vec()),
+            ),
+        ];
+        assert_eq!(
+            secret_env_names(vars),
+            vec!["VN_\u{fffd}SECRET".to_owned(), "X".to_owned()]
+        );
+        // The live environment goes through the same path.
+        let _ = secret_env_names(std::env::vars_os());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_runs_with_a_non_utf8_variable_in_its_environment() {
+        // End to end: this test binary re-runs itself with a non-UTF-8 variable in the environment (no `set_var`,
+        // no unsafe), and the child runs the doctor on a fresh world. With `std::env::vars()` the child panicked.
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+        const CHILD: &str = "VN_DOCTOR_TEST_NON_UTF8_CHILD";
+        const NAME: &str = "doctor::tests::doctor_runs_with_a_non_utf8_variable_in_its_environment";
+        if std::env::var_os(CHILD).is_some() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("w");
+            world::init(&world::InitOptions {
+                world_dir: dir.clone(),
+                name: "env".into(),
+                partitions: world::DEFAULT_PARTITIONS,
+                profile: world::Profile::Dev,
+                root_key: world::RootKeyOut::Default,
+                world_id: Some(vn_types::WorldId::new(5)),
+                now: vn_types::UnixMillis::new(1_900_000_000_000),
+            })
+            .unwrap();
+            let checks = run(&Options {
+                world: dir,
+                self_test: false,
+                ..Options::default()
+            });
+            let e = checks.iter().find(|c| c.name == "env.secrets").unwrap();
+            println!("CHILD-RESULT {:?} {}", e.status, e.detail);
+            return;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads", "1"])
+            .env(CHILD, "1")
+            .env(
+                OsStr::from_bytes(b"VN_\xffSECRET"),
+                OsStr::from_bytes(b"0123456789abcdef0123\xff"),
+            )
+            .env(OsStr::from_bytes(b"LC_\xfe"), OsStr::from_bytes(b"\xfe"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // The harness prints `test <name> ... ` on the same line before the child's own output.
+        let line = stdout
+            .lines()
+            .find_map(|l| l.split_once("CHILD-RESULT").map(|(_, r)| r))
+            .unwrap_or_else(|| panic!("the child did not report: {stdout}"));
+        assert!(
+            line.contains("Fail") && line.contains("VN_\u{fffd}SECRET"),
+            "{line}"
         );
     }
 
@@ -735,19 +960,49 @@ mod tests {
     }
 
     #[test]
+    fn a_dev_world_beyond_loopback_warns_that_one_process_has_no_barrier() {
+        // W3secu-8: before this check a dev world declared public on a LAN address passed as "TD4 gate applies",
+        // although `vn dev --lan` runs it as one unsandboxed process.
+        let mut v = WorldView {
+            id: "0000000000000001".into(),
+            name: "lan".into(),
+            profile: world::Profile::Dev,
+            edge_bind: "192.168.1.5:47000".parse().ok(),
+            edge_bind_raw: "192.168.1.5:47000".into(),
+            edge_public: true,
+            front_bind: None,
+            http_resources: vec![],
+            plugin_resources: vec![],
+        };
+        let c = bind_check(&v);
+        assert_eq!(c.status, Status::Warn, "{c:?}");
+        assert!(c.detail.contains("W3secu-8"), "{c:?}");
+        // A loopback edge with a front beyond loopback is reachable too.
+        v.edge_bind = "127.0.0.1:47000".parse().ok();
+        v.front_bind = "0.0.0.0:47443".parse().ok();
+        let c = bind_check(&v);
+        assert_eq!(c.status, Status::Warn, "{c:?}");
+        assert!(c.detail.contains("front 0.0.0.0:47443"), "{c:?}");
+        // The same addresses on a production world keep the TD4 wording.
+        v.profile = world::Profile::Production;
+        v.edge_bind = "192.168.1.5:47000".parse().ok();
+        let c = bind_check(&v);
+        assert_eq!(c.status, Status::Ok, "{c:?}");
+        assert!(c.detail.contains("TD4 gate applies"), "{c:?}");
+        // A loopback-only dev world is fine.
+        v.profile = world::Profile::Dev;
+        v.edge_bind = "127.0.0.1:47000".parse().ok();
+        v.edge_public = false;
+        v.front_bind = None;
+        assert_eq!(bind_check(&v).status, Status::Ok);
+    }
+
+    #[test]
     fn missing_world_fails() {
         let checks = run(&Options {
             world: PathBuf::from("/nonexistent/world"),
             ..Options::default()
         });
         assert!(failed(&checks));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn landlock_probe_does_not_restrict_this_process() {
-        let _ = landlock_abi();
-        // Still able to read anything we could read before: the probe never calls restrict_self.
-        assert!(std::fs::read_to_string("/proc/self/status").is_ok());
     }
 }

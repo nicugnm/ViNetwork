@@ -149,6 +149,10 @@ fn grid_key(space: SpaceId, p: Vec3) -> (SpaceId, i32, i32) {
 pub struct Mirror {
     entities: EntityMap<Mirrored>,
     grid: HashMap<(SpaceId, i32, i32), Vec<EntityId>, IdBuild>,
+    /// When each Cell's stream last delivered an accepted frame. A Cell publishes a delta every tick but leaves out
+    /// unchanged entities (`vn_cell_worker` stream: masked upserts), so an entity's own `updated` says nothing about
+    /// an idle entity: its Cell's last frame does (W3code-4).
+    cells_heard: HashMap<CellId, Instant, IdBuild>,
     max_entities: usize,
     rejected: u64,
 }
@@ -353,12 +357,27 @@ impl Mirror {
             .filter(move |m| m.position.distance_squared_xy(pos) <= r2)
     }
 
-    /// Drops entities not updated since `older_than` (their Cell stopped publishing them).
+    /// The Cell `cell` delivered an accepted frame now (its lease is current): every entity it reports and did not
+    /// remove is still there, changed or not.
+    pub fn heard_from(&mut self, cell: CellId, now: Instant) {
+        self.cells_heard.insert(cell, now);
+    }
+
+    /// Drops entities neither updated nor covered by a frame of their reporting Cell since `older_than` (the Cell
+    /// stopped publishing, or the gateway stopped hearing it). An idle entity of a live Cell is never dropped: the
+    /// Cell's stream omits unchanged entities (W3code-4: an idle player's own ped was pruned after 5 s and every
+    /// owner update it sent afterwards was refused as `D9.owner_only`).
     pub fn prune(&mut self, older_than: Instant) -> Vec<EntityId> {
         let stale: Vec<EntityId> = self
             .entities
             .values()
-            .filter(|m| m.updated < older_than)
+            .filter(|m| {
+                m.updated < older_than
+                    && self
+                        .cells_heard
+                        .get(&m.cell)
+                        .is_none_or(|t| *t < older_than)
+            })
             .map(|m| m.entity)
             .collect();
         for e in &stale {
@@ -366,6 +385,11 @@ impl Mirror {
                 self.grid_remove(grid_key(m.space, m.position), *e);
             }
         }
+        // Cells no longer heard and holding nothing are forgotten (bounded by the partition's Cells anyway).
+        let held: std::collections::HashSet<CellId> =
+            self.entities.values().map(|m| m.cell).collect();
+        self.cells_heard
+            .retain(|c, t| *t >= older_than || held.contains(c));
         stale
     }
 

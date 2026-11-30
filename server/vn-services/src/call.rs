@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use thiserror::Error;
-use vn_types::{LeaseEpoch, NodeId, PlayerId, SessionId};
+use vn_types::{EntityId, FencedLease, LeaseEpoch, NodeId, PlayerId, SessionId, SpaceRef};
 
 use crate::partition::{PartitionId, ServiceName};
 
@@ -97,8 +97,9 @@ impl Callers {
     }
 }
 
-/// Asserted caller context (P6). The receiver binds it to assignment (TD5); TODO(M2): receipts for player-scoped
-/// `client->service` calls (a service child asserts a player only with that player's receipt ≤30 s old).
+/// Asserted caller context (P6). The receiver binds it to assignment (TD5). Script services pass the acting player
+/// to the handler only with that player's verified receipt (contracts P6: a service child asserts a player only with
+/// that player's receipt ≤30 s old, else the call is service-originated; F-5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerContext {
     /// Kind.
@@ -111,6 +112,10 @@ pub struct CallerContext {
     pub player: Option<PlayerId>,
     /// The acting session, if any.
     pub session: Option<SessionId>,
+    /// The acting entity, if any (the TD5-bound actor of fenced calls, P4).
+    pub entity: Option<EntityId>,
+    /// The acting entity's Space, as bound by the sender's assignment.
+    pub space: Option<SpaceRef>,
 }
 
 /// One call.
@@ -134,6 +139,10 @@ pub struct ServiceCall {
     pub lease_epoch: LeaseEpoch,
     /// Absolute deadline; no turn commits after it.
     pub deadline: Instant,
+    /// `fence: lease` for `fenced` methods (P4): the service runtime requests admission before invoking.
+    pub fence: Option<FencedLease>,
+    /// A gateway receipt envelope (receipt plus attested record) for `receipt=` methods (P6).
+    pub receipt: Option<Vec<u8>>,
 }
 
 /// Why a call failed.
@@ -175,6 +184,16 @@ pub enum ServiceError {
     /// An application error from the handler (≤256 B).
     #[error("application error: {0}")]
     App(String),
+    /// A `receipt=` method's receipt is missing or refused, or a bound argument differs from the attested event
+    /// (P6); `rule` names the failed check (`P6.single_use`, `P6.bind` ...).
+    #[error("receipt rejected ({rule})")]
+    ReceiptRejected {
+        /// The failed check.
+        rule: &'static str,
+    },
+    /// A `fenced` method's lease was refused at the lease authority (P4: stale epoch, non-member, wrong Space).
+    #[error("fence refused")]
+    FenceRefused,
 }
 
 impl ServiceError {

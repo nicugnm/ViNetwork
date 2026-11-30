@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# vn-plugin-sdk: write native ViNetwork plugins in Rust (ADR-0001 rev 4 §2, ADR-0006 §5 M3, contracts §4.2, §5.3 P8).
+# A plugin crate is a cdylib that depends on this crate only: it implements the generated service traits (bindings
+# from `vn-idl plugin`), and exports its table with `export_plugin!`. The same binary runs in a plugin-host child (the
+# default) or in-process (an explicit opt-in). No dependency beyond vn-plugin (itself dependency-free by default).
+[package]
+name = "vn-plugin-sdk"
+description = "ViNetwork native plugin SDK for Rust: the runtime of the generated bindings, the export macro, the framework plugin interfaces (identity providers, connection hooks) and the fuzz driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+vn-plugin = { workspace = true }
+
+[lints]
+workspace = true

@@ -445,6 +445,18 @@ impl<P: Purpose> KeyRing<P> {
         })
     }
 
+    /// A ring whose current key is `key` (a key restored for this world boot, e.g. after an `auth` child restart),
+    /// active from `now`; rotation continues from there.
+    pub fn with_current(policy: RotationPolicy, key: Key<P>, now: UnixMillis) -> Self {
+        Self {
+            policy,
+            current: key,
+            current_since: now,
+            prepared: None,
+            previous: None,
+        }
+    }
+
     /// The key that seals now.
     pub fn current(&self) -> &Key<P> {
         &self.current

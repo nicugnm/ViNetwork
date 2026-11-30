@@ -217,6 +217,12 @@ impl<T> core::fmt::Debug for HostCompleter<T> {
 }
 
 impl<T> HostCompleter<T> {
+    /// True once the future this completes was dropped: nobody waits for the value any more (the caller gave up,
+    /// for example a service turn cancelled at its deadline). Never becomes false again.
+    pub fn is_abandoned(&self) -> bool {
+        Arc::strong_count(&self.slot) < 2
+    }
+
     /// Delivers the result.
     pub fn complete(self, value: T) {
         let waker = {

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Template: a native ViNetwork plugin in Rust (ADR-0001 rev 4 §2, ADR-0006 §5 M3). Non-normative example (D11): the
+# owner's garage table behind domain methods, over a mock database driver. Outside this repository, point
+# `vn-plugin-sdk` at the SDK you build against (crates.io or a path).
+[package]
+name = "acme-garage-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+# cdylib: the plugin the host loads; rlib: the generated fuzz targets and the tests link it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vn-plugin-sdk = { path = "../../../runtime/vn-plugin-sdk" }
+
+[build-dependencies]
+# build.rs generates the bindings from wit/ (the vn-idl plugin generator).
+vn-idl = { path = "../../../tools/vn-idl" }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

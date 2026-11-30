@@ -8,16 +8,21 @@
 //! | `store` | core | store | `secrets/store/` | `data/store/`, `data/privacy/`, `data/backups/` |
 //! | `auth` | core | auth | `secrets/auth/` | — |
 //! | `mgmt` | core | mgmt | `secrets/mgmt/` | `run/mgmt/` (socket) |
+//! | `front` | edge | front | `secrets/front/` (TLS) | `run/front/` (dev CA, origin) |
 //! | `edge` | edge | gateway (+ in-process relay) | `secrets/edge/` | `run/dev/` (dev key) |
 //! | `sim-N` | script | cell-worker | — | — |
 //!
-//! `services`, `front`, `egress` and plugin hosts are not started in M1 (`TODO(M2)`).
+//! `front` runs only when `[front] bind` is set; it is not on the bus: it reaches `auth` over an auth lane
+//! (`crate::lane`, a descriptor pair the supervisor passes to both). `services`, `egress` and plugin hosts are not
+//! started yet (`TODO(M2)`).
 //!
-//! **Restarts.** NodeIds are never reused (B11), and the role libraries take their peers' NodeIds at start
-//! (`vn_cell_worker::BindingConfig`, `vn_cell_manager::CmBusConfig::store`, the gateway's `cm` and `auth`). A dead
-//! child whose NodeId others hold therefore restarts together with exactly those holders
-//! ([`ChildKind::restarts_with`]); everyone else keeps running (TODO(M2): runtime peer updates in those crates,
-//! NEEDS in the wave-3 report, would remove the cascade).
+//! **Restarts.** NodeIds are never reused (B11). The cell worker and cell manager libraries take their peers'
+//! NodeIds at start (`vn_cell_worker::BindingConfig`, `vn_cell_manager::CmBusConfig::store`), so a dead `cm` or
+//! `store` restarts together with exactly those holders ([`ChildKind::restarts_with`]: `cm`, `store`, the workers;
+//! TODO: runtime peer updates in those crates would remove that cascade). The edge follows `auth` and the cell
+//! manager by role (the newest bus peer holding it, `crate::edge`), and `auth` keeps its session table on disk, so
+//! neither an `auth`, a `store` nor a `cm` death restarts the edge: connected clients stay connected (ADR-0001 I5
+//! death table, W3code-3). `auth` and `front` restart alone and get new auth lanes.
 
 use std::time::Duration;
 
@@ -36,6 +41,8 @@ pub enum ChildKind {
     Auth,
     /// The management socket.
     Mgmt,
+    /// The HTTPS `/join` front (only with `[front] bind`).
+    Front,
     /// Gateway (+ relay).
     Edge,
     /// A cell worker.
@@ -52,13 +59,14 @@ pub struct DeathPolicy {
 }
 
 impl ChildKind {
-    /// Every kind, in start order (supervisor → ca → cm → store → auth → mgmt → edge → script children).
-    pub const START_ORDER: [ChildKind; 7] = [
+    /// Every kind, in start order (supervisor → ca → cm → store → auth → mgmt → front → edge → script children).
+    pub const START_ORDER: [ChildKind; 8] = [
         ChildKind::Ca,
         ChildKind::Cm,
         ChildKind::Store,
         ChildKind::Auth,
         ChildKind::Mgmt,
+        ChildKind::Front,
         ChildKind::Edge,
         ChildKind::Sim,
     ];
@@ -73,6 +81,7 @@ impl ChildKind {
             ChildKind::Mgmt => 5,
             ChildKind::Edge => 6,
             ChildKind::Sim => 7,
+            ChildKind::Front => 8,
         }
     }
     /// From a wire code.
@@ -85,6 +94,7 @@ impl ChildKind {
             5 => ChildKind::Mgmt,
             6 => ChildKind::Edge,
             7 => ChildKind::Sim,
+            8 => ChildKind::Front,
             _ => return None,
         })
     }
@@ -98,6 +108,7 @@ impl ChildKind {
             ChildKind::Mgmt => "mgmt",
             ChildKind::Edge => "edge",
             ChildKind::Sim => "sim",
+            ChildKind::Front => "front",
         }
     }
     /// From a name.
@@ -114,6 +125,7 @@ impl ChildKind {
             ChildKind::Mgmt => RoleSet::single(Role::Mgmt),
             ChildKind::Edge => RoleSet::single(Role::Gateway),
             ChildKind::Sim => RoleSet::single(Role::CellWorker),
+            ChildKind::Front => RoleSet::single(Role::Front),
         }
     }
     /// Trust domain.
@@ -124,13 +136,18 @@ impl ChildKind {
             | ChildKind::Store
             | ChildKind::Auth
             | ChildKind::Mgmt => TrustDomain::Core,
-            ChildKind::Edge => TrustDomain::Edge,
+            ChildKind::Edge | ChildKind::Front => TrustDomain::Edge,
             ChildKind::Sim => TrustDomain::Script,
         }
     }
-    /// True if the child joins the bus (the `ca` and `mgmt` children answer only their control channel in M1).
+    /// True if the child joins the bus (the `ca` and `mgmt` children answer only their control channel in M1;
+    /// `front` talks to `auth` over its auth lane only).
     pub const fn on_bus(self) -> bool {
-        !matches!(self, ChildKind::Ca | ChildKind::Mgmt)
+        !matches!(self, ChildKind::Ca | ChildKind::Mgmt | ChildKind::Front)
+    }
+    /// True if the child has an auth lane to `auth` (`crate::lane`): the gateway and the front.
+    pub const fn has_auth_lane(self) -> bool {
+        matches!(self, ChildKind::Edge | ChildKind::Front)
     }
     /// True if the child writes a crash ring that `cm` reads after an abort (ADR-0001 I3: the children that run
     /// attributed client input; M1: the cell workers).
@@ -138,22 +155,18 @@ impl ChildKind {
         matches!(self, ChildKind::Sim)
     }
     /// The kinds that hold this kind's NodeId in their start configuration and so restart with it (transitively
-    /// closed: `store` names `cm`, whose holders restart too). `auth` keeps its session table through every
-    /// restart but its own.
+    /// closed: `store` names `cm`, whose holders restart too). The edge is in no set but its own: it follows `auth`
+    /// and the cell manager by role, so its clients stay connected (W3code-3). `auth` keeps its session table
+    /// through every restart, its own included (the table is snapshotted to `secrets/auth/`).
     pub const fn restarts_with(self) -> &'static [ChildKind] {
         match self {
-            // cm: store (StoreService), edge (fetches, cm key), workers (heartbeats, leases).
+            // cm: store (StoreService), workers (heartbeats, leases).
             // store: cm (CmBusConfig::store), workers (checkpoints) -> and cm's holders.
-            ChildKind::Cm | ChildKind::Store => &[
-                ChildKind::Cm,
-                ChildKind::Store,
-                ChildKind::Edge,
-                ChildKind::Sim,
-            ],
-            // auth: the gateway (SessionBind).
-            ChildKind::Auth => &[ChildKind::Auth, ChildKind::Edge],
+            ChildKind::Cm | ChildKind::Store => &[ChildKind::Cm, ChildKind::Store, ChildKind::Sim],
+            ChildKind::Auth => &[ChildKind::Auth],
             ChildKind::Ca => &[ChildKind::Ca],
             ChildKind::Mgmt => &[ChildKind::Mgmt],
+            ChildKind::Front => &[ChildKind::Front],
             ChildKind::Edge => &[ChildKind::Edge],
             ChildKind::Sim => &[ChildKind::Sim],
         }
@@ -166,6 +179,7 @@ impl ChildKind {
             ChildKind::Store => Some("store"),
             ChildKind::Auth => Some("auth"),
             ChildKind::Mgmt => Some("mgmt"),
+            ChildKind::Front => Some("front"),
             ChildKind::Edge => Some("edge"),
             ChildKind::Sim => None,
         }
@@ -178,6 +192,8 @@ impl ChildKind {
             ChildKind::Mgmt => &["run/mgmt"],
             // `assets/`: the dev assets origin's content-addressed store (client bundles, M2).
             ChildKind::Edge => &["run/dev", "assets"],
+            // The dev certificate's CA and the origin (`crate::front`).
+            ChildKind::Front => &["run/front"],
             ChildKind::Ca | ChildKind::Auth | ChildKind::Sim => &[],
         }
     }
@@ -197,16 +213,20 @@ impl ChildKind {
                 effect: "enrollment or management pause; live sessions continue",
                 rto: Duration::from_secs(2),
             },
+            ChildKind::Front => DeathPolicy {
+                effect: "HTTPS /join and /resume pause; live sessions continue",
+                rto: Duration::from_secs(2),
+            },
             ChildKind::Auth => DeathPolicy {
-                effect: "new binds pause; the gateway restarts with the new auth node",
+                effect: "new binds pause; live sessions continue and keep their avatars (the session table is restored)",
                 rto: Duration::from_secs(2),
             },
             ChildKind::Store => DeathPolicy {
-                effect: "checkpoint writes stall; cm, the gateway and the workers restart with the new store node",
+                effect: "checkpoint writes stall; cm and the workers restart with the new store node; live sessions continue",
                 rto: Duration::from_secs(5),
             },
             ChildKind::Cm => DeathPolicy {
-                effect: "every node self-fences at 4 s; the world restarts from the log",
+                effect: "every node self-fences at 4 s; cm, the store and the workers restart from the log; live sessions continue",
                 rto: Duration::from_secs(20),
             },
         }
@@ -247,11 +267,38 @@ mod tests {
             ChildKind::Store,
             ChildKind::Edge,
             ChildKind::Sim,
+            ChildKind::Front,
         ] {
             assert!(!k.restarts_with().contains(&ChildKind::Auth), "{k:?}");
         }
-        // A worker or the gateway restarts alone.
+        // A worker, the gateway, the front and auth restart alone.
         assert_eq!(ChildKind::Sim.restarts_with(), &[ChildKind::Sim]);
         assert_eq!(ChildKind::Edge.restarts_with(), &[ChildKind::Edge]);
+        assert_eq!(ChildKind::Front.restarts_with(), &[ChildKind::Front]);
+        assert_eq!(ChildKind::Auth.restarts_with(), &[ChildKind::Auth]);
+    }
+
+    #[test]
+    fn no_core_death_restarts_the_edge_so_connected_clients_stay_connected() {
+        // W3code-3 regression: an auth, store or cm death restarted the edge and kicked every client (ADR-0001 I5:
+        // live sessions continue for these deaths).
+        for k in [
+            ChildKind::Auth,
+            ChildKind::Store,
+            ChildKind::Cm,
+            ChildKind::Ca,
+            ChildKind::Mgmt,
+            ChildKind::Front,
+            ChildKind::Sim,
+        ] {
+            assert!(
+                !k.restarts_with().contains(&ChildKind::Edge),
+                "{k:?} restarts the edge"
+            );
+        }
+        // Only edge and front children have auth lanes; front is not a bus child.
+        assert!(ChildKind::Edge.has_auth_lane() && ChildKind::Front.has_auth_lane());
+        assert!(!ChildKind::Front.on_bus());
+        assert_eq!(ChildKind::Front.domain(), TrustDomain::Edge);
     }
 }

@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "acme-garage-plugin"
+version = "0.1.0"
+dependencies = [
+ "vn-idl",
+ "vn-plugin-sdk",
+]
+
+[[package]]
 name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2396,6 +2404,7 @@ version = "0.0.0"
 dependencies = [
  "criterion",
  "proptest",
+ "rustix",
  "thiserror",
  "tokio",
  "tracing",
@@ -2458,6 +2467,7 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "criterion",
+ "ed25519-dalek",
  "http",
  "http-body-util",
  "hyper",
@@ -2471,6 +2481,9 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "vn-bus",
+ "vn-receipt",
+ "vn-runtime-core",
+ "vn-services",
  "vn-types",
  "webpki-roots",
  "zeroize",
@@ -2648,6 +2661,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "vn-plugin"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "vn-idl",
+]
+
+[[package]]
+name = "vn-plugin-host"
+version = "0.0.0"
+dependencies = [
+ "criterion",
+ "libc",
+ "sha2 0.11.2",
+ "tempfile",
+ "tracing",
+ "vn-idl",
+ "vn-plugin",
+ "vn-plugin-host-fixture",
+]
+
+[[package]]
+name = "vn-plugin-host-fixture"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "vn-idl",
+ "vn-plugin-sdk",
+]
+
+[[package]]
+name = "vn-plugin-sdk"
+version = "0.0.0"
+dependencies = [
+ "vn-plugin",
+]
+
+[[package]]
 name = "vn-proto"
 version = "0.0.0"
 dependencies = [
@@ -2656,6 +2708,18 @@ dependencies = [
  "sha2 0.11.2",
  "thiserror",
  "vn-repl",
+ "vn-types",
+]
+
+[[package]]
+name = "vn-receipt"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "proptest",
+ "sha2 0.11.2",
+ "thiserror",
+ "vn-bus",
  "vn-types",
 ]
 
@@ -2721,6 +2785,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vn-seclog"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+ "vn-bus",
+ "vn-types",
+]
+
+[[package]]
 name = "vn-server"
 version = "0.0.0"
 dependencies = [
@@ -2774,9 +2853,15 @@ name = "vn-services"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "ed25519-dalek",
  "proptest",
+ "serde_json",
  "thiserror",
  "tracing",
+ "vn-bus",
+ "vn-receipt",
+ "vn-runtime-core",
+ "vn-runtime-luau",
  "vn-types",
 ]
 
@@ -2814,6 +2899,7 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "criterion",
+ "ed25519-dalek",
  "futures-util",
  "openraft",
  "postcard",
@@ -2821,6 +2907,8 @@ dependencies = [
  "rand",
  "redb",
  "serde",
+ "serde_json",
+ "sha2 0.11.2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2829,6 +2917,7 @@ dependencies = [
  "vn-repl",
  "vn-storage",
  "vn-types",
+ "zeroize",
 ]
 
 [[package]]

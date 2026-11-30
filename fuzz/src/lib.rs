@@ -84,6 +84,17 @@ pub mod networld {
     pub fn is_victim(a: &SocketAddr) -> bool {
         (0..8).any(|i| victim(i) == *a)
     }
+    /// Address `i` of a later honest client (4 of them): a player joining from an address an attacker may have
+    /// named as the source of a spoofed REBIND (T4secu-9).
+    pub fn newcomer_addr(i: u8) -> SocketAddr {
+        SocketAddr::from(([100, 64, 7, i % 4 + 1], 7_000 + u16::from(i % 4)))
+    }
+    /// The session of newcomer `i`.
+    pub fn newcomer_session(i: u8) -> u64 {
+        NEWCOMER_SESSION + u64::from(i % 4)
+    }
+    /// First session of the later honest clients ([`newcomer_addr`]).
+    pub const NEWCOMER_SESSION: u64 = 101;
 
     /// The server's connect-token key.
     pub fn token_key() -> Key {
@@ -153,6 +164,8 @@ pub mod networld {
         pub live: HashMap<u64, i64>,
         /// The honest client's id once connected.
         pub honest_id: Option<ClientId>,
+        /// Later honest clients (each with a valid token for its own session) and their addresses.
+        pub newcomers: Vec<(u64, SocketAddr, Client)>,
     }
 
     impl World {
@@ -175,6 +188,8 @@ pub mod networld {
                     ticket_lifetime_secs: 3600,
                 });
             }
+            // Deterministic: token expiry follows the harness's simulated instants, never the host's wall clock.
+            cfg.wall_clock = vn_net::WallClock::Simulated;
             let server = match Server::new(cfg, t0, START_UNIX) {
                 Ok(s) => s,
                 Err(e) => panic!("harness server config refused: {e:?}"),
@@ -199,7 +214,37 @@ pub mod networld {
                 events: Vec::new(),
                 live: HashMap::new(),
                 honest_id: None,
+                newcomers: Vec::new(),
             }
+        }
+
+        /// Unix seconds of the gateway's simulated clock now.
+        pub fn unix_now(&self) -> u64 {
+            START_UNIX.saturating_add(self.now.saturating_duration_since(self.t0).as_secs())
+        }
+
+        /// Starts a later honest client for `session` at `addr` with a fresh valid token; false if its token could
+        /// not be made or the address or session is taken.
+        pub fn add_newcomer(&mut self, session: u64, addr: SocketAddr) -> bool {
+            if self
+                .newcomers
+                .iter()
+                .any(|(s, a, _)| *s == session || *a == addr)
+            {
+                return false;
+            }
+            let create = self.unix_now().max(START_UNIX.saturating_add(1));
+            let Some(t) = token(&token_key(), session, create, 30, session) else {
+                return false;
+            };
+            let mut cc = ClientConfig::new(PROTOCOL_ID);
+            cc.rng_seed = Some([session as u8; 32]);
+            let mut c = Client::new(cc);
+            if c.connect(self.now, t).is_err() {
+                return false;
+            }
+            self.newcomers.push((session, addr, c));
+            true
         }
 
         /// Hands `data` from `from` to the server (counted).
@@ -234,6 +279,18 @@ pub mod networld {
                     self.inject(from, &t.data);
                 }
             }
+            // Later honest clients: their own links never lose datagrams.
+            let mut out = Vec::new();
+            for (_, a, c) in &mut self.newcomers {
+                c.update(now);
+                while let Some(t) = c.poll_transmit() {
+                    out.push((*a, t.data));
+                }
+                while let Some(_e) = c.poll_event() {}
+            }
+            for (a, d) in out {
+                self.inject(a, &d);
+            }
             self.server.update(now);
             self.drain_with(down);
         }
@@ -251,6 +308,10 @@ pub mod networld {
                     if down {
                         self.client.handle_datagram(now, server_addr(), &t.data);
                     }
+                } else if let Some((_, _, c)) =
+                    self.newcomers.iter_mut().find(|(_, a, _)| *a == t.to)
+                {
+                    c.handle_datagram(now, server_addr(), &t.data);
                 } else if (0..8).any(|i| attacker(i) == t.to) {
                     if self.attacker_inbox.len() >= 64 {
                         self.attacker_inbox.remove(0);
@@ -267,22 +328,30 @@ pub mod networld {
                         addr,
                         ..
                     } => {
-                        if *session != HONEST_SESSION {
+                        let newcomer = self.newcomers.iter().find(|(s, _, _)| s == session);
+                        if *session != HONEST_SESSION && newcomer.is_none() {
                             panic!(
                                 "session {session} connected without a valid token (from {addr})"
                             );
                         }
-                        if !self.honest_addrs.contains(addr) {
+                        if *session == HONEST_SESSION && !self.honest_addrs.contains(addr) {
                             panic!(
                                 "the honest session connected at {addr}, never the honest client's"
                             );
+                        }
+                        if let Some((_, a, _)) = newcomer
+                            && a != addr
+                        {
+                            panic!("session {session} connected at {addr}, its client is at {a}");
                         }
                         let n = self.live.entry(*session).or_insert(0);
                         *n += 1;
                         if *n > 1 {
                             panic!("session {session} connected twice at once");
                         }
-                        self.honest_id = Some(*client);
+                        if *session == HONEST_SESSION {
+                            self.honest_id = Some(*client);
+                        }
                     }
                     ServerEvent::Disconnected { session, .. } => {
                         let n = self.live.entry(*session).or_insert(0);

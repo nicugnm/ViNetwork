@@ -194,6 +194,46 @@ async fn restart_fences_everything_and_regrants_intact_holders_at_plus_one() {
     assert_eq!(moved.lease_epoch, LeaseEpoch::new(t2.lease_epoch.get() + 1));
 }
 
+/// F1 NEEDS (wave-3 hand-off): after a cell-manager restart, the Cells of a node the supervisor reports as exited
+/// (`CmBus::on_child_exit`: deny-listed, then exited) are reassignable at once. Before, the restart counted as the
+/// node's last acknowledgement, so they waited 6 s from the restart and a cm or store kill restored entities about
+/// 8.5 s later instead of about 2.5 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_restart_an_exited_holders_cells_are_reassignable_at_once() {
+    let clock = clock();
+    let engines = Engines::new();
+    let (a, b) = {
+        let cm = engines.open(clock.clone()).await;
+        let a = cm.enroll_node(worker()).await.unwrap();
+        let b = cm.enroll_node(worker()).await.unwrap();
+        cm.define_cell(cell_def(1)).await.unwrap();
+        cm.heartbeat(a, 1).unwrap();
+        cm.heartbeat(b, 1).unwrap();
+        cm.grant_cell(C1, a).await.unwrap();
+        cm.shutdown().await.unwrap();
+        (a, b)
+    };
+    let cm = engines.open(clock.clone()).await;
+    cm.heartbeat(b, 10).unwrap();
+    // The supervisor reports that a's process exited (what `CmBus::on_child_exit` does).
+    cm.deny_node(a).await.unwrap();
+    cm.node_exited(a);
+    let t = cm.grant_cell(C1, b).await.expect("reassignable at once");
+    assert!(cm.check_lease(t).is_ok());
+    // A node deny-listed without an exit report still waits for the 6 s rule.
+    let c = cm.enroll_node(worker()).await.unwrap();
+    cm.define_cell(cell_def(2)).await.unwrap();
+    cm.heartbeat(c, 1).unwrap();
+    cm.grant_cell(CellId::new(2), c).await.unwrap();
+    clock.advance(secs(1));
+    cm.heartbeat(b, 11).unwrap();
+    cm.deny_node(c).await.unwrap();
+    assert!(matches!(
+        cm.grant_cell(CellId::new(2), b).await,
+        Err(CmError::NotYetReassignable { .. })
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partition_map_is_published_and_its_version_never_goes_back() {
     let clock = clock();

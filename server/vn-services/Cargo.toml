@@ -11,6 +11,14 @@ publish.workspace = true
 
 [dependencies]
 vn-types = { workspace = true }
+# M2: the script runtime (service executors, the generated host API: leases, services dispatch) and the P6 receipt
+# verifier for `receipt=` service methods. Both are runtime/* crates (contracts §3.3 B2).
+vn-runtime-core = { workspace = true }
+vn-receipt = { workspace = true }
+# The bus's receipt key-set message (ReceiptKeySet 0x2105).
+vn-bus = { workspace = true }
+# services.json (method declarations) until vn build ships the IDL's service methods.
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # stable partition hash: hash(key) mod P must never change across versions or processes (contracts §2.5)
@@ -18,6 +26,10 @@ blake3 = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Real Luau service executors in the integration tests.
+vn-runtime-luau = { workspace = true }
+vn-runtime-core = { workspace = true, features = ["fakes"] }
+ed25519-dalek = { workspace = true }
 
 [lints]
 workspace = true

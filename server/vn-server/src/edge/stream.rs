@@ -334,6 +334,9 @@ impl StreamDecoder {
                         (None, Some(n)) => (Some(n.owner), Some(n.ownership_epoch)),
                         _ => (None, None),
                     };
+                    if owner.is_some() || ownership_epoch.is_some() {
+                        tracing::debug!(entity = %entity, cell = %d.cell, prev = ?prev, now = ?meta, "edge: ownership metadata changed");
+                    }
                     updates.push(UpdateIn {
                         entity,
                         position: k.pos,

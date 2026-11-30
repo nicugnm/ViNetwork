@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative owner plugin package (D11, contracts §1 F4): an owner's garage table in the owner's own database.
+/// A database driver plugin for vehicle storage. Domain methods only: no SQL, no query strings and no connection
+/// handles cross this interface, so a resource can do exactly these three things and nothing else. The template's
+/// driver is an in-memory mock; replace it with your database client.
+package acme:garage@0.1.0;
+
+/// Shared types.
+interface types {
+  /// A parked vehicle.
+  record vehicle {
+    /// Licence plate.
+    /// @vn max-len=8
+    plate: string,
+    /// Model id in the owner's catalogue.
+    /// @vn range=1..100000
+    model: u32,
+    /// Fuel in per mille.
+    /// @vn range=0..1000
+    fuel: u16,
+  }
+
+  /// @vn open
+  enum garage-error {
+    other,
+    not-found,
+    full,
+    duplicate,
+    no-player,
+  }
+}
+
+/// Vehicle storage for the acting player (the verified player when the call carries a receipt).
+/// @vn plugin-service
+interface garage {
+  use types.{vehicle, garage-error};
+
+  /// Parks `v` for the acting player. Retries with the same idempotency key are answered once.
+  /// @vn mutating errors=value
+  park: async func(v: vehicle) -> result<_, garage-error>;
+
+  /// The acting player's vehicles, plates ascending.
+  /// @vn errors=value
+  vehicles: async func() -> result<list<vehicle>, garage-error>;
+
+  /// Takes the vehicle with `plate` out of the acting player's garage.
+  /// @vn mutating errors=value
+  /// @vn param=plate max-len=8
+  take: async func(plate: string) -> result<vehicle, garage-error>;
+}

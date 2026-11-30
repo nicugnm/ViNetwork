@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# The fault-injection plugin vn-plugin-host's integration tests load (test-only; not an example). A cdylib built
+# with vn-plugin-sdk; its schema hash and function table come from wit/probe.wit at build time (build.rs runs
+# vn-idl), so they cannot drift from the IR the tests pin.
+[package]
+name = "vn-plugin-host-fixture"
+description = "Test-only fault-injection plugin for vn-plugin-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vn-plugin-sdk = { workspace = true }
+libc = { workspace = true }
+
+[build-dependencies]
+vn-idl = { workspace = true }
+
+[lints]
+workspace = true

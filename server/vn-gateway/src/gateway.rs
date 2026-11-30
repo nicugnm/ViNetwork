@@ -905,6 +905,25 @@ impl Gateway {
         self.close(conn, CloseReason::ClientGone, now);
     }
 
+    /// `auth` evicted `session` (bus `Evict`; the edge checked that the sender is `auth`): its connection here closes
+    /// with a CONTROL `Kick` first. False if the session is not connected here.
+    pub fn evict(&mut self, session: SessionId, reason: CloseReason, now: Instant) -> bool {
+        let Some(conn) = self.by_session.get(&session).copied() else {
+            return false;
+        };
+        self.close(conn, reason, now);
+        true
+    }
+
+    /// Every session bound here now (the gateway's live report to `auth`).
+    pub fn bound_sessions(&self) -> Vec<SessionId> {
+        self.sessions
+            .values()
+            .filter(|s| matches!(s.state, SessionState::Bound))
+            .map(|s| s.session)
+            .collect()
+    }
+
     fn contained_panic(&mut self, conn: ClientId, message: &str, now: Instant) {
         self.stats.panics = self.stats.panics.saturating_add(1);
         let session = self.sessions.get(&conn).map(|s| s.session);
@@ -1203,6 +1222,20 @@ impl Gateway {
                 .is_some_and(|m| m.owner == Some(session) || m.controller == Some(session));
             if !owns {
                 self.stats.inputs_rejected = self.stats.inputs_rejected.saturating_add(1);
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let m = self.mirror.get(entity);
+                    tracing::debug!(
+                        %session,
+                        %entity,
+                        slot = ?rec.slot,
+                        mirrored = m.is_some(),
+                        owner = ?m.and_then(|m| m.owner),
+                        controller = ?m.and_then(|m| m.controller),
+                        cell = ?m.map(|m| m.cell),
+                        epoch = rec.ownership_epoch,
+                        "gateway: owner record for an entity the session does not own"
+                    );
+                }
                 self.security(
                     SecurityEvent::new(
                         "val.ownership_revoked",
@@ -1371,6 +1404,15 @@ impl Gateway {
         if d.tick > self.latest_tick {
             self.latest_tick = d.tick;
         }
+        // A frame from the current lease holder keeps every entity it reports alive, the unchanged ones included
+        // (the Cell omits them from its upserts; W3code-4).
+        if self.partition.lease(d.sender.cell, d.sender.lease_epoch)
+            == crate::partition::LeaseCheck::Current
+        {
+            self.mirror.heard_from(d.sender.cell, now);
+            self.authority
+                .heard_from(d.sender.cell, d.sender.lease_epoch, now);
+        }
         for ch in &d.authority {
             let speed_hint = self
                 .mirror
@@ -1414,6 +1456,18 @@ impl Gateway {
             let spawned = self
                 .mirror
                 .spawn(&self.partition, d.sender, d.tick, sp, holder, now);
+            if !spawned {
+                tracing::debug!(
+                    entity = %sp.entity,
+                    cell = %d.sender.cell,
+                    lease = ?d.sender.lease_epoch,
+                    holder = ?holder,
+                    lease_check = ?self.partition.lease(d.sender.cell, d.sender.lease_epoch),
+                    position = ?sp.position,
+                    bounds = ?self.partition.get(d.sender.cell).map(|c| c.bounds),
+                    "gateway: spawn not mirrored"
+                );
+            }
             if spawned && before.is_some() {
                 // A re-spawn of a mirrored entity may move its ownership; fresh entities are granted at Spawn.
                 self.sync_ownership(sp.entity, before, now);

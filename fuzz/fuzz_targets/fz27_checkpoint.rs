@@ -519,8 +519,9 @@ fn merge(cands: Vec<Cand>, rotate: u8) {
     };
     // Only candidate sets the store can produce: one committed batch per Cell (one batch tick and lease epoch per
     // Cell) and, within a batch, at most one record or tombstone per entity (validate_batch refuses a tombstone
-    // beside a record). Arbitrary sets also reach an order-dependent tie-break that no store can feed it
-    // (fuzz/artifacts/fz27_checkpoint/cold-start-order-dependent.txt, reported).
+    // beside a record). A tombstone beside an Offer copy of the same entity is still generated although
+    // validate_batch now refuses it too: `plan` must be order-independent on any input (regression input
+    // fuzz/artifacts/fz27_checkpoint/cold-start-order-dependent.bin).
     let mut batch_of: HashMap<CellId, (Tick, LeaseEpoch)> = HashMap::new();
     let mut held: HashSet<(EntityId, CellId)> = HashSet::new();
     let all: Vec<Candidate> = cands

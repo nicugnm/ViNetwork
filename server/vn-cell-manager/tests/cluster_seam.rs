@@ -8,7 +8,17 @@
 //! Scenarios:
 //! 1. a handoff of every entity from worker A's Cell to worker B's Cell;
 //! 2. a crash of the target B mid-handoff (some entities accepted, some still offered), detection by TTL,
-//!    `CellFenced`, A's RTJ reports, the sweep, re-grant to a fresh worker C, recovery — 0 duplicate and 0 lost.
+//!    `CellFenced`, A's RTJ reports, the sweep, re-grant to a fresh worker C, recovery — 0 duplicate and 0 lost;
+//! 3. (W3code-1) wall-clock steps of +1.8 s every 31 s while workers are killed and replaced: the replacements keep
+//!    checkpointing (0 refusals) and a second kill restores every entity;
+//! 4. a store restarted under a new NodeId (runtime peer updates), also with its own clock lagging the cluster
+//!    timeline, and a worker killed while the store is down (the sweep waits, fenced, until the store is back);
+//! 5. (ADR-0008 §D6) a signed backup, the loss of the whole world, a restore into fresh data directories: every
+//!    checkpointed entity back above the advanced floors.
+//!
+//! Every node's tick clock is derived as in the child layout: from the cell manager's published cluster epoch and the
+//! host's `CLOCK_MONOTONIC` at the node's own start (`TickClock::from_published`), and the cell manager runs on an
+//! injected clock whose wall time can be stepped.
 //!
 //! The test plays the gateway: owner updates are delivered to the hosting worker directly (the edge seam is a
 //! separate integration); every cluster-internal message goes over the bus.
@@ -31,11 +41,11 @@ use vn_ca::{
 use vn_cell_manager::manager::{CellManager, CellManagerOptions};
 use vn_cell_manager::partition_map::Bounds;
 use vn_cell_manager::resolve::DecisionSigner;
-use vn_cell_manager::session::SystemClock;
+use vn_cell_manager::session::Clock;
 use vn_cell_manager::state::{CellDef, CellKey};
 use vn_cell_manager::storage::{Engine, MemEngine, TagKey};
 use vn_cell_manager::{Assignments, CmBus, CmBusConfig};
-use vn_cell_worker::driver::TickClock;
+use vn_cell_worker::driver::{TickClock, host_sample};
 use vn_cell_worker::{
     BindingConfig, CellPhase, CellWorker, CertKeyRing, Endpoint, Envelope, GrantMode, Message,
     OwnerUpdate, WorkerBinding, WorkerConfig,
@@ -65,6 +75,41 @@ enum Mode {
 
 fn wall() -> UnixMillis {
     UnixMillis::from_system_time(std::time::SystemTime::now()).unwrap()
+}
+
+/// The cell manager's clock: the real monotonic clock, and the real wall clock plus injected steps (what NTP or the
+/// WSL2 hypervisor does to `CLOCK_REALTIME` without touching `CLOCK_MONOTONIC`).
+#[derive(Debug, Default)]
+struct SteppedWall {
+    steps_ms: std::sync::atomic::AtomicI64,
+}
+
+impl SteppedWall {
+    /// Steps the wall clock by `ms` (negative: back).
+    fn step(&self, ms: i64) {
+        self.steps_ms
+            .fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Clock for SteppedWall {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn wall(&self) -> UnixMillis {
+        let steps = self.steps_ms.load(std::sync::atomic::Ordering::SeqCst);
+        UnixMillis::new(wall().get().saturating_add_signed(steps))
+    }
+}
+
+/// How a node's tick clock is derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Derive {
+    /// The fix (child layout): the published cluster epoch plus the host's monotonic clock at the node's start.
+    Epoch,
+    /// The W3code-1 defect, kept as a control: `wall − t0` read once at the node's start (`dev::tick_clock` before
+    /// the fix), then free-running on the monotonic clock.
+    WallAnchored,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -234,6 +279,8 @@ struct Worker {
     b: WorkerBinding,
     alive: bool,
     sink: Arc<RecordingSink>,
+    /// This node's own tick clock (derived at its start).
+    clock: TickClock,
 }
 
 struct Client {
@@ -257,9 +304,18 @@ struct Cluster {
     store: Arc<Store>,
     store_node: NodeId,
     store_stats: Arc<vn_store::service::ServiceStats>,
+    /// The store's engines (log, partitions): a restart reopens their crash image.
+    store_engines: (Arc<MemEngine>, Vec<Arc<MemEngine>>),
     nodes: BTreeMap<NodeId, NodeBus>,
     workers: BTreeMap<NodeId, Worker>,
+    /// The harness's own clock (the store's, derived at the store's start like a child's).
     clock: TickClock,
+    /// The cell manager's injected clock.
+    cm_clock: Arc<SteppedWall>,
+    /// The cell manager's published cluster epoch (what the supervisor hands every child).
+    published: u64,
+    /// Checkpoint interval of workers added from now on (`None`: the default).
+    checkpoint_interval: Option<vn_types::TickSpan>,
     stop: watch::Sender<bool>,
     clients: Vec<Client>,
     duplicates: Vec<(EntityId, Vec<CellId>)>,
@@ -277,6 +333,18 @@ impl Cluster {
 
     /// A cluster with `workers` cell workers; with `auto_place` the cell manager places (and rebalances) Cells.
     async fn build(mode: Mode, auto_place: bool, workers: usize) -> Self {
+        Self::build_from(mode, auto_place, workers, None).await
+    }
+
+    /// [`Cluster::build`], or with `restore` (a verified backup and the restore's "now") a world restored into fresh
+    /// data directories as `vn restore` does (ADR-0008 §D6): the cell manager's image restored above the advanced
+    /// floors and reopened (the restart path), the store restored from the partition images.
+    async fn build_from(
+        mode: Mode,
+        auto_place: bool,
+        workers: usize,
+        restore: Option<(&vn_store::archive::BackupContents, UnixMillis)>,
+    ) -> Self {
         let map = world();
         assert_eq!(map.cells().count(), 2, "two Cells");
         let mut pki = (mode == Mode::Uds).then(Pki::new);
@@ -284,28 +352,60 @@ impl Cluster {
         // The cell manager's key is its certificate key: generate it first (it signs decisions from open).
         let cm_key = NodeKey::generate().unwrap();
         let cm_seed = *cm_key.ed25519_seed().unwrap();
-        let log: Arc<dyn Engine> = Arc::new(MemEngine::new());
-        let sm: Arc<dyn Engine> = Arc::new(MemEngine::new());
+        let log = Arc::new(MemEngine::new());
+        let sm = Arc::new(MemEngine::new());
         let mut opts = CellManagerOptions::new(WORLD);
         opts.service_partitions = 16;
-        let cm = Arc::new(
-            CellManager::open_engines(
-                log,
-                sm,
+        let cm_clock = Arc::new(SteppedWall::default());
+        let mut cm = CellManager::open_engines(
+            log.clone(),
+            sm.clone(),
+            TagKey::insecure_test_key(),
+            DecisionSigner::from_secret(&cm_seed, WORLD),
+            opts,
+            cm_clock.clone(),
+        )
+        .await
+        .unwrap();
+        let mut advanced = None;
+        if let Some((contents, now)) = restore {
+            // The integrator's restore: advance every mark, restore the cm's image above them, then start it.
+            let marks = contents.manifest.high_water_marks().unwrap();
+            let adv = vn_store::backup::advance_for_restore(
+                &marks,
+                &[],
+                contents.manifest.snapshot_time(),
+                now,
+                &vn_store::backup::IssueCaps::default(),
+            )
+            .unwrap();
+            let resume =
+                vn_types::Tick::new(contents.manifest.cm_tick.max(contents.manifest.store_tick));
+            cm.restore_image(&contents.cm_image, cm_marks(&adv).floors_above(), resume)
+                .await
+                .unwrap();
+            drop(cm);
+            cm = CellManager::open_engines(
+                Arc::new(log.crash()),
+                Arc::new(sm.crash()),
                 TagKey::insecure_test_key(),
                 DecisionSigner::from_secret(&cm_seed, WORLD),
                 opts,
-                Arc::new(SystemClock),
+                cm_clock.clone(),
             )
             .await
-            .unwrap(),
-        );
+            .unwrap();
+            advanced = Some(adv);
+        }
+        let cm = Arc::new(cm);
+        // The cm child publishes its cluster epoch in `Ready`; every child started later derives its clock from it.
+        let published = cm.publish_epoch(host_sample()).unwrap().pack();
         let cm_node = cm
             .enroll_node(RoleSet::single(Role::CellManager))
             .await
             .unwrap();
         let store_node = cm.enroll_node(RoleSet::single(Role::Store)).await.unwrap();
-        for c in map.cells() {
+        for c in map.cells().filter(|_| restore.is_none()) {
             let auth_space = map.base_auth_space(c.region).unwrap();
             cm.define_cell(CellDef {
                 key: CellKey {
@@ -324,9 +424,7 @@ impl Cluster {
             .await
             .unwrap();
         }
-        let t0 = cm.world().unwrap().t0;
-        let behind = wall().saturating_since(t0);
-        let clock = TickClock::new(Instant::now().checked_sub(behind).unwrap());
+        let clock = TickClock::from_published(published, host_sample()).unwrap();
 
         // Buses.
         let cm_views = AuthzViews {
@@ -378,22 +476,42 @@ impl Cluster {
                 .clone()
                 .run(cm_nb.bus.take_inbox().unwrap(), stop_rx.clone()),
         );
-        let mut sms: Vec<Arc<dyn Engine>> = Vec::new();
-        for _ in 0..4 {
-            sms.push(Arc::new(MemEngine::new()));
-        }
+        let store_log = Arc::new(MemEngine::new());
+        let store_sms: Vec<Arc<MemEngine>> = (0..4).map(|_| Arc::new(MemEngine::new())).collect();
         let mut sopts = StoreOptions::new(store_node);
         sopts.partitions = 4;
         let store = Arc::new(
             Store::open_engines(
-                Arc::new(MemEngine::new()),
-                sms,
+                store_log.clone() as Arc<dyn Engine>,
+                store_sms
+                    .iter()
+                    .map(|e| e.clone() as Arc<dyn Engine>)
+                    .collect(),
                 TagKey::insecure_test_key(),
                 sopts,
             )
             .await
             .unwrap(),
         );
+        if let Some((contents, now)) = restore {
+            let report = store
+                .restore_from_backup(
+                    contents,
+                    &vn_store::RestorePlan {
+                        world: WORLD,
+                        now,
+                        caps: vn_store::backup::IssueCaps::default(),
+                        live: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                Some(&report.marks),
+                advanced.as_ref(),
+                "one advancement for both"
+            );
+        }
         let now_clock = clock;
         let svc = StoreService::new(
             store.clone(),
@@ -419,9 +537,13 @@ impl Cluster {
             store,
             store_node,
             store_stats,
+            store_engines: (store_log, store_sms),
             nodes,
             workers: BTreeMap::new(),
             clock,
+            cm_clock,
+            published,
+            checkpoint_interval: None,
             stop,
             clients: Vec::new(),
             duplicates: Vec::new(),
@@ -432,8 +554,13 @@ impl Cluster {
         c
     }
 
-    /// Enrolls and starts a cell worker linked to every live node.
+    /// Enrolls and starts a cell worker linked to every live node, its clock derived from the published epoch.
     async fn add_worker(&mut self) -> NodeId {
+        self.add_worker_derived(Derive::Epoch).await
+    }
+
+    /// Enrolls and starts a cell worker whose tick clock is derived as `derive` says, at this moment.
+    async fn add_worker_derived(&mut self, derive: Derive) -> NodeId {
         let node = self
             .cm
             .enroll_node(RoleSet::single(Role::CellWorker))
@@ -462,7 +589,10 @@ impl Cluster {
             connect(&nb, self.nodes.get(&peer).unwrap()).await;
         }
         let b = self.map.world().bounds();
-        let cfg = WorkerConfig::new(b.min.x as f32 - 1000.0, b.min.y as f32 - 1000.0).unwrap();
+        let mut cfg = WorkerConfig::new(b.min.x as f32 - 1000.0, b.min.y as f32 - 1000.0).unwrap();
+        if let Some(i) = self.checkpoint_interval {
+            cfg.checkpoint_interval = i;
+        }
         let keys = Arc::new(CertKeyRing::new(nb.bus.peer_keys().clone(), self.cm_node));
         let w = CellWorker::new(
             node,
@@ -477,7 +607,14 @@ impl Cluster {
             BindingConfig::new(self.cm_node, self.store_node),
         )
         .unwrap();
-        binding.set_clock(self.clock);
+        let clock = match derive {
+            Derive::Epoch => TickClock::from_published(self.published, host_sample()).unwrap(),
+            Derive::WallAnchored => {
+                let t0 = self.cm.world().unwrap().t0;
+                TickClock::anchored(Instant::now(), self.cm_clock.wall().saturating_since(t0))
+            }
+        };
+        binding.set_clock(clock);
         let sink = nb.sink.clone();
         self.nodes.insert(node, nb);
         self.workers.insert(
@@ -487,8 +624,92 @@ impl Cluster {
                 b: binding,
                 alive: true,
                 sink,
+                clock,
             },
         );
+        node
+    }
+
+    /// The store child dies: every link to it closes (its engines keep what was durable).
+    fn kill_store(&mut self) {
+        if let Some(nb) = self.nodes.remove(&self.store_node) {
+            for l in nb.bus.links() {
+                l.close();
+            }
+        }
+    }
+
+    /// A store child kill and restart under a new NodeId with its data intact (the crash image of its engines),
+    /// linked to every live node. Nothing else restarts: the caller re-points the cm and the workers at runtime.
+    async fn restart_store(&mut self) -> NodeId {
+        self.restart_store_lagging(0).await
+    }
+
+    /// [`Cluster::restart_store`] with the restarted store's own clock `lag_ticks` behind the cluster timeline (a
+    /// store that derived its clock from a stale reading; on another host its monotonic clock is not the cm's).
+    async fn restart_store_lagging(&mut self, lag_ticks: u64) -> NodeId {
+        self.kill_store();
+        let log = Arc::new(self.store_engines.0.crash());
+        let sms: Vec<Arc<MemEngine>> = self
+            .store_engines
+            .1
+            .iter()
+            .map(|e| Arc::new(e.crash()))
+            .collect();
+        self.store_engines = (log.clone(), sms.clone());
+        let node = self
+            .cm
+            .enroll_node(RoleSet::single(Role::Store))
+            .await
+            .unwrap();
+        let mirror = Arc::new(MapMirror::new());
+        let nb = node_bus(
+            self.mode,
+            &mut self.pki,
+            node,
+            RoleSet::single(Role::Store),
+            AuthzViews {
+                leases: mirror.clone(),
+                sessions: Arc::new(DenyAll),
+                assignment: Arc::new(DenyAll),
+            },
+            None,
+        );
+        let live: Vec<NodeId> = self
+            .nodes
+            .keys()
+            .copied()
+            .filter(|n| self.workers.get(n).is_none_or(|w| w.alive))
+            .collect();
+        for peer in live {
+            connect(&nb, &self.nodes[&peer]).await;
+        }
+        let mut sopts = StoreOptions::new(node);
+        sopts.partitions = 4;
+        let store = Arc::new(
+            Store::open_engines(
+                log as Arc<dyn Engine>,
+                sms.into_iter().map(|e| e as Arc<dyn Engine>).collect(),
+                TagKey::insecure_test_key(),
+                sopts,
+            )
+            .await
+            .unwrap(),
+        );
+        let clock = TickClock::from_published(self.published, host_sample()).unwrap();
+        let svc = StoreService::new(
+            store.clone(),
+            nb.bus.clone(),
+            mirror,
+            Arc::new(CertLinks::new(nb.bus.peer_keys().clone(), self.cm_node)),
+            self.cm_node,
+            Arc::new(move || vn_types::Tick::new(clock.now().get().saturating_sub(lag_ticks))),
+        );
+        self.store_stats = svc.stats();
+        tokio::spawn(svc.run(nb.bus.take_inbox().unwrap(), self.stop.subscribe()));
+        self.store = store;
+        self.store_node = node;
+        self.nodes.insert(node, nb);
         node
     }
 
@@ -590,8 +811,8 @@ impl Cluster {
         if moving {
             self.move_clients();
         }
-        let now = self.clock.now();
         for w in self.workers.values_mut().filter(|w| w.alive) {
+            let now = w.clock.now();
             w.b.step(&mut w.w, now);
         }
         self.check_duplicates();
@@ -645,8 +866,9 @@ impl Cluster {
             );
             let i = self.clients.len();
             let pos = Vec3::new(x, 16.0 + 12.0 * i as f32, 0.0);
-            let now = self.clock.now();
-            let w = &mut self.workers.get_mut(&node).unwrap().w;
+            let host = self.workers.get_mut(&node).unwrap();
+            let now = host.clock.now();
+            let w = &mut host.w;
             match w.spawn(
                 cell,
                 1,
@@ -1252,6 +1474,628 @@ async fn inproc_ladder_messages_reach_the_gateway_over_the_bus() {
         0,
         "the gateway's bus refused nothing"
     );
+    c.shutdown().await;
+}
+
+/// The cell manager's marks from a restore's advanced marks (the integrator maps the store's counters by name; B2
+/// keeps the two role crates apart).
+fn cm_marks(m: &vn_store::backup::HighWaterMarks) -> vn_cell_manager::CmMarks {
+    use vn_store::backup::Counter;
+    vn_cell_manager::CmMarks {
+        entity_id_block: m.get(Counter::EntityIdBlock),
+        decision_id: m.get(Counter::DecisionId),
+        node_id: u32::try_from(m.get(Counter::NodeId)).unwrap(),
+        lease_epoch: u32::try_from(m.get(Counter::LeaseEpoch)).unwrap(),
+        cell_id: u32::try_from(m.get(Counter::CellId)).unwrap(),
+        auth_space_id: m.get(Counter::AuthSpaceId),
+    }
+}
+
+/// The store's marks from the cell manager's image marks.
+fn store_marks(m: vn_cell_manager::CmMarks) -> vn_store::backup::HighWaterMarks {
+    use vn_store::backup::Counter;
+    let mut h = vn_store::backup::HighWaterMarks::new();
+    h.set(Counter::EntityIdBlock, m.entity_id_block);
+    h.set(Counter::DecisionId, m.decision_id);
+    h.set(Counter::NodeId, u64::from(m.node_id));
+    h.set(Counter::LeaseEpoch, u64::from(m.lease_epoch));
+    h.set(Counter::CellId, u64::from(m.cell_id));
+    h.set(Counter::AuthSpaceId, m.auth_space_id);
+    h
+}
+
+/// ADR-0008 §D6 end to end over the bus: a running world is backed up (the store's exact cut and the cell manager's
+/// image, on the cluster timeline, into a signed `vnbak/1` archive), then lost entirely; the archive is verified and
+/// restored into fresh data directories and the world started again. Every checkpointed entity comes back with its
+/// EntityId and no duplicate, every Cell is held at a lease epoch above the advanced floor (no pre-restore lease can
+/// write again), new EntityId blocks are above the advanced mark, and the restored world keeps checkpointing.
+async fn backup_restore_round_trip(mode: Mode) {
+    use vn_store::archive::{
+        ArchiveInput, BackupSigningKey, CmPart, ReadLimits, read_archive, write_archive,
+    };
+    let mut c = Cluster::build(mode, false, 0).await;
+    c.checkpoint_interval = Some(FAST_CHECKPOINTS);
+    let a = c.add_worker().await;
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await
+    );
+    c.spawn_clients(C1, 3, 40.0, 0.0).await;
+    c.spawn_clients(C2, 3, 200.0, 0.0).await;
+    let ids: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            checkpointed_by(c, C1, a, &ids[..3]) && checkpointed_by(c, C2, b, &ids[3..])
+        })
+        .await,
+        "never checkpointed"
+    );
+
+    // ---- backup ------------------------------------------------------------------------------------------------
+    let key = BackupSigningKey::from_seed(&[9; 32]);
+    let cut = c.store.backup_cut(c.clock.now()).unwrap();
+    let image = c.cm.backup_image().unwrap();
+    let before_epochs: Vec<u32> = [C1, C2]
+        .iter()
+        .map(|cell| c.cm.read(|s| s.cell(*cell).unwrap().lease_epoch.get()))
+        .collect();
+    let snapshot = wall();
+    let mut archive = Vec::new();
+    write_archive(
+        &mut archive,
+        &ArchiveInput {
+            world: WORLD,
+            snapshot_time: snapshot,
+            store: &cut,
+            cm: &CmPart {
+                image: image.state.clone(),
+                tick: image.tick,
+                marks: store_marks(image.marks),
+            },
+            extra: &[],
+        },
+        &key,
+    )
+    .unwrap();
+    let clients = std::mem::take(&mut c.clients);
+    c.shutdown().await;
+
+    // ---- the whole world is lost; restore into fresh data directories and start --------------------------------
+    let contents =
+        read_archive(archive.as_slice(), &[key.public()], &ReadLimits::default()).unwrap();
+    // Never "before the snapshot", whatever the wall clock did meanwhile (a future snapshot is refused).
+    let now = || UnixMillis::new(wall().get().max(snapshot.get()));
+    let floor = cm_marks(
+        &vn_store::backup::advance_for_restore(
+            &contents.manifest.high_water_marks().unwrap(),
+            &[],
+            snapshot,
+            now(),
+            &vn_store::backup::IssueCaps::default(),
+        )
+        .unwrap(),
+    )
+    .floors_above();
+    let mut r = Cluster::build_from(mode, false, 0, Some((&contents, now()))).await;
+    r.checkpoint_interval = Some(FAST_CHECKPOINTS);
+    r.clients = clients;
+    let a2 = r.add_worker().await;
+    let b2 = r.add_worker().await;
+    wait_live(&mut r, &[a2, b2]).await;
+    let back = r
+        .run_until(Duration::from_secs(20), false, |r| {
+            let (lost, dup) = r.census();
+            lost.is_empty() && dup.is_empty() && r.cm_bus.pending_sweeps() == 0
+        })
+        .await;
+    let (lost, dup) = r.census();
+    assert!(back, "after the restore: lost {lost:?}, duplicated {dup:?}");
+    assert!(
+        r.duplicates.is_empty(),
+        "duplicate authority: {:?}",
+        r.duplicates
+    );
+    for (cell, before) in [C1, C2].into_iter().zip(before_epochs) {
+        let now = r.cm.read(|s| s.cell(cell).unwrap().lease_epoch.get());
+        assert!(
+            now >= floor.lease_epoch && now > before,
+            "{cell}: lease epoch {now} not above the floor {} (before {before})",
+            floor.lease_epoch
+        );
+    }
+    // The restored world keeps checkpointing, and a new entity's block is above the advanced mark.
+    let holder = |r: &Cluster, cell| {
+        r.workers
+            .iter()
+            .find(|(_, w)| {
+                w.alive
+                    && w.w
+                        .cell(cell)
+                        .is_some_and(|x| x.phase() == CellPhase::Active)
+            })
+            .map(|(n, _)| *n)
+            .unwrap()
+    };
+    let h1 = holder(&r, C1);
+    r.spawn_clients(C1, 1, 60.0, 0.0).await;
+    let fresh_id = r.clients.last().unwrap().entity;
+    assert!(
+        vn_types::EntityIdBlockIndex::of(fresh_id).get() >= floor.entity_block,
+        "a new EntityId from a block below the advanced floor"
+    );
+    let all_c1: Vec<EntityId> = ids[..3].iter().copied().chain([fresh_id]).collect();
+    assert!(
+        r.run_until(Duration::from_secs(6), false, |r| checkpointed_by(
+            r, C1, h1, &all_c1
+        ))
+        .await,
+        "the restored world does not checkpoint"
+    );
+    assert_eq!(store_counts(&r).1, 0, "the restored store refused batches");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_a_restored_backup_brings_every_checkpointed_entity_back_above_the_floors() {
+    backup_restore_round_trip(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_a_restored_backup_brings_every_checkpointed_entity_back_above_the_floors() {
+    backup_restore_round_trip(Mode::Uds).await;
+}
+
+/// One simulated WSL2 wall-clock step: +1.8 s, once every 31 s of host time (W3code-1 host note).
+const WALL_STEP_MS: i64 = 1_800;
+/// Checkpoint interval of the wall-step scenario's workers (the default is 5 s; 1 s keeps the test short).
+const FAST_CHECKPOINTS: vn_types::TickSpan = vn_types::TickSpan::from_secs(1);
+
+/// Store counters `(written, refused)`.
+fn store_counts(c: &Cluster) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        c.store_stats.written.load(Relaxed),
+        c.store_stats.refused.load(Relaxed),
+    )
+}
+
+/// Kills `victim` (process death, reported by the supervisor), starts its replacement with a clock derived as
+/// `derive` (a child spawned now) and waits until the replacement hosts `cell` ACTIVE with nothing owed.
+async fn replace_worker(
+    c: &mut Cluster,
+    victim: NodeId,
+    keep: NodeId,
+    cell: CellId,
+    derive: Derive,
+) -> NodeId {
+    c.crash(victim);
+    let r = c.add_worker_derived(derive).await;
+    wait_live(c, &[keep, r]).await;
+    c.cm_bus.on_child_exit(victim).await.unwrap();
+    let ok = c
+        .run_until(Duration::from_secs(15), false, |c| {
+            c.workers[&r]
+                .w
+                .cell(cell)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.cm_bus.owed_cells().is_empty()
+                && c.cm_bus.pending_sweeps() == 0
+        })
+        .await;
+    assert!(ok, "{cell} never recovered on the replacement {r}");
+    r
+}
+
+/// True once the store's latest batch of `cell` was written by `writer` and names every entity in `ids`.
+fn checkpointed_by(c: &Cluster, cell: CellId, writer: NodeId, ids: &[EntityId]) -> bool {
+    c.store.latest(cell).1.is_some_and(|b| {
+        b.writer == writer
+            && ids
+                .iter()
+                .all(|e| b.entities.iter().any(|x| x.record.id == *e))
+    })
+}
+
+/// W3code-1 / T4code-22 scenario: the wall clock steps +1.8 s every 31 s of host time while the world runs; worker B
+/// is killed and replaced, the replacement (started after three steps) gets new entities, then it is killed and
+/// replaced again after two more steps. Returns `(refused batches, every entity restored after the second kill)`.
+///
+/// With [`Derive::Epoch`] (the fix) the replacements agree with the store tick for tick and checkpoint at once.
+/// With [`Derive::WallAnchored`] (the defect) the first replacement starts 5.4 s ahead of the store, every batch it
+/// writes is refused as "in the future", and its entities are not in the store when it dies.
+async fn wall_steps_across_worker_restarts(mode: Mode, derive: Derive) -> (u64, Vec<EntityId>) {
+    let mut c = Cluster::build(mode, false, 0).await;
+    c.checkpoint_interval = Some(FAST_CHECKPOINTS);
+    let a = c.add_worker().await;
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await,
+        "Cells never became ACTIVE"
+    );
+    c.spawn_clients(C1, 3, 40.0, 0.0).await;
+    c.spawn_clients(C2, 3, 200.0, 0.0).await;
+    let first: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    let in_c2: Vec<EntityId> = first[3..].to_vec();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| checkpointed_by(
+            c, C2, b, &in_c2
+        ))
+        .await,
+        "B never checkpointed its entities"
+    );
+    let (_, refused_before) = store_counts(&c);
+    assert_eq!(refused_before, 0, "no batch refused before any wall step");
+
+    // 93 s of host time: three wall steps. The cell manager's tick does not move with them.
+    let cm_tick = c.cm.now_tick();
+    for _ in 0..3 {
+        c.cm_clock.step(WALL_STEP_MS);
+    }
+    assert!(
+        c.cm.now_tick().get().abs_diff(cm_tick.get()) <= 3,
+        "the cm's tick moved with the wall clock"
+    );
+
+    // ---- first kill: B dies, its replacement R1 starts now and gets C2 back. ---------------------------------
+    let r1 = replace_worker(&mut c, b, a, C2, derive).await;
+    // New entities that only R1's checkpoints know.
+    c.spawn_clients(C2, 3, 220.0, 0.0).await;
+    let on_r1: Vec<EntityId> = c.clients[6..].iter().map(|x| x.entity).collect();
+    let all_c2: Vec<EntityId> = in_c2.iter().chain(on_r1.iter()).copied().collect();
+    // Three checkpoint intervals at least.
+    let durable = c
+        .run_until(Duration::from_secs(4), false, |c| {
+            checkpointed_by(c, C2, r1, &all_c2)
+        })
+        .await;
+    c.run_until(Duration::from_secs(2), false, |_| false).await;
+    eprintln!(
+        "{mode:?} {derive:?}: replacement {r1} tick {} vs store tick {} (store written {}, refused {})",
+        c.workers[&r1].clock.now(),
+        c.clock.now(),
+        store_counts(&c).0,
+        store_counts(&c).1
+    );
+    if derive == Derive::Epoch {
+        assert!(
+            durable,
+            "the replacement's checkpoints never reached the store"
+        );
+    }
+
+    // ---- second kill after two more steps: every entity must come back from the store. -------------------------
+    for _ in 0..2 {
+        c.cm_clock.step(WALL_STEP_MS);
+    }
+    let r2 = replace_worker(&mut c, r1, a, C2, derive).await;
+    c.run_until(Duration::from_secs(3), false, |c| {
+        let (lost, dup) = c.census();
+        lost.is_empty() && dup.is_empty()
+    })
+    .await;
+    let (lost, dup) = c.census();
+    assert!(dup.is_empty(), "duplicated after the second kill: {dup:?}");
+    assert!(
+        c.duplicates.is_empty(),
+        "duplicate authority: {:?}",
+        c.duplicates
+    );
+    if derive == Derive::Epoch {
+        // The second replacement checkpoints too.
+        assert!(
+            c.run_until(Duration::from_secs(4), false, |c| checkpointed_by(
+                c, C2, r2, &all_c2
+            ))
+            .await,
+            "the second replacement's checkpoints never reached the store"
+        );
+        let live_events: usize = c
+            .workers
+            .values()
+            .filter(|w| w.alive)
+            .map(|w| w.sink.events().len())
+            .sum();
+        assert_eq!(live_events, 0, "bus security events on live workers");
+    }
+    let (_, refused) = store_counts(&c);
+    c.shutdown().await;
+    (refused, lost)
+}
+
+/// W3code-1 / T4code-22 regression: with +1.8 s wall steps every 31 s, restarted workers keep checkpointing (0
+/// refusals) and a second worker kill restores every entity, including those only the first replacement created.
+/// Before the fix every replacement anchored its ticks on `wall − t0` at its start (see the control below).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_wall_steps_restarted_workers_keep_checkpointing_and_a_second_kill_restores_all() {
+    let (refused, lost) = wall_steps_across_worker_restarts(Mode::InProc, Derive::Epoch).await;
+    assert_eq!(refused, 0, "checkpoint batches refused by the store");
+    assert!(
+        lost.is_empty(),
+        "entities lost after the second kill: {lost:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_wall_steps_restarted_workers_keep_checkpointing_and_a_second_kill_restores_all() {
+    let (refused, lost) = wall_steps_across_worker_restarts(Mode::Uds, Derive::Epoch).await;
+    assert_eq!(refused, 0, "checkpoint batches refused by the store");
+    assert!(
+        lost.is_empty(),
+        "entities lost after the second kill: {lost:?}"
+    );
+}
+
+/// Control for the regression above: the same run with the pre-fix derivation (a replacement anchored once on
+/// `wall − t0`) reproduces W3code-1 — the store refuses the replacement's batches and the second kill loses the
+/// entities only that replacement knew. This proves the scenario detects the defect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_control_wall_anchored_replacements_are_refused_and_lose_entities() {
+    let (refused, lost) =
+        wall_steps_across_worker_restarts(Mode::InProc, Derive::WallAnchored).await;
+    assert!(refused > 0, "the wall-anchored replacement was not refused");
+    assert!(
+        !lost.is_empty(),
+        "the wall-anchored replacement lost nothing"
+    );
+}
+
+/// Runtime peer updates (F1 NEEDS; ADR-0001 death table "Cells keep ticking" for a store death): the store dies and
+/// restarts under a new NodeId with its data intact; nothing else restarts. The cell manager and the live workers
+/// are re-pointed at runtime (`CmBus::set_store`, `WorkerBinding::set_store`): checkpoints continue into the new
+/// store with no refusal, and a worker killed afterwards is restored from it with every entity. Without the peer
+/// updates the workers keep writing to the dead NodeId and the sweep never gets its batch (the Cell stays fenced).
+async fn store_restart_with_peer_updates(mode: Mode) {
+    let mut c = Cluster::build(mode, false, 0).await;
+    c.checkpoint_interval = Some(FAST_CHECKPOINTS);
+    let a = c.add_worker().await;
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await
+    );
+    c.spawn_clients(C1, 2, 40.0, 0.0).await;
+    c.spawn_clients(C2, 2, 200.0, 0.0).await;
+    let in_c2: Vec<EntityId> = c.clients[2..].iter().map(|x| x.entity).collect();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| checkpointed_by(
+            c, C2, b, &in_c2
+        ))
+        .await
+    );
+
+    // ---- the store dies and comes back as a new node; the cm and the workers follow it at runtime. ------------
+    let s2 = c.restart_store().await;
+    c.cm_bus.set_store(s2);
+    assert_eq!(c.cm_bus.store(), Some(s2));
+    for w in c.workers.values_mut().filter(|w| w.alive) {
+        w.b.set_store(s2);
+        assert_eq!(w.b.peers().1, s2);
+    }
+    // The restarted store serves what the old one acknowledged.
+    assert!(
+        checkpointed_by(&c, C2, b, &in_c2),
+        "acknowledged checkpoints survive the store restart"
+    );
+    // An entity created after the restart, then checkpoints into the new store with nothing refused.
+    c.spawn_clients(C2, 1, 220.0, 0.0).await;
+    let all_c2: Vec<EntityId> = c.clients[2..].iter().map(|x| x.entity).collect();
+    assert!(
+        c.run_until(Duration::from_secs(6), false, |c| {
+            checkpointed_by(c, C2, b, &all_c2) && store_counts(c).0 >= 2
+        })
+        .await,
+        "no checkpoint reached the restarted store (written {}, refused {})",
+        store_counts(&c).0,
+        store_counts(&c).1
+    );
+    assert_eq!(store_counts(&c).1, 0, "the restarted store refused batches");
+
+    // ---- a worker dies after the store restart: the sweep reads the new store and restores everything. ---------
+    let r = replace_worker(&mut c, b, a, C2, Derive::Epoch).await;
+    c.run_until(Duration::from_secs(3), false, |c| {
+        let (lost, dup) = c.census();
+        lost.is_empty() && dup.is_empty()
+    })
+    .await;
+    let (lost, dup) = c.census();
+    assert!(
+        lost.is_empty() && dup.is_empty(),
+        "after the kill: lost {lost:?}, duplicated {dup:?}"
+    );
+    assert!(
+        c.run_until(Duration::from_secs(4), false, |c| checkpointed_by(
+            c, C2, r, &all_c2
+        ))
+        .await,
+        "the replacement does not checkpoint into the restarted store"
+    );
+    assert_eq!(store_counts(&c).1, 0, "the restarted store refused batches");
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_store_restart_with_runtime_peer_updates_keeps_checkpointing_and_recovering() {
+    store_restart_with_peer_updates(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_store_restart_with_runtime_peer_updates_keeps_checkpointing_and_recovering() {
+    store_restart_with_peer_updates(Mode::Uds).await;
+}
+
+/// T4code-5 at the seam (wave-3 hand-off, "sweep with the store unavailable"): a worker dies while the store is down.
+/// The sweep cannot read the Cell's last batch, so the Cell stays fenced (never re-granted empty, never "recovered"
+/// with nothing) and the sweep is retried; once the store is back under a new NodeId and the cell manager follows it
+/// (`CmBus::set_store`), the sweep completes and every checkpointed entity is restored on the replacement.
+async fn sweep_waits_for_a_restarting_store(mode: Mode) {
+    let mut c = Cluster::build(mode, false, 0).await;
+    c.checkpoint_interval = Some(FAST_CHECKPOINTS);
+    let a = c.add_worker().await;
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await
+    );
+    c.spawn_clients(C2, 3, 200.0, 0.0).await;
+    let in_c2: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| checkpointed_by(
+            c, C2, b, &in_c2
+        ))
+        .await
+    );
+
+    // The store dies, then worker B; the replacement joins and the supervisor reports B's exit.
+    c.kill_store();
+    c.crash(b);
+    let r = c.add_worker_derived(Derive::Epoch).await;
+    wait_live(&mut c, &[a, r]).await;
+    c.cm_bus.on_child_exit(b).await.unwrap();
+    c.run_until(Duration::from_secs(3), false, |_| false).await;
+    let held = c.cm.read(|s| s.cell(C2).unwrap().state.is_held());
+    assert!(
+        !held,
+        "C2 was re-granted without its checkpoint while the store was down"
+    );
+    assert!(
+        c.workers[&r].w.cell(C2).is_none(),
+        "the replacement hosts C2 without its checkpoint"
+    );
+
+    // The store comes back; the cell manager and the live workers follow it.
+    let s2 = c.restart_store().await;
+    c.cm_bus.set_store(s2);
+    for w in c.workers.values_mut().filter(|w| w.alive) {
+        w.b.set_store(s2);
+    }
+    let back = c
+        .run_until(Duration::from_secs(15), false, |c| {
+            c.workers[&r]
+                .w
+                .cell(C2)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.census().0.is_empty()
+        })
+        .await;
+    let (lost, dup) = c.census();
+    assert!(
+        back,
+        "after the store returned: lost {lost:?}, duplicated {dup:?}"
+    );
+    assert!(dup.is_empty() && c.duplicates.is_empty());
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_a_sweep_waits_for_a_restarting_store_and_restores_everything() {
+    sweep_waits_for_a_restarting_store(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_a_sweep_waits_for_a_restarting_store_and_restores_everything() {
+    sweep_waits_for_a_restarting_store(Mode::Uds).await;
+}
+
+/// W3code-1, store side ("checkpoint acceptance depends on the lease and on ordering, not on a clock"): a store whose
+/// own clock lags the cluster timeline by 5 s (here: restarted with a stale reading; in a distributed world its
+/// host's monotonic clock is not the cell manager's) accepts every honest batch, because its future-tick bound reads
+/// the cell manager's timeline as observed from its frames. Before, the bound read the store's own clock only, and
+/// every batch of workers that follow the cell manager was refused as "in the future" until the store restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_a_store_with_a_lagging_clock_refuses_no_honest_batch() {
+    let mut c = Cluster::build(Mode::InProc, false, 0).await;
+    c.checkpoint_interval = Some(FAST_CHECKPOINTS);
+    let a = c.add_worker().await;
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await
+    );
+    // 5 s behind: far beyond the 1 s future-tick bound.
+    let s2 = c.restart_store_lagging(150).await;
+    c.cm_bus.set_store(s2);
+    for w in c.workers.values_mut().filter(|w| w.alive) {
+        w.b.set_store(s2);
+    }
+    c.spawn_clients(C2, 2, 200.0, 0.0).await;
+    let in_c2: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    let durable = c
+        .run_until(Duration::from_secs(6), false, |c| {
+            checkpointed_by(c, C2, b, &in_c2) && store_counts(c).0 >= 3
+        })
+        .await;
+    let (written, refused) = store_counts(&c);
+    assert!(
+        durable,
+        "no checkpoint reached the lagging store (written {written}, refused {refused})"
+    );
+    assert_eq!(refused, 0, "the lagging store refused honest batches");
     c.shutdown().await;
 }
 

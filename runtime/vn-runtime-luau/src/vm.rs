@@ -241,6 +241,21 @@ pub(crate) struct Task {
     pub(crate) sync: bool,
     /// Where the task's result goes when it finishes (async dispatch functions).
     pub(crate) reply: Option<ReplyTo>,
+    /// The async dispatch this task works for: its handler tasks and, in promise mode, the settlements and jobs that
+    /// continue them. Once the caller abandoned it ([`ReplyTo::is_abandoned`]: a service turn cancelled at its
+    /// deadline), the task is dropped instead of resumed, so nothing it would do afterwards takes effect.
+    pub(crate) turn: Option<ReplyTo>,
+}
+
+/// True if `turn` was abandoned by its caller (the task must not run again).
+pub(crate) fn abandoned(turn: Option<&ReplyTo>) -> bool {
+    turn.is_some_and(ReplyTo::is_abandoned)
+}
+
+/// A handler's result as a reply (`nil` is no answer).
+fn reply_value(v: Option<&mlua::Value>) -> Option<Val> {
+    v.and_then(|v| val::from_lua_default(v).ok())
+        .filter(|v| *v != Val::Nil)
 }
 
 /// One registration a script made (decoded and validated by `vn_api::bind::register`).
@@ -262,6 +277,8 @@ pub(crate) struct Settle {
     pub(crate) pending: u64,
     pub(crate) ctx: EntryContext,
     pub(crate) call_id: Option<CallId>,
+    /// The dispatch the awaiting task worked for ([`Task::turn`]).
+    pub(crate) turn: Option<ReplyTo>,
 }
 
 #[derive(Default)]
@@ -313,9 +330,12 @@ pub(crate) struct Shared {
     pub(crate) settles: RefCell<BTreeMap<u64, Settle>>,
     pub(crate) lua: RefCell<Option<mlua::WeakLua>>,
     /// `__vn_microtask` jobs of the running entry (vn-tsc TP3, X13), with the context of the task that queued them.
-    pub(crate) microtasks:
-        RefCell<std::collections::VecDeque<(Function, EntryContext, Option<CallId>)>>,
+    pub(crate) microtasks: RefCell<std::collections::VecDeque<Microtask>>,
 }
+
+/// One queued `__vn_microtask` job: the job, and the context, CallId and dispatch ([`Task::turn`]) of the task that
+/// queued it.
+pub(crate) type Microtask = (Function, EntryContext, Option<CallId>, Option<ReplyTo>);
 
 /// How one task run ended.
 pub(crate) enum TaskEnd {
@@ -400,6 +420,12 @@ impl Shared {
             .map(|t| (t.ctx.clone(), t.call_id, t.trace))
     }
 
+    /// The dispatch the running task works for ([`Task::turn`]), inherited by its settlements and microtasks.
+    pub(crate) fn running_turn(&self) -> Option<ReplyTo> {
+        let id = self.running().ok()?;
+        self.tasks.borrow().get(&id).and_then(|t| t.turn.clone())
+    }
+
     /// The running task's delivered result (after the scheduler resumed it).
     pub(crate) fn take_delivered(&self) -> Result<Result<Value, VnError>, VnError> {
         let id = self.running()?;
@@ -434,7 +460,8 @@ impl Shared {
         self.errors.borrow_mut().push(msg);
     }
 
-    /// Creates a task running `func(args...)` and runs it until it yields, returns or fails.
+    /// Creates a task running `func(args...)` and runs it until it yields, returns or fails. `reply` receives its
+    /// result; `turn` is the async dispatch it works for ([`Task::turn`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn(
         &self,
@@ -445,7 +472,12 @@ impl Shared {
         call_id: Option<CallId>,
         sync: bool,
         reply: Option<ReplyTo>,
+        turn: Option<ReplyTo>,
     ) -> mlua::Result<TaskEnd> {
+        if abandoned(turn.as_ref()) {
+            // A settlement or job of a cancelled dispatch: never runs.
+            return Ok(TaskEnd::Failed);
+        }
         let run = self
             .run_fn
             .borrow()
@@ -471,6 +503,7 @@ impl Shared {
                 delivered: None,
                 sync,
                 reply,
+                turn,
             },
         );
         let mut all = MultiValue::new();
@@ -482,12 +515,50 @@ impl Shared {
     fn finish_task(&self, id: u64, result: Option<&MultiValue>) {
         let task = self.tasks.borrow_mut().remove(&id);
         if let Some(reply) = task.and_then(|t| t.reply) {
-            let v = result
-                .and_then(|vals| vals.iter().next().cloned())
-                .and_then(|v| val::from_lua_default(&v).ok())
-                .filter(|v| *v != Val::Nil);
-            reply.send(v);
+            let first = result.and_then(|vals| vals.iter().next().cloned());
+            // A handler that returned a promise (TypeScript `async` handlers, or any thenable) answers when it
+            // settles, not now.
+            if let Some(mlua::Value::Table(t)) = &first
+                && self.adopt_thenable(t, &reply)
+            {
+                return;
+            }
+            reply.send(reply_value(first.as_ref()));
         }
+    }
+
+    /// Subscribes `reply` to a returned thenable: `then(p, onFulfilled, onRejected)` with the vn-tsc / prelude
+    /// calling convention (`onFulfilled(nil, value)`). A rejection answers `None` (as a handler error does). False if
+    /// `t` is not a thenable (an ordinary result table).
+    fn adopt_thenable(&self, t: &Table, reply: &ReplyTo) -> bool {
+        let Ok(mlua::Value::Function(then)) = t.get::<mlua::Value>("then") else {
+            return false;
+        };
+        let Some(lua) = self
+            .lua
+            .borrow()
+            .as_ref()
+            .and_then(mlua::WeakLua::try_upgrade)
+        else {
+            return false;
+        };
+        let (ok_reply, err_reply) = (reply.clone(), reply.clone());
+        let subscribed = (|| -> mlua::Result<()> {
+            let on_ok = lua.create_function(move |_, (_, v): (mlua::Value, mlua::Value)| {
+                ok_reply.send(reply_value(Some(&v)));
+                Ok(())
+            })?;
+            let on_err = lua.create_function(move |_, _: MultiValue| {
+                err_reply.send(None);
+                Ok(())
+            })?;
+            then.call::<()>((t.clone(), on_ok, on_err))
+        })();
+        if let Err(e) = subscribed {
+            self.note_error(&e);
+            reply.send(None);
+        }
+        true
     }
 
     fn resume(&self, id: u64, thread: &mlua::Thread, args: MultiValue) -> TaskEnd {
@@ -552,7 +623,9 @@ impl Shared {
             args.push_back(mlua::Value::Number(s.pending as f64));
             args.push_back(mlua::Value::Boolean(ok));
             args.push_back(v);
-            self.spawn(lua, f, args, s.ctx, s.call_id, false, None)?;
+            // `spawn` drops the settlement of a cancelled dispatch: its promise never settles, so nothing awaiting
+            // it continues.
+            self.spawn(lua, f, args, s.ctx, s.call_id, false, None, s.turn)?;
             return Ok(());
         }
         let thread = {
@@ -561,6 +634,14 @@ impl Shared {
                 return Ok(());
             };
             if !t.waiting {
+                return Ok(());
+            }
+            if abandoned(t.turn.as_ref()) {
+                // Its dispatch was cancelled (a service turn past its deadline): drop the task instead of resuming
+                // it, so the rest of its handler never runs (contracts §5.2 "then no turn commits").
+                let gone = tasks.remove(&id);
+                drop(tasks);
+                drop(gone);
                 return Ok(());
             }
             t.waiting = false;
@@ -626,7 +707,16 @@ impl Shared {
             a.push_back(mlua::Value::Number(f64::from(token)));
             a.extend(args.clone());
             let reply = if i == 0 { d.reply.clone() } else { None };
-            let end = self.spawn(lua, f.clone(), a, d.ctx.clone(), None, d.sync, reply)?;
+            let end = self.spawn(
+                lua,
+                f.clone(),
+                a,
+                d.ctx.clone(),
+                None,
+                d.sync,
+                reply,
+                d.reply.clone(),
+            )?;
             if once {
                 crate::binding::release(self, token);
             }
@@ -895,6 +985,7 @@ impl LuauVm {
                     None,
                     true,
                     None,
+                    None,
                 )? {
                     return Ok(None);
                 }
@@ -978,10 +1069,19 @@ impl LuauVm {
                 sh.microtasks.borrow_mut().clear();
                 return Ok(());
             }
-            let Some((job, ctx, call_id)) = sh.microtasks.borrow_mut().pop_front() else {
+            let Some((job, ctx, call_id, turn)) = sh.microtasks.borrow_mut().pop_front() else {
                 return Ok(());
             };
-            sh.spawn(&self.lua, job, MultiValue::new(), ctx, call_id, false, None)?;
+            sh.spawn(
+                &self.lua,
+                job,
+                MultiValue::new(),
+                ctx,
+                call_id,
+                false,
+                None,
+                turn,
+            )?;
         }
     }
 }

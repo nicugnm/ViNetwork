@@ -89,8 +89,15 @@ enum Event {
     Ctl(ChildId, Msg, Vec<OwnedFd>),
     CtlClosed(ChildId),
     Flood(ChildId),
+    /// The child sent [`MAX_MALFORMED_CTL`] unreadable control messages (W3secu-3).
+    Malformed(ChildId),
     Exited(ChildId, Option<i32>),
 }
+
+/// Unreadable control messages one child may send before it is killed (`[INVENTED]`; W3secu-3).
+pub const MAX_MALFORMED_CTL: u32 = 8;
+/// Output lines relayed per child and second; the rest are dropped and counted (`[INVENTED]`; W3secu-3, T-17).
+pub const MAX_LINES_PER_SEC: u32 = 200;
 
 struct Proc {
     kind: ChildKind,
@@ -270,6 +277,8 @@ struct Supervisor {
     last_census_log: Instant,
     /// `vn admin reload`s relayed to the children running resources, waiting for their answers.
     reloads: Vec<PendingReload>,
+    /// This run of the world (a boot): `auth` keeps its connect-token key per boot (`crate::front::child_api`).
+    boot: u64,
 }
 
 /// Most reloads relayed at once `[INVENTED]` (the mgmt child allows 8 in flight).
@@ -370,19 +379,100 @@ fn strip(line: &str) -> String {
     s
 }
 
+/// Reads one line of at most `max` bytes into `out` (the rest of a longer line is read and discarded, never
+/// buffered: W3secu-3). Returns `None` at the end of the stream, else whether the line was cut.
+fn read_line_bounded(
+    r: &mut impl BufRead,
+    out: &mut Vec<u8>,
+    max: usize,
+) -> std::io::Result<Option<bool>> {
+    out.clear();
+    let mut cut = false;
+    let mut any = false;
+    loop {
+        let (done, used) = {
+            let buf = match r.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if buf.is_empty() {
+                return Ok(any.then_some(cut));
+            }
+            any = true;
+            let (chunk, done) = match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => (&buf[..i], i + 1),
+                None => (buf, 0),
+            };
+            let room = max.saturating_sub(out.len());
+            if chunk.len() > room {
+                cut = true;
+            }
+            out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            if done > 0 {
+                (true, done)
+            } else {
+                (false, buf.len())
+            }
+        };
+        r.consume(used);
+        if done {
+            return Ok(Some(cut));
+        }
+    }
+}
+
+/// A per-second line budget (W3secu-3): `Ok(dropped_before)` when a line may be relayed.
+#[derive(Debug)]
+struct LineBudget {
+    window: Instant,
+    used: u32,
+    dropped: u64,
+}
+
+impl LineBudget {
+    fn new() -> Self {
+        Self {
+            window: Instant::now(),
+            used: 0,
+            dropped: 0,
+        }
+    }
+    /// `Some(n)`: relay this line (n lines were dropped since the last relayed one); `None`: drop it.
+    fn take(&mut self, now: Instant) -> Option<u64> {
+        if now.saturating_duration_since(self.window) >= Duration::from_secs(1) {
+            self.window = now;
+            self.used = 0;
+        }
+        if self.used >= MAX_LINES_PER_SEC {
+            self.dropped = self.dropped.saturating_add(1);
+            return None;
+        }
+        self.used += 1;
+        Some(core::mem::take(&mut self.dropped))
+    }
+}
+
 fn relay_output(name: String, r: impl std::io::Read + Send + 'static) {
     let _ = std::thread::Builder::new()
         .name(format!("log-{name}"))
         .spawn(move || {
             let mut br = std::io::BufReader::new(r);
             let mut buf = Vec::new();
+            let mut budget = LineBudget::new();
             loop {
-                buf.clear();
-                match br.read_until(b'\n', &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
+                match read_line_bounded(&mut br, &mut buf, MAX_LINE) {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(cut)) => {
+                        let Some(dropped) = budget.take(Instant::now()) else {
+                            continue;
+                        };
+                        if dropped > 0 {
+                            eprintln!("[{name}] log.dropped: {dropped} lines over {MAX_LINES_PER_SEC}/s");
+                        }
                         let line = String::from_utf8_lossy(&buf);
-                        eprintln!("[{name}] {}", strip(line.trim_end()));
+                        let tail = if cut { "…" } else { "" };
+                        eprintln!("[{name}] {}{tail}", strip(line.trim_end()));
                     }
                 }
             }
@@ -458,6 +548,7 @@ impl Supervisor {
             last_census: Census::default(),
             last_census_log: Instant::now(),
             reloads: Vec::new(),
+            boot: rand::random::<u64>() | 1,
         })
     }
 
@@ -465,8 +556,23 @@ impl Supervisor {
         self.stop.load(Ordering::Relaxed)
     }
 
+    /// True if any listener of the world is public (the edge's UDP or `front`'s HTTPS).
     fn wants_public(&self) -> bool {
-        !self.cfg.edge_bind.ip().is_loopback()
+        !self.cfg.edge_bind.ip().is_loopback() || self.front_public()
+    }
+
+    /// True if `[front] bind` is not loopback.
+    fn front_public(&self) -> bool {
+        self.cfg.front_bind.is_some_and(|b| !b.ip().is_loopback())
+    }
+
+    /// True if `kind`'s own listener is public (it binds only after `GoPublic`).
+    fn listener_public(&self, kind: ChildKind) -> bool {
+        match kind {
+            ChildKind::Edge => !self.cfg.edge_bind.ip().is_loopback(),
+            ChildKind::Front => self.front_public(),
+            _ => false,
+        }
     }
 
     fn req(&mut self) -> u32 {
@@ -501,10 +607,18 @@ impl Supervisor {
             map: self.cfg.map.clone(),
             edge_bind: self.cfg.edge_bind.to_string(),
             dev_tokens: self.cfg.dev_tokens,
-            public: self.wants_public(),
+            public: !self.cfg.edge_bind.ip().is_loopback(),
             up_hz: 30,
             denied: self.denied.clone(),
             resources: self.cfg.resources.clone(),
+            front: self
+                .cfg
+                .front_bind
+                .map(|b| crate::front::FrontChildSpec {
+                    bind: b.to_string(),
+                    identity: self.cfg.identity.clone(),
+                }),
+            boot: self.boot,
         }
     }
 
@@ -620,6 +734,7 @@ impl Supervisor {
         let _ = std::thread::Builder::new()
             .name(format!("ctl-{name}"))
             .spawn(move || {
+                let mut malformed = 0u32;
                 loop {
                     match control::recv(ours.as_fd()) {
                         Ok((m, fds)) => {
@@ -633,7 +748,15 @@ impl Supervisor {
                             }
                         }
                         Err(control::CtlError::Malformed(e)) => {
-                            tracing::warn!(child = id, error = %e, "malformed control message dropped");
+                            // Counted and bounded (W3secu-3): logged a few times, then the child is killed.
+                            malformed = malformed.saturating_add(1);
+                            if malformed <= 3 {
+                                tracing::warn!(child = id, error = %e, count = malformed, "malformed control message dropped");
+                            }
+                            if malformed >= MAX_MALFORMED_CTL {
+                                let _ = tx.send(Event::Malformed(id));
+                                break;
+                            }
                         }
                         Err(_) => {
                             let _ = tx.send(Event::CtlClosed(id));
@@ -717,6 +840,55 @@ impl Supervisor {
                     client: false,
                 },
                 &[b.as_fd()],
+            );
+        }
+    }
+
+    /// Auth lanes (`crate::lane`): a new `auth` gets one to every ready edge and front, a new edge or front one to
+    /// the ready `auth`. A lane is a `SOCK_SEQPACKET` pair; each end goes to exactly one of the two children.
+    fn lanes_for(&mut self, id: ChildId) {
+        let Some(me) = self.procs.get(&id) else {
+            return;
+        };
+        let kind = me.kind;
+        let pairs: Vec<(ChildId, ChildId)> = if kind == ChildKind::Auth {
+            self.procs
+                .iter()
+                .filter(|(i, p)| **i != id && p.ready && !p.expected_exit && p.kind.has_auth_lane())
+                .map(|(i, _)| (id, *i))
+                .collect()
+        } else if kind.has_auth_lane() {
+            self.ready_id(ChildKind::Auth)
+                .map(|a| (a, id))
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (auth, peer) in pairs {
+            let (Some(a), Some(p)) = (self.procs.get(&auth), self.procs.get(&peer)) else {
+                continue;
+            };
+            let (auth_node, peer_node, peer_kind) = (a.node, p.node, p.kind);
+            let Ok((x, y)) = control::pair() else {
+                tracing::error!("auth lane: socket pair failed");
+                continue;
+            };
+            self.send(
+                auth,
+                &Msg::Lane {
+                    peer: peer_node,
+                    peer_kind: peer_kind.code(),
+                },
+                &[x.as_fd()],
+            );
+            self.send(
+                peer,
+                &Msg::Lane {
+                    peer: auth_node,
+                    peer_kind: ChildKind::Auth.code(),
+                },
+                &[y.as_fd()],
             );
         }
     }
@@ -853,13 +1025,18 @@ impl Supervisor {
                     p.scripts = Some(m);
                 }
             }
-            Msg::Listening { ok } if kind == ChildKind::Edge => {
+            Msg::Listening { ok } if kind.has_auth_lane() => {
+                let bind = if kind == ChildKind::Front {
+                    self.cfg.front_bind.map(|b| b.to_string()).unwrap_or_default()
+                } else {
+                    self.cfg.edge_bind.to_string()
+                };
                 if let Some(p) = self.procs.get_mut(&id) {
                     p.listening = ok;
                     if ok {
-                        tracing::info!(child = %p.name, bind = %self.cfg.edge_bind, "edge listening");
+                        tracing::info!(child = %p.name, %bind, "listening");
                     } else {
-                        tracing::error!(child = %p.name, bind = %self.cfg.edge_bind, "edge could not bind its listener");
+                        tracing::error!(child = %p.name, %bind, "could not bind its listener");
                     }
                 }
             }
@@ -1015,6 +1192,13 @@ impl Supervisor {
                     kill(p.pid, true);
                 }
             }
+            Event::Malformed(id) => {
+                if let Some(p) = self.procs.get_mut(&id) {
+                    tracing::warn!(target: "security", r#type = "sup.control_malformed", action = "kill", child = %p.name, count = MAX_MALFORMED_CTL, "child sent unreadable control messages");
+                    p.expected_exit = false;
+                    kill(p.pid, true);
+                }
+            }
             Event::Exited(id, status) => {
                 let Some(p) = self.procs.remove(&id) else {
                     return;
@@ -1149,7 +1333,7 @@ impl Supervisor {
     /// Starts one child and waits until it is ready (and, for a loopback edge, listening).
     fn start_one(&mut self, kind: ChildKind, index: u32) -> Result<ChildId, StartError> {
         let node = match kind {
-            ChildKind::Ca | ChildKind::Cm | ChildKind::Mgmt => 0,
+            ChildKind::Ca | ChildKind::Cm | ChildKind::Mgmt | ChildKind::Front => 0,
             _ => self.alloc_node(kind)?,
         };
         let id = self.spawn(kind, index, node)?;
@@ -1187,17 +1371,18 @@ impl Supervisor {
             ChildKind::Auth => self.auth_node = node,
             _ => {}
         }
-        if kind == ChildKind::Edge && !self.wants_public() {
+        if kind.has_auth_lane() && !self.listener_public(kind) {
             let listening = self.procs.get(&id).is_some_and(|p| p.listening);
             if !listening {
                 if let Some(p) = self.procs.get_mut(&id) {
                     p.expected_exit = true;
                     kill(pid, true);
                 }
-                return fail("the edge reported ready without a listener");
+                return fail(format!("{name} reported ready without a listener"));
             }
         }
         self.link_all(id);
+        self.lanes_for(id);
         self.set_row(&name, kind, pid, ChildState::Ready);
         self.flush_reports();
         self.push_rows();
@@ -1292,6 +1477,9 @@ impl Supervisor {
             (ChildKind::Mgmt, 0),
             (ChildKind::Edge, 0),
         ];
+        if self.cfg.front_bind.is_some() {
+            v.push((ChildKind::Front, 0));
+        }
         for i in 0..self.cfg.worker_count() {
             v.push((ChildKind::Sim, i));
         }
@@ -1335,14 +1523,38 @@ impl Supervisor {
         let edges: Vec<ChildId> = self
             .procs
             .iter()
-            .filter(|(_, p)| p.kind == ChildKind::Edge && (p.public_sent || p.listening))
+            .filter(|(_, p)| {
+                p.kind.has_auth_lane()
+                    && self.listener_public(p.kind)
+                    && (p.public_sent || p.listening)
+            })
             .map(|(i, _)| *i)
             .collect();
-        for i in edges {
-            if let Some(p) = self.procs.get_mut(&i) {
+        for i in &edges {
+            if let Some(p) = self.procs.get_mut(i) {
                 p.expected_exit = true;
             }
-            self.send(i, &Msg::Stop, &[]);
+            self.send(*i, &Msg::Stop, &[]);
+        }
+        // W3secu-4: a wedged or compromised child that ignores Stop keeps its public listener open; after the grace
+        // it is killed, and the listener counts as closed only once its exit is seen.
+        if edges.is_empty() {
+            return;
+        }
+        self.pump(STOP_GRACE, |s| edges.iter().all(|i| !s.procs.contains_key(i)));
+        for i in &edges {
+            if let Some(p) = self.procs.get(i) {
+                tracing::warn!(child = %p.name, pid = p.pid, "public listener did not close on Stop; killing the child");
+                kill(p.pid, true);
+            }
+        }
+        let closed = self.pump(Duration::from_secs(2), |s| {
+            edges.iter().all(|i| !s.procs.contains_key(i))
+        });
+        if closed {
+            tracing::info!(children = edges.len(), "public listeners closed (their children exited)");
+        } else {
+            tracing::error!("a public listener's child did not exit after SIGKILL");
         }
     }
 
@@ -1362,7 +1574,12 @@ impl Supervisor {
                 let edges: Vec<ChildId> = self
                     .procs
                     .iter()
-                    .filter(|(_, p)| p.kind == ChildKind::Edge && p.ready && !p.public_sent)
+                    .filter(|(_, p)| {
+                        p.kind.has_auth_lane()
+                            && self.listener_public(p.kind)
+                            && p.ready
+                            && !p.public_sent
+                    })
                     .map(|(i, _)| *i)
                     .collect();
                 for e in &edges {

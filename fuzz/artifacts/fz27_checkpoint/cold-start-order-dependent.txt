@@ -1,7 +1,11 @@
-FZ-27 reproducer (fuzz/fuzz_targets/fz27_checkpoint.rs, merge mode), found 2026-11-30, minimized:
+FZ-27 regression input (fuzz/fuzz_targets/fz27_checkpoint.rs, merge mode), found 2026-11-30, minimized:
 cold-start-order-dependent.bin. Run: <fuzz build dir>/fz27_checkpoint fuzz/artifacts/fz27_checkpoint/cold-start-order-dependent.bin
 
-vn_cell_manager::cold_start::plan depends on the order of its candidates.
+Status 2026-11-30 (wave 4): FIXED at the root by the owners of vn-cell-manager and vn-repl (uncommitted when this
+note was written); the input passes and fuzz/run-smoke.sh replays it as a regression test (it is no longer in
+KNOWN_OPEN). If it crashes again, the order dependence below is back.
+
+The finding: vn_cell_manager::cold_start::plan depended on the order of its candidates.
 
   leases: Cells 1..=4 committed at lease epoch 2
   Candidate { entity: 2, cell: 1, lease_epoch: 1, batch_tick: 261, epoch: 2, kind: OfferCopy { target: 3 } }
@@ -9,9 +13,17 @@ vn_cell_manager::cold_start::plan depends on the order of its candidates.
   in this order -> {EntityId(2): Dead}
   reversed      -> {EntityId(2): Resolve { cell: CellId(1), epoch: AuthorityEpoch(5), reason: Contested }}
 
-Both candidates come from one batch of Cell 1. vn_repl::checkpoint::validate_batch accepts that batch from the
-lease holder: the Offer copy is "carried" (the previous batch held the entity at epoch 2) and the tombstone names an
-entity of the previous batch; nothing cross-checks tombstones against Offer copies. Neither candidate beats the
-other, both survive, `decide` takes the contested branch and picks `newest` with max_by(batch_tick, then cell),
-whose tie is broken by iteration order. Fix: a total final tie-break in `decide` (e.g. kind, then epoch), and/or
-refuse a tombstone beside an Offer copy of the same entity in validate_batch.
+Both candidates come from one batch of Cell 1, which vn_repl::checkpoint::validate_batch accepted from the lease
+holder (nothing cross-checked tombstones against Offer copies). Neither candidate beats the other, both survive,
+`decide` takes the contested branch and picked `newest` with max_by(batch_tick, then cell), whose tie was broken by
+iteration order.
+
+Root fix (both halves landed by the owners): validate_batch refuses a tombstone beside an Offer copy of the same
+entity (vn-repl test a_tombstone_beside_an_offer_copy_of_the_same_entity_is_refused), and `decide` breaks the
+(batch_tick, cell) tie with a total order (epoch, then kind and link); crate regression test
+server/vn-cell-manager/tests/cold_start.rs a_tick_and_cell_tie_is_decided_the_same_in_every_order.
+
+Evidence from the security engineer: the input replayed clean against the fixed tree, and a build carrying an
+equivalent patch ran 1,924,558 runs in 131 s without a crash (it had crashed within about 1,800 to 5,000 runs
+before). Not yet shown: a full 120 s run of fz27 against the owners' final tree. That run was started, but the
+build host's Linux disk failed before its result was recorded. Re-run `fuzz/run-smoke.sh 120 fz27_checkpoint`.

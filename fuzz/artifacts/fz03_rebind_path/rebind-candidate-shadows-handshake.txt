@@ -1,0 +1,15 @@
+FZ-3 regression input (fuzz/fuzz_targets/fz03_rebind_path.rs, ops SpoofAt + Newcomer), T4secu-9, 2026-11-30, minimized:
+rebind-candidate-shadows-handshake.bin (22 bytes). Run: <fuzz build dir>/fz03_rebind_path fuzz/artifacts/fz03_rebind_path/rebind-candidate-shadows-handshake.bin
+
+Found in 1,156 runs against vn-net with the T4secu-9 fix reverted (a mutation build): the bound honest client's
+REBIND is replayed with a later client's address as the spoofed source, so that address becomes the honest
+session's unvalidated candidate; the later client then joins from it with its own valid token. Pre-fix, vn-net's
+on_request dropped every request from a candidate address as "already connected" (dropped_already_connected 15) and
+routed packets from it to the candidate's session first, so the newcomer stayed out for the candidate's 2 s
+lifetime ("a later honest client at 100.64.7.2:7001 did not connect within 1500 ms (a candidate of the honest
+session was there: true)").
+
+Fixed in core/vn-net/src/server.rs (wave 4): requests from candidate addresses are admitted, a ConnectionResponse
+from an address with a pending handshake goes to the handshake, and a completed handshake displaces the candidate.
+This input must pass; fuzz/run-smoke.sh replays it. Unit regression: core/vn-net/tests/rebind.rs
+a_rebind_candidate_never_shadows_a_new_handshake_from_its_address.

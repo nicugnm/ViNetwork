@@ -8,6 +8,8 @@
 //! vn-idl diff  [--deps DIR]... DIR... --lock FILE [--verbose] [--changelog FILE]
 //!                                               ADR-0006 §4 versioning gate
 //! vn-idl lock  [--deps DIR]... DIR... --lock FILE    write or update the lock (new ordinals)
+//! vn-idl plugin [--deps DIR]... DIR... (--out DIR | --abi-root REPO) [--check] [--rt-path PATH] [--rust-crate NAME]
+//!                                               plugin ABI: vn_plugin.h/.hpp, SDK bindings, fuzz harnesses
 //! ```
 //! `vn idl ...` in vn-cli is expected to forward here (contracts §4.1).
 
@@ -85,6 +87,29 @@ enum Cmd {
         /// Write a Markdown changelog of the allowed changes (ADR-0006 §5).
         #[arg(long)]
         changelog: Option<PathBuf>,
+    },
+    /// Generate the plugin ABI artifacts (ADR-0006 §5 M3): `vn_plugin.h`, `vn_plugin.hpp` and the SDK's
+    /// framework bindings when the inputs hold `vn:connect`, and per owner plugin package `<pkg>.h`, `<pkg>.hpp`,
+    /// `<pkg>.rs` and the fuzz harnesses.
+    Plugin {
+        #[command(flatten)]
+        inputs: Inputs,
+        /// Output directory.
+        #[arg(long, required_unless_present = "abi_root")]
+        out: Option<PathBuf>,
+        /// Repository root: write the checked-in framework artifacts (abi/vn_plugin.h, abi/vn_plugin.hpp,
+        /// runtime/vn-plugin-sdk/src/connect.rs) instead of --out.
+        #[arg(long)]
+        abi_root: Option<PathBuf>,
+        /// Fail if any file would change.
+        #[arg(long)]
+        check: bool,
+        /// Path of the SDK runtime module in the generated Rust (`::vn_plugin_sdk::rt` for plugin crates).
+        #[arg(long, default_value = "::vn_plugin_sdk::rt")]
+        rt_path: String,
+        /// The Rust plugin crate the cargo-fuzz targets call (default `<id>_plugin`).
+        #[arg(long)]
+        rust_crate: Option<String>,
     },
     /// Write or update the lock file after a passing diff.
     Lock {
@@ -211,6 +236,35 @@ fn run(cli: Cli) -> Result<bool, String> {
                 report.findings.len()
             );
             Ok(forbidden == 0)
+        }
+        Cmd::Plugin {
+            inputs,
+            out,
+            abi_root,
+            check,
+            rt_path,
+            rust_crate,
+        } => {
+            let loaded = load(&inputs)?;
+            if lint_or_fail(&loaded, false) {
+                return Ok(false);
+            }
+            let (out, files) = match abi_root {
+                Some(root) => (
+                    root,
+                    codegen::plugin::checked_in(&loaded.api).map_err(|e| e.to_string())?,
+                ),
+                None => (
+                    out.ok_or("--out or --abi-root is required")?,
+                    codegen::plugin::generate_with(&loaded.api, &rt_path, rust_crate.as_deref())
+                        .map_err(|e| e.to_string())?,
+                ),
+            };
+            let changed = codegen::write_files(&out, &files, check).map_err(|e| e.to_string())?;
+            for c in &changed {
+                eprintln!("{} {}", if check { "stale:" } else { "wrote:" }, c);
+            }
+            Ok(!(check && !changed.is_empty()))
         }
         Cmd::Lock {
             inputs,

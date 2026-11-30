@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# One ViNetwork world under Docker Compose (or any Compose implementation). Generic: no provider settings (D3).
+# Values come from the environment or a `.env` file next to this file; `vn deploy render compose` writes that
+# `.env` from the world's world.toml. Requirements and the proof: deploy/container/README.md.
+#
+#   docker compose --env-file .env up -d
+#   docker compose --env-file .env exec world /usr/local/bin/vn doctor --hosting --exposure
+#
+# One world per project (contracts B9/B10): run a second world as a second project with its own .env, volume and uid.
+name: vn-${VN_WORLD:-world}
+
+services:
+  world:
+    image: ${VN_IMAGE:-vinetwork/vn-server:dev}
+    # PID 1 is a reaper that forwards SIGTERM to the supervisor.
+    init: true
+    user: "${VN_UID:-10001}:${VN_UID:-10001}"
+    command: ["run", "--data-dir", "/var/lib/vinetwork/world"]
+    environment:
+      VN_DATA_DIR: /var/lib/vinetwork/world
+      VN_LOG: ${VN_LOG:-info}
+    # Game UDP. The edge must bind 0.0.0.0:<port> inside the container ([edge] bind, public = true); the world
+    # opens it only after every child's self-test passed (TD4).
+    ports:
+      - "${VN_EDGE_PUBLISH:-47000}:${VN_EDGE_PORT:-47000}/udp"
+    # The HTTPS front ([front] bind), when the world serves /join itself: add compose.front.yaml (-f).
+    volumes:
+      - world:/var/lib/vinetwork/world
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      # The runtime's default seccomp and AppArmor profiles stay on; vn-server installs its own filters inside them.
+    mem_limit: ${VN_MEMORY:-8g}
+    pids_limit: ${VN_PIDS:-4096}
+    ulimits:
+      nofile: 65536
+      core: 0
+    stop_grace_period: 30s
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/vn", "admin", "status"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    logging:
+      driver: local
+
+volumes:
+  world:
+    name: vn-${VN_WORLD:-world}-data

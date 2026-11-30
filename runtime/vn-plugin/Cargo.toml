@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# vn-plugin: what the plugin host and the plugin SDK share (ADR-0001 rev 4 §2, ADR-0006 §5 M3, contracts §4.2):
+# the #[repr(C)] mirror of abi/vn_plugin.h, the canonical argument/result encoding, the IPC frames between the
+# plugin host and its plugin-host child, and (feature `schema`, host side only) the schema-driven codec that runs
+# the IR validators of vn-idl on every argument and result.
+[package]
+name = "vn-plugin"
+description = "ViNetwork native plugins: C ABI mirror, canonical wire encoding, plugin-host IPC frames and the schema codec (ADR-0001 §2, ADR-0006 §5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Host side: decode, validate and encode values against a plugin's pinned schema (the vn-idl IR). Plugins built
+# with vn-plugin-sdk never enable it, so a plugin cdylib links no dependency at all.
+schema = ["dep:vn-idl", "dep:serde_json"]
+
+[dependencies]
+# Only with `schema`: the IR, the IR-driven validator (ADR-0006 §8) and the plugin schema hash (MIT OR Apache-2.0).
+vn-idl = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

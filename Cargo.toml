@@ -20,6 +20,7 @@ members = [
     "core/vn-bus",
     "core/vn-mockworld",
     "core/vn-storage",
+    "core/vn-seclog",
     # server: edge roles
     "server/vn-relay",
     "server/vn-gateway",
@@ -29,6 +30,7 @@ members = [
     # server: script roles
     "server/vn-cell-worker",
     "server/vn-services",
+    "server/vn-plugin-host",
     # server: core roles
     "server/vn-cell-manager",
     "server/vn-ca",
@@ -46,6 +48,11 @@ members = [
     "runtime/vn-runtime-core",
     "runtime/vn-runtime-luau",
     "runtime/vn-api",
+    "runtime/vn-receipt",
+    # native plugins (M3: ADR-0001 §2, ADR-0006 §5): shared ABI/wire/IPC, the Rust plugin SDK and its template
+    "runtime/vn-plugin",
+    "runtime/vn-plugin-sdk",
+    "sdk/templates/plugin-rust",
     # tools
     "tools/vn-cli",
     "tools/vn-bot",
@@ -95,6 +102,7 @@ vn-spatial = { path = "core/vn-spatial" }
 vn-bus = { path = "core/vn-bus" }
 vn-mockworld = { path = "core/vn-mockworld" }
 vn-storage = { path = "core/vn-storage" }
+vn-seclog = { path = "core/vn-seclog" }
 vn-relay = { path = "server/vn-relay" }
 vn-gateway = { path = "server/vn-gateway" }
 vn-cell-worker = { path = "server/vn-cell-worker" }
@@ -113,6 +121,10 @@ vn-adapter-mock = { path = "client/adapters/vn-adapter-mock" }
 vn-runtime-core = { path = "runtime/vn-runtime-core" }
 vn-runtime-luau = { path = "runtime/vn-runtime-luau" }
 vn-api = { path = "runtime/vn-api" }
+vn-receipt = { path = "runtime/vn-receipt" }
+vn-plugin = { path = "runtime/vn-plugin" }
+vn-plugin-sdk = { path = "runtime/vn-plugin-sdk" }
+vn-plugin-host = { path = "server/vn-plugin-host" }
 vn-idl = { path = "tools/vn-idl" }
 
 # --- external crates ---------------------------------------------------------------------------------

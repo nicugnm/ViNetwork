@@ -6,6 +6,10 @@
 //! |---|---|---|
 //! | `hostile_client_fuzz_smoke_is_clean` | "hostile-client fuzz clean": every parser a hostile client reaches (FZ-1 VNP payloads, FZ-2 the netcode handshake, FZ-3 REBIND and path validation, FZ-4 relay admission) | `fuzz/run-smoke.sh` (cargo-fuzz, nightly; the security engineer's targets) |
 //! | `hostile_world_fuzz_smoke_is_clean` | the client's side of TMR-4 (a hostile world against the player's PC): FZ-22 client stream decoders | the same |
+//! | `every_target_fuzz_smoke_is_clean_and_every_committed_reproducer_replays` | the M1 fuzz smoke: all 13 targets, every committed reproducer replayed first (W3secu-7) | the same |
+//!
+//! Every fuzz test also asserts that `run-smoke.sh` replayed the committed reproducers of its targets and that none
+//! regressed.
 //! | `ts_differential_suite_node_and_luau_agree` | "TS differential suite" (ADR-0004 §b.4, §b.6): every case prints the same on Node and on Luau, and two builds are byte-identical | `tools/vn-tsc/scripts/test.mjs` |
 //!
 //! All `#[ignore]` (minutes of wall time, nightly Rust, Node 22). Knobs: `VN_IT_FUZZ_SECS` (seconds per target,
@@ -120,6 +124,20 @@ fn fuzz_smoke(targets: &[&str]) {
     }
     // Keep the artifacts for the report when something crashed.
     let kept = artifacts.keep();
+    // W3secu-7: the committed reproducers were replayed first, and none regressed (nor did a reproducer listed as an
+    // open finding stop crashing without leaving that list).
+    let replay_failures: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("REGRESSION") || l.contains("FIXED?"))
+        .collect();
+    assert!(
+        out.contains("replay committed reproducers"),
+        "run-smoke.sh did not replay the committed reproducers:\n{out}"
+    );
+    assert!(
+        replay_failures.is_empty(),
+        "committed reproducers that fail their replay: {replay_failures:#?}"
+    );
     assert!(
         o.status.success() && crashes.is_empty(),
         "fuzz smoke not clean (exit {:?}); reproducers kept in {}: {crashes:#?}",
@@ -127,6 +145,31 @@ fn fuzz_smoke(targets: &[&str]) {
         kept.display()
     );
     let _ = std::fs::remove_dir_all(kept);
+}
+
+/// Every target `fuzz/run-smoke.sh` builds (the M1 "fuzz smoke", threat model §10), in its order.
+const ALL_FUZZ_TARGETS: &[&str] = &[
+    "fz01_vnp_payload",
+    "fz02_netcode_handshake",
+    "fz03_rebind_path",
+    "fz04_relay_admission",
+    "fz06_bus_frames",
+    "fz07_authority",
+    "fz12_cm_commands",
+    "fz13_crash_ring",
+    "fz21_client_assets",
+    "fz22_client_stream",
+    "fz25_control_pipe",
+    "fz26_mgmt",
+    "fz27_checkpoint",
+];
+
+/// The M1 fuzz smoke over every target: each committed reproducer (`fuzz/artifacts/<target>/*.bin`) replays first
+/// and must pass (W3secu-7), then every target fuzzes for `VN_IT_FUZZ_SECS` with no crash.
+#[test]
+#[ignore = "cargo-fuzz on nightly, minutes of wall time; run with --ignored"]
+fn every_target_fuzz_smoke_is_clean_and_every_committed_reproducer_replays() {
+    fuzz_smoke(ALL_FUZZ_TARGETS);
 }
 
 #[test]

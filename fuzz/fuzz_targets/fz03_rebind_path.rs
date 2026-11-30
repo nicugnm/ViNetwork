@@ -11,6 +11,12 @@
 //! to an address of the honest client (no promotion without an echo: only the honest client can answer a
 //! challenge); the active address after a promotion is the promoted one; ≤ 1 provisional candidate per session
 //! (the validator holds one, `candidate_bytes` never reports more than 3 × on it); plus FZ-2's handshake oracles.
+//!
+//! T4secu-9: the fuzzer can also replay the honest client's REBIND with a **newcomer's** address as the spoofed
+//! source (the address becomes the honest session's unvalidated candidate), then start a later honest client with
+//! its own valid token at that address. Oracle: the newcomer connects within 1.5 s on a clean link (a candidate never
+//! shadows a handshake), unless its IP's request bucket refused it; and once it is connected no other session keeps
+//! a candidate at its address.
 #![no_main]
 
 use arbitrary::Arbitrary;
@@ -55,6 +61,53 @@ enum Op {
         who: u8,
         bytes: Vec<u8>,
     },
+    /// A captured honest REBIND replayed with newcomer address `slot` as the spoofed source (T4secu-9).
+    SpoofAt { slot: u8, which: u8 },
+    /// A later honest client with a valid token joins from newcomer address `slot`.
+    Newcomer { slot: u8 },
+}
+
+/// Clean-link time a newcomer gets to connect [INVENTED: the client resends its request every 100 ms].
+const NEWCOMER_DEADLINE_MS: u64 = 1_500;
+
+/// T4secu-9 oracle: a later honest client joins from `slot`'s address, whatever candidate sits there.
+fn newcomer(w: &mut World, slot: u8) {
+    let addr = networld::newcomer_addr(slot);
+    let session = networld::newcomer_session(slot);
+    // Leave room in the 8 slots, and one newcomer per address and session.
+    if w.server.connected_clients() >= 6 || !w.add_newcomer(session, addr) {
+        return;
+    }
+    let shadowed = w
+        .honest_id
+        .and_then(|id| w.server.candidate_addr(id))
+        .is_some_and(|c| c == addr);
+    let rate_before = w.server.stats().dropped_rate;
+    let mut waited = 0;
+    let connected = |w: &World| {
+        w.newcomers
+            .iter()
+            .any(|(s, _, c)| *s == session && c.state() == vn_net::ClientState::Connected)
+    };
+    while !connected(w) && waited < NEWCOMER_DEADLINE_MS {
+        w.step(10, true, true);
+        waited += 10;
+    }
+    if !connected(w) {
+        if w.server.stats().dropped_rate > rate_before {
+            return; // its IP's request bucket refused it (accepted limitation under spoofing)
+        }
+        panic!(
+            "a later honest client at {addr} did not connect within {NEWCOMER_DEADLINE_MS} ms \
+             (a candidate of the honest session was there: {shadowed}); stats {:?}",
+            w.server.stats()
+        );
+    }
+    if let Some(id) = w.honest_id
+        && w.server.candidate_addr(id) == Some(addr)
+    {
+        panic!("the honest session keeps a candidate at {addr}, a connected client's address");
+    }
 }
 
 fn src(victim: bool, who: u8) -> std::net::SocketAddr {
@@ -191,6 +244,12 @@ fuzz_target!(|ops: Vec<Op>| {
                 w.inject(src(victim, who), &d);
             }
             Op::Raw { victim, who, bytes } => w.inject(src(victim, who), &bytes),
+            Op::SpoofAt { slot, which } => {
+                if let Some(d) = captured_rebind(&w, which) {
+                    w.inject(networld::newcomer_addr(slot), &d);
+                }
+            }
+            Op::Newcomer { slot } => newcomer(&mut w, slot),
         }
         check(&w, &mut seen);
     }

@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Example topology: one host runs the whole world (a cluster of one), behind one off-site game relay and one
+# web relay for TCP 443. Copy to <world>/deploy.toml and replace every address and name; `vn doctor --exposure`
+# checks it against world.toml and the zone export below, offline. All addresses are documentation ranges
+# (RFC 5737, RFC 3849) and example.org (RFC 2606) [INVENTED topology].
+format = 1
+
+[site]
+# Where the internet reaches this site itself: the host's public address (or the NAT in front of it).
+addresses = ["203.0.113.10", "2001:db8:10::10"]
+
+[front]
+domain = "join.example.org"
+certificates = "acme-dns-01"
+acme_account_uri = "https://acme.example/acct/12345"
+
+[egress]
+# Outbound HTTP still leaves from the site address (relay egress is M3): `vn doctor --exposure` lists that path.
+via_relay = false
+
+[dns]
+zone_files = ["example.org.zone"]
+
+[[relay]]
+id = "game-1"
+address = "198.51.100.7:47000"
+pool = "main"
+
+[[relay]]
+id = "web-1"
+address = "198.51.100.20"
+pool = "web"

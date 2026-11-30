@@ -271,6 +271,30 @@ fn resolve_epoch(all: &[Candidate]) -> Option<AuthorityEpoch> {
     AuthorityEpoch::resolve_after(max).ok()
 }
 
+/// The last tie-break of a contested decision: a tombstone (the despawn the holder decided) over a record over an
+/// Offer copy (a copy is only evidence of a transfer in flight); within one kind the link (or the copy's target and
+/// digest) makes the order total.
+fn kind_rank(kind: CandidateKind) -> (u8, u8, u64, u64, [u8; 32]) {
+    match kind {
+        CandidateKind::Tombstone => (3, 0, 0, 0, [0; 32]),
+        CandidateKind::Record { link } => {
+            let (l, a, b, d) = match link {
+                LinkKind::Held => (0, 0, 0, [0; 32]),
+                LinkKind::Fresh => (1, 0, 0, [0; 32]),
+                LinkKind::Offer {
+                    source,
+                    epoch,
+                    digest,
+                } => (2, u64::from(source.get()), u64::from(epoch.get()), digest),
+                LinkKind::Decision { decision_id } => (3, decision_id, 0, [0; 32]),
+                LinkKind::Resolve { decision_id } => (4, decision_id, 0, [0; 32]),
+            };
+            (2, l, a, b, d)
+        }
+        CandidateKind::OfferCopy { target, digest } => (1, 0, u64::from(target.get()), 0, digest),
+    }
+}
+
 fn decide(all: &[Candidate], survivors: &[&Candidate]) -> EntityDecision {
     let live: Vec<&&Candidate> = survivors
         .iter()
@@ -303,9 +327,16 @@ fn decide(all: &[Candidate], survivors: &[&Candidate]) -> EntityDecision {
             } else {
                 survivors.to_vec()
             };
-            let newest = pool
-                .iter()
-                .max_by(|a, b| a.batch_tick.cmp(&b.batch_tick).then(b.cell.cmp(&a.cell)));
+            // A total order (FZ-27 reproducer cold-start-order-dependent): the newest batch, then the lowest Cell,
+            // then the highest authority epoch, then the kind; before, a (tick, Cell) tie between a tombstone and an
+            // Offer copy of one batch was broken by iteration order (Dead in one order, Resolve in the other).
+            let newest = pool.iter().max_by(|a, b| {
+                a.batch_tick
+                    .cmp(&b.batch_tick)
+                    .then(b.cell.cmp(&a.cell))
+                    .then(a.epoch.cmp(&b.epoch))
+                    .then(kind_rank(a.kind).cmp(&kind_rank(b.kind)))
+            });
             match (newest, resolve_epoch(all)) {
                 (Some(n), _) if matches!(n.kind, CandidateKind::Tombstone) => EntityDecision::Dead,
                 (Some(n), Some(epoch)) => EntityDecision::Resolve {

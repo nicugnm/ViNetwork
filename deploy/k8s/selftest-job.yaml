@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# The proof that this cluster's runtime lets vn-server sandbox its children (deploy/container/README.md): the same
+# pod security settings as the world, running `vn-server self-test --json`. It must complete (exit 0) and print
+# "public_refused": null. Apply it on every node pool the world may run on:
+#   kubectl apply -f selftest-job.yaml && kubectl logs -f job/vn-selftest
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vn-selftest
+  labels:
+    app.kubernetes.io/name: vn-selftest
+    app.kubernetes.io/part-of: vinetwork
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vn-selftest
+        app.kubernetes.io/part-of: vinetwork
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: self-test
+          image: vinetwork/vn-server:dev
+          imagePullPolicy: IfNotPresent
+          args: ["self-test", "--json"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

@@ -174,6 +174,14 @@ pub enum Msg {
         /// Resource name or empty (≤ [`MAX_RELOAD_ONLY`] bytes).
         only: Vec<u8>,
     },
+    /// An auth lane to `peer` (one `SOCK_SEQPACKET` descriptor attached; [`crate::lane`]): to `auth` naming an
+    /// `edge` or `front` child, to those naming `auth`.
+    Lane {
+        /// The peer's node (0 for `front`, which is not on the bus).
+        peer: u32,
+        /// The peer's kind ([`crate::plan::ChildKind`] code).
+        peer_kind: u8,
+    },
     /// (to `mgmt`) the answer to its [`Msg::ReloadRequest`]: a `vn_mgmt::backend::ReloadOutcome` (JSON).
     ReloadResult {
         /// The request.
@@ -483,6 +491,11 @@ impl Msg {
                         .unwrap_or_default(),
                 );
             }
+            Msg::Lane { peer, peer_kind } => {
+                o.push(28);
+                u32le(&mut o, *peer);
+                o.push(*peer_kind);
+            }
             Msg::ReloadResult { req, outcome } => {
                 o.push(15);
                 u32le(&mut o, *req);
@@ -751,6 +764,10 @@ impl Msg {
                 component_writes: r.u64()?,
                 escalations: r.u64()?,
             },
+            28 => Msg::Lane {
+                peer: r.u32()?,
+                peer_kind: r.u8()?,
+            },
             25 => Msg::ReloadRequest {
                 req: r.u32()?,
                 only: r.bytes(MAX_RELOAD_ONLY)?,
@@ -908,6 +925,10 @@ mod tests {
                 peer: 7,
                 peer_kind: 3,
                 client: true,
+            },
+            Msg::Lane {
+                peer: 9,
+                peer_kind: 6,
             },
             Msg::Stop,
             Msg::AllocNode { req: 3, kind: 2 },

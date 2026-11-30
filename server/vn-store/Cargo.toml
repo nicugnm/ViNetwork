@@ -26,6 +26,11 @@ postcard = { workspace = true }
 futures-util = { workspace = true }
 # the store replica id (T4code-2): drawn once from the OS RNG at first initialisation
 rand = { workspace = true }
+# vnbak/1 backups (ADR-0008 §D6, threat model T-45): member hashes, the signed manifest (JSON), key hygiene.
+sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde_json = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

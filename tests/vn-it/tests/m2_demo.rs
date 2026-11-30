@@ -21,8 +21,8 @@
 //! | client (both resources) | the welcome line and the respawn answer reached the client script (`[server] ...`) |
 //! | client core | both resources running, every server event delivered, every scripted command emitted |
 //! | server (`--stats-out`) | joins delivered for every client, client events handled (≥ 3 per resource), 2 vehicles spawned, welcome lines sent to every bot, no event refused |
-//! | server log | no script error or warning |
-//! | hot reload | `vn admin reload` after a sim source change: reloaded on both workers' executors, no refusal; `took_ms` < 1000 on a release `vn-server` (contracts §5.6), printed otherwise |
+//! | server log | no script error or warning; no security event naming the scripted player or a bot (W3code-4: honest clients are never flagged, e.g. `D9.owner_only` after `/car 1`) |
+//! | hot reload | `vn admin reload` after the Luau sim side's welcome line changed: reloaded on both workers' executors, no refusal, and a client joining afterwards receives the **new** line and not the old one (W3code-7: new code runs, not old code registered again); `took_ms` and the time the test measures around the call < 1 s on a release `vn-server` (contracts §5.6), printed otherwise |
 //!
 //! `#[ignore]`: needs the `vn`, `vn-server` and `vn-mock-client` binaries (`cargo build -p vn-cli -p vn-server
 //! -p vn-mock-client -p vn-adapter-mock`) and, for TypeScript, Node 22 with a vn-tsc built for the current lock
@@ -32,16 +32,19 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vn_it::process::{mock_client_binary, probe, vn_binary};
-use vn_it::server::{Launch, World, free_udp, wait_for};
+use vn_it::server::{Launch, World, free_udp, security_events_for, wait_for};
 
 const EXAMPLES: [(&str, &str); 2] = [
     ("freeroam-luau", "example-freeroam-luau"),
     ("freeroam-ts", "example-freeroam-ts"),
 ];
 const BOTS: usize = 6;
+/// The Luau example's welcome line as its sim source writes it, and what the reload check changes it to.
+const WELCOME: &str = "Welcome to freeroam.";
+const RELOADED_WELCOME: &str = "Welcome to RELOADED freeroam.";
 
 fn examples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/examples")
@@ -89,8 +92,17 @@ fn num(v: &serde_json::Value, k: &str) -> u64 {
 
 /// The `key=value` counter of the client's `scripts:` stats line.
 fn client_stat(out: &str, key: &str) -> u64 {
+    line_stat(out, "scripts:", key)
+}
+
+/// The `key=value` counter of the client core's `vn-mock-client:` stats line (`owned`, `corrections`, ...).
+fn core_stat(out: &str, key: &str) -> u64 {
+    line_stat(out, "vn-mock-client:", key)
+}
+
+fn line_stat(out: &str, prefix: &str, key: &str) -> u64 {
     out.lines()
-        .find(|l| l.starts_with("scripts:"))
+        .find(|l| l.starts_with(prefix))
         .and_then(|l| {
             l.split_whitespace()
                 .find_map(|kv| kv.strip_prefix(&format!("{key}=")))
@@ -179,15 +191,19 @@ fn demo(children: bool) {
     );
     let report = bots.join().unwrap();
     eprintln!("{layout}: vn-bot fleet: {report:?}");
-    // Hot reload (contracts §5.6): the Luau example's sim source changes and is rebuilt in place; `vn admin reload`
-    // answers once every sim executor applied it.
+    // Hot reload (contracts §5.6, W3code-7): the Luau example's welcome line changes in its sim source, the example is
+    // rebuilt in place and `vn admin reload` answers once every sim executor applied it. A client that joins after the
+    // reload must receive the new line: the new code runs, not the old code registered again.
     let src = tempfile::tempdir().unwrap();
     let copy = src.path().join("freeroam-luau");
     copy_dir(&examples_dir().join("freeroam-luau"), &copy);
     let entry = copy.join("src/sim/main.luau");
-    let mut text = std::fs::read_to_string(&entry).unwrap();
-    text.push_str("\n-- reload marker\n");
-    std::fs::write(&entry, text).unwrap();
+    let text = std::fs::read_to_string(&entry).unwrap();
+    assert!(
+        text.contains(WELCOME),
+        "{layout}: the Luau example's sim side no longer says {WELCOME:?}: update the reload check"
+    );
+    std::fs::write(&entry, text.replace(WELCOME, RELOADED_WELCOME)).unwrap();
     build_at(&copy, &world.join("resources/example-freeroam-luau"));
     let mark = w.log().len();
     let reload = vn_mgmt::MgmtClient::connect(
@@ -196,13 +212,44 @@ fn demo(children: bool) {
     )
     .map_err(|e| format!("mgmt connect: {e}"))
     .and_then(|mut c| {
+        let t = Instant::now();
         c.call("reload", serde_json::Value::Null)
+            .map(|v| (v, t.elapsed()))
             .map_err(|e| format!("reload: {e}"))
     });
     let reloaded_lines = wait_for(Duration::from_secs(10), || {
         w.log_since(mark).matches("freeroam reloaded").count() >= 2
     });
     eprintln!("{layout}: vn admin reload -> {reload:?}; reload lines after {reloaded_lines:?}");
+    // A new player (session 8) joins after the reload: the Luau sim side greets it with the changed line.
+    let after_reload = probe(
+        &client,
+        &[
+            "--server",
+            &addr,
+            "--token-key-file",
+            key_file.to_str().unwrap(),
+            "--world-id",
+            &world_id,
+            "--session",
+            "8",
+            "--manifest-key",
+            key.trim(),
+            "--assets-ca",
+            ca.to_str().unwrap(),
+            "--scenario",
+            "idle",
+            "--frames",
+            "420",
+            "--expect-scripts",
+            "2",
+        ],
+        Duration::from_secs(90),
+    );
+    eprintln!(
+        "{layout}: vn-mock-client after the reload exit {:?}:\n{}",
+        after_reload.code, after_reload.output
+    );
     let log = w.log();
     let (code, v, orphans) = w.stop();
     eprintln!(
@@ -238,6 +285,13 @@ fn demo(children: bool) {
     assert!(client_stat(text, "events_delivered") >= 4, "{layout}");
     // say + car + respawn, from each of the two resources.
     assert!(client_stat(text, "events_out") >= 6, "{layout}");
+    // W3code-4, the ownership grant flow for script-spawned owned vehicles: each resource's `/car 1` spawns a vehicle
+    // with `owner = player`, so the scripted client simulates its ped and both vehicles at the end of its run.
+    assert!(
+        core_stat(text, "owned") >= 3,
+        "{layout}: the scripted client owns {} entities, not its ped and both vehicles spawned for it (W3code-4)",
+        core_stat(text, "owned")
+    );
     // The bots joined and stayed.
     let report = report.unwrap_or_else(|e| panic!("{layout}: vn-bot fleet: {e}"));
     assert_eq!(report.connected, BOTS, "{layout}: {report:?}");
@@ -268,8 +322,41 @@ fn demo(children: bool) {
         v["scripts"]
     );
     assert!(script_problems.is_empty(), "{layout}: {script_problems:#?}");
-    // The reload reached every sim executor, with no refusal.
-    let v = reload.unwrap_or_else(|e| panic!("{layout}: {e}"));
+    // W3code-4: honest clients are never flagged. No security event names the scripted player (sessions 7 and 8) or
+    // a bot (sessions 1000..), e.g. `val.ownership_revoked` / `D9.owner_only` after `/car 1`.
+    let sessions: Vec<u64> = [7, 8].into_iter().chain(1000..1000 + BOTS as u64).collect();
+    let flagged = security_events_for(&log, &sessions);
+    assert!(
+        flagged.is_empty(),
+        "{layout}: {} security events against honest clients (W3code-4), first {:#?}",
+        flagged.len(),
+        flagged.iter().take(10).collect::<Vec<_>>()
+    );
+    // The reload reached every sim executor, with no refusal, and the new code runs.
+    let (v, measured) = reload.unwrap_or_else(|e| panic!("{layout}: {e}"));
+    assert_eq!(
+        after_reload.code,
+        Some(0),
+        "{layout}: vn-mock-client after the reload failed"
+    );
+    let luau = "script example-freeroam-luau:";
+    let new_line = format!("[server] {RELOADED_WELCOME}");
+    let old_line = format!("[server] {WELCOME}");
+    assert!(
+        after_reload
+            .output
+            .lines()
+            .any(|l| l.contains(luau) && l.contains(&new_line)),
+        "{layout}: a client joining after the reload never got {new_line:?} from the Luau sim side (the old code \
+         still runs?)"
+    );
+    assert!(
+        !after_reload
+            .output
+            .lines()
+            .any(|l| l.contains(luau) && l.contains(&old_line)),
+        "{layout}: a client joining after the reload still got the old {old_line:?}"
+    );
     let names: Vec<&str> = v["reloaded"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
@@ -294,9 +381,14 @@ fn demo(children: bool) {
             took < 1000,
             "{layout}: reload took {took} ms (contracts §5.6: < 1 s)"
         );
+        assert!(
+            measured < Duration::from_secs(1),
+            "{layout}: the reload call took {measured:?} as the test measured it (contracts §5.6: < 1 s)"
+        );
     }
     eprintln!(
-        "{layout}: reload took {took} ms ({} vn-server; the < 1 s gate is asserted on release builds)",
+        "{layout}: reload took {took} ms by the server's answer, {measured:?} measured by the test ({} vn-server; the \
+         < 1 s gate is asserted on release builds)",
         if release { "release" } else { "debug" }
     );
 }

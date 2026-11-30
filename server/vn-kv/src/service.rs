@@ -29,7 +29,7 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use vn_bus::msg::Actor;
 use vn_storage::{Engine, TagKey, WriteBatch, WriteOp};
-use vn_types::{FencedLease, ResourceId};
+use vn_types::{EntityId, FencedLease, ResourceId, SpaceRef};
 
 use crate::clock::Clock;
 use crate::core::{Entry, KvCore, KvReader, KvWrite, Page, Usage, WriteRequest};
@@ -40,13 +40,20 @@ use crate::grant::{KvGrants, Mode};
 use crate::limits::KvLimits;
 use crate::rate::TokenBucket;
 
-/// The caller as bound by the receiving bus (TD5): the resource the sender hosts and the acting player or entity.
+/// The caller as bound by the receiving bus (TD5): the resource the sender hosts, the acting player or entity and the
+/// actor's Space (from the sender's caller context, bound to its assignment).
+///
+/// A fenced write (P4) is admitted for an **entity** in a **Space** (member of the lease's holder component, in its
+/// active Space); a principal without both is refused by the admission (`vn_services::fence_host::admit_fenced` is
+/// the reference mapping).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvPrincipal {
     /// The calling resource.
     pub resource: ResourceId,
     /// Acting player or entity (fenced writes).
     pub actor: Option<Actor>,
+    /// The acting entity's Space (fenced writes).
+    pub space: Option<SpaceRef>,
 }
 
 impl KvPrincipal {
@@ -55,6 +62,16 @@ impl KvPrincipal {
         Self {
             resource,
             actor: None,
+            space: None,
+        }
+    }
+
+    /// A principal acting through `entity` in `space` (fenced writes).
+    pub fn acting(resource: ResourceId, entity: EntityId, space: SpaceRef) -> Self {
+        Self {
+            resource,
+            actor: Some(Actor::Entity(entity)),
+            space: Some(space),
         }
     }
 }
@@ -72,7 +89,8 @@ pub trait FenceAdmission: Send + Sync + 'static {
     ) -> BoxFuture<'a, bool>;
 }
 
-/// Refuses every fenced write: the default until the cell manager's P4 admission is wired (TODO(M2)).
+/// Refuses every fenced write. The embedder passes an admission backed by the lease authority instead
+/// (`vn_services::fence_host::admit_fenced` for the principal's acting entity and Space).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoLeaseAuthority;
 

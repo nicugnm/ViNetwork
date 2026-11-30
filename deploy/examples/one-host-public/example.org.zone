@@ -1,0 +1,18 @@
+; SPDX-License-Identifier: MIT OR Apache-2.0
+; Example zone export for deploy/examples/one-host-public (RFC 1035 master file; documentation addresses only).
+; Only the web relay and the join name appear in DNS: game relays and the site's own address never do
+; (contracts T11, §5.15). CAA pins the ACME account and the dns-01 method (RFC 8657, contracts T11 S-CAA).
+$ORIGIN example.org.
+$TTL 3600
+@       IN SOA  ns1.example.org. hostmaster.example.org. (
+                2026113001 ; serial
+                7200       ; refresh
+                3600       ; retry
+                1209600    ; expire
+                300 )      ; minimum
+@       IN NS   ns1.example.net.
+@       IN CAA  0 issue "acme.example; accounturi=https://acme.example/acct/12345; validationmethods=dns-01"
+@       IN CAA  0 issuewild ";"
+@       IN CAA  0 iodef "mailto:security@example.org"
+join    300 IN A    198.51.100.20
+www     IN CNAME    join

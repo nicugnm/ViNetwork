@@ -46,8 +46,10 @@ pub mod session;
 pub mod state;
 
 pub use bus::{Assignments, CmBus, CmBusConfig, CmLeaseView};
-pub use manager::{CellManager, CellManagerOptions, CmConfig, CmError, HeartbeatAck};
+pub use manager::{
+    CellManager, CellManagerOptions, CmConfig, CmError, CmImage, CmRestoreReport, HeartbeatAck,
+};
 pub use partition_map::PartitionMap;
 pub use resolve::{ResolveVerifier, SignedResolve};
 pub use session::{Clock, ManualClock, SystemClock};
-pub use state::{CellDef, CellKey, CmCommand, CmResponse, ConsensusState};
+pub use state::{CellDef, CellKey, CmCommand, CmMarks, CmResponse, ConsensusState, Floors};

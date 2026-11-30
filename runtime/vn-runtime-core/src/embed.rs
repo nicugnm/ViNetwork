@@ -109,7 +109,13 @@
 //!
 //! Hook payloads are typed records (`PlayerJoined`, `EntityArrived`, ...). [`Executor::dispatch_hook`] remains for
 //! untyped payloads; the executor itself delivers `resource.start/stop/beforeReload`, `entity.arrived{recovered |
-//! reload}`, local events, exports and entity timers.
+//! reload}` after A6 restarts and reloads, local events, exports and entity timers.
+//!
+//! Entities **you** restore from a checkpoint (a Cell crash, a migration through the store) go through
+//! [`Executor::arrive_recovered`]: with a P4 re-check host set ([`Executor::set_lease_recheck`]) it asks the lease
+//! authority before any handler runs, and a copy of an entity that a live entity lease is anchored on, restored
+//! outside the lease's active Space, comes back as [`RecoveredArrival::Stale`]: no script saw it, despawn it
+//! (contracts §5.3 P4). Scene members and the other members of an attachment group are never reported stale.
 //!
 //! ## 5. Budgets and escalation
 //!
@@ -152,6 +158,9 @@
 //! [`Executor::deliver_client_event`]: crate::executor::Executor::deliver_client_event
 //! [`Executor::deliver_server_event`]: crate::executor::Executor::deliver_server_event
 //! [`Executor::dispatch_hook`]: crate::executor::Executor::dispatch_hook
+//! [`Executor::arrive_recovered`]: crate::executor::Executor::arrive_recovered
+//! [`Executor::set_lease_recheck`]: crate::executor::Executor::set_lease_recheck
+//! [`RecoveredArrival::Stale`]: crate::executor::RecoveredArrival::Stale
 //! [`Executor::escalations`]: crate::executor::Executor::escalations
 //! [`Executor::set_escalation_hook`]: crate::executor::Executor::set_escalation_hook
 //! [`EntryStatus::Overran`]: crate::executor::EntryStatus::Overran

@@ -55,6 +55,19 @@ pub enum StoreCommand {
     },
     /// A session, identity or lock record command (ADR-0008 §D3).
     Record(crate::records::RecordCommand),
+    /// Installs one Cell's restored state (ADR-0008 §D6 restore into a fresh data directory): the advanced fence
+    /// floor and the latest batch. Applies only to a Cell without any state (`Conflict` otherwise), so it can never
+    /// replace live checkpoints.
+    RestoreCell {
+        /// The Cell.
+        cell: CellId,
+        /// The advanced fence floor.
+        floor: LeaseEpoch,
+        /// The batch's writer (when there is a batch).
+        writer: NodeId,
+        /// The encoded latest batch.
+        batch: Option<BoundedBytes<MAX_BATCH_BYTES>>,
+    },
 }
 
 /// The response to a [`StoreCommand`].
@@ -121,6 +134,18 @@ impl Encode for StoreCommand {
                 w.write_u8(4)?;
                 c.encode(w)
             }
+            Self::RestoreCell {
+                cell,
+                floor,
+                writer,
+                batch,
+            } => {
+                w.write_u8(5)?;
+                cell.encode(w)?;
+                floor.encode(w)?;
+                writer.encode(w)?;
+                batch.encode(w)
+            }
         }
     }
 }
@@ -140,6 +165,12 @@ impl<'de> Decode<'de> for StoreCommand {
                 cell: CellId::decode(r)?,
             }),
             4 => Ok(Self::Record(crate::records::RecordCommand::decode(r)?)),
+            5 => Ok(Self::RestoreCell {
+                cell: CellId::decode(r)?,
+                floor: LeaseEpoch::decode(r)?,
+                writer: NodeId::decode(r)?,
+                batch: Option::decode(r)?,
+            }),
             _ => Err(DecodeError::InvalidValue {
                 what: "StoreCommand",
             }),
@@ -157,6 +188,7 @@ impl std::fmt::Display for StoreCommand {
             }
             Self::Retire { cell } => write!(f, "Retire({cell})"),
             Self::Record(_) => write!(f, "Record"),
+            Self::RestoreCell { cell, floor, .. } => write!(f, "RestoreCell({cell}, {floor})"),
         }
     }
 }
@@ -270,6 +302,10 @@ impl CheckpointCore {
     pub fn records(&self) -> &crate::records::FrameworkRecords {
         &self.records
     }
+    /// True if the partition holds no Cell state and no record (a fresh data directory).
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty() && self.records.counts() == (0, 0, 0)
+    }
 
     /// Applies one command at log index `index` (deterministic).
     pub fn apply_command(&mut self, index: u64, cmd: &StoreCommand) -> StoreResponse {
@@ -324,6 +360,70 @@ impl CheckpointCore {
                 StoreResponse::Ok
             }
             StoreCommand::Record(c) => StoreResponse::Record(self.records.apply(c)),
+            StoreCommand::RestoreCell {
+                cell,
+                floor,
+                writer,
+                batch,
+            } => {
+                if self.cells.contains_key(cell) {
+                    return StoreResponse::Conflict;
+                }
+                if self.cells.len() >= MAX_CELLS {
+                    return StoreResponse::Conflict;
+                }
+                let latest = match batch {
+                    None => None,
+                    Some(b) => match decode_batch(b.as_slice()) {
+                        Ok(d) if d.cell == *cell => Some(StoredBatch {
+                            writer: *writer,
+                            index,
+                            batch: Arc::new(d),
+                        }),
+                        _ => return StoreResponse::Undecodable,
+                    },
+                };
+                self.cells.insert(
+                    *cell,
+                    CellCheckpoint {
+                        floor: Some(*floor),
+                        latest,
+                    },
+                );
+                StoreResponse::Ok
+            }
+        }
+    }
+
+    /// Raises `marks` to every id and epoch this partition holds (backup manifests, ADR-0008 §D6): lease epochs and
+    /// fence floors, CellIds, the EntityId blocks of every entity, offer copy and tombstone, writer NodeIds, authority
+    /// spaces and SessionIds.
+    pub fn raise_marks(&self, marks: &mut crate::backup::HighWaterMarks) {
+        use crate::backup::Counter;
+        let block = |e: vn_types::EntityId| vn_types::EntityIdBlockIndex::of(e).get();
+        for (cell, slot) in &self.cells {
+            marks.raise(Counter::CellId, u64::from(cell.get()));
+            if let Some(f) = slot.floor {
+                marks.raise(Counter::LeaseEpoch, u64::from(f.get()));
+            }
+            let Some(s) = &slot.latest else { continue };
+            let b = &s.batch;
+            marks.raise(Counter::LeaseEpoch, u64::from(b.lease_epoch.get()));
+            marks.raise(Counter::NodeId, u64::from(s.writer.get()));
+            marks.raise(Counter::NodeId, u64::from(b.writer.get()));
+            marks.raise(Counter::AuthSpaceId, b.auth_space.get());
+            for e in b.entities.iter() {
+                marks.raise(Counter::EntityIdBlock, block(e.record.id));
+            }
+            for o in b.offer_copies.iter() {
+                marks.raise(Counter::EntityIdBlock, block(o.record.id));
+            }
+            for t in b.tombstones.iter() {
+                marks.raise(Counter::EntityIdBlock, block(t.entity));
+            }
+        }
+        if let Some(s) = self.records.max_session() {
+            marks.raise(Counter::SessionId, s.get());
         }
     }
 }
@@ -423,6 +523,7 @@ impl StateMachineCore<StoreConfig> for CheckpointCore {
     fn command_bytes(command: &StoreCommand) -> usize {
         match command {
             StoreCommand::Write { batch, .. } => batch.len(),
+            StoreCommand::RestoreCell { batch, .. } => batch.as_ref().map_or(16, |b| b.len()),
             _ => 16,
         }
     }

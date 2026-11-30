@@ -312,6 +312,16 @@ impl PathValidator {
         Ok(promotion)
     }
 
+    /// Drops the candidate if it is at `addr` (another client completed a handshake from that address, T4secu-9).
+    /// Returns whether one was dropped.
+    pub fn drop_candidate(&mut self, addr: SocketAddr) -> bool {
+        if self.candidate.as_ref().is_some_and(|c| c.addr == addr) {
+            self.candidate = None;
+            return true;
+        }
+        false
+    }
+
     /// Drops a candidate older than the timeout (the validated path stays, F14). Returns its address.
     pub fn expire(&mut self, now: Instant) -> Option<SocketAddr> {
         let timeout = self.cfg.candidate_timeout;

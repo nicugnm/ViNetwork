@@ -481,7 +481,9 @@ pub fn validate_batch(
         .unwrap_or_default();
     let mut tombed = HashSet::with_capacity(batch.tombstones.len());
     for t in batch.tombstones.iter() {
-        if !tombed.insert(t.entity) || seen.contains(&t.entity) {
+        // A tombstone beside a record or an Offer copy of the same entity is contradictory evidence (an honest Cell
+        // cancels the copy when it despawns): refused, so cold start never has to choose between them (FZ-27).
+        if !tombed.insert(t.entity) || seen.contains(&t.entity) || copied.contains(&t.entity) {
             return Err(BatchError::Duplicate(t.entity));
         }
         if !(prev_epochs.contains_key(&t.entity) || prev_tombs.contains(&t.entity)) {
@@ -619,6 +621,50 @@ mod tests {
         assert_eq!(
             validate_batch(&b3, Some(&b1), &Ctx, &BatchRules::default()),
             Err(BatchError::Duplicate(EntityId::new(5).unwrap()))
+        );
+    }
+
+    /// FZ-27 (wave-3 hand-off): a batch that both retains an Offer copy of an entity and tombstones it is refused;
+    /// before, it was accepted and cold start had to break the tie between the two.
+    #[test]
+    fn a_tombstone_beside_an_offer_copy_of_the_same_entity_is_refused() {
+        let r = BatchRules::default();
+        let e = EntityId::new(500).unwrap();
+        let b1 = batch(
+            200,
+            vec![ce(rec(500, 10.0, 4), InboundLink::Offer(offer(500, 3, 2)))],
+        );
+        validate_batch(&b1, None, &Ctx, &r).unwrap();
+        // Cell 2 offers 500 at k = 4 to Cell 3 and keeps the copy (carried from b1 at epoch 4).
+        let out = OfferHeader {
+            entity: e,
+            epoch: AuthorityEpoch::new(4),
+            source: CellLeaseToken {
+                cell: CellId::new(2),
+                lease_epoch: LeaseEpoch::new(1),
+            },
+            target: CellId::new(3),
+            decision: None,
+        }
+        .sign(&Signer);
+        let copy = OfferCopy {
+            offer: out,
+            record: rec(500, 10.0, 4),
+            inbound: InboundLink::Offer(offer(500, 3, 2)),
+            lineage: BoundedVec::new(vec![offer(500, 3, 2)]).unwrap(),
+        };
+        let mut b2 = batch(300, vec![]);
+        b2.offer_copies = BoundedVec::new(vec![copy]).unwrap();
+        validate_batch(&b2, Some(&b1), &Ctx, &r).unwrap();
+        b2.tombstones = BoundedVec::new(vec![Tombstone {
+            entity: e,
+            authority_epoch: AuthorityEpoch::new(4),
+            tick: Tick::new(290),
+        }])
+        .unwrap();
+        assert_eq!(
+            validate_batch(&b2, Some(&b1), &Ctx, &r),
+            Err(BatchError::Duplicate(e))
         );
     }
 

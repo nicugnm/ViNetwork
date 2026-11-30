@@ -1418,3 +1418,79 @@ fn script_events_are_declared_validated_rate_limited_and_routed_and_the_resource
     h.gw.set_resource_list(Some(sealed_list));
     assert_eq!(h.gw.stats().resource_lists, 2);
 }
+
+/// An empty frame of `cell` (the Cell publishes a delta every tick and leaves unchanged entities out).
+fn empty_delta(cell: u32, tick: u64) -> CellDeltaIn {
+    CellDeltaIn {
+        sender: token(cell),
+        sender_node: NodeId::new(cell),
+        tick: Tick::new(tick),
+        spawns: vec![],
+        updates: vec![],
+        despawns: vec![],
+        authority: vec![],
+    }
+}
+
+#[test]
+fn an_idle_entity_of_a_live_cell_stays_mirrored_and_its_owner_records_are_accepted() {
+    // W3code-4 regression: the mirror dropped every entity without an update for `mirror_stale` (5 s), but a Cell
+    // omits unchanged entities from its frames. An idle client's own ped was pruned after 5 s and every owner update
+    // it sent afterwards raised `val.ownership_revoked` / `D9.owner_only` (the M2 demo's idle scripted client).
+    let mut h = harness();
+    let t = h.t0;
+    h.bind(1, 1, t);
+    h.place(1, 100, 1, Vec3::new(10.0, 10.0, 0.0), t);
+    // An idle entity in a Cell that stops publishing altogether (its worker died): pruned as before.
+    let d = h.spawn_in(2, 300, Vec3::new(300.0, 10.0, 0.0), None, 1);
+    h.gw.on_cell_delta(&d, t);
+    let stale = h.gw.config().mirror_stale;
+    // Cell 1 keeps sending empty frames for twice the staleness window; Cell 2 is silent.
+    let mut now = t;
+    let mut tick = 2;
+    while now < t + stale * 2 {
+        now += Duration::from_millis(100);
+        tick += 3;
+        h.gw.on_cell_delta(&empty_delta(1, tick), now);
+        h.gw.tick(now);
+        let _ = h.gw.drain_effects();
+    }
+    assert!(
+        h.gw.mirror().get(eid(100)).is_some(),
+        "the idle ped of a live Cell was pruned"
+    );
+    assert!(
+        h.gw.mirror().get(eid(300)).is_none(),
+        "an entity of a silent Cell is still pruned"
+    );
+    // The idle client's owner record for its own ped is routed, not refused.
+    let own_slot = h.gw.session(cid(1)).unwrap().view.slot_of(eid(100)).unwrap();
+    let q = h.gw.config().kin_quant;
+    let state = q
+        .quantize(&kinematics(Vec3::new(10.0, 10.0, 0.0), Vec3::ZERO, 3))
+        .unwrap();
+    let chunk = encode_owner_chunk(
+        &[OwnerRecord {
+            slot: own_slot,
+            ownership_epoch: 0,
+            owner_seq: 9,
+            state,
+        }],
+        &q,
+        1150,
+    )
+    .unwrap();
+    let _ = h.security_types();
+    h.gw.on_chunk(cid(1), chunk_type::OWNER, &chunk, now);
+    h.gw.tick(now);
+    let fx = h.gw.drain_effects();
+    let routed = H::batches(&fx)
+        .iter()
+        .flat_map(|b| b.items.iter())
+        .any(|i| matches!(&i.kind, ItemKind::Owner { entity, .. } if *entity == eid(100)));
+    assert!(routed, "the idle owner's record was not routed: {fx:?}");
+    assert!(
+        !h.security_types().contains(&"val.ownership_revoked"),
+        "an honest idle owner raised D9.owner_only"
+    );
+}

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Ingress: game UDP only. Egress: DNS, and the internet without private, link-local (cloud metadata) or loopback
+# ranges (ADR-0001 rev 4 §8: no cloud metadata). Egress beyond DNS exists only for resources granted `http` (through
+# the egress child) and for ACME/identity fetches the operator configures; drop the second rule if there are none.
+# Enforced only when the cluster's network plugin implements NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vn-world
+  labels:
+    app.kubernetes.io/name: vn-world
+    app.kubernetes.io/part-of: vinetwork
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vn-world
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - ports:
+        - port: 47000
+          protocol: UDP
+  egress:
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              - ::1/128
+      ports:
+        - port: 443
+          protocol: TCP

@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# vn-plugin-host: the plugin-host role (contracts rev 3 §3.1 `plugin-host`, §4.2 item 3, §5.3 P8; ADR-0001 rev 4 §2;
+# ADR-0006 §5 M3). Loads native plugins (vn_plugin.h) from sealed, verified images, by default in a plugin-host
+# worker child over IPC (the same generated function table), validates every argument and result against the pinned
+# IR, enforces `plugin:` grants and the plugin manifest's host calls, contains crashes and restarts workers. In-process
+# loading is an explicit opt-in that logs a warning. vn-server wiring is a later step (see the crate docs).
+[package]
+name = "vn-plugin-host"
+description = "ViNetwork plugin-host role: sealed verify-and-load, out-of-process plugin workers over IPC, validators, grants, crash containment (ADR-0001 §2, ADR-0006 §5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vn_plugin_host"
+path = "src/lib.rs"
+
+[[bin]]
+# The worker child: `vn-plugin-worker` with its IPC socket on the descriptor named by VN_PLUGIN_WORKER_FD.
+# vn-server can instead call `vn_plugin_host::worker::run` from its own child mode.
+name = "vn-plugin-worker"
+path = "src/bin/vn-plugin-worker.rs"
+
+[dependencies]
+vn-plugin = { workspace = true, features = ["schema"] }
+vn-idl = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+tempfile = { workspace = true }
+# The fault-injection plugin the integration tests load (a cdylib; built as a dependency of the tests).
+vn-plugin-host-fixture = { path = "tests/fixture-plugin" }
+
+[[bench]]
+name = "call"
+harness = false
+
+[lints]
+workspace = true

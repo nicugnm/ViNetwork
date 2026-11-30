@@ -50,7 +50,8 @@ pub const MAX_APPROVED: usize = 32;
 pub const MAX_CAPABILITY_ID: usize = 128;
 /// Longest event name: a schema id (`vn:types/core` `schema-id`, `@vn max-len=160`).
 pub const MAX_EVENT_NAME: usize = 160;
-/// Deepest payload nesting [INVENTED; the runtime's marshalling cap is 64].
+/// Deepest payload nesting [INVENTED; the runtime's marshalling cap is 64]: at most this many arrays and maps nested
+/// inside one another (a scalar adds no level). Encode and decode count containers the same way (W3secu-7).
 pub const MAX_DEPTH: usize = 32;
 /// Most payload elements [INVENTED].
 pub const MAX_ELEMENTS: usize = 4096;
@@ -265,6 +266,17 @@ fn write_key(w: &mut Writer, k: &MapKey) -> Result<(), EncodeError> {
     }
 }
 
+/// A container (array or map) at `depth` (0 = the root) is the `depth + 1`-th nested container: refused beyond
+/// [`MAX_DEPTH`], so 33 nested containers are refused even when the innermost one is empty (W3secu-7: the bound
+/// used to count nodes, letting an empty 33rd container through both encode and decode).
+fn container_fits(depth: usize) -> Result<(), &'static str> {
+    if depth >= MAX_DEPTH {
+        Err("payload nesting")
+    } else {
+        Ok(())
+    }
+}
+
 fn write_value(
     w: &mut Writer,
     v: &Value,
@@ -297,6 +309,7 @@ fn write_value(
             w.write_bytes(b, usize::MAX)
         }
         Value::Array(items) => {
+            container_fits(depth).map_err(|what| EncodeError::InvalidValue { what })?;
             w.write_u8(6)?;
             w.write_seq_len(items.len(), MAX_ELEMENTS)?;
             for i in items {
@@ -305,6 +318,7 @@ fn write_value(
             Ok(())
         }
         Value::Map(entries) => {
+            container_fits(depth).map_err(|what| EncodeError::InvalidValue { what })?;
             w.write_u8(7)?;
             w.write_seq_len(entries.len(), MAX_ELEMENTS)?;
             let mut prev: Option<&MapKey> = None;
@@ -357,6 +371,7 @@ fn read_value(r: &mut Reader<'_>, depth: usize, budget: &mut usize) -> Result<Va
         4 => Ok(Value::String(r.read_bytes(r.remaining())?.to_vec())),
         5 => Ok(Value::Buffer(r.read_bytes(r.remaining())?.to_vec())),
         6 => r.nested(|r| {
+            container_fits(depth).map_err(|what| DecodeError::InvalidValue { what })?;
             let n = r.read_seq_len(MAX_ELEMENTS)?;
             let mut items = Vec::with_capacity(n.min(r.remaining()));
             for _ in 0..n {
@@ -365,6 +380,7 @@ fn read_value(r: &mut Reader<'_>, depth: usize, budget: &mut usize) -> Result<Va
             Ok(Value::Array(items))
         }),
         7 => r.nested(|r| {
+            container_fits(depth).map_err(|what| DecodeError::InvalidValue { what })?;
             let n = r.read_seq_len(MAX_ELEMENTS)?;
             let mut entries: Vec<(MapKey, Value)> = Vec::with_capacity(n.min(r.remaining()));
             for _ in 0..n {
@@ -523,6 +539,44 @@ mod tests {
         let at = sealed.len() - 1; // the innermost Nil
         sealed.splice(at..at, [6u8, 1]);
         assert!(decode_script_event(&sealed, 1 << 16).is_err());
+    }
+
+    /// W3secu-7 regression: 33 nested containers whose innermost one is empty used to pass encode and decode
+    /// (the bound counted nodes, and an empty container adds none below it); depth counts containers now, as the
+    /// FZ-22 oracle does.
+    #[test]
+    fn thirty_three_nested_containers_are_refused_even_with_an_empty_innermost_one() {
+        let mut v = Value::Array(Vec::new());
+        for _ in 1..=MAX_DEPTH {
+            v = Value::Array(vec![v]);
+        }
+        // 33 arrays.
+        assert!(
+            encode_value(&v, 1 << 16).is_err(),
+            "encode accepted 33 containers"
+        );
+        let mut bytes = Vec::new();
+        for _ in 0..MAX_DEPTH {
+            bytes.extend_from_slice(&[6, 1]);
+        }
+        bytes.extend_from_slice(&[6, 0]); // the 33rd, empty
+        assert!(
+            decode_value(&bytes).is_err(),
+            "decode accepted 33 containers"
+        );
+        // Maps count the same way.
+        let mut m = Value::Map(Vec::new());
+        for _ in 1..=MAX_DEPTH {
+            m = Value::Map(vec![(MapKey::str("k"), m)]);
+        }
+        assert!(encode_value(&m, 1 << 16).is_err());
+        // 32 nested containers, the innermost empty, still pass both ways.
+        let mut ok = Value::Array(Vec::new());
+        for _ in 1..MAX_DEPTH {
+            ok = Value::Array(vec![ok]);
+        }
+        let b = encode_value(&ok, 1 << 16).unwrap();
+        assert_eq!(decode_value(&b).unwrap(), ok);
     }
 
     fn value() -> impl Strategy<Value = Value> {

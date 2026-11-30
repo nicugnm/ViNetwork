@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
 use crate::identity::{
@@ -45,7 +45,7 @@ const fn yes() -> bool {
 }
 
 /// `[identity]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentitySection {
     /// Enables the built-in `device-key` provider (default on).
@@ -66,7 +66,7 @@ impl Default for IdentitySection {
 }
 
 /// `[identity.oidc.<name>]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcSection {
     /// The exact `iss` (an `https://` URL).
@@ -90,7 +90,7 @@ pub struct OidcSection {
 }
 
 /// `jwks = …`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum JwksSection {
     /// OIDC discovery at `<issuer>/.well-known/openid-configuration` (its `issuer` must match), through `egress`.

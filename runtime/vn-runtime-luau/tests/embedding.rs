@@ -345,6 +345,71 @@ fn async_dispatch_functions_return_the_first_handlers_result() {
     assert_eq!(ready(nobody.on_call("x".into(), Vec::new(), ctx)), None);
 }
 
+/// Regression (wave 4): an async dispatch whose handler yields (sleeps, awaits KV or HTTP) completes with that
+/// handler's result when it finishes. Before the fix `deliver_async` answered `None` as soon as the handler had
+/// started, so a service method that awaited anything was reported as having no handler.
+#[test]
+fn an_async_dispatch_handler_that_yields_answers_when_it_finishes() {
+    use vn_api::services::services_dispatch::Dispatch as _;
+    use vn_api::types::{core as vcore, server as vserver};
+
+    let h = harness_with(
+        Opts {
+            side: Side::Service,
+            ..Opts::default()
+        },
+        None,
+    );
+    h.load(
+        "orders",
+        "",
+        r#"
+        local vn = require("@vn/service")
+        vn.services.serve("main", function(method, args, ctx)
+            vn.sleep(100)
+            return { ok = true, value = "late:" .. method }
+        end)
+        "#,
+    )
+    .unwrap();
+    let ctx = vserver::CallerContext {
+        resource: "caller".into(),
+        side: vserver::Side::Sim,
+        node: 1,
+        player: None,
+        entity: None,
+        space: vserver::SpaceRef {
+            id: vserver::SpaceId(1),
+            kind: vserver::SpaceKind::Base,
+        },
+        session: None,
+        call_id: vcore::CallId("c".into()),
+        idem: vcore::IdemKey("i".into()),
+        fence: None,
+        receipt: None,
+        attested: None,
+    };
+    let fut = h
+        .exec
+        .deliver()
+        .to(&rid("orders"))
+        .matching("service", Val::str("main"))
+        .on_call("place".into(), Vec::new(), ctx);
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        fut.as_mut().poll(&mut cx).is_pending(),
+        "the handler is asleep: no answer yet"
+    );
+    h.clock.advance(150 * MS);
+    h.exec.begin_tick();
+    h.exec.pump();
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(r) => assert_eq!(r, Some(Ok(b"late:place".to_vec())), "{:#?}", h.logs()),
+        Poll::Pending => panic!("not answered after the sleep: {:#?}", h.logs()),
+    }
+}
+
 fn client_events() -> Vec<EventSchema> {
     vec![
         EventSchema::new(

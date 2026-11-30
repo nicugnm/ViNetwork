@@ -46,8 +46,8 @@ use vn_repl::{
 };
 use vn_storage::SmStore;
 use vn_types::{
-    AuthorityEpoch, BoundedVec, CellId, CellLeaseToken, EntityId, LeaseEpoch, NodeId, ResourceId,
-    Role, Tick, UnixMillis,
+    AuthorityEpoch, BoundedVec, CellId, CellLeaseToken, EntityId, EntityIdBlock, LeaseEpoch,
+    NodeId, ResourceId, Role, Tick,
 };
 
 use crate::manager::{CellManager, CmConfig, CmError};
@@ -259,6 +259,8 @@ enum ChainFrom {
     /// The creator node the walk started at: the inbound Offer was signed under a lease that node held.
     Node(NodeId),
 }
+/// Most EntityId block grants sent to one new link `[INVENTED]` (the store follows at most 4096; the newest go).
+const MAX_ID_GRANTS_ON_LINK: usize = 4096;
 /// Delay before a sweep whose batches the store did not return is retried `[INVENTED]`.
 const SWEEP_RETRY_AFTER: Duration = Duration::from_millis(500);
 
@@ -338,6 +340,8 @@ pub struct CmBus {
     cm: Arc<CellManager>,
     bus: Bus,
     cfg: CmBusConfig,
+    /// The store's node now (starts as `cfg.store`; [`CmBus::set_store`] follows a restarted store).
+    store: RwLock<Option<NodeId>>,
     state: Mutex<State>,
     fetches: Arc<Semaphore>,
     inflight: Arc<Semaphore>,
@@ -374,28 +378,25 @@ pub enum FetchError {
     TooLong,
 }
 
-fn wall_ms() -> u64 {
-    UnixMillis::from_system_time(std::time::SystemTime::now())
-        .unwrap_or(UnixMillis::EPOCH)
-        .get()
-}
-
 impl CmBus {
     /// The endpoint of `cm` on `bus` (whose lease view must be [`CellManager::lease_view`]).
     pub fn new(cm: Arc<CellManager>, bus: Bus, cfg: CmBusConfig) -> Arc<Self> {
         // AuthorityRecord decision ids live in their own space (top bit set) so they never collide with the
-        // logged decision ids of Resolves; seeded from the wall clock so they increase across restarts `[INVENTED]`.
-        let seed = (1u64 << 63) | (wall_ms().saturating_mul(1024) & ((1u64 << 63) - 1));
+        // logged decision ids of Resolves; seeded from t0 plus the cluster timeline so they increase across restarts
+        // whatever the wall clock does (W3code-1) `[INVENTED]`.
+        let monotonic_ms = cm.monotonic_ms();
+        let seed = (1u64 << 63) | (monotonic_ms.saturating_mul(1024) & ((1u64 << 63) - 1));
         let me = Arc::new(Self {
             fetches: Arc::new(Semaphore::new(cfg.max_fetches.max(1))),
             inflight: Arc::new(Semaphore::new(cfg.max_inflight.max(1))),
             cm,
             bus,
+            store: RwLock::new(cfg.store),
             cfg,
             state: Mutex::new(State::default()),
             record_ids: AtomicU64::new(seed),
-            // CertDenyList versions are monotonic per sender (B11); seeded from the wall clock across restarts.
-            deny_versions: AtomicU64::new(wall_ms()),
+            // CertDenyList versions are monotonic per sender (B11); seeded like the record ids across restarts.
+            deny_versions: AtomicU64::new(monotonic_ms),
             stats: CmBusStats::default(),
         });
         me.learn_map(&me.cm.partition_map());
@@ -536,7 +537,7 @@ impl CmBus {
             return;
         }
         let links = self.bus.links();
-        let todo: Vec<Link> = {
+        let (todo, fresh): (Vec<Link>, Vec<Link>) = {
             let mut st = self.st();
             let live: BTreeSet<LinkId> = links.iter().map(Link::id).collect();
             st.sent_map.retain(|l, _| live.contains(l));
@@ -545,10 +546,15 @@ impl CmBus {
                 .filter(|l| !l.is_closed() && !l.peer().has_role(Role::Relay))
                 .filter(|l| st.sent_map.get(&l.id()).is_none_or(|v| *v < map.version))
                 .collect();
+            let fresh = todo
+                .iter()
+                .filter(|l| !st.sent_map.contains_key(&l.id()))
+                .cloned()
+                .collect();
             for l in &todo {
                 st.sent_map.insert(l.id(), map.version);
             }
-            todo
+            (todo, fresh)
         };
         if todo.is_empty() {
             return;
@@ -559,6 +565,35 @@ impl CmBus {
             match l.try_send(&delta, meta) {
                 Ok(()) => bump(&self.stats.maps_sent),
                 Err(e) => tracing::debug!(peer = %l.peer(), error = %e, "partition map not sent"),
+            }
+        }
+        self.send_id_grants(&fresh);
+    }
+
+    /// A new link (a restarted store, gateway or worker under a new NodeId) also gets every EntityId block grant
+    /// still on record: ids issued from a block granted before it linked are validated against it (C6 `Fresh`
+    /// links at the store, A3 at gateways and workers). Before, a restarted store knew no earlier grant and refused
+    /// every batch with an entity created from one.
+    fn send_id_grants(&self, links: &[Link]) {
+        let roles = [Role::CellWorker, Role::Gateway, Role::Store, Role::Services];
+        let links: Vec<&Link> = links
+            .iter()
+            .filter(|l| roles.iter().any(|r| l.peer().has_role(*r)))
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        let grants: Vec<EntityIdBlock> = self.cm.read(|s| s.id_grants().copied().collect());
+        let newest = grants
+            .get(grants.len().saturating_sub(MAX_ID_GRANTS_ON_LINK)..)
+            .unwrap_or(&[]);
+        let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+        for l in links {
+            for block in newest {
+                if let Err(e) = l.try_send(&EntityIdBlockNotice { block: *block }, meta) {
+                    tracing::debug!(peer = %l.peer(), error = %e, "id-block grant not sent to a new link");
+                    break;
+                }
             }
         }
     }
@@ -834,8 +869,7 @@ impl CmBus {
     /// not "has no batch"; sweeping without the batch would drop every checkpointed entity, C5/C6).
     async fn latest_batch(&self, cell: CellId) -> Result<Option<CheckpointBatch>, String> {
         let store = self
-            .cfg
-            .store
+            .store()
             .ok_or_else(|| "no store configured".to_owned())?;
         let link = self
             .bus
@@ -849,7 +883,23 @@ impl CmBus {
             )
             .await
             .map_err(|e| e.to_string())?;
-        Ok(r.batch.filter(|b| b.cell == cell))
+        // An answer about another Cell is not "the store has no batch" (before, it was filtered to `None` and the
+        // sweep restored nothing): it fails the fetch, so the Cells stay fenced and the sweep is retried.
+        if r.cell != cell {
+            return Err(format!(
+                "the store answered for {} instead of {cell}",
+                r.cell
+            ));
+        }
+        // A batch below the floor is normal: a replacement raised the floor with `CheckpointRecover` and died before
+        // its first write, so the Cell's last committed batch is still its predecessor's (the evidence to sweep).
+        match r.batch {
+            Some(b) if b.cell != cell => Err(format!(
+                "the store answered for {cell} with a batch of {}",
+                b.cell
+            )),
+            b => Ok(b),
+        }
     }
 
     /// Every fenced Cell's last batch, fetched concurrently under one deadline (`rpc_timeout`), or the first
@@ -1185,6 +1235,10 @@ impl CmBus {
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "session sweep failed"),
         }
+        // W3code-1: keep the logged clock mark ahead of the cluster timeline (one append per 30 s).
+        if let Err(e) = self.cm.maintain_clock_mark().await {
+            tracing::error!(error = %e, "cluster clock mark not logged");
+        }
         self.retry_sweeps();
         self.finish_sweeps();
         self.place().await;
@@ -1442,6 +1496,25 @@ impl CmBus {
         Ok(token)
     }
 
+    /// The store's node the sweeps read from now.
+    pub fn store(&self) -> Option<NodeId> {
+        *self.store.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runtime peer update (F1 NEEDS: a store death need not restart the cell manager): the store now runs as
+    /// `store` (a restarted store child is enrolled under a new NodeId). Sweeps waiting for the old store are
+    /// retried against it; Cells stay fenced until it answers.
+    pub fn set_store(&self, store: NodeId) {
+        let old = self
+            .store
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(store);
+        if old != Some(store) {
+            tracing::info!(store = %store, old = ?old, "cell manager: store peer updated");
+        }
+    }
+
     /// The supervisor reported that `node` exited (B11): it is deny-listed (its NodeId never reused) and the Cells
     /// it held are fenced together in one sweep.
     pub async fn on_child_exit(self: &Arc<Self>, node: NodeId) -> Result<(), CmError> {
@@ -1452,6 +1525,8 @@ impl CmBus {
                 .collect()
         });
         self.cm.deny_node(node).await?;
+        // Its process is gone: its Cells are reassignable at once, also right after a cm restart (no 6 s wait).
+        self.cm.node_exited(node);
         self.bus.deny_nodes([node]);
         // B11 "the cell manager deny-lists the NodeId everywhere": every bus refuses it from now on.
         let mut denied: Vec<NodeId> = self.cm.read(|s| {
@@ -2001,6 +2076,91 @@ mod tests {
             );
             assert!(st.owed.is_empty(), "no (empty) sweep result owed");
             assert_eq!(f.cmb.stats.sweep_retries.load(Ordering::Relaxed), 1);
+        }
+
+        /// latest_batch error handling (wave-3 hand-off, cm-side open items): a store answer about another Cell, or
+        /// carrying another Cell's batch, is a failed fetch (the sweep is retried and the Cells stay fenced). Before,
+        /// such a batch was filtered to `None`, i.e. "the store has no batch", and the sweep restored nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_store_answer_about_another_cell_is_not_an_empty_store() {
+            let f = fixture().await;
+            let store = f
+                .cmb
+                .cm
+                .enroll_node(RoleSet::single(Role::Store))
+                .await
+                .unwrap();
+            let store_bus = Bus::new(
+                vn_bus::PeerIdentity::for_roles(WORLD, store, RoleSet::single(Role::Store))
+                    .unwrap(),
+                vn_bus::BusConfig::default(),
+                vn_bus::AuthzViews::deny_all(),
+                Arc::new(RecordingSink::new()),
+            );
+            vn_bus::inproc::connect(&f.cmb.bus, &store_bus).unwrap();
+            let cmb = CmBus::new(
+                f.cmb.cm.clone(),
+                f.cmb.bus.clone(),
+                CmBusConfig {
+                    store: Some(store),
+                    ..CmBusConfig::default()
+                },
+            );
+            let mut inbox = store_bus.take_inbox().unwrap();
+            // A store that answers every CheckpointLatest with the next Cell's batch (and for C 3, about Cell 4).
+            // Cell 9 is answered honestly: its own batch at lease epoch 1 below the floor 2 (a replacement recovered
+            // at epoch 2 and died before writing).
+            let recovered = CellId::new(9);
+            tokio::spawn(async move {
+                while let Some(mut m) = inbox.recv().await {
+                    let vn_bus::BusMessage::CheckpointLatest(CheckpointLatest { cell }) = m.message
+                    else {
+                        continue;
+                    };
+                    let honest = cell == recovered;
+                    let next = CellId::new(cell.get() + 1);
+                    let batch = CheckpointBatch {
+                        cell: if honest { cell } else { next },
+                        auth_space: AuthSpaceId::new(1),
+                        lease_epoch: LeaseEpoch::new(1),
+                        tick: Tick::new(30),
+                        writer: NodeId::new(77),
+                        entities: BoundedVec::empty(),
+                        offer_copies: BoundedVec::empty(),
+                        tombstones: BoundedVec::empty(),
+                    };
+                    let answer_cell = if cell == CellId::new(3) { next } else { cell };
+                    let _ = m.respond(
+                        &vn_bus::msg::CheckpointLatestResult {
+                            cell: answer_cell,
+                            floor: honest.then_some(LeaseEpoch::new(2)),
+                            batch: Some(batch),
+                        },
+                        vn_bus::SendMeta::at(Tick::ZERO),
+                    );
+                }
+            });
+            assert!(cmb.latest_batch(B).await.is_err(), "another Cell's batch");
+            assert!(
+                cmb.latest_batch(CellId::new(3)).await.is_err(),
+                "an answer about another Cell"
+            );
+            // The predecessor's batch below the raised floor is the sweep's evidence, not a failure: refusing it kept
+            // the Cell fenced forever (its sweep retried without end) once a replacement died before its first write.
+            let b = cmb
+                .latest_batch(recovered)
+                .await
+                .expect("a batch below the floor is served");
+            assert_eq!(
+                b.map(|b| (b.cell, b.lease_epoch)),
+                Some((recovered, LeaseEpoch::new(1)))
+            );
+            // The sweep of B fails closed: no decision, B stays fenced, a retry is queued.
+            let fenced = BTreeMap::from([(B, f.b_token.lease_epoch)]);
+            cmb.st().sweeping.insert((B, f.b_token.lease_epoch));
+            Arc::clone(&cmb).begin_sweep(fenced).await;
+            assert_eq!(cmb.pending_sweeps(), 0);
+            assert_eq!(cmb.st().sweep_retry.len(), 1);
         }
 
         /// T4code-23 regression: a sweep result for a Cell whose holder has no link yet stays owed (with its

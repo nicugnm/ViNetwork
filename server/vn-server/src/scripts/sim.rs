@@ -23,8 +23,9 @@
 //! **Limits (`[INVENTED]`, M2 slice):** `emitNear` reaches players whose avatar this worker hosts (ghosts carry no
 //! controller); `emitArea`/`emitSpace` are not hosted yet (dropped and counted); script components are not
 //! replicated to clients yet (the Cell stream carries kinematics and framework metadata only); world state is
-//! per process (shared by every worker of the dev profile, per sim child in the child layout); `spawn` ignores
-//! `owner` (no client simulates script-spawned entities yet).
+//! per process (shared by every worker of the dev profile, per sim child in the child layout). `spawn`'s `owner`
+//! grants simulation ownership to the player's live session through the authority Cell (A5), so that client
+//! simulates the entity (W3code-4); a player without a live session gets an unowned entity.
 
 use std::cell::{Cell as StdCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -350,6 +351,14 @@ impl vn_api::entities::entities::Host<CallerContext> for SimHosts {
             return Err(EntityError::Other);
         }
         let archetype = archetype_of(&kind, opts.model.as_deref());
+        // `owner`: simulation ownership goes to the player's live session at its bound gateway (A5: the authority
+        // Cell grants; W3code-4). A player without a live session here gets an unowned entity (the framework
+        // decides, C§2.1).
+        let owner = opts
+            .owner
+            .as_ref()
+            .and_then(pid)
+            .and_then(|p| sim.players.borrow().get(&p).copied());
         let mut w = sim.w.try_borrow_mut().map_err(|_| EntityError::Other)?;
         match w.spawn(cell, archetype, kin, sim.now.get()) {
             Ok(e) => {
@@ -358,6 +367,12 @@ impl vn_api::entities::entities::Host<CallerContext> for SimHosts {
                     .entry(ctx.resource().clone())
                     .or_default() += 1;
                 sim.counters.spawned.fetch_add(1, Ordering::Relaxed);
+                if let Some((session, gateway)) = owner {
+                    match w.grant_ownership(cell, e, session, gateway) {
+                        Some(epoch) => tracing::debug!(entity = %e, %session, epoch = epoch.get(), "sim: script-spawned entity owned by its player"),
+                        None => tracing::debug!(entity = %e, %session, "sim: ownership of a script-spawned entity not granted"),
+                    }
+                }
                 Ok(api_eid(e))
             }
             Err(vn_cell_worker::SpawnError::NoCell) => Err(EntityError::NotAuthority),

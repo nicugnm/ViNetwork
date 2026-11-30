@@ -8,13 +8,18 @@
 #                                       on S11 links, reload < 1 s in the runtime and through a release vn-server's
 #                                       `vn admin reload`, the 200-bot binary run on a release vn-server)
 #   sh tests/ci/exit-suites.sh m1       the vn-it suite (debug; perf gates are listed as ignored there) and the
-#                                       process tests against the vn-server binary (worker, cm, store and auth kills,
-#                                       ring attribution, supervisor kill, restarts and whole-world power cuts)
+#                                       process tests against the vn-server binary: worker kill, two consecutive
+#                                       worker kills with checkpoints accepted after recovery (durability), cm, store
+#                                       and auth kills (tree and entities, and sessions kept through the kill),
+#                                       session end of disconnected clients (both layouts), ring attribution,
+#                                       supervisor kill, restarts and whole-world power cuts
 #   sh tests/ci/exit-suites.sh m2       runtime (A6, reload semantics), I5 escape and no-Landlock tests, the example
-#                                       gamemode (runtime and vn-server), the scripted demo in both layouts, the
-#                                       crate-level P9 conformance of vn-kv and the resume-proof negative tests
-#                                       (vn-front over real HTTPS in front of vn-auth)
-#   sh tests/ci/exit-suites.sh fuzz     hostile-client and hostile-world fuzz smoke (cargo-fuzz, nightly)
+#                                       gamemode (runtime and vn-server; honest clients never flagged; reload runs the
+#                                       new code), the scripted demo in both layouts, the crate-level P4 / P6 / P9
+#                                       conformance (vn-services, vn-receipt, vn-egress, vn-kv) and the resume-proof
+#                                       negative tests (vn-front over real HTTPS in front of vn-auth)
+#   sh tests/ci/exit-suites.sh fuzz     fuzz smoke (cargo-fuzz, nightly): hostile client, hostile world and every
+#                                       target, each replaying the committed reproducers first
 #   sh tests/ci/exit-suites.sh tsdiff   the vn-tsc differential suite (Node 22)
 #   sh tests/ci/exit-suites.sh known    the known-failure tests (expected to fail until their NEEDS land)
 #   sh tests/ci/exit-suites.sh all      perf, m1, m2, fuzz, tsdiff (not known)
@@ -89,13 +94,22 @@ m2() {
     # The scripted demo (the integrator's test): both examples, vn-bot and vn-mock-client, one-process and child layout.
     run m2-demo cargo test -p vn-it --test m2_demo -- --ignored --test-threads 1 --nocapture
     run m2-p9-kv cargo test -p vn-kv --test fairness -- --include-ignored --nocapture
+    # P4 fenced leases (split holder under chaos, stale copy, recovered arrivals) and P6 receipts (replayed, expired,
+    # substituted-argument, cross-audience, foreign-gateway, key-set rotation) at crate level: the lease authority and
+    # service runtime (vn-services), the receipt envelope and reference verifier (vn-receipt), and the economy-safely
+    # flow through the real egress broker (vn-egress). End to end through vn-server: m2_primitives, BLOCKED below.
+    run m2-p4-leases cargo test -p vn-services --test p4_fenced_leases --test p4_recovered_copy \
+        --test script_services
+    run m2-p6-receipts cargo test -p vn-receipt --test p6_receipts
+    run m2-p4-p6-egress cargo test -p vn-egress --test economy_safely
     # Resume-proof negative test (contracts §6 M2, T5, TMR-6): replays and substitutions a compromised front could
     # try all fail, over real HTTPS (vn-front) in front of the real vn-auth. Crate level: vn-server does not serve
     # front yet.
     run m2-resume-proof cargo test -p vn-front --test https_flow
     run m2-resume-proof-auth cargo test -p vn-auth --test resume
-    # Listed, not gating: the blocked primitives criteria (P4, P6) fail with BLOCKED until their APIs exist.
-    cargo test -p vn-it --test m2_primitives -- --ignored || echo "m2 primitives: BLOCKED (see the output above)"
+    # Listed, not gating: the end-to-end primitives criteria (P4, P6 through vn-server) fail with BLOCKED until
+    # vn-server wires the lease authority, receipts and a services child.
+    cargo test -p vn-it --test m2_primitives -- --ignored || echo "m2 primitives end to end: BLOCKED (see the output above)"
 }
 
 fuzz() {
@@ -123,7 +137,7 @@ for step in "$@"; do
         tsdiff) tsdiff ;;
         known) known ;;
         all) perf; m1; m2; fuzz; tsdiff ;;
-        -h | --help) sed -n '3,30p' "$0"; exit 0 ;;
+        -h | --help) sed -n '3,36p' "$0"; exit 0 ;;
         *) echo "exit-suites: unknown step: $step" >&2; exit 2 ;;
     esac
 done

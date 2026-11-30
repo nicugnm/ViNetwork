@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# The headless service of the StatefulSet (stable pod name), and the public game UDP entry.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vn-world
+  labels:
+    app.kubernetes.io/name: vn-world
+    app.kubernetes.io/part-of: vinetwork
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: vn-world
+  ports:
+    - name: game
+      port: 47000
+      targetPort: game
+      protocol: UDP
+---
+# Game UDP from the internet. No provider annotations (D3): the cluster's load balancer implementation decides how
+# the address is assigned. `Local` keeps the client's source address, which the edge needs for per-IP limits and
+# path validation (contracts T8-T10). In M3 off-site relays sit in front of this (deploy/hosting/README.md).
+apiVersion: v1
+kind: Service
+metadata:
+  name: vn-world-game
+  labels:
+    app.kubernetes.io/name: vn-world
+    app.kubernetes.io/part-of: vinetwork
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: vn-world
+  ports:
+    - name: game
+      port: 47000
+      targetPort: game
+      protocol: UDP

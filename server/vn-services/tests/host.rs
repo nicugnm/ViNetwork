@@ -27,6 +27,8 @@ fn caller(kind: CallerKind) -> CallerContext {
         resource: Some("tests".into()),
         player: None,
         session: None,
+        entity: None,
+        space: None,
     }
 }
 
@@ -68,6 +70,8 @@ fn call(n: u8, method: &str, key: &[u8], args: &[u8], epoch: u32, now: Instant) 
         partition: partition_of(&echo(), key, P),
         lease_epoch: LeaseEpoch::new(epoch),
         deadline: now + Duration::from_secs(20),
+        fence: None,
+        receipt: None,
     }
 }
 

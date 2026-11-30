@@ -17,6 +17,7 @@ pub mod https;
 pub mod verify;
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,10 +33,54 @@ use self::verify::{TrustedKeys, VerifiedManifest, VerifyLimits, hex, verify_enve
 /// Queued jobs and results [INVENTED].
 pub const QUEUE: usize = 64;
 
+/// Who lets the client dial an assets origin on a non-public address (loopback, private, link-local, …;
+/// [`https::is_public`]). W3secu-2, contracts §5.12 address rule, threat model T-36: **the server's word is never
+/// enough.** A world's `dev` profile comes from the server's `Welcome`, so a hostile public world could announce it
+/// and name an origin that resolves into the player's own machine or LAN (host and port probing from player PCs).
+/// The job's [`FetchJob::allow_private`] is therefore only honoured when the host, on the player's side, decided so
+/// too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateOrigins {
+    /// Only public addresses are dialled, whatever the job says (players joining worlds with the web PKI roots).
+    Never,
+    /// Jobs that ask for a private origin (a dev world) may dial one: the host pinned the origin's trust anchors
+    /// (`vn_core_scripts_config.tls_roots_pem`, `vn-mock-client --assets-ca`), or set an explicit dev flag, or
+    /// connected to a game server on a loopback or private address ([`private_origin_allowed`]).
+    DevJobs,
+}
+
+/// The client-side rule for [`FetchJob::allow_private`] (W3secu-2): a private assets origin only for a dev world
+/// (`world_dev`, from `Welcome`) **and** when either the host set an explicit dev flag (`host_dev`) or the game server
+/// the client is connected to is itself on the player's own machine or local network (`game_server`,
+/// [`is_local_network`]: then the world already runs inside that network). A dev profile from any other server
+/// address is refused, including a public IPv4 address seen through a dual-stack socket (`::ffff:a.b.c.d`) or a
+/// NAT64 prefix, and shared (CGNAT), documentation or reserved space, which are not public but not the player's
+/// network either.
+pub fn private_origin_allowed(
+    world_dev: bool,
+    host_dev: bool,
+    game_server: Option<IpAddr>,
+) -> bool {
+    world_dev && (host_dev || game_server.is_some_and(is_local_network))
+}
+
+/// Loopback, RFC 1918 private and link-local IPv4; loopback, unique-local (`fc00::/7`) and link-local (`fe80::/10`)
+/// IPv6; an IPv4-mapped IPv6 address is judged as its IPv4 address. Everything else, including addresses that are
+/// merely not public ([`https::is_public`]), is not a local network.
+pub fn is_local_network(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            let s0 = v6.segments()[0];
+            v6.is_loopback() || (s0 & 0xFE00) == 0xFC00 || (s0 & 0xFFC0) == 0xFE80
+        }
+    }
+}
+
 /// Fetches bytes from an origin (HTTPS in production; an in-memory map in tests).
 pub trait Fetch: Send + Sync {
-    /// GET `path` (≤ `max` bytes). `allow_private`: the origin may resolve to non-public addresses (dev worlds only,
-    /// [`https::is_public`]).
+    /// GET `path` (≤ `max` bytes). `allow_private`: the job asks for an origin on non-public addresses (dev worlds
+    /// only, [`https::is_public`]); a transport honours it only as far as its host allows ([`PrivateOrigins`]).
     fn get(
         &self,
         origin: &str,
@@ -49,14 +94,35 @@ pub trait Fetch: Send + Sync {
 /// [`Fetch`] over HTTPS ([`https::get`]).
 pub struct HttpsFetch {
     cfg: Arc<rustls::ClientConfig>,
+    private: PrivateOrigins,
 }
 
 impl HttpsFetch {
-    /// With the web PKI roots (`None`) or the given PEM trust anchors.
+    /// With the web PKI roots (`None`) or the given PEM trust anchors. Private origins
+    /// ([`HttpsFetch::private_origins`]): [`PrivateOrigins::Never`] with the web PKI roots, so a client joining public
+    /// worlds never dials into its own network whatever a server announces; [`PrivateOrigins::DevJobs`] with pinned
+    /// anchors, which a host passes only for a deployment it was pointed at (dev worlds use their own CA).
     pub fn new(roots_pem: Option<&[u8]>) -> Result<HttpsFetch, FetchError> {
         Ok(HttpsFetch {
             cfg: https::client_config(roots_pem)?,
+            private: if roots_pem.is_some() {
+                PrivateOrigins::DevJobs
+            } else {
+                PrivateOrigins::Never
+            },
         })
+    }
+
+    /// Overrides the private-origin decision (the host's, never the server's).
+    #[must_use]
+    pub fn with_private_origins(mut self, private: PrivateOrigins) -> HttpsFetch {
+        self.private = private;
+        self
+    }
+
+    /// The private-origin decision in force.
+    pub fn private_origins(&self) -> PrivateOrigins {
+        self.private
     }
 }
 
@@ -70,6 +136,7 @@ impl Fetch for HttpsFetch {
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, FetchError> {
         let o = Origin::parse(origin)?;
+        let allow_private = allow_private && self.private == PrivateOrigins::DevJobs;
         https::get(&self.cfg, &o, path, max, allow_private, cancel)
     }
 }
@@ -133,7 +200,9 @@ pub struct FetchJob {
     pub manifest: [u8; 32],
     /// HTTPS origin.
     pub origin: String,
-    /// The origin may resolve to non-public addresses (dev worlds only).
+    /// The job asks for an origin on non-public addresses (dev worlds only). Set it with
+    /// [`private_origin_allowed`], never from the server's profile alone; [`HttpsFetch`] additionally honours it only
+    /// when its host allows ([`PrivateOrigins`]).
     pub allow_private: bool,
 }
 
@@ -499,5 +568,134 @@ mod tests {
             matches!(out.as_slice(), [FetchOutcome::Ready { .. }]),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn private_origin_rule_never_takes_the_servers_word_alone() {
+        let public: IpAddr = "1.1.1.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let v6_public: IpAddr = "2606:4700::1111".parse().unwrap();
+        // W3secu-2: Welcome{dev} from a public game server, no host flag: refused.
+        assert!(!private_origin_allowed(true, false, Some(public)));
+        assert!(!private_origin_allowed(true, false, Some(v6_public)));
+        assert!(!private_origin_allowed(true, false, None));
+        // The game server itself is on loopback or the LAN: the world already runs there.
+        assert!(private_origin_allowed(true, false, Some(loopback)));
+        assert!(private_origin_allowed(true, false, Some(lan)));
+        // The host's explicit dev flag.
+        assert!(private_origin_allowed(true, true, Some(public)));
+        // Production worlds never, whatever the host or server address.
+        for (host_dev, server) in [(false, Some(loopback)), (true, Some(lan)), (true, None)] {
+            assert!(!private_origin_allowed(false, host_dev, server));
+        }
+        // Not public, but not the player's network either: a public IPv4 seen through a dual-stack socket or a
+        // NAT64 prefix, shared (CGNAT) and documentation space. Refused without the host's flag.
+        for s in [
+            "::ffff:1.1.1.1",
+            "64:ff9b::101:101",
+            "100.64.0.1",
+            "198.51.100.7",
+            "2001:db8::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(!private_origin_allowed(true, false, Some(ip)), "{s}");
+        }
+        // Local forms, also when IPv4-mapped.
+        for s in [
+            "::ffff:192.168.1.10",
+            "::ffff:127.0.0.1",
+            "::1",
+            "fd00::5",
+            "fe80::1",
+            "169.254.3.4",
+            "10.0.0.2",
+        ] {
+            let ip: IpAddr = s.parse().unwrap();
+            assert!(private_origin_allowed(true, false, Some(ip)), "{s}");
+        }
+    }
+
+    /// W3secu-2 regression: a server announcing `dev` (the job asks for a private origin) and naming an origin on
+    /// the player's own machine. A client with the web PKI roots refuses before opening any connection. Before the fix
+    /// `HttpsFetch` dialled whatever the job allowed, so the listener saw a TCP connection.
+    #[test]
+    fn a_dev_claim_never_makes_a_web_pki_client_dial_a_private_origin() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let origin = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let fetch = HttpsFetch::new(None).unwrap();
+        assert_eq!(fetch.private_origins(), PrivateOrigins::Never);
+        let cancel = AtomicBool::new(false);
+        let r = fetch.get(&origin, "/v1/manifests/sha256/00", 1024, true, &cancel);
+        assert!(
+            matches!(&r, Err(FetchError::Origin(m)) if m.contains("non-public")),
+            "{r:?}"
+        );
+        // Through the pipeline as the script host submits it: refused, and not an integrity failure.
+        let (_, digest, pk) = mem_origin([3; 32], &[("main.luau", b"print(1)")]);
+        let cfg = AssetConfig {
+            trusted: TrustedKeys::from_raw(&[pk]).0,
+            fetch: Box::new(HttpsFetch::new(None).unwrap()),
+            cache: None,
+            limits: VerifyLimits::default(),
+        };
+        let out = run_job(
+            &cfg,
+            &FetchJob {
+                origin: origin.clone(),
+                allow_private: true,
+                ..job("hello", digest)
+            },
+            &cancel,
+        );
+        assert!(
+            matches!(&out, FetchOutcome::Failed { error, integrity: false, .. } if error.contains("non-public")),
+            "{out:?}"
+        );
+        // Nothing ever connected: a completed connect would be waiting in the backlog.
+        match listener.accept() {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("the client connected to the private origin: {other:?}"),
+        }
+    }
+
+    /// The host's pinned trust anchors keep dev worlds on private origins working; the job still has to ask, and the
+    /// host can still refuse.
+    #[cfg(feature = "dev-server")]
+    #[test]
+    fn pinned_roots_keep_dev_worlds_on_private_origins_working() {
+        let double = crate::devassets::AssetsDouble::spawn().unwrap();
+        let cancel = AtomicBool::new(false);
+        let path = "/v1/blobs/sha256/00";
+        let fetch = HttpsFetch::new(Some(&double.ca_pem())).unwrap();
+        assert_eq!(fetch.private_origins(), PrivateOrigins::DevJobs);
+        // A dev job reaches the loopback double (its 404 is an answer).
+        assert_eq!(
+            fetch.get(&double.origin(), path, 1 << 20, true, &cancel),
+            Err(FetchError::NotFound)
+        );
+        let reached = double.requests();
+        assert!(reached >= 1);
+        // A production job: refused before connecting.
+        assert!(matches!(
+            fetch.get(&double.origin(), path, 1 << 20, false, &cancel),
+            Err(FetchError::Origin(_))
+        ));
+        // The host says never: refused even for a dev job.
+        let never = HttpsFetch::new(Some(&double.ca_pem()))
+            .unwrap()
+            .with_private_origins(PrivateOrigins::Never);
+        assert!(matches!(
+            never.get(&double.origin(), path, 1 << 20, true, &cancel),
+            Err(FetchError::Origin(_))
+        ));
+        assert_eq!(double.requests(), reached);
     }
 }

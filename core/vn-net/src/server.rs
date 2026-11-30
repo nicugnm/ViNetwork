@@ -9,10 +9,12 @@
 //! # Admission, cheapest first (§D10 item 2)
 //!
 //! 1. First byte and size ([`vn_proto::vnr::classify`]).
-//! 2. Requests: exactly 1,086 B, version, protocol id, expiry in `(now, now + max_lifetime]`, the restart rule
-//!    (expiry − max lifetime after the server start), then a per-IP bucket (4/s, burst 16), **then** the
-//!    private-token AEAD. Nothing allocates per source before the AEAD succeeds; the history is the only
-//!    pre-connection state (bounded).
+//! 2. Requests: exactly 1,086 B, version, protocol id, expiry in `(now, now + max_lifetime + skew]` against the
+//!    **current** wall clock, the restart rule (expiry − max lifetime after the server start, no skew; see
+//!    [`crate::wallclock`], W3code-2), then a per-IP bucket (4/s, burst 16), **then** the private-token AEAD.
+//!    Nothing allocates per source before the AEAD succeeds; the history is the only pre-connection state
+//!    (bounded). A request from an address that is only another session's REBIND **candidate** is admitted like
+//!    any other (T4secu-9): a candidate is unvalidated and anyone can create one with a spoofed source.
 //! 3. Established tuples: the replay test, then AEAD. Caps (§5.11) are charged only on authenticated packets, so
 //!    spoofed garbage can neither get a client kicked nor starve its flow; it costs one AEAD (≈0.5 µs, F11).
 //!    `TODO(M3)`: a gateway-wide garbage budget for Attack B under attack mode (§D10 items 3, 6).
@@ -21,6 +23,14 @@
 //!
 //! Responses are always smaller than the request that caused them (challenge 341 B < 1,086 B request;
 //! PATH challenges ≤ 3 × the bytes received from the candidate).
+//!
+//! # Security events (threat model §9; T4secu-8)
+//!
+//! Aggregated per (kind, session) per 10 s by a [`SecurityAggregator`]: the first occurrence is emitted at once,
+//! later ones in the window as one event with a count. Pre-authentication kinds (token- or ticket-authenticated,
+//! source unproven) draw from their own budget, so a replay flood cannot suppress the events of other sessions. A
+//! REBIND replaying a keep-alive sequence the session already used raises no event at all; it is counted in
+//! [`ServerStats::rebind_replayed`].
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -42,15 +52,15 @@ use vn_proto::{Direction, ProtoError};
 use crate::conn::{ConnError, ConnEvent, Connection, ConnectionConfig, SendError, SendToken};
 use crate::crypto::{self, Key};
 use crate::event::{
-    DisconnectReason, GlobalReassemblyBudget, SecurityEvent, SecurityKind, Transmit,
+    DisconnectReason, GlobalReassemblyBudget, SecurityAggregator, SecurityEvent,
+    SecurityFloodConfig, SecurityKind, Transmit,
 };
 use crate::history::{HistoryRefusal, TokenHistory, TokenTag};
-use crate::limit::{
-    BucketConfig, CapVerdict, HashedBuckets, InboundCaps, InboundCapsConfig, TokenBucket,
-};
+use crate::limit::{BucketConfig, CapVerdict, HashedBuckets, InboundCaps, InboundCapsConfig};
 use crate::packet::{datagram_len, open_packet, seal_packet};
 use crate::path::{Liveness, PathConfig, PathValidator, PromoteReject, RebindOutcome};
 use crate::replay::ReplayWindow;
+use crate::wallclock::{TokenClock, TokenTimeRefusal, WallClock, WallSource, check_token_time};
 
 /// Route-ticket settings (VN-E2). Without them the server ignores REBIND.
 #[derive(Debug, Clone)]
@@ -78,7 +88,8 @@ pub struct ServerConfig {
     pub max_clients: u32,
     /// Longest token lifetime the deployment issues (30 s): restart rule and expiry ceiling.
     pub max_token_lifetime_secs: u64,
-    /// Clock skew tolerated between `auth` and this gateway in the expiry ceiling only (2 s) [INVENTED].
+    /// Clock skew tolerated between `auth` and this gateway (2 s) [INVENTED]: in the expiry ceiling only, never in the
+    /// "expired" check or the restart rule ([`crate::wallclock`]).
     pub max_clock_skew_secs: u64,
     /// Token history capacity (≥ 2 × issuance × lifetime, T8).
     pub history_capacity: usize,
@@ -116,8 +127,18 @@ pub struct ServerConfig {
     pub global_reassembly_cap: usize,
     /// Sustained shedding after which the largest reassembly consumer is kicked.
     pub reassembly_pressure_kick_after: Duration,
-    /// Security events per second (excess counted, not emitted).
+    /// Security events per second of kinds raised after session authentication (200, threat model §9; excess
+    /// counted in [`ServerStats::security_suppressed`]).
     pub security_events_per_sec: u64,
+    /// Security events per second of pre-authentication kinds ([`SecurityKind::is_pre_auth`]) (50) [INVENTED].
+    pub security_pre_auth_events_per_sec: u64,
+    /// Aggregation window per (kind, session) (10 s, threat model §9).
+    pub security_aggregate_window: Duration,
+    /// Open aggregation windows at most (4,096) [INVENTED].
+    pub security_aggregate_keys: usize,
+    /// Where token and route-ticket expiry read Unix time ([`WallClock`]; default
+    /// [`WallClock::Detect`]). Real gateways should set [`WallClock::System`].
+    pub wall_clock: WallClock,
     /// Deterministic RNG seed (tests); `None` seeds from the OS.
     pub rng_seed: Option<[u8; 32]>,
 }
@@ -154,7 +175,11 @@ impl ServerConfig {
             max_transmits: 65_536,
             global_reassembly_cap: 64 * 1024 * 1024,
             reassembly_pressure_kick_after: Duration::from_secs(2),
-            security_events_per_sec: 1000,
+            security_events_per_sec: 200,
+            security_pre_auth_events_per_sec: 50,
+            security_aggregate_window: Duration::from_secs(10),
+            security_aggregate_keys: 4096,
+            wall_clock: WallClock::Detect,
             rng_seed: None,
         }
     }
@@ -287,7 +312,7 @@ pub struct ServerStats {
     pub dropped_malformed: u64,
     /// Requests with an expired token.
     pub dropped_expired: u64,
-    /// Requests refused by the restart rule or expiry ceiling.
+    /// Requests refused by the restart rule or expiry ceiling (logged at most every 10 s with the clock readings).
     pub dropped_token_time: u64,
     /// Requests over the per-IP bucket.
     pub dropped_rate: u64,
@@ -311,6 +336,10 @@ pub struct ServerStats {
     pub dropped_unknown: u64,
     /// REBINDs refused.
     pub rebind_rejected: u64,
+    /// REBINDs refused because their keep-alive sequence was already used (replays; counted, no event).
+    pub rebind_replayed: u64,
+    /// Candidates dropped because a new client completed a handshake from their address (T4secu-9).
+    pub candidates_displaced: u64,
     /// Candidates created.
     pub candidates: u64,
     /// Promotions.
@@ -319,8 +348,12 @@ pub struct ServerStats {
     pub challenges_sent: u64,
     /// Denied packets sent.
     pub denied_sent: u64,
-    /// Security events suppressed by the rate limit.
+    /// Security event occurrences lost to the per-class budgets or the key table cap.
     pub security_suppressed: u64,
+    /// Security event occurrences folded into an aggregate event.
+    pub security_aggregated: u64,
+    /// Wall-clock steps against the monotonic clock larger than the skew tolerance.
+    pub wall_clock_steps: u64,
     /// Events dropped (queue full).
     pub events_dropped: u64,
     /// Transmits dropped (queue full).
@@ -401,8 +434,9 @@ struct Session {
 pub struct Server {
     cfg: ServerConfig,
     rng: StdRng,
-    start: Instant,
-    start_unix: u64,
+    clock: TokenClock,
+    /// Rate limit of the token-time log line: when it was last written and `dropped_token_time` then.
+    token_time_log: Option<(Instant, u64)>,
     challenge_key: Key,
     challenge_seq: u64,
     global_seq: u64,
@@ -416,7 +450,7 @@ pub struct Server {
     by_client_id: HashMap<u64, u32>,
     request_buckets: HashedBuckets,
     rebind_buckets: HashedBuckets,
-    security_bucket: TokenBucket,
+    secagg: SecurityAggregator,
     reasm: GlobalReassemblyBudget,
     shed_seen: u64,
     shedding_since: Option<Instant>,
@@ -435,13 +469,12 @@ impl core::fmt::Debug for Server {
     }
 }
 
-/// Unix seconds since `start_unix` according to the monotonic clock (immune to wall-clock jumps).
-fn unix_at(start: Instant, start_unix: u64, now: Instant) -> u64 {
-    start_unix.saturating_add(now.saturating_duration_since(start).as_secs())
-}
+/// Interval of the token-time log line [INVENTED].
+const TOKEN_TIME_LOG_EVERY: Duration = Duration::from_secs(10);
 
 impl Server {
-    /// A server started at `now`, whose wall clock reads `unix_now_secs`.
+    /// A server started at `now`, whose wall clock reads `unix_now_secs` (the restart rule's anchor; token expiry is
+    /// checked against `cfg.wall_clock` at every request, [`crate::wallclock`]).
     pub fn new(cfg: ServerConfig, now: Instant, unix_now_secs: u64) -> Result<Self, ConfigError> {
         if cfg.connect_token_keys.is_empty() || cfg.connect_token_keys.len() > 2 {
             return Err(ConfigError::Keys);
@@ -465,16 +498,18 @@ impl Server {
             history: TokenHistory::new(cfg.history_capacity, cfg.history_entries_per_token),
             request_buckets: HashedBuckets::new(cfg.request_bucket_slots, cfg.request_rate),
             rebind_buckets: HashedBuckets::new(cfg.request_bucket_slots, cfg.rebind_rate),
-            security_bucket: TokenBucket::new(BucketConfig::new(
-                cfg.security_events_per_sec,
-                cfg.security_events_per_sec,
-            )),
+            secagg: SecurityAggregator::new(SecurityFloodConfig {
+                window: cfg.security_aggregate_window,
+                max_keys: cfg.security_aggregate_keys,
+                session_per_sec: cfg.security_events_per_sec,
+                pre_auth_per_sec: cfg.security_pre_auth_events_per_sec,
+            }),
             reasm: GlobalReassemblyBudget::new(cfg.global_reassembly_cap),
             shed_seen: 0,
             shedding_since: None,
             rng,
-            start: now,
-            start_unix: unix_now_secs,
+            clock: TokenClock::new(&cfg.wall_clock, now, unix_now_secs, cfg.max_clock_skew_secs),
+            token_time_log: None,
             challenge_key,
             challenge_seq: 0,
             // netcode 1.03: the global sequence starts at 2^63 so global and per-client packets never share a nonce.
@@ -495,7 +530,18 @@ impl Server {
 
     /// Counters.
     pub fn stats(&self) -> ServerStats {
-        self.stats
+        let flood = self.secagg.stats();
+        ServerStats {
+            security_suppressed: flood.suppressed,
+            security_aggregated: flood.aggregated,
+            wall_clock_steps: self.clock.steps(),
+            ..self.stats
+        }
+    }
+
+    /// The wall-clock source token expiry is checked against ([`ServerConfig::wall_clock`] resolved at start).
+    pub fn wall_source(&self) -> WallSource {
+        self.clock.source()
     }
 
     /// Connected clients.
@@ -518,8 +564,9 @@ impl Server {
         self.reasm.used()
     }
 
-    fn unix_now(&self, now: Instant) -> u64 {
-        unix_at(self.start, self.start_unix, now)
+    /// The time token and route-ticket expiry is compared with (never below a history purge).
+    fn unix_now(&mut self, now: Instant) -> u64 {
+        self.clock.read(now).accept_now()
     }
 
     /// Takes the next event.
@@ -573,17 +620,59 @@ impl Server {
         addr: SocketAddr,
         detail: &'static str,
     ) {
-        if !self.security_bucket.try_take(now, 1) {
-            self.stats.security_suppressed = self.stats.security_suppressed.saturating_add(1);
-            return;
+        self.secagg.record(now, kind, session, addr, detail);
+        self.flush_security(now);
+    }
+
+    /// Emits the security events (first occurrences and aggregates) due at `now`.
+    fn flush_security(&mut self, now: Instant) {
+        while let Some(e) = self.secagg.poll(now) {
+            warn!(
+                event = e.kind.name(),
+                session = ?e.session,
+                addr = %e.addr,
+                detail = e.detail,
+                count = e.count,
+                window_ms = e.window_ms,
+                "security event"
+            );
+            self.push_event(ServerEvent::Security(e));
         }
-        warn!(event = kind.name(), ?session, %addr, detail, "security event");
-        self.push_event(ServerEvent::Security(SecurityEvent {
-            kind,
-            session,
-            addr,
-            detail,
-        }));
+    }
+
+    /// Counts a connect token refused by the time rules and logs it at a low rate with the clock readings, so a
+    /// clock disagreement between auth and this gateway is visible (W3code-2).
+    fn token_time_refused(&mut self, now: Instant, why: TokenTimeRefusal, expiry: u64) {
+        if why == TokenTimeRefusal::Expired {
+            self.stats.dropped_expired = self.stats.dropped_expired.saturating_add(1);
+        } else {
+            self.stats.dropped_token_time = self.stats.dropped_token_time.saturating_add(1);
+        }
+        let total = self
+            .stats
+            .dropped_token_time
+            .saturating_add(self.stats.dropped_expired);
+        let due = self
+            .token_time_log
+            .is_none_or(|(at, _)| now.saturating_duration_since(at) >= TOKEN_TIME_LOG_EVERY);
+        if due {
+            let since = total.saturating_sub(self.token_time_log.map_or(0, |(_, n)| n));
+            let r = self.clock.read(now);
+            warn!(
+                reason = ?why,
+                refused_since_last = since,
+                expiry,
+                wall = r.wall,
+                purge_floor = r.purged,
+                start = self.clock.start_unix(),
+                max_lifetime = self.cfg.max_token_lifetime_secs,
+                skew = self.cfg.max_clock_skew_secs,
+                wall_steps = self.clock.steps(),
+                last_step_secs = self.clock.last_step_secs(),
+                "connect tokens refused by the time rules (check the clocks of auth and this gateway)"
+            );
+            self.token_time_log = Some((now, total));
+        }
     }
 
     fn session(&self, client: ClientId) -> Option<&Session> {
@@ -738,6 +827,11 @@ impl Server {
         self.session(client).and_then(|s| s.path.candidate_bytes())
     }
 
+    /// The address of the client's current (unvalidated) candidate path, if any.
+    pub fn candidate_addr(&self, client: ClientId) -> Option<SocketAddr> {
+        self.session(client).and_then(|s| s.path.candidate())
+    }
+
     // -----------------------------------------------------------------------------------------------------------
     // Ingress
     // -----------------------------------------------------------------------------------------------------------
@@ -761,21 +855,17 @@ impl Server {
             self.stats.dropped_malformed = self.stats.dropped_malformed.saturating_add(1);
             return;
         };
-        let unix_now = self.unix_now(now);
-        if req.expire_timestamp <= unix_now {
-            self.stats.dropped_expired = self.stats.dropped_expired.saturating_add(1);
-            return;
-        }
-        let max_life = self.cfg.max_token_lifetime_secs;
-        // §D10: expiry in (now, now + max] (plus the configured auth↔gateway clock skew); netcode 1.03 restart
-        // rule: expiry − max lifetime must be after the start second.
-        if req.expire_timestamp
-            > unix_now
-                .saturating_add(max_life)
-                .saturating_add(self.cfg.max_clock_skew_secs)
-            || req.expire_timestamp.saturating_sub(max_life) <= self.start_unix
-        {
-            self.stats.dropped_token_time = self.stats.dropped_token_time.saturating_add(1);
+        // §D10 and netcode 1.03 time rules against the current wall clock (W3code-2, crate::wallclock).
+        let reading = self.clock.read(now);
+        let unix_now = reading.accept_now();
+        if let Err(why) = check_token_time(
+            req.expire_timestamp,
+            reading,
+            self.clock.start_unix(),
+            self.cfg.max_token_lifetime_secs,
+            self.cfg.max_clock_skew_secs,
+        ) {
+            self.token_time_refused(now, why, req.expire_timestamp);
             return;
         }
         if !self.request_buckets.try_take_ip(now, &from.ip()) {
@@ -807,7 +897,9 @@ impl Server {
             self.stats.dropped_wrong_server = self.stats.dropped_wrong_server.saturating_add(1);
             return;
         };
-        if self.by_addr.contains_key(&from) || self.by_candidate.contains_key(&from) {
+        // Only a validated path counts as connected: a REBIND candidate is unvalidated and anyone can create one
+        // with a spoofed source, so it never shadows a new client's handshake (T4secu-9).
+        if self.by_addr.contains_key(&from) {
             self.stats.dropped_already_connected =
                 self.stats.dropped_already_connected.saturating_add(1);
             return;
@@ -827,7 +919,7 @@ impl Server {
         let timeout = u64::try_from(private.timeout_seconds)
             .ok()
             .map(Duration::from_secs);
-        match self.history.admit(
+        let admitted = self.history.admit(
             &tag,
             req.expire_timestamp,
             address_index,
@@ -836,7 +928,10 @@ impl Server {
             now,
             unix_now,
             timeout,
-        ) {
+        );
+        // `admit` purges expired entries at `unix_now` when full: acceptance never goes below it again.
+        self.clock.note_purged(unix_now);
+        match admitted {
             Ok(_) => {}
             Err(refusal) => {
                 self.stats.dropped_history = self.stats.dropped_history.saturating_add(1);
@@ -960,6 +1055,12 @@ impl Server {
         };
         if let Some(&slot) = self.by_addr.get(&from) {
             self.on_session_packet(now, slot, from, data.len(), &pkt, false);
+        } else if pkt.packet_type == PacketType::ConnectionResponse
+            && self.mappings.contains_key(&from)
+        {
+            // A pending handshake from an address that is also another session's REBIND candidate: the response
+            // belongs to the handshake (candidates never carry responses), T4secu-9.
+            self.on_response(now, from, &pkt);
         } else if let Some(&slot) = self.by_candidate.get(&from) {
             self.on_session_packet(now, slot, from, data.len(), &pkt, true);
         } else if self.mappings.contains_key(&from) {
@@ -1059,6 +1160,14 @@ impl Server {
         };
         if let Some(s) = self.slots.get_mut(slot_idx) {
             *s = Some(session);
+        }
+        // The address now belongs to a validated session: a candidate another session holds there (created by a
+        // REBIND, possibly with a spoofed source) is dropped (T4secu-9).
+        if let Some(other) = self.by_candidate.remove(&from) {
+            if let Some(o) = self.slot_mut(other) {
+                o.path.drop_candidate(from);
+            }
+            self.stats.candidates_displaced = self.stats.candidates_displaced.saturating_add(1);
         }
         self.by_addr.insert(from, slot);
         self.by_client_id.insert(token.client_id, slot);
@@ -1382,22 +1491,32 @@ impl Server {
         let Some(s) = self.slot_mut(slot) else {
             return;
         };
+        // `Ok(None)`: a replay of a used keep-alive sequence (anyone who saw the REBIND can resend it from any
+        // source): refused and counted, never an event (T4secu-8).
         let pre = if s.closing.is_some() || (require_bound && !s.bound) {
-            Err("session not bound")
+            Err(Some("session not bound"))
         } else if s.conn_tag != ticket.conn_tag || s.path.generation() != ticket.generation {
-            Err("stale ticket (conn tag or generation)")
+            Err(Some("stale ticket (conn tag or generation)"))
         } else if s.replay.already_received(ka.sequence) {
-            Err("replayed keep-alive sequence")
+            Err(None)
         } else {
             s.path.pre_check(now, ka.sequence).map_err(|r| match r {
-                crate::path::RebindReject::OldSequence => "sequence not above last REBIND",
-                crate::path::RebindReject::RateLimited => "REBIND attempts over budget",
+                crate::path::RebindReject::OldSequence => None,
+                crate::path::RebindReject::RateLimited => Some("REBIND attempts over budget"),
             })
         };
-        if let Err(detail) = pre {
-            reject(self);
-            self.security(now, SecurityKind::RebindReject, session, from, detail);
-            return;
+        match pre {
+            Ok(()) => {}
+            Err(None) => {
+                reject(self);
+                self.stats.rebind_replayed = self.stats.rebind_replayed.saturating_add(1);
+                return;
+            }
+            Err(Some(detail)) => {
+                reject(self);
+                self.security(now, SecurityKind::RebindReject, session, from, detail);
+                return;
+            }
         }
         let Some(s) = self.slot_mut(slot) else {
             return;
@@ -1491,6 +1610,7 @@ impl Server {
     /// Timeouts, keep-alives, retransmissions, path challenges and packet building. Call every tick (or more).
     pub fn update(&mut self, now: Instant) {
         let unix_now = self.unix_now(now);
+        self.flush_security(now);
         self.mappings.retain(|_, m| {
             m.timeout.is_none_or(|t| {
                 now.saturating_duration_since(m.last_activity) < t
@@ -1498,6 +1618,7 @@ impl Server {
             })
         });
         self.history.purge_expired(unix_now);
+        self.clock.note_purged(unix_now);
         for slot in 0..self.cfg.max_clients {
             self.update_session(now, slot);
         }

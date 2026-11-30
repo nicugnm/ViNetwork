@@ -447,6 +447,45 @@ pub enum CmCommand {
         /// Cut-off tick.
         before: Tick,
     },
+    /// Cluster time high-water mark (W3code-1): no process ticks beyond `tick` before a later mark is logged, so a
+    /// restarted world resumes its timeline at the mark and no tick is ever issued twice. Raises only.
+    ClockMark {
+        /// The promised high-water tick.
+        tick: Tick,
+    },
+    /// Defines a Cell restored from a backup (ADR-0008 §D6): fenced (`Expired`, no holder) at `lease_epoch`, so the
+    /// cell manager sweeps it at its next start and grants it in Recover mode from the restored checkpoints. Only
+    /// for a Cell that does not exist yet (a restore runs into a fresh data directory).
+    RestoreCell {
+        /// The Cell's definition.
+        def: CellDef,
+        /// Its lease epoch at the cut (grants issue above it and above the advanced floor).
+        lease_epoch: LeaseEpoch,
+        /// Leader tick.
+        tick: Tick,
+    },
+    /// Re-records an EntityId block grant of a restored backup (ADR-0008 §D6): restored checkpoints cite it (C6
+    /// `Fresh` links, A3 unseen ids). Only below the restore floor (it was granted before the cut); never issues.
+    RestoreIdGrant {
+        /// The grant as the image recorded it.
+        block: EntityIdBlock,
+    },
+    /// Re-records a Resolve decision of a restored backup (restored checkpoints and A3 chains cite its id). Only
+    /// below the restore floor.
+    RestoreDecision {
+        /// Decision id.
+        id: u64,
+        /// Tick recorded.
+        tick: Tick,
+        /// Entity.
+        entity: EntityId,
+        /// Resolved epoch.
+        epoch: AuthorityEpoch,
+        /// Winning Cell.
+        winner: CellId,
+        /// The winner's lease epoch then.
+        winner_lease_epoch: LeaseEpoch,
+    },
 }
 
 /// The response to a [`CmCommand`].
@@ -609,6 +648,40 @@ impl Encode for CmCommand {
                 w.write_u8(14)?;
                 before.encode(w)
             }
+            Self::ClockMark { tick } => {
+                w.write_u8(15)?;
+                tick.encode(w)
+            }
+            Self::RestoreCell {
+                def,
+                lease_epoch,
+                tick,
+            } => {
+                w.write_u8(16)?;
+                def.encode(w)?;
+                lease_epoch.encode(w)?;
+                tick.encode(w)
+            }
+            Self::RestoreIdGrant { block } => {
+                w.write_u8(17)?;
+                block.encode(w)
+            }
+            Self::RestoreDecision {
+                id,
+                tick,
+                entity,
+                epoch,
+                winner,
+                winner_lease_epoch,
+            } => {
+                w.write_u8(18)?;
+                w.write_u64(*id)?;
+                tick.encode(w)?;
+                entity.encode(w)?;
+                epoch.encode(w)?;
+                winner.encode(w)?;
+                winner_lease_epoch.encode(w)
+            }
         }
     }
 }
@@ -676,6 +749,25 @@ impl<'de> Decode<'de> for CmCommand {
             },
             14 => Self::Prune {
                 before: Tick::decode(r)?,
+            },
+            15 => Self::ClockMark {
+                tick: Tick::decode(r)?,
+            },
+            16 => Self::RestoreCell {
+                def: CellDef::decode(r)?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+                tick: Tick::decode(r)?,
+            },
+            17 => Self::RestoreIdGrant {
+                block: EntityIdBlock::decode(r)?,
+            },
+            18 => Self::RestoreDecision {
+                id: r.read_u64()?,
+                tick: Tick::decode(r)?,
+                entity: EntityId::decode(r)?,
+                epoch: AuthorityEpoch::decode(r)?,
+                winner: CellId::decode(r)?,
+                winner_lease_epoch: LeaseEpoch::decode(r)?,
             },
             _ => return Err(DecodeError::InvalidValue { what: "CmCommand" }),
         })
@@ -781,6 +873,8 @@ pub struct ConsensusState {
     map_version: u64,
     /// Number of `FenceAll` commands applied (restarts and cold starts).
     fence_generation: u64,
+    /// Cluster time high-water mark (W3code-1; `Tick::ZERO` = none logged yet).
+    clock_mark: Tick,
     // ---- not replicated state ----
     publisher: Option<watch::Sender<SharedMap>>,
     published_version: Option<u64>,
@@ -800,6 +894,7 @@ impl PartialEq for ConsensusState {
             && self.floors == o.floors
             && self.map_version == o.map_version
             && self.fence_generation == o.fence_generation
+            && self.clock_mark == o.clock_mark
     }
 }
 
@@ -862,6 +957,10 @@ impl ConsensusState {
     pub fn decision(&self, id: u64) -> Option<&DecisionRecord> {
         self.decisions.get(&id)
     }
+    /// Every recorded decision, in id order.
+    pub fn decisions(&self) -> impl Iterator<Item = &DecisionRecord> {
+        self.decisions.values()
+    }
     /// The last issued decision id.
     pub fn last_decision(&self) -> u64 {
         self.last_decision
@@ -882,7 +981,73 @@ impl ConsensusState {
     pub fn fence_generation(&self) -> u64 {
         self.fence_generation
     }
+    /// The cluster time high-water mark (`Tick::ZERO` if none was logged: a new world or an older log).
+    pub fn clock_mark(&self) -> Tick {
+        self.clock_mark
+    }
+    /// The largest tick any logged record carries (enrollments, lease changes, id grants, decisions, the clock
+    /// mark): the lower bound of a restarted world's timeline when its log predates clock marks.
+    pub fn max_logged_tick(&self) -> Tick {
+        let nodes = self.nodes.values().map(|n| n.enrolled);
+        let cells = self.cells.values().map(|l| l.since);
+        let grants = self.id_grants.iter().map(|b| b.grant_tick);
+        let decisions = self.decisions.values().map(|d| d.tick);
+        nodes
+            .chain(cells)
+            .chain(grants)
+            .chain(decisions)
+            .fold(self.clock_mark, Tick::max)
+    }
 
+    /// Every id high-water mark and epoch maximum this state holds, restore floors included (backup manifests,
+    /// ADR-0008 §D6).
+    pub fn backup_marks(&self) -> CmMarks {
+        let lease_epoch = self
+            .cells
+            .values()
+            .map(|l| l.lease_epoch.get())
+            .chain(self.partitions.iter().map(|p| p.lease_epoch.get()))
+            .fold(self.floors.lease_epoch, u32::max);
+        CmMarks {
+            entity_id_block: self
+                .last_block
+                .unwrap_or(0)
+                .max(self.floors.entity_block.saturating_sub(1)),
+            decision_id: self
+                .last_decision
+                .max(self.floors.decision.saturating_sub(1)),
+            node_id: self.last_node.max(self.floors.node.saturating_sub(1)),
+            lease_epoch,
+            cell_id: self.cells.keys().map(|c| c.get()).max().unwrap_or(0),
+            auth_space_id: self
+                .cells
+                .values()
+                .map(|l| l.def.auth_space.get())
+                .max()
+                .unwrap_or(0),
+        }
+    }
+}
+
+/// The cell manager's id high-water marks and epoch maxima (named like the store's backup counters; B2 keeps this
+/// crate from naming the store's types).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CmMarks {
+    /// Last granted EntityId block index.
+    pub entity_id_block: u64,
+    /// Last issued decision id.
+    pub decision_id: u64,
+    /// Last issued NodeId.
+    pub node_id: u32,
+    /// Largest lease epoch (Cells, keyed-service partitions, the restore floor).
+    pub lease_epoch: u32,
+    /// Largest CellId.
+    pub cell_id: u32,
+    /// Largest authority space.
+    pub auth_space_id: u64,
+}
+
+impl ConsensusState {
     /// The partition map as of now.
     pub fn partition_map(&self) -> PartitionMap {
         PartitionMap {
@@ -1044,6 +1209,68 @@ impl ConsensusState {
                 self.bump_map();
                 Ok(CmResponse::Ok)
             }
+            CmCommand::RestoreCell {
+                def,
+                lease_epoch,
+                tick,
+            } => {
+                if self.cells.contains_key(&def.key.cell) {
+                    return Err(Refusal::CellExists);
+                }
+                if self.cells.len() >= MAX_CELLS {
+                    return Err(Refusal::Capacity);
+                }
+                self.cells.insert(
+                    def.key.cell,
+                    CellLease {
+                        def,
+                        holder: None,
+                        lease_epoch,
+                        state: LeaseState::Expired,
+                        since: tick,
+                    },
+                );
+                self.bump_map();
+                Ok(CmResponse::Ok)
+            }
+            CmCommand::RestoreIdGrant { block } => {
+                if block.index.get() >= self.floors.entity_block {
+                    return Err(Refusal::Invalid);
+                }
+                if !self.id_grants.iter().any(|b| b.index == block.index) {
+                    self.id_grants.push_back(block);
+                    while self.id_grants.len() > MAX_ID_GRANTS {
+                        self.id_grants.pop_front();
+                    }
+                }
+                Ok(CmResponse::Ok)
+            }
+            CmCommand::RestoreDecision {
+                id,
+                tick,
+                entity,
+                epoch,
+                winner,
+                winner_lease_epoch,
+            } => {
+                if id == 0 || id >= self.floors.decision {
+                    return Err(Refusal::Invalid);
+                }
+                self.decisions.entry(id).or_insert(DecisionRecord {
+                    id,
+                    tick,
+                    kind: DecisionKind::Resolve {
+                        entity,
+                        epoch,
+                        winner,
+                        winner_lease_epoch,
+                    },
+                });
+                while self.decisions.len() > MAX_DECISIONS {
+                    self.decisions.pop_first();
+                }
+                Ok(CmResponse::Ok)
+            }
             CmCommand::GrantCell {
                 cell,
                 node,
@@ -1199,6 +1426,10 @@ impl ConsensusState {
                 self.floors.lease_epoch = self.floors.lease_epoch.max(floors.lease_epoch);
                 Ok(CmResponse::Ok)
             }
+            CmCommand::ClockMark { tick } => {
+                self.clock_mark = self.clock_mark.max(tick);
+                Ok(CmResponse::Ok)
+            }
             CmCommand::Prune { before } => {
                 // An id grant stays as long as an unseen id or a fresh checkpoint record may cite it.
                 let keep = |b: &EntityIdBlock| {
@@ -1243,7 +1474,9 @@ impl ConsensusState {
 // Snapshot encoding (logical record stream)
 // ----------------------------------------------------------------------------------------------------------------
 
-const STATE_FORMAT: u8 = 1;
+/// Snapshot format: 2 adds the cluster time mark (W3code-1); format 1 snapshots still restore (mark zero).
+const STATE_FORMAT: u8 = 2;
+const STATE_FORMAT_V1: u8 = 1;
 
 impl Encode for ConsensusState {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
@@ -1306,13 +1539,15 @@ impl Encode for ConsensusState {
         }
         self.floors.encode(w)?;
         w.write_u64(self.map_version)?;
-        w.write_u64(self.fence_generation)
+        w.write_u64(self.fence_generation)?;
+        self.clock_mark.encode(w)
     }
 }
 
 impl ConsensusState {
     fn decode_state(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
-        if r.read_u8()? != STATE_FORMAT {
+        let format = r.read_u8()?;
+        if format != STATE_FORMAT && format != STATE_FORMAT_V1 {
             return Err(DecodeError::InvalidValue {
                 what: "ConsensusState format",
             });
@@ -1394,6 +1629,11 @@ impl ConsensusState {
         let floors = Floors::decode(r)?;
         let map_version = r.read_u64()?;
         let fence_generation = r.read_u64()?;
+        let clock_mark = if format == STATE_FORMAT_V1 {
+            Tick::ZERO
+        } else {
+            Tick::decode(r)?
+        };
         Ok(Self {
             world,
             nodes,
@@ -1407,6 +1647,7 @@ impl ConsensusState {
             floors,
             map_version,
             fence_generation,
+            clock_mark,
             publisher: None,
             published_version: None,
         })

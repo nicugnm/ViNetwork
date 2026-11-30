@@ -546,6 +546,24 @@ pub struct TickReport {
 impl JoinService {
     /// Builds the service; token and resume-ticket keys are generated now (per boot, §5.7).
     pub fn new(cfg: JoinConfig, deps: JoinDeps) -> Result<Self, JoinSetupError> {
+        Self::build(cfg, deps, None)
+    }
+
+    /// As [`JoinService::new`], but tokens are sealed with `connect_token_key`: a key kept in `secrets/auth/` for
+    /// the current world boot, so a restarted `auth` seals with the key its running gateways accept.
+    pub fn with_connect_token_key(
+        cfg: JoinConfig,
+        deps: JoinDeps,
+        connect_token_key: &[u8; crate::keys::KEY_BYTES],
+    ) -> Result<Self, JoinSetupError> {
+        Self::build(cfg, deps, Some(connect_token_key))
+    }
+
+    fn build(
+        cfg: JoinConfig,
+        deps: JoinDeps,
+        connect_token_key: Option<&[u8; crate::keys::KEY_BYTES]>,
+    ) -> Result<Self, JoinSetupError> {
         if deps.providers.profile() != cfg.profile {
             return Err(JoinSetupError::ProfileMismatch);
         }
@@ -553,7 +571,10 @@ impl JoinService {
             return Err(JoinSetupError::SessionCap);
         }
         let now = deps.clock.now();
-        let issuer = ConnectTokenIssuer::new(cfg.world, cfg.tokens, now)?;
+        let issuer = match connect_token_key {
+            Some(k) => ConnectTokenIssuer::with_key(cfg.world, cfg.tokens, k, now)?,
+            None => ConnectTokenIssuer::new(cfg.world, cfg.tokens, now)?,
+        };
         let resume_keys = ResumeTicketKeys::new(
             cfg.world,
             cfg.resume_rotation,

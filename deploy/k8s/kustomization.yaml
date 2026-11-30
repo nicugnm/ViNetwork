@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Base for one world. An overlay per world sets the namespace, a name prefix and the image digest;
+# `vn deploy render k8s` writes one from world.toml. The self-test Job is applied separately (selftest-job.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - statefulset.yaml
+  - service.yaml
+  - networkpolicy.yaml

@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# One ViNetwork world per instance: vn-world@<world>.service runs /srv/vinetwork/<world> as the user vn-<world>
+# (contracts B10: one OS user, cgroup and directory per world). Install and checks: deploy/systemd/README.md.
+# The hardening below is the outer layer only; vn-server applies its own per-child sandbox (Landlock, seccomp,
+# no-new-privs, non-dumpable) and refuses public exposure when that fails (TD4). Nothing here may block the
+# syscalls it needs: seccomp(2), prctl(2), landlock_*(2), setsid(2), clone/fork and execve of itself.
+[Unit]
+Description=ViNetwork world %i
+Documentation=https://github.com/nicugnm/ViNetwork/tree/main/deploy/systemd
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=vn-%i
+Group=vn-%i
+Environment=VN_DATA_DIR=/srv/vinetwork/%i
+Environment=VN_LOG=info
+ExecStart=/usr/local/bin/vn-server run --data-dir /srv/vinetwork/%i
+# SIGTERM to the supervisor, which stops its children in order; anything left after the timeout is killed.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5s
+
+# Limits of this world's cgroup (B10) [INVENTED defaults; size them per world, e.g. with `vn deploy render systemd`].
+MemoryMax=8G
+TasksMax=4096
+LimitNOFILE=65536
+LimitCORE=0
+
+# Outer hardening. Every option here was chosen not to block vn-server's own sandbox.
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SecureBits=noroot-locked
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectSystem=strict
+ReadWritePaths=/srv/vinetwork/%i
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RemoveIPC=yes
+KeyringMode=private
+# Not set on purpose: SystemCallFilter= (vn-server's children install default-deny allow-lists themselves; a
+# unit-level filter must keep seccomp, prctl and landlock_* or the world stays off the internet) and
+# MemoryDenyWriteExecute= (harmless today, since Luau runs interpreted, but it would break a later JIT silently).
+
+[Install]
+WantedBy=multi-user.target

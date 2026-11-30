@@ -19,6 +19,7 @@
 //! | [`dev`] | loopback-only connect tokens for development and tests |
 //! | [`udp`] | plain tokio UDP drivers (feature `tokio`) |
 //! | [`transport`] | `trait Transport` (§D1: a §D11 challenger replaces vn-net behind it) |
+//! | [`wallclock`] | Unix time for token and route-ticket expiry: the current wall clock with explicit skew rules (W3code-2) |
 //!
 //! ## What is M1 and what is not
 //!
@@ -75,14 +76,19 @@ pub mod sim;
 pub mod transport;
 #[cfg(feature = "tokio")]
 pub mod udp;
+pub mod wallclock;
 
 pub use client::{Client, ClientConfig, ClientError, ClientEvent, ClientState};
 pub use conn::{ConnEvent, Connection, ConnectionConfig, SendError, SendToken};
 pub use crypto::{ConnectTokenParams, Key, generate_connect_token};
 pub use dev::{DevTokenError, DevTokenMint};
-pub use event::{DisconnectReason, SecurityEvent, SecurityKind, Transmit};
+pub use event::{
+    DisconnectReason, SecurityAggregator, SecurityEvent, SecurityFloodConfig, SecurityKind,
+    Transmit,
+};
 pub use server::{
     ClientId, LinkStats, RouteConfig, RoutedTransmit, Server, ServerConfig, ServerEvent,
     ServerStats,
 };
 pub use transport::Transport;
+pub use wallclock::{WallClock, WallSource};

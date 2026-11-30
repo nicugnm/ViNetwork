@@ -9,7 +9,8 @@
 //! | `vn verify [dir]` | rebuilds from source, requires the shipped bundle byte for byte, attests it in `resources.lock` ([`verify`]) |
 //! | `vn world init` | creates a world: WorldId, offline root CA, secrets and data directories, default config ([`world`]) |
 //! | `vn dev` | starts `vn-server run --profile dev`; reports clearly when that profile does not exist yet |
-//! | `vn doctor` | local checks: permissions, root key placement, bind exposure, env secrets, Landlock ABI, `vn-server self-test` ([`doctor`]) |
+//! | `vn doctor` | local checks: permissions, root key placement, bind exposure, env secrets, Landlock ABI, `vn-server self-test`; `--hosting` (uid, groups, tenants, filesystem, secret modes, Yama, seccomp, cgroup) and `--exposure` (front, listeners, relays, egress, DNS, CAA) ([`doctor`]) |
+//! | `vn deploy render`, `vn deploy lint` | a world's overlay for the generic manifests in `deploy/`, and a lint of deployment files; bare `vn deploy` (the resource rollout) is TODO(M3) ([`deploy`]) |
 //! | `vn backup`, `vn restore` | client side and preconditions; TODO(M2) while vn-mgmt/vn-store lack the backup API ([`backup`]) |
 //! | `vn admin status`, `top`, `sessions [list\|kick]`, `leases`, `partitions` | `vn_mgmt::MgmtClient` over the local socket ([`admin`]) |
 //! | `vn admin logs`, `vn admin stop` | client side done; reported as TODO(M2) while the world's vn-mgmt does not serve them |
@@ -21,6 +22,7 @@ mod admin;
 mod backup;
 mod bundle;
 mod codec;
+mod deploy;
 mod dev;
 mod diag;
 mod doctor;
@@ -95,8 +97,9 @@ enum Cmd {
     Verify(VerifyArgs),
     /// Start vn-server in the dev profile (loopback only unless --lan).
     Dev(DevArgs),
-    /// Deploy a world (TODO(M3)).
-    Deploy,
+    /// Hosting artefacts: render a world's systemd, Compose or Kubernetes files; lint deployment files. Without a
+    /// subcommand: the resource rollout to a running world (TODO(M3)).
+    Deploy(DeployArgs),
     /// World lifecycle.
     World {
         #[command(subcommand)]
@@ -120,6 +123,51 @@ enum Cmd {
     },
     /// Local checks: permissions, root key placement, bind exposure, secrets in the environment, sandbox self-test.
     Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Args)]
+struct DeployArgs {
+    #[command(subcommand)]
+    cmd: Option<DeployCmd>,
+}
+
+#[derive(Debug, Subcommand)]
+enum DeployCmd {
+    /// Write the generic manifests plus this world's overlay (ports, names, limits) from its world.toml.
+    Render(DeployRenderArgs),
+    /// Flag settings that defeat the sandbox or the tenant rules in Dockerfiles, Compose/Kubernetes YAML and systemd
+    /// units (no path: the manifests built into vn).
+    Lint {
+        /// Files or directories.
+        paths: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct DeployRenderArgs {
+    /// systemd, compose or k8s.
+    target: String,
+    /// Output directory (default: ./vn-deploy-<target>).
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Image reference for compose and k8s (pin a digest in production).
+    #[arg(long, default_value = deploy::render::DEFAULT_IMAGE)]
+    image: String,
+    /// The world's uid inside the container (compose, k8s).
+    #[arg(long, default_value_t = deploy::render::DEFAULT_UID)]
+    uid: u32,
+    /// The world's OS user (systemd; default vn-<world>).
+    #[arg(long)]
+    user: Option<String>,
+    /// Memory limit of the world (e.g. 8G).
+    #[arg(long, default_value = deploy::render::DEFAULT_MEMORY)]
+    memory: String,
+    /// Process and thread limit of the world.
+    #[arg(long, default_value_t = deploy::render::DEFAULT_PIDS)]
+    pids: u32,
+    /// Replace files rendered before.
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -220,10 +268,10 @@ struct RestoreArgs {
 
 #[derive(Debug, Args)]
 struct DoctorArgs {
-    /// Multi-tenant hosting checks (TODO(M3)).
+    /// Hosting checks: world uid and groups, other tenants, filesystem, secret modes, Yama, seccomp, cgroup limits.
     #[arg(long)]
     hosting: bool,
-    /// Public exposure checks.
+    /// Exposure checks: front, live listeners, relay pools, direct egress, DNS and CAA (from <world>/deploy.toml).
     #[arg(long)]
     exposure: bool,
     /// vn-server binary for the sandbox self-test (default: $VN_SERVER_BIN, next to `vn`, then $PATH).
@@ -1019,13 +1067,50 @@ fn cmd_doctor(cli_data_dir: Option<&PathBuf>, a: &DoctorArgs) -> Result<(), Fail
     }
 }
 
+fn cmd_deploy(cli_data_dir: Option<&PathBuf>, a: &DeployArgs) -> Result<(), Failure> {
+    match &a.cmd {
+        None => Err(Failure::Todo(deploy::rollout_todo())),
+        Some(DeployCmd::Lint { paths }) => {
+            let (report, errors) = deploy::lint_cmd(paths);
+            out!("{report}");
+            if errors {
+                Err(Failure::Error("vn deploy lint: errors found".to_owned()))
+            } else {
+                Ok(())
+            }
+        }
+        Some(DeployCmd::Render(r)) => {
+            let target = deploy::render::Target::parse(&r.target).map_err(Failure::Error)?;
+            let memory = deploy::render::parse_size(&r.memory)
+                .map_err(|e| Failure::Error(format!("--memory {e}")))?;
+            let o = deploy::render::Options {
+                world: world_dir(cli_data_dir, None),
+                target,
+                image: r.image.clone(),
+                uid: r.uid,
+                user: r.user.clone(),
+                memory,
+                pids: r.pids,
+            };
+            let out = r
+                .out
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(format!("vn-deploy-{}", r.target)));
+            let report = deploy::render_cmd(&o, &out, r.force)
+                .map_err(|e| Failure::Error(format!("vn deploy render: {e}")))?;
+            out!("{report}");
+            Ok(())
+        }
+    }
+}
+
 fn dispatch(cli: &Cli) -> Result<(), Failure> {
     match &cli.cmd {
         Cmd::New(a) => cmd_new(a),
         Cmd::Build(a) => cmd_build(a),
         Cmd::Check(a) => cmd_check(a),
         Cmd::Verify(a) => cmd_verify(a),
-        Cmd::Deploy => Err(todo("deploy")),
+        Cmd::Deploy(a) => cmd_deploy(cli.data_dir.as_ref(), a),
         Cmd::World {
             cmd: WorldCmd::Init(w),
         } => cmd_world_init(cli.data_dir.as_ref(), w),

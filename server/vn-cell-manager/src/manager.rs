@@ -25,8 +25,10 @@ use openraft::{BasicNode, Config, Raft, ReadPolicy, SnapshotPolicy};
 use tokio::sync::watch;
 use vn_types::{
     AuthorityEpoch, CellId, CellLeaseToken, EntityId, EntityIdBlock, LeaseEpoch, NodeId, Role,
-    RoleSet, Tick, UnixMillis, WorldId,
+    RoleSet, Tick, WorldId,
 };
+
+use vn_types::time::{ClusterClock, ClusterEpoch, EpochError, HostSample, Timeline};
 
 use crate::clocks::{ClockBook, ClockVerdict};
 use crate::cold_start::{self, Candidate, ColdStartPlan, EntityDecision};
@@ -35,8 +37,8 @@ use crate::resolve::{DecisionSigner, Resolve, SignedResolve, VerifiedClaim, arbi
 use crate::security;
 use crate::session::{Clock, HeartbeatError, NodeSessions, REASSIGN_AFTER};
 use crate::state::{
-    CellDef, CmCommand, CmResponse, ConsensusState, DecisionKind, Floors, LeaseState, Refusal,
-    WorldInfo,
+    CellDef, CellLease, CmCommand, CmMarks, CmResponse, ConsensusState, DecisionKind,
+    DecisionRecord, Floors, LeaseState, Refusal, WorldInfo,
 };
 use crate::storage::network::SingleVoterNetwork;
 use crate::storage::{
@@ -53,6 +55,11 @@ openraft::declare_raft_types!(
 pub const CONSENSUS_GROUP: u64 = 0x434d_0001;
 /// Default keyed-service partition count P (contracts §5.4 `[INVENTED]` 1024).
 pub const DEFAULT_SERVICE_PARTITIONS: u16 = 1024;
+/// How far ahead of the cluster timeline the logged clock mark is kept `[INVENTED]` (W3code-1): a restarted world
+/// resumes at the mark, so its ticks never repeat; one log append per [`CLOCK_MARK_LEAD`] / 2.
+pub const CLOCK_MARK_LEAD: Duration = Duration::from_secs(60);
+/// The logged mark is renewed once the timeline comes closer to it than this (half of [`CLOCK_MARK_LEAD`]).
+const CLOCK_MARK_RENEW: Duration = Duration::from_secs(30);
 
 /// Errors of the cell manager API.
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +100,9 @@ pub enum CmError {
     /// The node's clock drifts beyond B8's bound: it is refused new leases.
     #[error("node {0:?} clock drifts beyond the B8 bound")]
     ClockDrift(NodeId),
+    /// A cluster epoch cannot be published or adopted (W3code-1).
+    #[error("cluster epoch: {0}")]
+    Epoch(EpochError),
     /// An unexpected response.
     #[error("unexpected consensus response {0:?}")]
     Unexpected(CmResponse),
@@ -145,6 +155,47 @@ pub struct HeartbeatAck {
     pub map_version: u64,
 }
 
+/// The cell manager's part of a backup ([`CellManager::backup_image`]; ADR-0008 §D6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmImage {
+    /// The consensus state's logical stream.
+    pub state: Vec<u8>,
+    /// The cluster tick it was taken at.
+    pub tick: Tick,
+    /// Its id high-water marks and epoch maxima.
+    pub marks: CmMarks,
+}
+
+/// What [`CellManager::restore_image`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CmRestoreReport {
+    /// Cells restored fenced (recovered from the store at the next start).
+    pub fenced: usize,
+    /// Cells restored vacant (never granted before the cut).
+    pub vacant: usize,
+    /// EntityId block grants re-recorded.
+    pub id_grants: usize,
+    /// Resolve decisions re-recorded.
+    pub decisions: usize,
+    /// The restore floors now in force.
+    pub floors: Floors,
+    /// The tick the cluster timeline resumes beyond.
+    pub resume: Tick,
+}
+
+impl CmMarks {
+    /// The restore floors strictly above these marks (each counter's next value): what [`CellManager::restore_image`]
+    /// takes, built from the advanced marks of a restore.
+    pub fn floors_above(self) -> Floors {
+        Floors {
+            entity_block: self.entity_id_block.saturating_add(1),
+            decision: self.decision_id.saturating_add(1),
+            node: self.node_id.saturating_add(1),
+            lease_epoch: self.lease_epoch.saturating_add(1),
+        }
+    }
+}
+
 /// What [`CellManager::commit_cold_start`] produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColdStartOutcome {
@@ -177,8 +228,12 @@ pub struct CellManager {
     map_rx: watch::Receiver<SharedMap>,
     raft_node: u64,
     clocks: Mutex<ClockBook>,
-    /// Local monotonic anchor of the world timeline (B8): (instant, wall time) at open.
-    mono0: (Instant, UnixMillis),
+    /// The cluster timeline (W3code-1): local monotonic time, resumed at the logged clock mark on a restart and
+    /// re-based on the epoch the cluster already runs on ([`CellManager::adopt_epoch`]). Never the wall clock.
+    timeline: ClusterClock,
+    /// The earliest world position a running cluster's epoch may give at adoption: the clock mark found at open
+    /// minus [`CLOCK_MARK_LEAD`] (where the previous cell manager's timeline was when it logged that mark).
+    adopt_floor: Duration,
     /// Waits for our engine handles to close at shutdown.
     engines: EngineReleaseGuard,
 }
@@ -258,22 +313,39 @@ impl CellManager {
             .await
             .map_err(raft_err)?;
 
-        // Provisional anchor; re-taken below once t0 is known (T4code-22).
-        let mono0 = (clock.now(), clock.wall());
-        let mut cm = Self {
+        // The cluster timeline (W3code-1): a new world starts at 0; a restarted one resumes at its logged clock mark,
+        // which lies beyond every tick any process issued before (never at `wall − t0`, which the wall clock's steps
+        // move). A log from before clock marks resumes once at the largest logged tick or `wall − t0`.
+        let resume = sm.read(|s| match s.world() {
+            None => Duration::ZERO,
+            // The mark, or a logged tick beyond it.
+            Some(_) if s.clock_mark() > Tick::ZERO => s.max_logged_tick().start_offset(),
+            Some(w) => s
+                .max_logged_tick()
+                .start_offset()
+                .max(clock.wall().saturating_since(w.t0)),
+        });
+        let timeline = ClusterClock::new(Timeline::new(clock.now(), resume));
+        let adopt_floor = sm
+            .read(ConsensusState::clock_mark)
+            .start_offset()
+            .saturating_sub(CLOCK_MARK_LEAD);
+        let cm = Self {
             raft,
             sm,
             sessions: Mutex::new(NodeSessions::new(clock.now())),
             clocks: Mutex::new(ClockBook::new()),
-            mono0,
+            timeline,
+            adopt_floor,
             clock,
             signer,
             map_rx,
             raft_node: options.raft_node,
             engines,
         };
-        match cm.sm.read(ConsensusState::world) {
+        let restarted = match cm.sm.read(ConsensusState::world) {
             None => {
+                // t0 is the world's creation time, for display; ticks never derive from it.
                 let t0 = cm.clock.wall();
                 cm.propose(CmCommand::InitWorld {
                     world: options.world,
@@ -281,11 +353,15 @@ impl CellManager {
                     service_partitions: options.service_partitions,
                 })
                 .await?;
+                // Tick 0 starts when t0 is logged (nothing ticked on this timeline yet), so a new world's ticks read
+                // `(t − t0) × 30` until the wall clock first steps; from then on only the timeline counts.
+                cm.timeline.rebase(cm.clock.now(), Duration::ZERO);
                 tracing::info!(
                     world = options.world.get(),
                     t0 = t0.get(),
                     "world initialized in the ConsensusLog"
                 );
+                false
             }
             Some(w) if w.world != options.world => {
                 return Err(CmError::WorldMismatch {
@@ -294,25 +370,30 @@ impl CellManager {
                 });
             }
             Some(_) => {
-                // A restart: fence every lease still held (ADR-0003 §D13).
-                if cm.sm.read(|s| {
-                    let parts = s.world().map_or(0, |w| w.service_partitions);
-                    s.cells().any(|(_, l)| l.state.is_held())
-                        || (0..parts).any(|p| s.partition(p).is_some_and(|l| l.state.is_held()))
-                }) {
-                    let fenced = cm.fence_all().await?;
-                    tracing::warn!(
-                        cells = fenced.0,
-                        partitions = fenced.1,
-                        "cell manager restarted: held leases fenced"
-                    );
-                }
+                tracing::info!(
+                    tick = cm.now_tick().get(),
+                    "cell manager restarted: the cluster timeline resumes at the logged clock mark"
+                );
+                true
             }
+        };
+        // The mark is logged before anything ticks on this timeline.
+        cm.maintain_clock_mark().await?;
+        // A restart: fence every lease still held (ADR-0003 §D13).
+        if restarted
+            && cm.sm.read(|s| {
+                let parts = s.world().map_or(0, |w| w.service_partitions);
+                s.cells().any(|(_, l)| l.state.is_held())
+                    || (0..parts).any(|p| s.partition(p).is_some_and(|l| l.state.is_held()))
+            })
+        {
+            let fenced = cm.fence_all().await?;
+            tracing::warn!(
+                cells = fenced.0,
+                partitions = fenced.1,
+                "cell manager restarted: held leases fenced"
+            );
         }
-        // B8 anchor, taken now that t0 is logged (T4code-22): on a first boot the provisional anchor predates t0, so
-        // `wall − t0` saturated to 0 and the cm's timeline ran ahead of every node by the InitWorld latency.
-        let wall = cm.clock.wall();
-        cm.mono0 = (cm.clock.now(), wall);
         Ok(cm)
     }
 
@@ -333,28 +414,190 @@ impl CellManager {
         self.sm.read(ConsensusState::world)
     }
 
-    /// The current tick, `floor((t − t0) × 30)` (contracts §2.5) from the wall clock and the logged t0.
+    /// The current tick on the cluster timeline (W3code-1: local monotonic time from the logged clock mark or the
+    /// adopted epoch; never the wall clock).
     pub fn now_tick(&self) -> Tick {
-        let t0 = self.world().map_or(UnixMillis::EPOCH, |w| w.t0);
-        Tick::from_elapsed(self.clock.wall().saturating_since(t0))
+        self.timeline.tick_at(self.clock.now())
     }
 
-    /// The cell manager's position on the world timeline (`t − t0`, µs) at local instant `at`, from its monotonic
-    /// clock anchored once to the logged t0 (B8: a wall-clock step on this host is not mistaken for node drift).
+    /// The cell manager's position on the world timeline (`t − t0`, µs) at local instant `at` (B8 reference).
     pub fn world_us(&self, at: Instant) -> i64 {
-        let t0 = self.world().map_or(UnixMillis::EPOCH, |w| w.t0);
-        // Signed: the anchor's wall time may lie before t0 (a wall step backwards on this host).
-        let anchor_us = i64::try_from(self.mono0.1.get())
-            .unwrap_or(i64::MAX)
-            .saturating_sub(i64::try_from(t0.get()).unwrap_or(i64::MAX))
-            .saturating_mul(1000);
-        let since = match at.checked_duration_since(self.mono0.0) {
-            Some(d) => i64::try_from(d.as_micros()).unwrap_or(i64::MAX),
-            None => i64::try_from(self.mono0.0.saturating_duration_since(at).as_micros())
-                .unwrap_or(i64::MAX)
-                .saturating_neg(),
+        self.timeline.world_us(at)
+    }
+
+    /// The cluster clock (a `Copy` handle to this cell manager's timeline): the one-process layout runs every role on
+    /// it, so they all read the same tick.
+    pub fn cluster_clock(&self) -> ClusterClock {
+        self.timeline
+    }
+
+    /// The epoch to publish to children (W3code-1), from one reading of the host's shared monotonic clock taken at
+    /// `sample.instant` (in this cell manager's [`Clock`] domain). The cell manager re-bases itself on the published
+    /// epoch (its origin is rounded to whole milliseconds, which moves this timeline forward by under 1 ms), so it
+    /// reads exactly what its children read.
+    pub fn publish_epoch(&self, sample: HostSample) -> Result<ClusterEpoch, CmError> {
+        let epoch = self.timeline.epoch(sample).map_err(CmError::Epoch)?;
+        self.timeline
+            .rebase(sample.instant, epoch.world_at(sample.mono_ns));
+        Ok(epoch)
+    }
+
+    /// Adopts the epoch the cluster already runs on (W3code-1: a cell manager restarted while its children live
+    /// keeps their timeline instead of resuming at the clock mark). Call before serving. Refuses an epoch that puts
+    /// the timeline before where the previous cell manager was when it logged its last mark (an epoch of another
+    /// boot or another world); the resumed timeline is kept then.
+    pub async fn adopt_epoch(
+        &self,
+        epoch: ClusterEpoch,
+        sample: HostSample,
+    ) -> Result<(), CmError> {
+        let world = epoch.world_at(sample.mono_ns);
+        let at = Tick::from_elapsed(world);
+        if world < self.adopt_floor {
+            return Err(CmError::Epoch(EpochError::Range));
+        }
+        self.timeline.rebase(sample.instant, world);
+        tracing::info!(
+            epoch = ?epoch,
+            tick = at.get(),
+            "cell manager adopted the running cluster's epoch"
+        );
+        self.maintain_clock_mark().await
+    }
+
+    /// Keeps the logged clock mark at least [`CLOCK_MARK_LEAD`] / 2 ahead of the timeline (W3code-1): proposes a new
+    /// mark [`CLOCK_MARK_LEAD`] ahead when the old one comes closer. Called at open and periodically by the bus
+    /// endpoint (one log append per 30 s).
+    pub async fn maintain_clock_mark(&self) -> Result<(), CmError> {
+        let now = self.timeline.world_at(self.clock.now());
+        let mark = self.sm.read(ConsensusState::clock_mark).start_offset();
+        if mark >= now.saturating_add(CLOCK_MARK_RENEW) {
+            return Ok(());
+        }
+        let tick = Tick::from_elapsed(now.saturating_add(CLOCK_MARK_LEAD));
+        self.propose(CmCommand::ClockMark { tick }).await?;
+        tracing::debug!(mark = tick.get(), "cluster clock mark logged");
+        Ok(())
+    }
+
+    /// The cell manager's part of a backup (ADR-0008 §D6): the consensus state's logical stream, read under one read
+    /// lock (an exact image), the cluster tick it was taken at (the cut skew against the store's image is measured on
+    /// the cluster timeline) and its id high-water marks and epoch maxima.
+    pub fn backup_image(&self) -> Result<CmImage, CmError> {
+        use vn_storage::StateMachineCore;
+        let tick = self.now_tick();
+        let (state, marks) = self.sm.read(|s| {
+            (
+                <ConsensusState as StateMachineCore<CmConfig>>::encode_state(s),
+                s.backup_marks(),
+            )
+        });
+        Ok(CmImage {
+            state: state?,
+            tick,
+            marks,
+        })
+    }
+
+    /// Restores a backup's cell-manager image into this cell manager, which must be freshly initialised for the
+    /// same world (`vn restore` into a new data directory; ADR-0008 §D6). `floors` are the advanced restore floors
+    /// (the store's `advance_for_restore` marks): every id and lease epoch issued from now on is above anything
+    /// issued before the restore, also after the cut. Every Cell of the image comes back fenced at its lease epoch
+    /// (no holder), so the next start sweeps it and grants it in Recover mode from the restored checkpoints; Cells
+    /// that were never granted come back vacant. EntityId block grants and Resolve decisions are re-recorded below the
+    /// floors (restored checkpoints cite them); nodes and leases' holders are not restored (every node enrolls
+    /// again above the NodeId floor). The cluster timeline resumes beyond `resume` (the larger of the image's and the
+    /// store cut's ticks). The image is untrusted input: decoded with the bounded decoders and checked against this
+    /// world.
+    pub async fn restore_image(
+        &self,
+        image: &[u8],
+        floors: Floors,
+        resume: Tick,
+    ) -> Result<CmRestoreReport, CmError> {
+        use vn_storage::StateMachineCore;
+        let mut restored = ConsensusState::new();
+        <ConsensusState as StateMachineCore<CmConfig>>::restore_state(&mut restored, image)?;
+        let (Some(info), Some(here)) = (restored.world(), self.world()) else {
+            return Err(CmError::Refused(Refusal::NotInitialized));
         };
-        anchor_us.saturating_add(since)
+        if info.world != here.world {
+            return Err(CmError::WorldMismatch {
+                found: info.world,
+                expected: here.world,
+            });
+        }
+        let fresh = self.sm.read(|s| {
+            s.cells().next().is_none() && s.id_grants().next().is_none() && s.last_decision() == 0
+        });
+        if !fresh {
+            return Err(CmError::Refused(Refusal::AlreadyInitialized));
+        }
+        self.propose(CmCommand::AdvanceFloors { floors }).await?;
+        let resume = resume.max(restored.max_logged_tick());
+        self.propose(CmCommand::ClockMark { tick: resume }).await?;
+        let tick = self.now_tick();
+        let mut report = CmRestoreReport::default();
+        let cells: Vec<CellLease> = restored.cells().map(|(_, l)| *l).collect();
+        for l in cells {
+            if l.state == LeaseState::Vacant && l.lease_epoch == LeaseEpoch::ZERO {
+                self.propose(CmCommand::DefineCell { def: l.def }).await?;
+                report.vacant = report.vacant.saturating_add(1);
+            } else {
+                self.propose(CmCommand::RestoreCell {
+                    def: l.def,
+                    lease_epoch: l.lease_epoch,
+                    tick,
+                })
+                .await?;
+                report.fenced = report.fenced.saturating_add(1);
+            }
+        }
+        // Restored checkpoints cite the grants and decisions recorded before the cut (C6 `Fresh` links, Resolve
+        // links, A3 chains): re-record them below the floors (they never issue again).
+        let grants: Vec<EntityIdBlock> = restored.id_grants().copied().collect();
+        for block in grants {
+            self.propose(CmCommand::RestoreIdGrant { block }).await?;
+            report.id_grants = report.id_grants.saturating_add(1);
+        }
+        let decisions: Vec<DecisionRecord> = restored.decisions().copied().collect();
+        for d in decisions {
+            let DecisionKind::Resolve {
+                entity,
+                epoch,
+                winner,
+                winner_lease_epoch,
+            } = d.kind;
+            self.propose(CmCommand::RestoreDecision {
+                id: d.id,
+                tick: d.tick,
+                entity,
+                epoch,
+                winner,
+                winner_lease_epoch,
+            })
+            .await?;
+            report.decisions = report.decisions.saturating_add(1);
+        }
+        report.floors = self.read(ConsensusState::floors);
+        report.resume = resume;
+        tracing::warn!(
+            fenced = report.fenced,
+            vacant = report.vacant,
+            ?floors,
+            resume = resume.get(),
+            "cell manager restored from a backup image: floors advanced, every Cell fenced for recovery"
+        );
+        Ok(report)
+    }
+
+    /// Milliseconds on a counter that only grows across restarts of this world: t0 plus the cluster timeline (seeds
+    /// for ids that must increase across cell-manager restarts; never the wall clock alone, W3code-1).
+    pub fn monotonic_ms(&self) -> u64 {
+        let t0 = self.world().map_or(0, |w| w.t0.get());
+        let world =
+            u64::try_from(self.timeline.world_at(self.clock.now()).as_millis()).unwrap_or(u64::MAX);
+        t0.saturating_add(world)
     }
 
     /// B8: records a node's reported position (its tick and sub-tick phase in µs) against this cell manager's
@@ -488,6 +731,12 @@ impl CellManager {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(node);
         Ok(())
+    }
+
+    /// `node`'s process exited (the supervisor's report, B11): its leases are reassignable at once, also right after
+    /// this cell manager restarted (it cannot act on them any more). Call after [`CellManager::deny_node`].
+    pub fn node_exited(&self, node: NodeId) {
+        self.sessions().exited(node);
     }
 
     /// A heartbeat from `node` with sequence `seq`: renews all its leases and lists what it holds (§5.4).

@@ -202,6 +202,35 @@ impl ConnectTokenIssuer {
         config: TokenIssuerConfig,
         now: UnixMillis,
     ) -> Result<Self, IssueError> {
+        Self::check(&config)?;
+        Ok(Self {
+            world,
+            config,
+            keys: KeyRing::new(config.rotation, now)?,
+        })
+    }
+
+    /// An issuer whose current key is `key`, a key kept for this world boot (an `auth` restart must keep sealing
+    /// with the key its running gateways accept; §5.7 still gives every boot a fresh key).
+    pub fn with_key(
+        world: WorldId,
+        config: TokenIssuerConfig,
+        key: &[u8; crate::keys::KEY_BYTES],
+        now: UnixMillis,
+    ) -> Result<Self, IssueError> {
+        Self::check(&config)?;
+        Ok(Self {
+            world,
+            config,
+            keys: KeyRing::with_current(
+                config.rotation,
+                crate::keys::Key::from_bytes(*key, KeyGeneration(1)),
+                now,
+            ),
+        })
+    }
+
+    fn check(config: &TokenIssuerConfig) -> Result<(), IssueError> {
         if config.timeout_seconds == 0 || i32::try_from(config.timeout_seconds).is_err() {
             return Err(IssueError::Config(
                 "timeout_seconds must be in 1..=i32::MAX",
@@ -215,11 +244,7 @@ impl ConnectTokenIssuer {
                 "rotation overlap must cover the token lifetime",
             ));
         }
-        Ok(Self {
-            world,
-            config,
-            keys: KeyRing::new(config.rotation, now)?,
-        })
+        Ok(())
     }
 
     /// The key ring (export the accept set to the gateway group after every rotation event).

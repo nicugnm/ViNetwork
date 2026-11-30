@@ -20,10 +20,9 @@ use vn_bus::authz::DenyAll;
 use vn_bus::{AuthzViews, Bus, BusConfig, MapMirror, PeerIdentity, TracingSecuritySink, inproc};
 use vn_cell_manager::{Assignments, CmBus};
 use vn_cell_worker::SessionTable;
-use vn_cell_worker::driver::TickClock;
 use vn_mgmt::backend::ChildStatus;
 use vn_repl::authority::ed25519::Ed25519Signer;
-use vn_types::{NodeId, Role, RoleSet, UnixMillis, WorldId};
+use vn_types::{NodeId, Role, RoleSet, WorldId};
 
 use crate::config::RunConfig;
 use crate::edge::{self, EdgeCounters, EdgeSpec};
@@ -65,6 +64,11 @@ pub struct DevCluster {
     /// The `/join` front, if `[front] bind` is set.
     pub front: Option<crate::front::RunningFront>,
     started: Instant,
+    /// Keeps the lane channels open for the run.
+    _lanes: (
+        tokio::sync::mpsc::Sender<roles::auth::AuthLane>,
+        tokio::sync::mpsc::Sender<crate::lane::Lane>,
+    ),
 }
 
 impl core::fmt::Debug for DevCluster {
@@ -74,15 +78,6 @@ impl core::fmt::Debug for DevCluster {
             .field("world", &self.world)
             .finish_non_exhaustive()
     }
-}
-
-fn wall() -> UnixMillis {
-    UnixMillis::from_system_time(std::time::SystemTime::now()).unwrap_or(UnixMillis::new(0))
-}
-
-/// The world tick clock from the consensus log's t0 (B8: local monotonic time anchored once).
-pub fn tick_clock(t0: UnixMillis) -> TickClock {
-    TickClock::anchored(Instant::now(), wall().saturating_since(t0))
 }
 
 struct NodeBus {
@@ -190,10 +185,10 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     let defined = cm::define_world(&cmgr, &world)
         .await
         .map_err(|e| anyhow::anyhow!("define cells: {e}"))?;
-    let info = cmgr
-        .world()
+    cmgr.world()
         .ok_or_else(|| anyhow::anyhow!("cell manager has no world"))?;
-    let clock = tick_clock(info.t0);
+    // W3code-1: every role of this process runs on the cell manager's own cluster timeline (never `wall − t0`).
+    let clock = crate::clock::reference(&cmgr);
     let enroll = |r: &[Role]| {
         let cmgr = cmgr.clone();
         let roles = RoleSet::of(r);
@@ -327,12 +322,15 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     )
     .await?;
     let auth = Arc::new(AuthState::default());
+    // Auth lanes (`crate::lane`, in memory here): the edge's session ends and live reports, connect-token keys.
+    let (auth_lanes, auth_lanes_rx) = tokio::sync::mpsc::channel(16);
     tokio::spawn(roles::auth::run(
         AuthSpec {
             dev_tokens: cfg.dev_tokens,
         },
         auth_bus.bus.clone(),
         auth.clone(),
+        auth_lanes_rx,
         stop_rx.clone(),
     ));
 
@@ -354,10 +352,11 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
                 bind,
                 identity: &cfg.identity,
                 edge: addr,
+                hooks: crate::front::OwnerHooks::default(),
                 stop: stop_rx.clone(),
             })
             .await?;
-            auth.set_join(f.join.clone());
+            auth.set_front_api(f.api.clone());
             Some(f)
         }
         None => None,
@@ -383,14 +382,28 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         up_hz: 30,
         scripts: Some(hub.edge()),
         recover_token_mac: front.is_some(),
+        wait_join_keys: false,
     };
+    let (edge_lanes, edge_lanes_rx) = tokio::sync::mpsc::channel(4);
+    {
+        let (a, e) = crate::lane::mem_pair();
+        let _ = auth_lanes
+            .send(roles::auth::AuthLane {
+                peer: roles::auth::LanePeer::Gateway(edge_node),
+                lane: a,
+            })
+            .await;
+        let _ = edge_lanes.send(e).await;
+    }
     {
         let bus = edge_bus.bus.clone();
         let mirror = edge_mirror.clone();
         let counters = edge_counters.clone();
         let stop = stop_rx.clone();
         tokio::spawn(async move {
-            if let Err(e) = edge::run(spec, bus, mirror, socket, counters, stop).await {
+            if let Err(e) =
+                edge::run(spec, bus, mirror, socket, counters, edge_lanes_rx, stop).await
+            {
                 tracing::error!(error = %e, "edge failed");
             }
         });
@@ -464,6 +477,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         assets,
         front,
         started,
+        _lanes: (auth_lanes, edge_lanes),
     })
 }
 

@@ -8,8 +8,14 @@
 //!   then `vn_repl::validate_batch` (C6) with signatures checked against the peers' certificate keys.
 //! - The partition map arrives as `PartitionMapDelta` into a [`MapMirror`] (the bus's lease view) and the
 //!   [`crate::partition::ControlView`] (leases with bounds and history); id grants as `EntityIdBlockNotice`.
+//! - **Cluster time (W3code-1).** Acceptance rests on the lease (holder, epoch, fence floor) and on stamp order;
+//!   the only clock check is the future-tick bound, and it reads the store's tick on the cluster timeline: the clock
+//!   the host passes (derived from the cell manager's published epoch, never the wall clock), never behind the
+//!   highest frame tick the cell manager sent this store (plus the local monotonic time since). A store whose own
+//!   clock lags the cell manager's therefore never refuses honest writers that follow the cell manager.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use tokio::sync::watch;
 use vn_bus::msg::{
@@ -83,6 +89,8 @@ pub struct StoreService {
     mirror: Arc<MapMirror>,
     links: Arc<dyn LinkVerifier>,
     now: Arc<dyn Fn() -> Tick + Send + Sync>,
+    /// The cell manager's timeline as observed here: its highest frame tick and the local instant it arrived.
+    reference: Mutex<Option<(Tick, Instant)>>,
     cell_manager: NodeId,
     dilation_m: f32,
     stats: Arc<ServiceStats>,
@@ -117,6 +125,7 @@ impl StoreService {
             mirror,
             links,
             now,
+            reference: Mutex::new(None),
             cell_manager,
             dilation_m: DEFAULT_DILATION_M,
             stats: Arc::new(ServiceStats::default()),
@@ -127,6 +136,50 @@ impl StoreService {
     /// Counters.
     pub fn stats(&self) -> Arc<ServiceStats> {
         Arc::clone(&self.stats)
+    }
+
+    /// This store's tick on the cluster timeline: the host's clock, never behind the cell manager's timeline as
+    /// observed from its frames (W3code-1).
+    pub fn now(&self) -> Tick {
+        let own = (self.now)();
+        let reference = *self
+            .reference
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match reference {
+            Some((tick, at)) => own.max(Tick::from_elapsed(
+                tick.start_offset().saturating_add(at.elapsed()),
+            )),
+            None => own,
+        }
+    }
+
+    /// A frame from the cell manager carried `tick` (its timeline when it sent the frame): raises the reference if
+    /// it is ahead of what this store reads now. Only the configured cell manager's frames count.
+    pub fn observe_cell_manager(&self, tick: Tick) {
+        let arrived = Instant::now();
+        let mut r = self
+            .reference
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = match *r {
+            Some((t, at)) => Tick::from_elapsed(
+                t.start_offset()
+                    .saturating_add(arrived.saturating_duration_since(at)),
+            ),
+            None => Tick::ZERO,
+        };
+        if tick > current {
+            let own = (self.now)();
+            if tick > own.saturating_add(vn_types::TickSpan::from_ticks(1)) {
+                tracing::debug!(
+                    cm_tick = tick.get(),
+                    store_tick = own.get(),
+                    "B8: the store's clock lags the cell manager's; following the cell manager"
+                );
+            }
+            *r = Some((tick, arrived));
+        }
     }
 
     /// Serves `inbox` until `stop` turns true or the bus goes away.
@@ -148,13 +201,16 @@ impl StoreService {
     fn on_inbound(self: Arc<Self>, mut inbound: Inbound) {
         let peer = *inbound.peer();
         let from_cm = peer.has_role(Role::CellManager) && peer.node() == self.cell_manager;
+        if from_cm {
+            self.observe_cell_manager(inbound.header.tick);
+        }
         match &inbound.message {
             BusMessage::PartitionMapDelta(d) if from_cm => {
                 self.on_map(d);
             }
             BusMessage::EntityIdBlockNotice(n) if from_cm => {
                 self.store.view().add_id_block(n.block);
-                self.store.view().prune_id_blocks((self.now)());
+                self.store.view().prune_id_blocks(self.now());
             }
             BusMessage::CheckpointLatest(CheckpointLatest { cell }) if from_cm => {
                 let (floor, batch) = self.store.latest(*cell);
@@ -163,7 +219,7 @@ impl StoreService {
                     floor,
                     batch: batch.map(|b| (*b).clone()),
                 };
-                let _ = inbound.respond(&msg, SendMeta::at((self.now)()));
+                let _ = inbound.respond(&msg, SendMeta::at(self.now()));
             }
             BusMessage::CheckpointWrite(_) | BusMessage::CheckpointRecover(_)
                 if peer.has_role(Role::CellWorker) =>
@@ -246,7 +302,7 @@ impl StoreService {
 
     async fn on_checkpoint(&self, mut inbound: Inbound) {
         let writer = inbound.peer().node();
-        let now = (self.now)();
+        let now = self.now();
         match &inbound.message {
             BusMessage::CheckpointWrite(CheckpointWrite { batch }) => {
                 let (cell, tick) = (batch.cell, batch.tick);

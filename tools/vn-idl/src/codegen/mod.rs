@@ -5,6 +5,7 @@
 pub mod docs;
 pub mod luau;
 pub mod model;
+pub mod plugin;
 pub mod rust;
 pub mod rust_bind;
 pub mod ts;

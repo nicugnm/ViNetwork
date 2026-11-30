@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+[package]
+name = "vn-seclog"
+description = "ViNetwork security-event writer: the vn:security/event v1 schema, the type catalogue, per-child append-only JSON Lines files, aggregation, quotas, log.dropped and the audit hash chain (threat model §9)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+# Every dependency is an existing [workspace.dependencies] entry (licences checked there, D10):
+# serde_json, sha2, thiserror (MIT OR Apache-2.0); tracing, tracing-subscriber (MIT).
+[dependencies]
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+# The real emitters the bridge must carry (core crates only; vn-seclog's normal dependencies stay external).
+vn-bus = { workspace = true }
+vn-types = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

@@ -57,6 +57,15 @@ const Q2_DECAY: Duration = Duration::from_secs(86_400);
 const TOMBSTONE_TTL: Duration = Duration::from_secs(120);
 /// Most tombstones kept (`[INVENTED]`).
 const MAX_TOMBSTONES: usize = 4096;
+/// A session ACTIVE on a gateway but missing from that gateway's live report lingers only if it bound at least this
+/// long ago (the report may have been built before the gateway learned of the bind; it travels on another channel
+/// than `SessionBind`) `[INVENTED]`.
+pub const RECONCILE_GRACE: Duration = Duration::from_secs(10);
+/// How often a gateway reports its live sessions (`crate::edge`) `[INVENTED]`.
+pub const LIVE_REPORT_EVERY: Duration = Duration::from_secs(2);
+/// A reported end waits at most this long for the gateway's next live report before the session lingers anyway
+/// `[INVENTED]` (a lost report must not keep a dead session active).
+pub const END_CONFIRM_WAIT: Duration = Duration::from_secs(6);
 
 /// Version tag: a fresh bind; the placement Cell's holder spawns the avatar.
 pub const TAG_PLACE: u64 = 0;
@@ -102,6 +111,8 @@ pub struct Bound {
     pub state: SessionState,
     /// When a lingering session closes.
     pub linger_until: Option<Instant>,
+    /// When it last bound (fresh or again): live reports younger than [`RECONCILE_GRACE`] cannot judge it.
+    pub bound_at: Instant,
 }
 
 impl Bound {
@@ -130,7 +141,12 @@ pub struct Table {
     quarantined: HashMap<PlayerId, Quarantined>,
     dead_gateways: HashSet<NodeId>,
     tombstones: std::collections::VecDeque<(SessionRecord, Instant)>,
+    /// Ends a gateway reported, waiting for its next live report (a reconnect of the same session may have raced
+    /// the report: lane and bus are different channels).
+    pending_ends: HashMap<SessionId, (NodeId, Instant)>,
     seq: u64,
+    /// Changed since the last snapshot.
+    dirty: bool,
 }
 
 fn now_us() -> u64 {
@@ -201,9 +217,18 @@ impl Table {
             return (BindOutcome::Refused, None);
         }
         if let Some(b) = self.sessions.get(&session).copied() {
+            if b.player != player {
+                // A SessionId another player holds (a dev token naming a `/join` session's id, or the reverse).
+                return (BindOutcome::Refused, None);
+            }
             let old_dead = self.dead_gateways.contains(&b.gateway);
             let same = b.gateway == gateway;
             if same && b.state == SessionState::Active {
+                // A bind proves the session is live here again: a reported end of an earlier connection is void.
+                self.pending_ends.remove(&session);
+                if let Some(x) = self.sessions.get_mut(&session) {
+                    x.bound_at = now;
+                }
                 return (BindOutcome::Bound { player: b.player }, None);
             }
             if !same && b.state == SessionState::Active && !old_dead {
@@ -212,15 +237,18 @@ impl Table {
             }
             // Back from linger (or its gateway died): the same session, its avatar kept, no placement.
             self.tombstones.retain(|(r, _)| r.session != session);
+            self.pending_ends.remove(&session);
             let version = self.version(TAG_REFRESH);
             let nb = Bound {
                 gateway,
                 version,
                 state: SessionState::Active,
                 linger_until: None,
+                bound_at: now,
                 ..b
             };
             self.sessions.insert(session, nb);
+            self.dirty = true;
             return (
                 BindOutcome::Bound { player: b.player },
                 Some(nb.record(session)),
@@ -238,24 +266,34 @@ impl Table {
             since: now,
             state: SessionState::Active,
             linger_until: None,
+            bound_at: now,
         };
         self.sessions.insert(session, b);
+        self.dirty = true;
         (BindOutcome::Bound { player }, Some(b.record(session)))
     }
 
     fn linger(&mut self, session: SessionId, now: Instant) -> Option<SessionRecord> {
-        let version = self.version(TAG_LINGER);
-        let b = self.sessions.get_mut(&session)?;
-        if b.state != SessionState::Active {
+        if self.sessions.get(&session)?.state != SessionState::Active {
             return None;
         }
+        let version = self.version(TAG_LINGER);
+        let b = self.sessions.get_mut(&session)?;
         b.state = SessionState::Linger;
-        b.linger_until = Some(now + LINGER);
+        // `/join` sessions end when `JoinService` closes them (its own linger, resumes); this is the backstop.
+        let linger = if session.get() >= crate::front::SESSION_FLOOR {
+            LINGER + Duration::from_secs(5)
+        } else {
+            LINGER
+        };
+        b.linger_until = Some(now + linger);
         b.version = version;
+        self.pending_ends.remove(&session);
+        self.dirty = true;
         Some(b.record(session))
     }
 
-    /// The bound gateway reported the session ended: it lingers.
+    /// The bound gateway reported the session ended: it lingers at once (tests, and closes `JoinService` decided).
     pub fn ended(
         &mut self,
         session: SessionId,
@@ -266,6 +304,95 @@ impl Table {
             return None;
         }
         self.linger(session, now)
+    }
+
+    /// The bound gateway reported that the session's connection closed (`crate::lane::LaneMsg::Ended`). The end
+    /// waits for that gateway's next live report: the client may already have reconnected through the same gateway
+    /// (the report then lists the session and the end is void), and a later bind of the session voids it too.
+    pub fn end_reported(&mut self, session: SessionId, gateway: NodeId, now: Instant) {
+        let ok = self
+            .sessions
+            .get(&session)
+            .is_some_and(|b| b.gateway == gateway && b.state == SessionState::Active);
+        if ok && (self.pending_ends.len() < MAX_SESSIONS || self.pending_ends.contains_key(&session))
+        {
+            self.pending_ends.insert(session, (gateway, now));
+        }
+    }
+
+    /// A gateway's complete live report (`Bound` sessions there now). Pending ends of that gateway are decided (a
+    /// listed session lives on, an unlisted one lingers); a session ACTIVE there that the report misses lingers if
+    /// it bound more than [`RECONCILE_GRACE`] ago (a lost end message cannot keep it active). Returns the lingering
+    /// records and the listed sessions `auth` does not have ACTIVE on that gateway (the gateway is told to drop them:
+    /// after an `auth` restart that lost a bind, the client binds afresh).
+    pub fn live_report(
+        &mut self,
+        gateway: NodeId,
+        live: &HashSet<SessionId>,
+        now: Instant,
+    ) -> (Vec<SessionRecord>, Vec<SessionId>) {
+        let mut linger: Vec<SessionId> = Vec::new();
+        self.pending_ends.retain(|s, (g, _)| {
+            if *g != gateway {
+                return true;
+            }
+            if !live.contains(s) {
+                linger.push(*s);
+            }
+            false
+        });
+        for (s, b) in &self.sessions {
+            if b.gateway == gateway
+                && b.state == SessionState::Active
+                && !live.contains(s)
+                && now.saturating_duration_since(b.bound_at) >= RECONCILE_GRACE
+                && !linger.contains(s)
+            {
+                linger.push(*s);
+            }
+        }
+        let records = linger
+            .into_iter()
+            .filter_map(|s| self.linger(s, now))
+            .collect();
+        let unknown = live
+            .iter()
+            .filter(|s| {
+                !self
+                    .sessions
+                    .get(s)
+                    .is_some_and(|b| b.gateway == gateway && b.state == SessionState::Active)
+            })
+            .copied()
+            .collect();
+        (records, unknown)
+    }
+
+    /// Reported ends whose gateway sent no live report within [`END_CONFIRM_WAIT`] linger anyway.
+    pub fn overdue_ends(&mut self, now: Instant) -> Vec<SessionRecord> {
+        let due: Vec<SessionId> = self
+            .pending_ends
+            .iter()
+            .filter(|(_, (_, t))| now.saturating_duration_since(*t) >= END_CONFIRM_WAIT)
+            .map(|(s, _)| *s)
+            .collect();
+        due.into_iter()
+            .filter_map(|s| {
+                self.pending_ends.remove(&s);
+                self.linger(s, now)
+            })
+            .collect()
+    }
+
+    /// Closes `session` at once (`JoinService` closed it: kick, superseded by a newer join, its linger ended).
+    pub fn close_now(&mut self, session: SessionId) -> Option<SessionRecord> {
+        self.pending_ends.remove(&session);
+        self.close(session, TAG_CLOSED).map(|(r, _)| r)
+    }
+
+    /// True if the table changed since the last call (snapshot trigger).
+    pub fn take_dirty(&mut self) -> bool {
+        core::mem::take(&mut self.dirty)
     }
 
     /// These gateways' children exited (deny-listed): their sessions linger and may bind again elsewhere.
@@ -291,8 +418,13 @@ impl Table {
     }
 
     fn close(&mut self, session: SessionId, why: u64) -> Option<(SessionRecord, NodeId)> {
+        if !self.sessions.contains_key(&session) {
+            return None;
+        }
         let version = self.version(why);
         let b = self.sessions.remove(&session)?;
+        self.pending_ends.remove(&session);
+        self.dirty = true;
         let rec = Bound {
             state: SessionState::Closed,
             version,
@@ -344,6 +476,7 @@ impl Table {
             _ => 1,
         };
         let delay = vn_cell_worker::quarantine::rejoin_delay(level).as_duration();
+        self.dirty = true;
         if self.quarantined.len() < MAX_QUARANTINED || self.quarantined.contains_key(&player) {
             self.quarantined.insert(
                 player,
@@ -374,6 +507,217 @@ impl Table {
         v.extend(self.tombstones.iter().map(|(r, _)| r.clone()));
         v
     }
+
+    /// The table as a snapshot (times relative to `now`).
+    pub fn snapshot(&self, now: Instant) -> Snapshot {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Snapshot {
+            v: SNAPSHOT_VERSION,
+            seq: self.seq,
+            sessions: self
+                .sessions
+                .iter()
+                .map(|(s, b)| SnapSession {
+                    session: s.get(),
+                    player: b.player.get(),
+                    gateway: b.gateway.get(),
+                    linger: b.state == SessionState::Linger,
+                    version: b.version,
+                    linger_left_ms: b
+                        .linger_until
+                        .map(|t| ms(t.saturating_duration_since(now))),
+                })
+                .collect(),
+            quarantined: self
+                .quarantined
+                .iter()
+                .map(|(p, q)| SnapQuarantine {
+                    player: p.get(),
+                    left_ms: ms(q.until.saturating_duration_since(now)),
+                    level: q.level,
+                    ago_ms: ms(now.saturating_duration_since(q.last)),
+                })
+                .collect(),
+            closed: self
+                .tombstones
+                .iter()
+                .map(|(r, _)| SnapSession {
+                    session: r.session.get(),
+                    player: r.player.get(),
+                    gateway: r.gateway.get(),
+                    linger: false,
+                    version: r.version,
+                    linger_left_ms: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// A table restored from `snap` at `now` (an `auth` child restart: the sessions, their avatars and the rejoin
+    /// delays continue; W3code-3). Entries that do not decode are skipped; the bounds of a live table apply.
+    pub fn restore(snap: &Snapshot, now: Instant) -> Self {
+        let mut t = Table {
+            seq: snap.seq,
+            ..Table::default()
+        };
+        if snap.v != SNAPSHOT_VERSION {
+            return t;
+        }
+        for e in snap.sessions.iter().take(MAX_SESSIONS) {
+            let (Ok(session), Ok(player)) = (SessionId::new(e.session), PlayerId::new(e.player))
+            else {
+                continue;
+            };
+            let state = if e.linger {
+                SessionState::Linger
+            } else {
+                SessionState::Active
+            };
+            t.sessions.insert(
+                session,
+                Bound {
+                    player,
+                    gateway: NodeId::new(e.gateway),
+                    version: e.version,
+                    since: now,
+                    state,
+                    linger_until: e
+                        .linger_left_ms
+                        .map(|m| now + Duration::from_millis(m.min(LINGER.as_millis() as u64 * 2))),
+                    bound_at: now,
+                },
+            );
+        }
+        for q in snap.quarantined.iter().take(MAX_QUARANTINED) {
+            let Ok(player) = PlayerId::new(q.player) else {
+                continue;
+            };
+            t.quarantined.insert(
+                player,
+                Quarantined {
+                    until: now + Duration::from_millis(q.left_ms.min(Q2_DECAY.as_millis() as u64)),
+                    level: q.level,
+                    last: now
+                        .checked_sub(Duration::from_millis(q.ago_ms.min(Q2_DECAY.as_millis() as u64)))
+                        .unwrap_or(now),
+                },
+            );
+        }
+        for c in snap.closed.iter().take(MAX_TOMBSTONES) {
+            let (Ok(session), Ok(player)) = (SessionId::new(c.session), PlayerId::new(c.player))
+            else {
+                continue;
+            };
+            t.tombstones.push_back((
+                SessionRecord {
+                    session,
+                    player,
+                    gateway: NodeId::new(c.gateway),
+                    state: SessionState::Closed,
+                    version: c.version,
+                },
+                now,
+            ));
+        }
+        t
+    }
+}
+
+/// Snapshot format version.
+const SNAPSHOT_VERSION: u32 = 1;
+/// The snapshot file in `secrets/auth/` (auth's only writable directory, ADR-0001 I5; it holds no secret)
+/// `[INVENTED]` name. NEEDS: session metadata belongs in the store (ADR-0008 §D1) once `auth` can read it back.
+pub const SNAPSHOT_FILE: &str = "sessions.snap";
+/// Largest snapshot read back `[INVENTED]`.
+const MAX_SNAPSHOT_BYTES: u64 = 32 << 20;
+
+/// `auth`'s table on disk (JSON).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Snapshot {
+    /// Format version.
+    pub v: u32,
+    /// Record version sequence.
+    pub seq: u64,
+    /// Live sessions.
+    pub sessions: Vec<SnapSession>,
+    /// Rejoin delays.
+    pub quarantined: Vec<SnapQuarantine>,
+    /// Recently closed sessions (replayed to restarted workers).
+    pub closed: Vec<SnapSession>,
+}
+
+/// One session in a [`Snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnapSession {
+    /// SessionId.
+    pub session: u64,
+    /// PlayerId.
+    pub player: u64,
+    /// Bound gateway node.
+    pub gateway: u32,
+    /// Lingering.
+    pub linger: bool,
+    /// Record version.
+    pub version: u64,
+    /// Linger left (ms).
+    pub linger_left_ms: Option<u64>,
+}
+
+/// One rejoin delay in a [`Snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnapQuarantine {
+    /// PlayerId.
+    pub player: u64,
+    /// Delay left (ms).
+    pub left_ms: u64,
+    /// Level.
+    pub level: u32,
+    /// Since the last quarantine (ms).
+    pub ago_ms: u64,
+}
+
+/// Writes `snap` to `path` atomically (a fresh 0600 temporary file, synced, renamed over the old one).
+pub fn write_snapshot(path: &std::path::Path, snap: &Snapshot) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let tmp = dir.join(format!(".{SNAPSHOT_FILE}.{:016x}.tmp", rand::random::<u64>()));
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Reads a snapshot (`None`: none, or unreadable; an unreadable one is logged and ignored).
+pub fn read_snapshot(path: &std::path::Path) -> Option<Snapshot> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > MAX_SNAPSHOT_BYTES {
+        tracing::error!(path = %path.display(), "auth: session snapshot too large; ignored");
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "auth: session snapshot unreadable; ignored");
+            None
+        }
+    }
 }
 
 /// `auth`'s session table (shared with the management backend and the control channel).
@@ -382,17 +726,72 @@ pub struct AuthState {
     table: Mutex<Table>,
     /// `/join` sessions (`crate::front`): binds of sessions this service issued are checked by it (T4).
     join: std::sync::OnceLock<Arc<vn_auth::JoinService>>,
+    /// `front`'s view of `JoinService` (pending joins, J3/J4 deferrals), answered on front lanes.
+    api: std::sync::OnceLock<Arc<vn_auth::FrontApi>>,
+    /// Where the table is snapshotted (the production layout: an `auth` child restart keeps every session).
+    persist: std::sync::OnceLock<std::path::PathBuf>,
+    /// Gateway lanes (connect-token key updates go to each).
+    gateway_lanes: Mutex<Vec<(NodeId, crate::lane::LaneTx)>>,
 }
 
 impl AuthState {
+    /// A state whose table is restored from `path` (if a snapshot is there) and snapshotted to it from now on;
+    /// `denied`: gateways that exited meanwhile (their sessions linger).
+    pub fn persistent(path: std::path::PathBuf, denied: &[NodeId]) -> Self {
+        let now = Instant::now();
+        let table = match read_snapshot(&path) {
+            Some(snap) => {
+                let mut t = Table::restore(&snap, now);
+                let lingering = t.gateways_dead(denied, now);
+                tracing::info!(
+                    sessions = t.len(),
+                    lingering = lingering.len(),
+                    "auth: session table restored from the snapshot"
+                );
+                t
+            }
+            None => Table::default(),
+        };
+        let s = Self {
+            table: Mutex::new(table),
+            ..Self::default()
+        };
+        let _ = s.persist.set(path);
+        s
+    }
+
     /// Checks binds of `/join` sessions with `join` from now on (once; later calls are ignored).
     pub fn set_join(&self, join: Arc<vn_auth::JoinService>) {
         let _ = self.join.set(join);
     }
 
+    /// Answers front lanes with `api` (and checks `/join` binds with its service).
+    pub fn set_front_api(&self, api: Arc<vn_auth::FrontApi>) {
+        self.set_join(api.service().clone());
+        let _ = self.api.set(api);
+    }
+
     /// The join service, if `front` runs.
     pub fn join(&self) -> Option<&Arc<vn_auth::JoinService>> {
         self.join.get()
+    }
+
+    /// The front API, if `front` runs.
+    pub fn api(&self) -> Option<&Arc<vn_auth::FrontApi>> {
+        self.api.get()
+    }
+
+    /// The `/join` connect-token keys gateways accept (empty without a front).
+    pub fn token_keys(&self) -> Vec<[u8; 32]> {
+        self.join()
+            .map(|j| {
+                j.gateway_key_set()
+                    .into_iter()
+                    .take(crate::lane::MAX_TOKEN_KEYS)
+                    .map(|(_, k)| *k)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Table) -> R) -> R {
@@ -414,6 +813,30 @@ impl AuthState {
     /// True if no session is bound.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Runs `f` on the table (tests and the management backend).
+    pub fn inspect<R>(&self, f: impl FnOnce(&Table) -> R) -> R {
+        self.with(|t| f(t))
+    }
+
+    fn lanes(&self) -> std::sync::MutexGuard<'_, Vec<(NodeId, crate::lane::LaneTx)>> {
+        self.gateway_lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes the snapshot if the table changed (blocking I/O: call from a blocking task).
+    fn persist_if_dirty(&self) {
+        let Some(path) = self.persist.get() else {
+            return;
+        };
+        let snap = self.with(|t| t.take_dirty().then(|| t.snapshot(Instant::now())));
+        if let Some(snap) = snap
+            && let Err(e) = write_snapshot(path, &snap)
+        {
+            tracing::error!(path = %path.display(), error = %e, "auth: session snapshot not written");
+            self.with(|t| t.dirty = true);
+        }
     }
 }
 
@@ -515,8 +938,35 @@ fn join_verdict(state: &AuthState, b: &vn_bus::msg::SessionBind, gateway: NodeId
     }
 }
 
-/// Runs `auth` on `bus` until `stop`.
-pub async fn run(spec: AuthSpec, bus: Bus, state: Arc<AuthState>, mut stop: watch::Receiver<bool>) {
+/// Who is at the other end of an auth lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LanePeer {
+    /// A gateway (its bus NodeId: ends and live reports apply to its sessions only).
+    Gateway(NodeId),
+    /// The `/join` front.
+    Front,
+}
+
+/// A new lane for `auth` ([`crate::lane`]).
+#[derive(Debug)]
+pub struct AuthLane {
+    /// The peer.
+    pub peer: LanePeer,
+    /// The lane.
+    pub lane: crate::lane::Lane,
+}
+
+/// Most front requests `auth` answers at once `[INVENTED]` (the front has its own caps; a join may wait 20 s).
+pub const MAX_FRONT_CALLS: usize = 1024;
+
+/// Runs `auth` on `bus` until `stop`; new lanes arrive on `lanes` (gateways and the front, [`crate::lane`]).
+pub async fn run(
+    spec: AuthSpec,
+    bus: Bus,
+    state: Arc<AuthState>,
+    mut lanes: tokio::sync::mpsc::Receiver<AuthLane>,
+    mut stop: watch::Receiver<bool>,
+) {
     let Some(mut inbox) = bus.take_inbox() else {
         tracing::error!("auth: bus inbox already taken");
         return;
@@ -524,18 +974,59 @@ pub async fn run(spec: AuthSpec, bus: Bus, state: Arc<AuthState>, mut stop: watc
     let mut known_links: HashSet<LinkId> = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // JoinService effects (evictions, records) and the snapshot run on a short cadence.
+    let mut fast = tokio::time::interval(Duration::from_millis(50));
+    fast.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_persist = Instant::now();
+    let mut lanes_open = true;
     loop {
         tokio::select! {
             m = inbox.recv() => match m {
                 Some(inb) => on_inbound(&spec, &bus, &state, inb),
                 None => break,
             },
+            l = lanes.recv(), if lanes_open => match l {
+                Some(l) => spawn_lane(&bus, &state, l),
+                None => lanes_open = false,
+            },
+            _ = fast.tick() => {
+                if let Some(j) = state.join() {
+                    let fx = j.drain_effects();
+                    if !fx.is_empty() {
+                        apply_join_effects(&bus, &state, fx);
+                    }
+                }
+                if last_persist.elapsed() >= Duration::from_millis(250) {
+                    last_persist = Instant::now();
+                    let st = state.clone();
+                    // Blocking file I/O off the loop; one write at a time is enough (it is idempotent).
+                    let _ = tokio::task::spawn_blocking(move || st.persist_if_dirty()).await;
+                }
+            }
             _ = tick.tick() => {
-                let closed = state.with(|t| t.expire(Instant::now()));
+                let now = Instant::now();
+                let mut closed = state.with(|t| t.expire(now));
                 for r in &closed {
                     tracing::info!(session = %r.session, "auth: session closed after linger");
                 }
+                let overdue = state.with(|t| t.overdue_ends(now));
+                after_linger(&state, &overdue);
+                closed.extend(overdue);
                 broadcast(&bus, &closed);
+                if let Some(j) = state.join() {
+                    let report = j.tick();
+                    if !report.token_rotation.is_empty() {
+                        let keys = state.token_keys();
+                        tracing::info!(events = ?report.token_rotation, keys = keys.len(), "auth: connect-token keys rotated; gateways told");
+                        for (_, tx) in state.lanes().iter() {
+                            let _ = tx.send(&crate::lane::LaneMsg::TokenKeys { keys: keys.clone() });
+                        }
+                    }
+                }
+                if let Some(api) = state.api() {
+                    let _ = api.tick();
+                }
+                state.lanes().retain(|(_, tx)| !tx.is_closed());
                 // New links (a restarted child) learn every live session; a replay never places an avatar.
                 let links = bus.links();
                 let live: HashSet<LinkId> = links.iter().map(vn_bus::Link::id).collect();
@@ -557,6 +1048,235 @@ pub async fn run(spec: AuthSpec, bus: Bus, state: Arc<AuthState>, mut stop: watc
             break;
         }
     }
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || st.persist_if_dirty()).await;
+}
+
+/// Lingering sessions are reported to `JoinService` (its capacity, resumes and linger follow).
+fn after_linger(state: &AuthState, records: &[SessionRecord]) {
+    if let Some(j) = state.join() {
+        for r in records {
+            if r.state == SessionState::Linger {
+                let _ = j.session_closed(r.session, gateway_id(r.gateway));
+            }
+        }
+    }
+}
+
+/// Publishes `JoinService`'s effects (W3secu-1): its records drive the bus-facing table (a resume lingers the
+/// session, a kick, a superseded session or an ended linger closes it: receivers despawn its avatar), and its
+/// evictions close the connection at the bound gateway (bus `Evict`).
+pub fn apply_join_effects(bus: &Bus, state: &AuthState, effects: Vec<vn_auth::session::SessionEffect>) {
+    use vn_auth::session::{EvictionReason, SessionEffect, SessionStatus};
+    let now = Instant::now();
+    let mut records = Vec::new();
+    for e in effects {
+        match e {
+            SessionEffect::Record(c) => match (c.status, c.gateway) {
+                (SessionStatus::Linger, Some(g)) => {
+                    if let Some(r) = state.with(|t| t.ended(c.session, NodeId::new(g.0), now)) {
+                        records.push(r);
+                    }
+                }
+                (SessionStatus::Closed, _) => {
+                    if let Some(r) = state.with(|t| t.close_now(c.session)) {
+                        tracing::info!(session = %c.session, "auth: /join session closed");
+                        records.push(r);
+                    }
+                }
+                // ACTIVE records are published by the bind itself (before its answer).
+                _ => {}
+            },
+            SessionEffect::Evict(ev) => {
+                let reason = match ev.reason {
+                    EvictionReason::Resumed => EvictReason::Resumed,
+                    // A management kick, or the account's session cap (a newer join superseded this one).
+                    EvictionReason::Kick | EvictionReason::Superseded => EvictReason::Kick,
+                };
+                evict(bus, NodeId::new(ev.gateway.0), ev.session, reason);
+            }
+        }
+    }
+    broadcast(bus, &records);
+}
+
+/// Tells `gateway` to drop `session` (bus `Evict`).
+fn evict(bus: &Bus, gateway: NodeId, session: SessionId, reason: EvictReason) {
+    match bus.link_to(gateway) {
+        Some(l) => {
+            if let Err(e) = l.try_send(&Evict { session, reason }, SendMeta::default()) {
+                tracing::warn!(session = %session, error = %e, "auth: Evict not sent");
+            } else {
+                tracing::info!(session = %session, %gateway, ?reason, "auth: session evicted at its gateway");
+            }
+        }
+        None => tracing::warn!(session = %session, %gateway, "auth: no link to the session's gateway for Evict"),
+    }
+}
+
+fn spawn_lane(bus: &Bus, state: &Arc<AuthState>, l: AuthLane) {
+    match l.peer {
+        LanePeer::Gateway(g) => {
+            tokio::spawn(gateway_lane(bus.clone(), state.clone(), g, l.lane));
+        }
+        LanePeer::Front => {
+            tokio::spawn(front_lane(state.clone(), l.lane));
+        }
+    }
+}
+
+/// A gateway's lane: session ends and live reports in, connect-token keys out.
+async fn gateway_lane(bus: Bus, state: Arc<AuthState>, gw: NodeId, mut lane: crate::lane::Lane) {
+    use crate::lane::LaneMsg;
+    let _ = lane.tx.send(&LaneMsg::TokenKeys {
+        keys: state.token_keys(),
+    });
+    {
+        let mut v = state.lanes();
+        v.retain(|(n, tx)| *n != gw && !tx.is_closed());
+        v.push((gw, lane.tx.clone()));
+    }
+    tracing::info!(gateway = %gw, "auth: gateway lane up");
+    let mut asm = crate::lane::LiveAssembler::default();
+    while let Some(m) = lane.rx.recv().await {
+        match m {
+            LaneMsg::Ended { session } => {
+                if let Ok(s) = SessionId::new(session) {
+                    tracing::debug!(session = %s, gateway = %gw, "auth: session end reported");
+                    state.with(|t| t.end_reported(s, gw, Instant::now()));
+                }
+            }
+            LaneMsg::Live {
+                seq,
+                part,
+                last,
+                sessions,
+            } => {
+                let Some(all) = asm.add(seq, part, last, sessions) else {
+                    continue;
+                };
+                let live: HashSet<SessionId> = all
+                    .into_iter()
+                    .filter_map(|v| SessionId::new(v).ok())
+                    .collect();
+                if let Some(j) = state.join() {
+                    j.gateway_seen(gateway_id(gw));
+                }
+                let (lingered, unknown) = state.with(|t| t.live_report(gw, &live, Instant::now()));
+                if !lingered.is_empty() {
+                    tracing::info!(gateway = %gw, sessions = lingered.len(), "auth: sessions ended at a live gateway linger");
+                }
+                after_linger(&state, &lingered);
+                broadcast(&bus, &lingered);
+                for s in unknown {
+                    evict(&bus, gw, s, EvictReason::Expired);
+                }
+            }
+            other => {
+                tracing::debug!(gateway = %gw, msg = ?other, "auth: unexpected message on a gateway lane");
+            }
+        }
+    }
+    tracing::info!(gateway = %gw, "auth: gateway lane closed");
+}
+
+/// The front's lane: requests in (bounded concurrency), answers out.
+async fn front_lane(state: Arc<AuthState>, mut lane: crate::lane::Lane) {
+    use crate::lane::{FrontAnswer, LaneMsg};
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_FRONT_CALLS));
+    tracing::info!("auth: front lane up");
+    while let Some(m) = lane.rx.recv().await {
+        let LaneMsg::Call { id, call } = m else {
+            tracing::debug!("auth: unexpected message on the front lane");
+            continue;
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            let _ = lane.tx.send(&LaneMsg::Reply {
+                id,
+                reply: FrontAnswer::Unavailable {
+                    why: "auth busy".into(),
+                },
+            });
+            continue;
+        };
+        let (st, tx) = (state.clone(), lane.tx.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let reply = answer_front(&st, call).await;
+            let _ = tx.send(&LaneMsg::Reply { id, reply });
+        });
+    }
+    tracing::info!("auth: front lane closed");
+}
+
+/// One front request against `FrontApi` (every field re-checked: `front` is edge domain).
+pub async fn answer_front(state: &AuthState, call: crate::lane::FrontCall) -> crate::lane::FrontAnswer {
+    use crate::lane::{FrontAnswer, FrontCall};
+    let Some(api) = state.api() else {
+        return FrontAnswer::Unavailable {
+            why: "no front configured".into(),
+        };
+    };
+    let bad = || FrontAnswer::Unavailable {
+        why: "malformed request".into(),
+    };
+    match &call {
+        FrontCall::Nonce { resume, .. } => {
+            let r = if *resume {
+                api.resume_nonce()
+            } else {
+                api.join_nonce()
+            };
+            match r {
+                Ok(n) => FrontAnswer::Nonce {
+                    value: n.0.to_vec(),
+                    expires_ms: u64::try_from(vn_auth::nonce::NONCE_TTL.as_millis())
+                        .unwrap_or(u64::MAX),
+                },
+                Err(e) => FrontAnswer::Unavailable { why: e.to_string() },
+            }
+        }
+        FrontCall::Join { .. } => {
+            let Some(c) = call.checked_join() else {
+                return bad();
+            };
+            let r = api
+                .begin_join(
+                    vn_auth::JoinRequest {
+                        provider: c.join.provider,
+                        proof: c.join.proof,
+                        nonce: vn_auth::nonce::AuthNonce(c.join.nonce),
+                        resume_key: c.join.resume_key,
+                        build: c.join.build,
+                        peer: c.peer,
+                    },
+                    c.wait,
+                )
+                .await;
+            FrontAnswer::from_join(&crate::front::map_join(r))
+        }
+        FrontCall::Poll { join_id, wait_ms, .. } => {
+            let Ok(id) = <[u8; 16]>::try_from(join_id.as_slice()) else {
+                return bad();
+            };
+            let wait = Duration::from_millis(*wait_ms).min(crate::lane::MAX_WAIT);
+            let r = api.poll_join(vn_auth::JoinId(id), wait).await;
+            FrontAnswer::from_join(&crate::front::map_join(r))
+        }
+        FrontCall::Resume { .. } => {
+            let Some(c) = call.checked_resume() else {
+                return bad();
+            };
+            let r = api.resume(vn_auth::ResumeRequest {
+                ticket: c.resume.ticket,
+                next_key: c.resume.next_key,
+                nonce: vn_auth::nonce::AuthNonce(c.resume.nonce),
+                signature: c.resume.signature,
+                peer: c.peer,
+            });
+            FrontAnswer::from_resume(&crate::front::map_resume(r))
+        }
+    }
 }
 
 fn on_inbound(spec: &AuthSpec, bus: &Bus, state: &AuthState, mut inb: Inbound) {
@@ -569,6 +1289,7 @@ fn on_inbound(spec: &AuthSpec, bus: &Bus, state: &AuthState, mut inb: Inbound) {
                     let _ = j.gateway_lost(gateway_id(*n));
                 }
             }
+            state.lanes().retain(|(n, _)| !nodes.contains(n));
             let lingering = state.with(|t| t.gateways_dead(&nodes, Instant::now()));
             if !lingering.is_empty() {
                 tracing::info!(

@@ -91,6 +91,82 @@ impl Census {
             .filter_map(|w| w.split_once('/')?.1.parse::<u64>().ok())
             .sum()
     }
+
+    /// Entities worker `name` hosts on this line, if it reported.
+    pub fn entities_of(&self, name: &str) -> Option<u64> {
+        self.per_worker.split(',').find_map(|w| {
+            let (n, rest) = w.split_once(':')?;
+            (n == name).then(|| rest.split_once('/')?.0.parse().ok())?
+        })
+    }
+
+    /// The reporting worker hosting the most entities on this line, and how many (a kill of it is meaningful only if
+    /// it hosts at least one: W3code-6).
+    pub fn busiest(&self) -> Option<(String, u64)> {
+        self.per_worker
+            .split(',')
+            .filter_map(|w| {
+                let (n, rest) = w.split_once(':')?;
+                let e: u64 = rest.split_once('/')?.0.parse().ok()?;
+                Some((n.to_owned(), e))
+            })
+            .max_by_key(|(_, e)| *e)
+    }
+}
+
+/// Security-event lines of a `vn-server` log (threat model §9): the gateway's (`vn::security` target, field
+/// `type="…"`, subject `session=Some(N)`) and the Cells' (field `ty="…"`, subject `session=Some(SessionId(N))`).
+pub fn security_events(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|l| l.contains("vn::security") || l.contains(" ty=\""))
+        .collect()
+}
+
+/// The security-event lines whose subject is one of `sessions`.
+pub fn security_events_for<'a>(log: &'a str, sessions: &[u64]) -> Vec<&'a str> {
+    security_events(log)
+        .into_iter()
+        .filter(|l| sessions.iter().any(|s| names_session(l, *s)))
+        .collect()
+}
+
+/// `line` names session `s` as its subject, in any of the forms the emitters use.
+fn names_session(line: &str, s: u64) -> bool {
+    let wrapped = format!("session=Some({s})");
+    let typed = format!("session=Some(SessionId({s}))");
+    let bare = format!("session={s}");
+    line.contains(&wrapped)
+        || line.contains(&typed)
+        || line.split_whitespace().any(|w| w == bare.as_str())
+}
+
+/// How far the wall clock moved against the monotonic clock since [`WallDrift::start`]. On the WSL2 host of this
+/// project `CLOCK_REALTIME` steps about +1.8 s every ~31 s; the recovery tests print what the host did during their
+/// run, so a pass on a host without steps is not read as "tested under wall-clock steps".
+#[derive(Debug, Clone, Copy)]
+pub struct WallDrift {
+    wall: std::time::SystemTime,
+    mono: Instant,
+}
+
+impl WallDrift {
+    /// Starts measuring now.
+    pub fn start() -> Self {
+        Self {
+            wall: std::time::SystemTime::now(),
+            mono: Instant::now(),
+        }
+    }
+
+    /// Wall time elapsed minus monotonic time elapsed, in milliseconds (positive: the wall clock stepped forward).
+    pub fn ms(&self) -> i64 {
+        let mono = self.mono.elapsed().as_millis() as i64;
+        let wall = match std::time::SystemTime::now().duration_since(self.wall) {
+            Ok(d) => d.as_millis() as i64,
+            Err(e) => -(e.duration().as_millis() as i64),
+        };
+        wall - mono
+    }
 }
 
 fn field(line: &str, key: &str) -> Option<String> {
@@ -246,7 +322,10 @@ impl World {
             }
             None => Command::new(&bin),
         };
-        cmd.args(["--log", "info,vn_server::census=debug"])
+        // `VN_IT_SERVER_LOG` widens the server's log filter for a debugging run (the census must stay at debug).
+        let filter = std::env::var("VN_IT_SERVER_LOG")
+            .unwrap_or_else(|_| "info,vn_server::census=debug".to_owned());
+        cmd.args(["--log", &filter])
             .args(["run", "--profile", "dev", "--workers"])
             .arg(l.workers.to_string())
             .arg("--duration")
@@ -495,6 +574,64 @@ impl World {
     pub fn censuses_after(&self, mark: usize, n: usize, limit: Duration) -> Vec<Census> {
         wait_for(limit, || self.censuses().len() >= mark + n);
         self.censuses().into_iter().skip(mark).collect()
+    }
+
+    /// After census line `mark`: waits until the last `lines` census lines all come from every worker and show
+    /// exactly `want`'s set. Returns the time from `t0` to the moment the first line of that run was seen, `None` if
+    /// no such run appeared within `limit`.
+    ///
+    /// Unlike [`World::census_back`] it does not need a loss first, so "the same set is back and stays" is measured
+    /// whether or not a fault took entities away (a cell-manager or auth death need not restart any worker). Take
+    /// `mark` after the faulted child and everything restarted with it are ready again ([`World::all_ready`]), so a
+    /// run of pre-restart lines is not taken for the recovery.
+    pub fn census_settled(
+        &self,
+        want: &Census,
+        mark: usize,
+        lines: usize,
+        t0: Instant,
+        limit: Duration,
+    ) -> Option<Duration> {
+        let workers = self.workers;
+        let need = lines.max(1);
+        let mut run_start: Option<(usize, Duration)> = None;
+        let held = wait_for(limit, || {
+            let all = self.censuses();
+            let after = all.get(mark..).unwrap_or_default();
+            let run = after
+                .iter()
+                .rev()
+                .take_while(|c| c.workers == workers && c.same_set(want))
+                .count();
+            let start = after.len() - run;
+            if run == 0 {
+                run_start = None;
+                return false;
+            }
+            if run_start.is_none_or(|(i, _)| i != start) {
+                run_start = Some((start, t0.elapsed()));
+            }
+            run >= need
+        });
+        held.and(run_start.map(|(_, d)| d))
+    }
+
+    /// The most entities any census line after `mark` showed. With no new players in between, more than a set had
+    /// before a fault is a duplicate (0 duplicated, contracts C5).
+    pub fn max_entities_after(&self, mark: usize) -> u64 {
+        self.censuses()
+            .iter()
+            .skip(mark)
+            .map(|c| c.entities)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `vn admin status` answers and lists every child as ready (child layout).
+    pub fn all_ready(&self) -> bool {
+        self.status().is_some_and(|s| {
+            !s.children.is_empty() && s.children.iter().all(|c| c.state == "ready")
+        })
     }
 
     /// Stops the world (SIGTERM), waits for it and lists children that outlived it. Returns the exit code, the

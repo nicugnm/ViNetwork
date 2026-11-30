@@ -36,7 +36,8 @@ pub enum UdpError {
 }
 
 impl UdpServer {
-    /// Binds `addr` and starts a server whose wall clock reads `unix_now_secs`.
+    /// Binds `addr` and starts a server whose wall clock read `unix_now_secs` at start (the netcode restart rule's
+    /// anchor; token expiry is checked against `cfg.wall_clock` at every request, [`crate::wallclock`]).
     pub async fn bind(
         addr: SocketAddr,
         cfg: ServerConfig,

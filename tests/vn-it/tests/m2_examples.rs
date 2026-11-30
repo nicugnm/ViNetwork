@@ -153,22 +153,37 @@ fn example_gamemode_runs_in_both_languages_on_both_sides() {
     assert!(failed.is_empty(), "failed cells: {failed:?}");
 }
 
-/// Copies `example`, optionally appends `extra` to its sim entry (a source change for a reload), and builds it into
-/// `out` with the real `vn build`.
-fn build_variant(example: &str, out: &Path, extra: Option<&str>) -> Result<String, String> {
+/// The Luau example's welcome line as its sim source writes it, and what the reload check changes it to.
+const WELCOME: &str = "Welcome to freeroam.";
+const RELOADED_WELCOME: &str = "Welcome to RELOADED freeroam.";
+/// The mock client's session before the reload, and the new player's that joins after it.
+const FIRST_CLIENT: u64 = 9;
+const RELOAD_CLIENT: u64 = 10;
+
+/// Copies `example`, optionally replaces `edit.0` by `edit.1` in its sim entry (a behaviour change for a reload), and
+/// builds it into `out` with the real `vn build`. `Err` if the text to replace is not in the source.
+fn build_variant(
+    example: &str,
+    out: &Path,
+    edit: Option<(&str, &str)>,
+) -> Result<String, String> {
     let vn = vn_binary().unwrap_or_else(|e| panic!("BLOCKED: {e}"));
     let src = tempfile::tempdir().unwrap();
     let dst = src.path().join(example);
     copy_dir(&examples_dir().join(example), &dst);
-    if let Some(x) = extra {
+    if let Some((from, to)) = edit {
         let entry = ["src/sim/main.luau", "src/sim/main.ts"]
             .iter()
             .map(|e| dst.join(e))
             .find(|p| p.is_file())
             .unwrap();
-        let mut text = std::fs::read_to_string(&entry).unwrap();
-        text.push_str(x);
-        std::fs::write(&entry, text).unwrap();
+        let text = std::fs::read_to_string(&entry).unwrap();
+        if !text.contains(from) {
+            return Err(format!(
+                "{example}: the sim source no longer contains {from:?}: update the reload check"
+            ));
+        }
+        std::fs::write(&entry, text.replace(from, to)).unwrap();
     }
     let o = Command::new(&vn)
         .arg("build")
@@ -201,13 +216,16 @@ fn build_variant(example: &str, out: &Path, extra: Option<&str>) -> Result<Strin
 /// - **net events, per language**: the client's script log shows the sim side's welcome line (sim → client) and,
 ///   after a typed `/respawn` (`--script-command`), the hosting sim's `Respawning in N s.` answer (client → sim →
 ///   client);
-/// - **reload < 1 s** (contracts §5.6): one example's sim source changes, is rebuilt in place, and `vn admin reload`
-///   must report it reloaded on every executor; the management answer's `took_ms` (request → last executor applied)
-///   is the number. Gated only on a release `vn-server` (timing; the serial perf step), printed otherwise.
+/// - **reload < 1 s** (contracts §5.6): the Luau example's welcome line changes in its sim source, is rebuilt in
+///   place, and `vn admin reload` must report it reloaded on every executor; a client joining afterwards must
+///   receive the new line and not the old one (W3code-7: the new code runs). The management answer's `took_ms`
+///   (request → last executor applied) and the time the test measures around the call are the numbers. Gated only on
+///   a release `vn-server` (timing; the serial perf step), printed otherwise;
+/// - **honest client never flagged** (W3code-4): no security event names either client's session.
 #[test]
 #[ignore = "needs the vn, vn-server and vn-mock-client binaries and a vn-tsc for the current lock; run with --ignored"]
 fn binary_examples_run_on_both_sides_in_vn_server_and_reload_under_one_second() {
-    use vn_it::server::{Launch, World, free_udp, wait_for};
+    use vn_it::server::{Launch, World, free_udp, security_events_for, wait_for};
     let dir = tempfile::tempdir().unwrap();
     let world = dir.path().join("w");
     let resources = world.join("resources");
@@ -255,6 +273,8 @@ fn binary_examples_run_on_both_sides_in_vn_server_and_reload_under_one_second() 
                     dev.join("token.key").to_str().unwrap(),
                     "--world-id",
                     &w.world_id().unwrap_or(0).to_string(),
+                    "--session",
+                    &FIRST_CLIENT.to_string(),
                     "--manifest-key",
                     key.trim(),
                     "--assets-ca",
@@ -293,27 +313,73 @@ fn binary_examples_run_on_both_sides_in_vn_server_and_reload_under_one_second() 
         }
     }
     eprintln!("net events seen by the client: {net:?}");
-    // Reload: change the Luau example's sim source, rebuild in place, `vn admin reload`.
+    // Reload (W3code-7): change what the Luau example's sim side says to a joining player, rebuild in place,
+    // `vn admin reload`, then a client joining afterwards must receive the new line (new code runs).
     build_variant(
         "freeroam-luau",
         &resources.join("example-freeroam-luau"),
-        Some("\n-- reload marker\n"),
+        Some((WELCOME, RELOADED_WELCOME)),
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let path = vn_mgmt::default_socket_path(&world);
     let reload = vn_mgmt::MgmtClient::connect(&path, std::time::Duration::from_secs(5))
         .map_err(|e| format!("mgmt connect: {e}"))
         .and_then(|mut c| {
+            let t = std::time::Instant::now();
             c.call("reload", serde_json::Value::Null)
+                .map(|v| (v, t.elapsed()))
                 .map_err(|e| format!("reload: {e}"))
         });
     eprintln!("vn admin reload → {reload:?}");
     let reloaded_lines = wait_for(std::time::Duration::from_secs(5), || {
         w.log().matches("freeroam reloaded").count() >= 2
     });
+    let after_reload = match &client {
+        Err(e) => Err(format!("BLOCKED: {e}")),
+        Ok(bin) => {
+            let dev = world.join("run/dev");
+            let key = std::fs::read_to_string(dev.join("assets-manifest.pub")).unwrap_or_default();
+            let out = vn_it::process::probe(
+                bin,
+                &[
+                    "--server",
+                    &w.addr.to_string(),
+                    "--token-key-file",
+                    dev.join("token.key").to_str().unwrap(),
+                    "--world-id",
+                    &w.world_id().unwrap_or(0).to_string(),
+                    "--session",
+                    &RELOAD_CLIENT.to_string(),
+                    "--manifest-key",
+                    key.trim(),
+                    "--assets-ca",
+                    dev.join("assets-ca.pem").to_str().unwrap(),
+                    "--frames",
+                    "420",
+                    "--expect-scripts",
+                    "2",
+                ],
+                std::time::Duration::from_secs(90),
+            );
+            eprintln!(
+                "vn-mock-client after the reload exit {:?}:\n{}",
+                out.code, out.output
+            );
+            if out.code == Some(0) {
+                Ok(out.output)
+            } else {
+                Err(format!("vn-mock-client after the reload exit {:?}", out.code))
+            }
+        }
+    };
     let release = vn_it::process::server_binary()
         .map(|p| p.to_string_lossy().contains("/release/"))
         .unwrap_or(false);
+    let final_log = w.log();
+    let flagged: Vec<String> = security_events_for(&final_log, &[FIRST_CLIENT, RELOAD_CLIENT])
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     let (code, _v, orphans) = w.stop();
     eprintln!(
         "binary examples: sim start lines {starts}; client {:?}; reload {reload:?}; 'freeroam reloaded' lines after \
@@ -326,7 +392,14 @@ fn binary_examples_run_on_both_sides_in_vn_server_and_reload_under_one_second() 
         "the sim sides did not start on every worker ({starts} start lines)"
     );
     assert!(script_errors.is_empty(), "{script_errors:#?}");
-    let v = reload.unwrap_or_else(|e| panic!("{e}"));
+    // W3code-4: the honest client is never flagged.
+    assert!(
+        flagged.is_empty(),
+        "{} security events against the honest client (W3code-4), first {:#?}",
+        flagged.len(),
+        flagged.iter().take(10).collect::<Vec<_>>()
+    );
+    let (v, measured) = reload.unwrap_or_else(|e| panic!("{e}"));
     let reloaded: Vec<&str> = v["reloaded"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
@@ -343,14 +416,36 @@ fn binary_examples_run_on_both_sides_in_vn_server_and_reload_under_one_second() 
     let took = v["took_ms"].as_u64().unwrap_or(u64::MAX);
     if release {
         assert!(took < 1000, "reload took {took} ms");
+        assert!(
+            measured < std::time::Duration::from_secs(1),
+            "the reload call took {measured:?} as the test measured it"
+        );
     } else {
         eprintln!(
-            "reload took {took} ms: NOT GATED (debug vn-server; the gate runs on a release build)"
+            "reload took {took} ms by the server's answer, {measured:?} measured by the test: NOT GATED (debug \
+             vn-server; the gate runs on a release build)"
         );
     }
     assert!(
         reloaded_lines.is_some(),
         "no 'freeroam reloaded' line on both workers"
+    );
+    // The new code runs: a client joining after the reload got the changed line from the Luau sim side, not the old.
+    let after_reload = after_reload.unwrap_or_else(|e| panic!("client after the reload: {e}"));
+    let luau = "script example-freeroam-luau:";
+    let new_line = format!("[server] {RELOADED_WELCOME}");
+    let old_line = format!("[server] {WELCOME}");
+    assert!(
+        after_reload
+            .lines()
+            .any(|l| l.contains(luau) && l.contains(&new_line)),
+        "a client joining after the reload never got {new_line:?} from the Luau sim side (the old code still runs?)"
+    );
+    assert!(
+        !after_reload
+            .lines()
+            .any(|l| l.contains(luau) && l.contains(&old_line)),
+        "a client joining after the reload still got the old {old_line:?}"
     );
     client_result.unwrap_or_else(|e| panic!("client side: {e}"));
     let missing: Vec<&str> = net

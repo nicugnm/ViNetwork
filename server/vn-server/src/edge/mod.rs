@@ -21,7 +21,16 @@
 //! | `ItemKind::Script` (client → sim script event) | `ClientItem::Event` in the session's `ClientBatch` |
 //! | [`crate::scripts::EdgeScripts`] (world resources) | `Gateway::set_script_events`, `Gateway::set_resource_list` (CONTROL after `Welcome`, again on reload) |
 //!
-//! Not wired yet (no catalogue type, NEEDS in the report): session end to `auth`, `Evict` → kick, service events.
+//! | `Effect::SessionClosed` (a bound session) | [`crate::lane::LaneMsg::Ended`] to `auth` on the auth lane |
+//! | every [`crate::roles::auth::LIVE_REPORT_EVERY`] | [`crate::lane::LaneMsg::Live`]: every bound session (liveness, reconciliation) |
+//! | `Evict` (from `auth`) | `Gateway::evict` (CONTROL `Kick`, then the disconnect) |
+//! | [`crate::lane::LaneMsg::TokenKeys`] (from `auth`) | the `/join` connect-token keys the transport accepts |
+//!
+//! **Peers by role** (W3code-3): `auth` and the cell manager are whichever bus peers hold those roles now (the
+//! newest NodeId), not the NodeIds at start, so the edge stays up when either restarts: binds and fetches follow
+//! the new node, and the new `auth` gets a new lane.
+//!
+//! Not wired yet: service events (no services child).
 
 pub mod stream;
 pub mod verify;
@@ -109,7 +118,14 @@ pub struct EdgeSpec {
     pub scripts: Option<Arc<crate::scripts::EdgeScripts>>,
     /// Recover each client's connect-token MAC for `SessionBind` (`/join` sessions, T4; see [`TokenMacs`]).
     pub recover_token_mac: bool,
+    /// Wait (at most [`JOIN_KEYS_WAIT`]) for `auth`'s first connect-token keys on the lane before the transport
+    /// starts (the production layout: `auth` holds `JoinService`); the one-process layout passes them in
+    /// `token_keys`.
+    pub wait_join_keys: bool,
 }
+
+/// How long the edge waits for `auth`'s connect-token keys before it serves dev tokens only `[INVENTED]`.
+pub const JOIN_KEYS_WAIT: Duration = Duration::from_secs(10);
 
 /// Most connection requests remembered for MAC recovery `[INVENTED]` (≈ 4.4 MB).
 const MAX_CONN_REQUESTS: usize = 4096;
@@ -192,6 +208,14 @@ pub struct EdgeCounters {
     pub script_events_out: AtomicU64,
     /// `ClientDelivery` payloads refused (not a sealed script event of the named resource, or not EVENTS).
     pub deliveries_refused: AtomicU64,
+    /// Bound sessions whose end was reported to `auth`.
+    pub sessions_ended: AtomicU64,
+    /// Sessions `auth` evicted here (`Evict`).
+    pub evictions: AtomicU64,
+    /// Live reports sent to `auth`.
+    pub live_reports: AtomicU64,
+    /// Lane messages to `auth` that could not be sent (no lane, full).
+    pub lane_drops: AtomicU64,
 }
 
 fn bump(a: &AtomicU64) {
@@ -243,6 +267,17 @@ pub struct EdgeNode {
     /// Connect-token MAC recovery (`spec.recover_token_mac`).
     macs: TokenMacs,
     token_keys: Vec<Key>,
+    /// The transport's accepted keys (raw), to compare with `auth`'s updates.
+    accepted_keys: Vec<[u8; 32]>,
+    /// The lane to the current `auth` ([`crate::lane`]).
+    lane: Option<crate::lane::LaneTx>,
+    live_seq: u64,
+    next_live: Instant,
+    /// The current `auth` and cell manager (by role, refreshed every second and on a changed link set).
+    auth: NodeId,
+    cm: NodeId,
+    /// A key update the transport could not take was reported (once).
+    key_warned: bool,
 }
 
 impl core::fmt::Debug for EdgeNode {
@@ -273,18 +308,65 @@ fn unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Runs the edge on `socket` until `stop`.
+/// The newest bus peer holding `role` (`fallback` if none is linked).
+fn peer_with(bus: &Bus, role: vn_types::Role, fallback: NodeId) -> NodeId {
+    bus.links()
+        .iter()
+        .filter(|l| l.peer().has_role(role))
+        .map(|l| l.peer().node())
+        .max()
+        .unwrap_or(fallback)
+}
+
+/// Waits for the first lane and its connect-token keys (bounded).
+async fn first_keys(
+    lanes: &mut mpsc::Receiver<crate::lane::Lane>,
+) -> Option<(crate::lane::Lane, Vec<[u8; 32]>)> {
+    let wait = async {
+        let mut lane = lanes.recv().await?;
+        while let Some(m) = lane.rx.recv().await {
+            if let crate::lane::LaneMsg::TokenKeys { keys } = m {
+                return Some((lane, keys));
+            }
+        }
+        None
+    };
+    tokio::time::timeout(JOIN_KEYS_WAIT, wait).await.ok().flatten()
+}
+
+/// Runs the edge on `socket` until `stop`; lanes to `auth` arrive on `lanes` (a new one after an `auth` restart).
 pub async fn run(
     spec: EdgeSpec,
     bus: Bus,
     mirror: Arc<MapMirror>,
     socket: std::net::UdpSocket,
     counters: Arc<EdgeCounters>,
+    mut lanes: mpsc::Receiver<crate::lane::Lane>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), EdgeError> {
     let socket = UdpSocket::from_std(socket)?;
     let local = socket.local_addr()?;
     let mut inbox = bus.take_inbox().ok_or(EdgeError::Inbox)?;
+    let mut spec = spec;
+    let mut lane: Option<crate::lane::Lane> = None;
+    if spec.wait_join_keys {
+        match first_keys(&mut lanes).await {
+            Some((l, keys)) => {
+                // vn-net accepts at most two keys and cannot change them at run time (NEEDS): the dev key (if any)
+                // and the newest `/join` key.
+                if let Some(k) = keys.last() {
+                    spec.token_keys.truncate(1);
+                    spec.token_keys.push(*k);
+                    spec.recover_token_mac = true;
+                }
+                tracing::info!(join_keys = keys.len(), "edge: auth's connect-token keys received");
+                lane = Some(l);
+            }
+            None => {
+                tracing::warn!("edge: no connect-token keys from auth in time; serving dev tokens only");
+            }
+        }
+    }
     let t0 = Instant::now();
     let accepted = SharedAccepted::default();
     let mut gcfg = GatewayConfig::new(spec.node, spec.world);
@@ -326,7 +408,16 @@ pub async fn run(
     for (cell, c) in mirror.cells() {
         leases.note(cell, c.lease_epoch, c.holder);
     }
+    let accepted_keys = spec.token_keys.clone();
+    let (auth0, cm0) = (spec.auth, spec.cm);
     let mut node = EdgeNode {
+        accepted_keys,
+        lane: lane.as_ref().map(|l| l.tx.clone()),
+        live_seq: 0,
+        next_live: t0,
+        auth: peer_with(&bus, vn_types::Role::Auth, auth0),
+        cm: peer_with(&bus, vn_types::Role::CellManager, cm0),
+        key_warned: false,
         leases,
         edge: Edge::new(gw, server, EdgeConfig::default(), t0),
         decoder: StreamDecoder::new(spec.worker_quant),
@@ -350,6 +441,7 @@ pub async fn run(
     let mut buf = vec![0u8; 2048];
     let mut pump = tokio::time::interval(PUMP);
     pump.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lanes_open = true;
     loop {
         tokio::select! {
             r = socket.recv_from(&mut buf) => {
@@ -376,6 +468,28 @@ pub async fn run(
                 }
             }
             Some(d) = done_rx.recv() => node.done(d),
+            m = async {
+                match lane.as_mut() {
+                    Some(l) => l.rx.recv().await,
+                    None => core::future::pending().await,
+                }
+            } => match m {
+                Some(m) => node.lane_message(m),
+                None => {
+                    tracing::info!("edge: auth lane closed");
+                    lane = None;
+                    node.lane = None;
+                }
+            },
+            l = lanes.recv(), if lanes_open => match l {
+                Some(l) => {
+                    tracing::info!("edge: new auth lane");
+                    node.lane = Some(l.tx.clone());
+                    node.refresh_peers();
+                    lane = Some(l);
+                }
+                None => lanes_open = false,
+            },
             _ = pump.tick() => {}
             _ = stop.changed() => {}
         }
@@ -406,6 +520,11 @@ impl EdgeNode {
         if now >= self.next_housekeeping {
             self.next_housekeeping = now + Duration::from_secs(1);
             self.expire_presubscriptions(now);
+            self.refresh_peers();
+        }
+        if now >= self.next_live {
+            self.next_live = now + crate::roles::auth::LIVE_REPORT_EVERY;
+            self.live_report();
         }
         while let Some(r) = self.edge.poll_routed() {
             match socket.try_send_to(&r.transmit.data, r.transmit.to) {
@@ -429,6 +548,77 @@ impl EdgeNode {
 
     fn tick(&self) -> Tick {
         self.edge.gateway().latest_tick()
+    }
+
+    /// Follows `auth` and the cell manager to their current nodes (an `auth` or cm restart keeps the edge up).
+    fn refresh_peers(&mut self) {
+        let auth = peer_with(&self.bus, vn_types::Role::Auth, self.auth);
+        let cm = peer_with(&self.bus, vn_types::Role::CellManager, self.cm);
+        if auth != self.auth {
+            tracing::info!(old = %self.auth, new = %auth, "edge: auth is a new node");
+            self.auth = auth;
+        }
+        if cm != self.cm {
+            tracing::info!(old = %self.cm, new = %cm, "edge: the cell manager is a new node");
+            self.cm = cm;
+        }
+    }
+
+    fn send_lane(&mut self, m: &crate::lane::LaneMsg) {
+        let ok = self.lane.as_ref().is_some_and(|l| l.send(m).is_ok());
+        if !ok {
+            bump(&self.counters.lane_drops);
+        }
+    }
+
+    /// Every bound session to `auth` (it lingers sessions it holds active here that are gone, and decides reported
+    /// ends; `JoinService` sees the gateway alive).
+    fn live_report(&mut self) {
+        if self.lane.is_none() {
+            return;
+        }
+        self.live_seq = self.live_seq.wrapping_add(1);
+        let live: Vec<u64> = self
+            .edge
+            .gateway()
+            .bound_sessions()
+            .into_iter()
+            .map(SessionId::get)
+            .collect();
+        for m in crate::lane::live_parts(self.live_seq, &live) {
+            self.send_lane(&m);
+        }
+        bump(&self.counters.live_reports);
+    }
+
+    /// A message from `auth` on the lane.
+    fn lane_message(&mut self, m: crate::lane::LaneMsg) {
+        match m {
+            crate::lane::LaneMsg::TokenKeys { keys } => {
+                let missing = keys.iter().any(|k| !self.accepted_keys.contains(k));
+                if missing && !self.key_warned {
+                    // vn-net cannot take new keys at run time (NEEDS network-architect): `/join` tokens sealed with
+                    // a key the transport does not hold are dropped until the edge restarts.
+                    self.key_warned = true;
+                    tracing::warn!(keys = keys.len(), "edge: auth sent connect-token keys the transport cannot adopt at run time; new /join tokens under them are refused until the edge restarts");
+                }
+            }
+            other => tracing::debug!(msg = ?other, "edge: unexpected lane message"),
+        }
+    }
+
+    /// `auth`'s `Evict` (W3secu-1): the session's connection here closes (kick, superseded, resumed, expired).
+    fn evict(&mut self, e: &vn_bus::msg::Evict, now: Instant) {
+        use vn_bus::msg::EvictReason;
+        let reason = match e.reason {
+            EvictReason::Quarantine => vn_gateway::CloseReason::Quarantine,
+            EvictReason::Resumed => vn_gateway::CloseReason::Resumed,
+            EvictReason::Kick | EvictReason::Expired => vn_gateway::CloseReason::Evicted,
+        };
+        if self.edge.gateway_mut().evict(e.session, reason, now) {
+            bump(&self.counters.evictions);
+            tracing::info!(session = %e.session, ?reason, "edge: session evicted by auth");
+        }
     }
 
     /// Applies a new resources generation (declared client events, the resource list) to the gateway.
@@ -587,11 +777,18 @@ impl EdgeNode {
                 hello,
             } => self.session_bind(conn, session, &hello),
             Effect::SessionClosed {
-                session, reason, ..
+                session,
+                reason,
+                player,
             } => {
-                // TODO(M1-edge): no catalogue message tells `auth` a session ended (linger, avatar despawn).
-                bump(&self.counters.unmapped);
                 tracing::debug!(session = %session, ?reason, "session closed at the gateway");
+                // Only bound sessions are `auth`'s (a refused or unfinished bind never was).
+                if player.is_some() {
+                    self.send_lane(&crate::lane::LaneMsg::Ended {
+                        session: session.get(),
+                    });
+                    bump(&self.counters.sessions_ended);
+                }
             }
             Effect::Subscribe(c) => self.subscribe(c),
             Effect::Unsubscribe(c) => self.unsubscribe(c),
@@ -623,7 +820,7 @@ impl EdgeNode {
         {
             dst.copy_from_slice(&mac);
         }
-        let Some(link) = self.link_to(self.spec.auth) else {
+        let Some(link) = self.link_to(self.auth) else {
             bump(&self.counters.unroutable);
             let _ = self
                 .done_tx
@@ -740,7 +937,7 @@ impl EdgeNode {
     }
 
     fn fetch(&mut self, req: FetchRequest) {
-        let Some(link) = self.link_to(self.spec.cm) else {
+        let Some(link) = self.link_to(self.cm) else {
             bump(&self.counters.unroutable);
             return;
         };
@@ -770,7 +967,7 @@ impl EdgeNode {
             }
             Done::Fetch(req, Some(rec)) => {
                 let ok = rec.body.entity == req.entity
-                    && self.bus.peer_keys().get(self.spec.cm).is_some_and(|k| {
+                    && self.bus.peer_keys().get(self.cm).is_some_and(|k| {
                         vn_repl::authority::ed25519::verify(&k, &rec.body.digest(), &rec.signature)
                     });
                 if !ok {
@@ -801,13 +998,15 @@ impl EdgeNode {
 
     fn inbound(&mut self, inb: Inbound) {
         let sender = inb.peer().node();
+        // The bus checked the catalogue's sender roles (`Evict`: `auth` only); this is the role at our end too.
+        let from_auth = inb.peer().has_role(vn_types::Role::Auth);
         let now = Instant::now();
         match inb.message {
             BusMessage::PartitionMapDelta(d) => self.on_map(&d, now),
             BusMessage::CellDelta(d) => {
                 let keys = LinkKeys {
                     peers: self.bus.peer_keys(),
-                    cm: self.spec.cm,
+                    cm: self.cm,
                     leases: &self.leases,
                 };
                 let r = {
@@ -819,7 +1018,7 @@ impl EdgeNode {
             BusMessage::Resync(k) => {
                 let keys = LinkKeys {
                     peers: self.bus.peer_keys(),
-                    cm: self.spec.cm,
+                    cm: self.cm,
                     leases: &self.leases,
                 };
                 let r = {
@@ -839,6 +1038,7 @@ impl EdgeNode {
             | BusMessage::OwnershipRevoke(_)
             | BusMessage::Kick(_) => self.cell_control(inb.header.lease, inb.message, now),
             BusMessage::ClientDelivery(d) => self.delivery(d),
+            BusMessage::Evict(e) if from_auth => self.evict(&e, now),
             BusMessage::SessionRecord(_) | BusMessage::CertDenyList(_) => {}
             other => {
                 bump(&self.counters.unmapped);
@@ -909,6 +1109,12 @@ impl EdgeNode {
                 return;
             }
         };
+        tracing::debug!(
+            version = d.version,
+            base = d.base_version,
+            changes = changes.len(),
+            "edge: partition map applied"
+        );
         self.bus.lease_view_changed();
         let mut upsert = Vec::new();
         let mut remove = Vec::new();

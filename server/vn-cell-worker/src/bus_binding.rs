@@ -281,6 +281,34 @@ impl core::fmt::Debug for WorkerBinding {
 #[error("the bus inbox was already taken")]
 pub struct InboxTaken;
 
+/// Feeds one heartbeat answer to the worker's clock (W3code-1) and logs what it changed.
+fn observe_cm_tick(
+    clock: &TickClock,
+    node: NodeId,
+    cm_tick: Tick,
+    sent: std::time::Instant,
+    received: std::time::Instant,
+) {
+    match clock.observe_reference(cm_tick, sent, received) {
+        vn_types::time::Steer::Kept => {}
+        vn_types::time::Steer::Stepped(ns) => tracing::warn!(
+            %node,
+            behind_ms = ns / 1_000_000,
+            "B8: clock behind the cell manager's; stepped forward"
+        ),
+        vn_types::time::Steer::Slewing(ns) if ns.unsigned_abs() >= 1_000_000_000 => tracing::warn!(
+            %node,
+            offset_ms = ns / 1_000_000,
+            "B8: clock disagrees with the cell manager's by a second or more; slewing"
+        ),
+        vn_types::time::Steer::Slewing(ns) => tracing::debug!(
+            %node,
+            offset_us = ns / 1_000,
+            "B8: clock disagrees with the cell manager's; slewing"
+        ),
+    }
+}
+
 fn cell_token(cell: CellId, lease_epoch: vn_types::LeaseEpoch) -> CellLeaseToken {
     CellLeaseToken { cell, lease_epoch }
 }
@@ -312,6 +340,30 @@ impl WorkerBinding {
     /// Uses `clock` for the B8 sub-tick phase in heartbeats.
     pub fn set_clock(&mut self, clock: TickClock) {
         self.clock = Some(clock);
+    }
+
+    /// Runtime peer update (F1 NEEDS: a store death need not restart the workers): checkpoints and recovers go to
+    /// `store` from now on (a restarted store child is enrolled under a new NodeId). Requests in flight to the old
+    /// store fail and are retried (C3: the Cells keep their Offer copies meanwhile).
+    pub fn set_store(&mut self, store: NodeId) {
+        if self.cfg.store != store {
+            tracing::info!(node = %self.node, store = %store, old = %self.cfg.store, "worker: store peer updated");
+            self.cfg.store = store;
+        }
+    }
+
+    /// Runtime peer update: heartbeats, id-block requests and fetches go to the cell manager `cell_manager` from
+    /// now on, and only its messages count as the cell manager's (a restarted cm child has a new NodeId).
+    pub fn set_cell_manager(&mut self, cell_manager: NodeId) {
+        if self.cfg.cell_manager != cell_manager {
+            tracing::info!(node = %self.node, cm = %cell_manager, old = %self.cfg.cell_manager, "worker: cell manager peer updated");
+            self.cfg.cell_manager = cell_manager;
+        }
+    }
+
+    /// The peers this binding talks to now: `(cell manager, store)`.
+    pub fn peers(&self) -> (NodeId, NodeId) {
+        (self.cfg.cell_manager, self.cfg.store)
     }
 
     /// Installs the session → player directory for gateway owner updates.
@@ -939,12 +991,22 @@ impl WorkerBinding {
                     tick_offset_us: phase_us,
                 };
                 let timeout = self.cfg.heartbeat_timeout;
+                // B8 / W3code-1: the answer carries the cell manager's tick; a clock that disagrees by more than a
+                // tick is corrected (bounded slew; forward beyond 1 s steps), measured from the send and receive
+                // instants here, not from when the worker next polls.
+                let clock = self.clock;
+                let sent = std::time::Instant::now();
                 self.request(cm, hb, SendMeta::at(meta.tick), timeout, move |r| {
-                    r.map(|_| Envelope {
-                        from: Endpoint::CellManager,
-                        to: Endpoint::Worker(me),
-                        lease: None,
-                        body: Message::HeartbeatAck { node: me },
+                    r.map(|ack| {
+                        if let Some(c) = clock {
+                            observe_cm_tick(&c, me, ack.tick, sent, std::time::Instant::now());
+                        }
+                        Envelope {
+                            from: Endpoint::CellManager,
+                            to: Endpoint::Worker(me),
+                            lease: None,
+                            body: Message::HeartbeatAck { node: me },
+                        }
                     })
                 });
             }

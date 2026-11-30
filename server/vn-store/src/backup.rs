@@ -12,8 +12,11 @@
 //! with `cap` the issue rate the cell manager and `auth` enforce (`[INVENTED]` defaults below; ADR-0008 §D6, R8-4).
 //! Restore also expires every lease, so the first grant after it is `max(stored + 1, floor)`.
 //!
-//! Built here: counters, caps, the manifest record and the advancement arithmetic. Not built (M2, ADR-0008
-//! §D10): the `vnbak/1` tar stream, age encryption, `BackupMark` cuts and the CLI.
+//! Built here: counters, caps, the manifest record and the advancement arithmetic. The `vnbak/1` archive (signed
+//! manifest, verified reader) is [`crate::archive`]; the exact cut and the restore are
+//! [`crate::Store::backup_cut`] and [`crate::Store::restore_from_backup`]. A cluster of one cuts every partition under
+//! one set of read locks instead of committing a `BackupMark` per partition (the same exact cut without a log entry;
+//! M3's distributed cut needs the marks). Not built: age encryption and the CLI/mgmt wiring (other owners).
 
 use std::collections::BTreeMap;
 

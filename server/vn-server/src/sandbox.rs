@@ -330,6 +330,16 @@ pub fn foreign_canaries(kind: ChildKind, world: &Path) -> Vec<(PathBuf, bool)> {
         if other == kind {
             continue;
         }
+        // A kind that never ran in this world has no directory and nothing to protect (`front` without `[front]`,
+        // or the edge before its first start on a fresh world while `front` probes): its canaries cannot be probed.
+        // A kind that ran once keeps its directory and canaries.
+        if !always_present(other)
+            && other
+                .secrets_dir()
+                .is_some_and(|s| !world.join("secrets").join(s).is_dir())
+        {
+            continue;
+        }
         if let Some(s) = other.secrets_dir() {
             v.push((world.join("secrets").join(s).join(CANARY), true));
         }
@@ -341,6 +351,14 @@ pub fn foreign_canaries(kind: ChildKind, world: &Path) -> Vec<(PathBuf, bool)> {
         }
     }
     v
+}
+
+/// Kinds every world starts before any edge or script child (their canaries must always be there).
+const fn always_present(kind: ChildKind) -> bool {
+    matches!(
+        kind,
+        ChildKind::Ca | ChildKind::Cm | ChildKind::Store | ChildKind::Auth | ChildKind::Mgmt
+    )
 }
 
 /// Parses the parent pid out of a `/proc/<pid>/stat` line (`pid (comm) state ppid …`; `comm` may contain `)`).
@@ -768,7 +786,8 @@ mod linux {
                 vec![u(libc::AF_INET), u(libc::AF_INET6)]
             }
             ChildKind::Edge => vec![u(libc::AF_INET), u(libc::AF_INET6)],
-            ChildKind::Sim => Vec::new(),
+            // `front`'s listener is bound before the sandbox; it creates no socket afterwards.
+            ChildKind::Front | ChildKind::Sim => Vec::new(),
         }
     }
 
@@ -1093,6 +1112,42 @@ mod linux {
                 m.insert(libc::SYS_chmod, any_of(1, &[0o700])?);
                 m.insert(libc::SYS_fchmodat2, any_of(2, &[0o700])?);
             }
+        }
+        if kind == ChildKind::Front {
+            // The HTTPS listener was bound before the sandbox (`crate::front_child`): no `socket`, `bind` or
+            // `connect` here; `listen` for a public front after `GoPublic`, then accepted connections.
+            for s in [
+                libc::SYS_listen,
+                libc::SYS_accept4,
+                libc::SYS_shutdown,
+                // `run/front/`: the dev CA and origin, written through a temporary file (Landlock: own dirs).
+                libc::SYS_mkdirat,
+                libc::SYS_renameat2,
+                libc::SYS_unlinkat,
+            ] {
+                m.insert(s, Vec::new());
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                m.insert(libc::SYS_accept, Vec::new());
+                m.insert(libc::SYS_mkdir, Vec::new());
+                m.insert(libc::SYS_rename, Vec::new());
+                m.insert(libc::SYS_renameat, Vec::new());
+                m.insert(libc::SYS_unlink, Vec::new());
+            }
+            let mut opts = Vec::new();
+            for (level, name) in [
+                (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+                (libc::SOL_SOCKET, libc::SO_RCVBUF),
+                (libc::SOL_SOCKET, libc::SO_SNDBUF),
+                (libc::IPPROTO_TCP, libc::TCP_NODELAY),
+            ] {
+                opts.push(rule(vec![
+                    dw(1, SeccompCmpOp::Eq, u(level))?,
+                    dw(2, SeccompCmpOp::Eq, u(name))?,
+                ])?);
+            }
+            m.insert(libc::SYS_setsockopt, opts);
         }
         Ok(m)
     }

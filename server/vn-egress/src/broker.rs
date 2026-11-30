@@ -37,7 +37,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use vn_bus::msg::Actor;
-use vn_types::FencedLease;
+use vn_types::{EntityId, FencedLease, SpaceRef};
 
 use crate::addr::{AddrClass, Approval};
 use crate::credential::{CredentialStore, base64};
@@ -93,13 +93,20 @@ impl Default for BrokerConfig {
     }
 }
 
-/// The bound caller: the principal the bus verified against assignment (TD5) and the acting player or entity.
+/// The bound caller: the principal the bus verified against assignment (TD5), the acting player or entity and the
+/// actor's Space (both from the sender's caller context, bound to its assignment by the receiving bus).
+///
+/// A fenced call (P4) is admitted for an **entity** in a **Space**: the lease authority checks that the entity is a
+/// member of the lease's holder component and that the Space is the lease's active Space. A caller without both is
+/// refused by the admission (`vn_services::fence_host::admit_fenced` is the reference mapping).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     /// Resource or plugin.
     pub principal: Principal,
     /// Acting player or entity (needed for fenced calls, P4).
     pub actor: Option<Actor>,
+    /// The acting entity's Space (needed for fenced calls, P4).
+    pub space: Option<SpaceRef>,
 }
 
 impl Caller {
@@ -108,6 +115,16 @@ impl Caller {
         Self {
             principal,
             actor: None,
+            space: None,
+        }
+    }
+
+    /// A caller acting through `entity` in `space` (fenced calls).
+    pub fn acting(principal: Principal, entity: EntityId, space: SpaceRef) -> Self {
+        Self {
+            principal,
+            actor: Some(Actor::Entity(entity)),
+            space: Some(space),
         }
     }
 }
@@ -173,7 +190,9 @@ pub trait FenceAdmission: Send + Sync + 'static {
     fn admit<'a>(&'a self, caller: &'a Caller, lease: &'a FencedLease) -> BoxFuture<'a, bool>;
 }
 
-/// Refuses every fenced call: the default until the cell manager's P4 admission is wired (TODO(M2)).
+/// Refuses every fenced call: the default of [`EgressBroker::new`]. The embedder passes an admission backed by the
+/// lease authority to [`EgressBroker::with_seams`] (`vn_services::fence_host::admit_fenced` for the caller's acting
+/// entity and Space).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoLeaseAuthority;
 

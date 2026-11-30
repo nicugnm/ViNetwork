@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
+use openraft::type_config::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, Raft, SnapshotPolicy};
 use vn_types::{
     BoundedBytes, CellId, CheckpointStamp, ENTITY_ID_BLOCK_ACCEPT_GRACE, EntityIdBlock, LeaseEpoch,
@@ -288,8 +289,17 @@ impl Partition {
                 "store partition initialized (one voter)"
             );
         }
-        raft.wait(Some(Duration::from_secs(10)))
-            .current_leader(raft_id, "store partition leader")
+        let wait = raft.wait(Some(Duration::from_secs(10)));
+        wait.current_leader(raft_id, "store partition leader")
+            .await
+            .map_err(raft_err)?;
+        // Durability after recovery: after a kill the state machine restarts from its last durable point and the
+        // `committed` index is not durable (vn-storage defers it), so the entries after it are re-applied only once
+        // the new term's leader commits. Serve nothing before every entry in the log is applied: the cell manager's
+        // sweep reads `CheckpointLatest` right after a store restart, and a batch still being re-applied would read
+        // as missing (the sweep then restores nothing).
+        let last = raft.metrics().borrow_watched().last_log_index;
+        wait.applied_index_at_least(last, "store partition replay")
             .await
             .map_err(raft_err)?;
         Ok(Self { id, raft, sm })
@@ -824,6 +834,174 @@ impl Store {
         out
     }
 
+    /// An exact cut of every partition for a backup (ADR-0008 §D6: "a cluster of one takes all marks under one apply
+    /// barrier"): every partition's state is copied while every partition's read lock is held at once, so no
+    /// checkpoint lands between two partitions' copies. The copies are cheap (batches are shared `Arc`s), so appliers
+    /// pause only for them; the logical streams are encoded after the locks are released. `tick` is this store's
+    /// cluster tick (the manifest's cut skew is measured on the cluster timeline against the cell manager's image,
+    /// never on the wall clock).
+    pub fn backup_cut(&self, tick: Tick) -> Result<StoreCut, StoreError> {
+        use crate::storage::StateMachineCore;
+        let mut cores = Vec::with_capacity(self.partitions.len());
+        cut_all(&self.partitions, &mut cores);
+        let mut partitions = Vec::with_capacity(cores.len());
+        let mut marks = crate::backup::HighWaterMarks::new();
+        for (id, core) in &cores {
+            core.raise_marks(&mut marks);
+            partitions.push(PartitionImage {
+                id: *id,
+                state: <CheckpointCore as StateMachineCore<StoreConfig>>::encode_state(core)?,
+            });
+        }
+        tracing::info!(
+            partitions = partitions.len(),
+            bytes = partitions.iter().map(|p| p.state.len()).sum::<usize>(),
+            tick = tick.get(),
+            "store backup cut taken"
+        );
+        Ok(StoreCut {
+            tick,
+            partitions,
+            marks,
+        })
+    }
+
+    /// True if no partition holds any state (a store opened on a fresh data directory).
+    pub fn is_empty(&self) -> bool {
+        self.partitions
+            .iter()
+            .all(|p| p.read(CheckpointCore::is_empty))
+    }
+
+    /// Restores a verified backup into this **fresh** store (ADR-0008 §D6; `vn restore` on a stopped world, into a
+    /// new data directory). Every id high-water mark and epoch maximum is advanced past anything issued since the
+    /// cut (`advance_for_restore`); every Cell's latest batch comes back with its fence floor advanced the same way
+    /// (lease_epoch is per lease), so no lease from before the restore can write again and the cell manager's next
+    /// grant (≥ the advanced lease-epoch mark) is above it; identity links come back (PlayerId continuity); sessions
+    /// are invalidated and placement locks dropped. Returns the advanced marks, which the cell manager's and `auth`'s
+    /// restores must use. Partition states are decoded with the bounded decoders and each Cell is checked against
+    /// this store's partitioning (backups are untrusted input even after their signature verified).
+    pub async fn restore_from_backup(
+        &self,
+        contents: &crate::archive::BackupContents,
+        plan: &RestorePlan,
+    ) -> Result<RestoreReport, RestoreError> {
+        use crate::backup::{advance_for_restore, advance_lease_epoch};
+        use crate::storage::StateMachineCore;
+        let manifest = &contents.manifest;
+        if manifest.world_id() != plan.world {
+            return Err(RestoreError::Refused("the backup belongs to another world"));
+        }
+        if usize::from(manifest.partitions) != self.partitions.len()
+            || contents.partitions.len() != self.partitions.len()
+        {
+            return Err(RestoreError::Refused(
+                "partition count differs (an offline `vn restore --partitions N` re-partitions)",
+            ));
+        }
+        if !self.is_empty() {
+            return Err(RestoreError::Refused(
+                "restore runs into a fresh data directory only",
+            ));
+        }
+        let snapshot = manifest.snapshot_time();
+        let marks = manifest
+            .high_water_marks()
+            .map_err(|e| RestoreError::Archive(e.to_string()))?;
+        let advanced = advance_for_restore(&marks, &plan.live, snapshot, plan.now, &plan.caps)
+            .map_err(RestoreError::Advance)?;
+        let mut report = RestoreReport {
+            marks: advanced,
+            cells: 0,
+            identities: 0,
+            sessions_dropped: 0,
+            locks_dropped: 0,
+        };
+        for (p, bytes) in (0u16..).zip(&contents.partitions) {
+            let mut core = CheckpointCore::new();
+            <CheckpointCore as StateMachineCore<StoreConfig>>::restore_state(&mut core, bytes)
+                .map_err(|e| RestoreError::Archive(format!("partition {p}: {e}")))?;
+            for (cell, slot) in core.cells() {
+                if self.partition_of(*cell).map(Partition::id) != Some(p) {
+                    return Err(RestoreError::Archive(format!(
+                        "{cell} is not partition {p}'s"
+                    )));
+                }
+                let stored = slot
+                    .floor
+                    .into_iter()
+                    .chain(slot.latest.as_ref().map(|s| s.batch.lease_epoch))
+                    .max()
+                    .unwrap_or(LeaseEpoch::ZERO);
+                let floor = advance_lease_epoch(stored, None, snapshot, plan.now, &plan.caps)
+                    .map_err(RestoreError::Advance)?;
+                let (writer, batch) = match &slot.latest {
+                    Some(s) => (
+                        s.writer,
+                        Some(
+                            encode_batch(&s.batch)
+                                .ok()
+                                .and_then(|b| BoundedBytes::new(b).ok())
+                                .ok_or_else(|| {
+                                    RestoreError::Archive(format!("{cell}: batch too large"))
+                                })?,
+                        ),
+                    ),
+                    None => (NodeId::new(0), None),
+                };
+                let target = self
+                    .partition_of(*cell)
+                    .ok_or(RestoreError::Refused("no partitions"))?;
+                match target
+                    .propose(StoreCommand::RestoreCell {
+                        cell: *cell,
+                        floor,
+                        writer,
+                        batch,
+                    })
+                    .await
+                    .map_err(RestoreError::Store)?
+                {
+                    StoreResponse::Ok => report.cells = report.cells.saturating_add(1),
+                    other => {
+                        return Err(RestoreError::Archive(format!(
+                            "{cell}: restore refused ({other:?})"
+                        )));
+                    }
+                }
+            }
+            let (sessions, _, locks) = core.records().counts();
+            report.sessions_dropped = report.sessions_dropped.saturating_add(sessions);
+            report.locks_dropped = report.locks_dropped.saturating_add(locks);
+            for (key, link) in core.records().identities() {
+                match self
+                    .put_identity(*key, link.clone())
+                    .await
+                    .map_err(RestoreError::Store)?
+                {
+                    crate::records::RecordOutcome::Applied => {
+                        report.identities = report.identities.saturating_add(1);
+                    }
+                    other => {
+                        return Err(RestoreError::Archive(format!(
+                            "identity link refused ({other:?})"
+                        )));
+                    }
+                }
+            }
+        }
+        self.persist_all().await.map_err(RestoreError::Store)?;
+        tracing::warn!(
+            cells = report.cells,
+            identities = report.identities,
+            sessions_dropped = report.sessions_dropped,
+            locks_dropped = report.locks_dropped,
+            snapshot_unix_ms = snapshot.get(),
+            "store restored from a backup: ids and epochs advanced, sessions invalidated"
+        );
+        Ok(report)
+    }
+
     /// Takes a durable point on every partition (planned stop, ADR-0008 §D4).
     pub async fn persist_all(&self) -> Result<(), StoreError> {
         for p in &self.partitions {
@@ -847,4 +1025,88 @@ impl Store {
         engines.wait(Duration::from_secs(5)).await;
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Backup cut and restore (ADR-0008 §D6)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One partition's logical stream in a backup cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionImage {
+    /// The partition.
+    pub id: u16,
+    /// Its `CheckpointCore` logical stream (the Raft snapshot format).
+    pub state: Vec<u8>,
+}
+
+/// An exact cut of every store partition ([`Store::backup_cut`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreCut {
+    /// The store's cluster tick at the cut.
+    pub tick: Tick,
+    /// Every partition, in order.
+    pub partitions: Vec<PartitionImage>,
+    /// The id high-water marks and epoch maxima the cut holds (lease epochs and floors, Cells, EntityId blocks,
+    /// writer NodeIds, SessionIds).
+    pub marks: crate::backup::HighWaterMarks,
+}
+
+/// Copies every partition's state while holding every partition's read lock at once (nested; the depth is the
+/// partition count, at most 256), so no apply lands between two partitions' copies. An apply takes only its own
+/// partition's lock, so the nesting cannot deadlock with appliers.
+fn cut_all(parts: &[Partition], out: &mut Vec<(u16, CheckpointCore)>) {
+    let Some((first, rest)) = parts.split_first() else {
+        return;
+    };
+    first.read(|core| {
+        out.push((first.id(), core.clone()));
+        cut_all(rest, out);
+    });
+}
+
+/// What a restore needs besides the archive.
+#[derive(Debug, Clone)]
+pub struct RestorePlan {
+    /// The world being restored (the archive must name it).
+    pub world: vn_types::WorldId,
+    /// Now (wall clock, S6 age; a snapshot after now is refused).
+    pub now: vn_types::UnixMillis,
+    /// The issue caps the issuers enforce.
+    pub caps: crate::backup::IssueCaps,
+    /// Marks of `--from-live` data directories and any reachable surviving voter.
+    pub live: Vec<crate::backup::HighWaterMarks>,
+}
+
+/// What [`Store::restore_from_backup`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// The advanced id high-water marks and epoch floors: the cell manager's and `auth`'s restores use these.
+    pub marks: crate::backup::HighWaterMarks,
+    /// Cells restored.
+    pub cells: usize,
+    /// Identity links restored.
+    pub identities: usize,
+    /// Session records invalidated (not restored).
+    pub sessions_dropped: usize,
+    /// Placement locks dropped.
+    pub locks_dropped: usize,
+}
+
+/// Why a restore failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RestoreError {
+    /// The restore is not allowed here.
+    #[error("restore refused: {0}")]
+    Refused(&'static str),
+    /// The archive's content is invalid.
+    #[error("backup content: {0}")]
+    Archive(String),
+    /// Advancing ids and epochs failed (a future snapshot, or an id space would be exhausted).
+    #[error(transparent)]
+    Advance(crate::backup::RestoreError),
+    /// The store failed.
+    #[error(transparent)]
+    Store(StoreError),
 }

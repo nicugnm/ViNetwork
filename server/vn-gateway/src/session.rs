@@ -74,6 +74,10 @@ pub enum CloseReason {
     Shutdown,
     /// The authority Cell's movement ladder kicked the session (ADR-0003 §D8: 10 failures per 60 s).
     Validation,
+    /// `auth` evicted the session (bus `Evict`: a management kick, the account's session cap, an expiry).
+    Evicted,
+    /// `auth` evicted the session because its client resumed it through `/resume` (T5).
+    Resumed,
 }
 
 impl CloseReason {
@@ -94,6 +98,8 @@ impl CloseReason {
             CloseReason::UserData => 12,
             CloseReason::Shutdown => 13,
             CloseReason::Validation => 14,
+            CloseReason::Evicted => 15,
+            CloseReason::Resumed => 16,
         }
     }
 
@@ -110,7 +116,11 @@ impl CloseReason {
             | CloseReason::Full
             | CloseReason::Duplicate => KickReason::SessionRefused,
             CloseReason::Quarantine | CloseReason::Panic => KickReason::Quarantined,
-            CloseReason::ClientGone | CloseReason::Validation => KickReason::Kicked,
+            CloseReason::ClientGone | CloseReason::Validation | CloseReason::Evicted => {
+                KickReason::Kicked
+            }
+            // The session continues elsewhere: this connection is refused, the client does not retry it.
+            CloseReason::Resumed => KickReason::SessionRefused,
             CloseReason::Shutdown => KickReason::Shutdown,
         }
     }

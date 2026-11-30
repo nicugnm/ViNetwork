@@ -26,6 +26,10 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+# The host's shared monotonic clock (CLOCK_MONOTONIC) for cluster time (W3code-1): `driver::host_sample`.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["time"] }
+
 [dev-dependencies]
 proptest = { workspace = true }
 criterion = { workspace = true }
@@ -34,6 +38,10 @@ criterion = { workspace = true }
 name = "worker"
 harness = false
 required-features = ["testkit"]
+
+[[bench]]
+name = "clock"
+harness = false
 
 [lints]
 workspace = true

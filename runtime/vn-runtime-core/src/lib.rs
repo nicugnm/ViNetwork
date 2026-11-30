@@ -74,6 +74,7 @@ pub mod limits;
 pub mod manifest;
 pub mod monitor;
 pub mod provenance;
+pub mod receipt;
 pub mod reload;
 pub mod scheduler;
 pub mod schema;

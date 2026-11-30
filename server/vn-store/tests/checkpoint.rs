@@ -718,3 +718,63 @@ async fn a_restart_under_a_new_node_id_keeps_leading_on_mem_engines() {
     assert_eq!(b.replica_id(), r);
     b.shutdown().await.unwrap();
 }
+
+/// Store durability after recovery: a store partition killed without a planned stop (no durable point of its
+/// state machine, no durable `committed` index) and reopened must serve every acknowledged checkpoint as soon as
+/// `open` returns. The cell manager's sweep asks `CheckpointLatest` right after a store restart; before the fix
+/// `open` returned once a leader was elected while the last entries were still being re-applied, so the latest batch
+/// of a Cell read as an older one or as missing (the sweep then restores stale or no entities).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_partition_serves_every_acknowledged_checkpoint_as_soon_as_it_reopens() {
+    use vn_store::partition::{Partition, raft_config};
+    let k = keys();
+    let log = Arc::new(MemEngine::new());
+    let sms: Vec<Arc<MemEngine>> = (0..4).map(|_| Arc::new(MemEngine::new())).collect();
+    let mut opts = StoreOptions::new(NodeId::new(2));
+    opts.partitions = 4;
+    let store = Store::open_engines(
+        log.clone() as Arc<dyn Engine>,
+        sms.iter().map(|e| e.clone() as Arc<dyn Engine>).collect(),
+        TagKey::insecure_test_key(),
+        opts,
+    )
+    .await
+    .unwrap();
+    let replica = store.replica_id();
+    let p = store.partition_of(CELL).unwrap().id();
+    follow(&store, 1);
+    let mut last = None;
+    for i in 0..40u64 {
+        let b = batch(1, 100 + i, vec![fresh(1 + i % 3, 10.0 + i as f32)]);
+        store
+            .write_batch(WRITER, &b, &k.links, Tick::new(200))
+            .await
+            .unwrap();
+        last = Some(b);
+    }
+    let last = last.unwrap();
+    // kill -9: only what was made durable survives (the acknowledged log appends).
+    let log2: Arc<dyn Engine> = Arc::new(log.crash());
+    let sm2: Arc<dyn Engine> = Arc::new(sms[usize::from(p)].crash());
+    store.shutdown().await.unwrap();
+    let part = Partition::open(
+        p,
+        replica,
+        log2,
+        sm2,
+        TagKey::insecure_test_key(),
+        raft_config("vn-store").unwrap(),
+    )
+    .await
+    .unwrap();
+    let served = part.read(|core| {
+        core.cell(CELL)
+            .and_then(|c| c.latest.as_ref().map(|l| l.batch.tick))
+    });
+    assert_eq!(
+        served,
+        Some(last.tick),
+        "the last acknowledged checkpoint is served as soon as the partition reopens"
+    );
+    part.shutdown().await.unwrap();
+}
