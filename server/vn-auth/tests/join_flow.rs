@@ -69,6 +69,9 @@ impl Setup {
 }
 
 /// A valid Ed25519 resume public key (`/join` refuses keys that could never resume, T5).
+/// The client build these joins announce (and their Hello repeats, T4).
+const BUILD: &str = "vn-mock-client/0.0.0";
+
 fn resume_key() -> [u8; 32] {
     ed25519_dalek::SigningKey::from_bytes(&[5; 32])
         .verifying_key()
@@ -81,7 +84,7 @@ fn req(svc: &JoinService, name: &str) -> JoinRequest {
         proof: name.as_bytes().to_vec(),
         nonce: svc.nonce().unwrap(),
         resume_key: resume_key(),
-        build: "vn-mock-client/0.0.0".into(),
+        build: BUILD.into(),
         peer: "127.0.0.1".parse().unwrap(),
     }
 }
@@ -111,17 +114,36 @@ async fn dev_join_issues_a_token_the_gateway_opens() {
     assert_eq!(opened.private.client_id, g.session.get());
     // T4 + T12: the join record's MAC binds; the first gateway wins; a second bind is refused quietly.
     assert_eq!(
-        svc.session_bind(g.session, GatewayId(1), &g.token.mac)
+        svc.session_bind(g.session, GatewayId(1), &g.token.mac, BUILD)
             .map(|b| b.player),
         Ok(g.player)
     );
     assert_eq!(
-        svc.session_bind(g.session, GatewayId(2), &g.token.mac),
+        svc.session_bind(g.session, GatewayId(2), &g.token.mac, BUILD),
         Err(BindError::AlreadyBound)
     );
     assert_eq!(
-        svc.session_bind(g.session, GatewayId(1), &[0; 16]),
+        svc.session_bind(g.session, GatewayId(1), &[0; 16], BUILD),
         Err(BindError::Mismatch)
+    );
+    // T4: the Hello's build must be the one the `/join` record holds (a token replayed by another client build,
+    // or minted by a compromised gateway for a session it invents, does not bind).
+    let g3 = admitted(svc.join(req(&svc, "bot-3"), None).await);
+    assert_eq!(
+        svc.session_bind(
+            g3.session,
+            GatewayId(1),
+            &g3.token.mac,
+            "vn-mock-client/9.9.9"
+        ),
+        Err(BindError::Mismatch)
+    );
+    assert!(BindError::Mismatch.is_security_event());
+    assert_eq!(
+        svc.session_bind(g3.session, GatewayId(1), &g3.token.mac, BUILD)
+            .map(|b| b.player),
+        Ok(g3.player),
+        "a refused Hello does not burn the bind"
     );
     // Same identity again: same PlayerId, not a first join.
     let g2 = admitted(svc.join(req(&svc, "bot-1"), None).await);
@@ -408,7 +430,7 @@ async fn kick_frees_capacity() {
     s.cfg.capacity.max_players = 1;
     let (svc, _) = s.build();
     let g = admitted(svc.join(req(&svc, "a"), None).await);
-    svc.session_bind(g.session, GatewayId(3), &g.token.mac)
+    svc.session_bind(g.session, GatewayId(3), &g.token.mac, BUILD)
         .unwrap();
     assert!(svc.kick(g.session));
     assert!(!svc.kick(g.session));

@@ -46,8 +46,14 @@ async fn a_replayed_challenge_is_refused() {
     let (svc, _) = build(|_| {}, None);
     let c = Client::new(1, 2);
     let req = c.join_request(svc.nonce().unwrap());
-    assert!(matches!(svc.join(req.clone(), None).await, JoinOutcome::Admitted(_)));
-    assert!(matches!(denied(svc.join(req, None).await), Denial::Nonce(_)));
+    assert!(matches!(
+        svc.join(req.clone(), None).await,
+        JoinOutcome::Admitted(_)
+    ));
+    assert!(matches!(
+        denied(svc.join(req, None).await),
+        Denial::Nonce(_)
+    ));
 }
 
 /// A compromised `front` sees the proof and tries to bind its own resume key to the victim's identity (T5): the
@@ -103,5 +109,8 @@ async fn a_resume_nonce_does_not_satisfy_a_join() {
     let (svc, _) = build(|_| {}, None);
     let c = Client::new(1, 2);
     let req = c.join_request(svc.resume_nonce().unwrap());
-    assert!(matches!(denied(svc.join(req, None).await), Denial::Nonce(_)));
+    assert!(matches!(
+        denied(svc.join(req, None).await),
+        Denial::Nonce(_)
+    ));
 }

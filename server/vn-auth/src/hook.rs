@@ -112,8 +112,8 @@ pub enum HookDecision {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HookError {
-    /// The hook reported an error.
-    #[error("connection hook error: {0}")]
+    /// The hook reported an error (owner text; shown bounded and escaped, threat model §9 `detail`).
+    #[error("connection hook error: {}", crate::util::log_text(.0))]
     Failed(String),
     /// The hook panicked or was cancelled.
     #[error("connection hook aborted")]
@@ -166,7 +166,7 @@ impl PendingJoin {
     pub fn defer(&self, m: Message) {
         let (m, err) = m.or_default(DEFAULT_DEFER_MESSAGE);
         if let Some(e) = err {
-            tracing::warn!(target: "vn::security", r#type = "auth.hook_error", error = %e, "invalid deferral message replaced");
+            tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "correct", rule = "J3", error = %e, "invalid deferral message replaced");
         }
         self.tx.send_replace(JoinProgress::Deferred(m));
     }
@@ -298,17 +298,17 @@ pub async fn run_connection_hook(
         Ok(HookDecision::Deny(m)) => {
             let (m, err) = m.or_default(DEFAULT_DENY_MESSAGE);
             if let Some(e) = err {
-                tracing::warn!(target: "vn::security", r#type = "auth.hook_error", player = player.get(), error = %e, "invalid deny message replaced");
+                tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "correct", rule = "J3", player = player.get(), error = %e, "invalid deny message replaced");
             }
             HookOutcome::Denied(m)
         }
         Err(e) => match cfg.fail {
             FailPolicy::Open => {
-                tracing::warn!(target: "vn::security", r#type = "auth.hook_fail_open", player = player.get(), error = %e, "connection hook failed; admitting (fail = open)");
+                tracing::warn!(target: "vn::security", r#type = "auth.hook_fail_open", action = "none", rule = "J3", player = player.get(), error = %e, "connection hook failed; fail = open");
                 HookOutcome::FailedOpen(e)
             }
             FailPolicy::Closed => {
-                tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "deny", player = player.get(), error = %e, "connection hook failed; denying with retry");
+                tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "deny", rule = "J3", player = player.get(), error = %e, "connection hook failed; denying with retry");
                 HookOutcome::FailedClosed(e, Message::Text(RETRY_MESSAGE.to_owned()))
             }
         },

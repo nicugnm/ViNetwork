@@ -16,6 +16,10 @@
 //!   `Referrer-Policy: no-referrer`; no CORS headers (browsers cannot call `front` cross-origin).
 //!
 //! The source address is the TCP peer. Behind a web relay it would be the PROXY v2 address (TODO(M3), T11).
+//!
+//! **Logging.** Refusals before forwarding are pre-authentication noise: they are counted in [`FrontStats`] (for
+//! metrics) and traced at debug level, never written as security events, so a flood cannot flood the security log
+//! (threat model §9 flood control). `auth` writes the security events for what it refuses.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -38,8 +42,6 @@ use crate::limits::FrontLimits;
 use crate::rate::{SourceLimiter, source_key};
 use crate::upstream::{AuthUpstream, ForwardMeta, NonceKind, UpstreamError};
 
-/// Security-event tracing target.
-pub const SECURITY_TARGET: &str = "vn::security";
 /// How long a draining connection may take to finish after shutdown `[INVENTED]`.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(10);
 
@@ -244,11 +246,12 @@ impl FrontServer {
         let global = self.global.clone().try_acquire_owned().ok()?;
         let key = source_key(peer.ip());
         let mut t = lock(&self.sources);
-        let n = t.entry(key).or_insert(0);
-        if *n >= self.cfg.limits.per_source_connections {
+        let open = t.get(&key).copied().unwrap_or(0);
+        if open >= self.cfg.limits.per_source_connections {
+            // Never leaves an entry behind: the table only holds sources with open connections.
             return None;
         }
-        *n = n.saturating_add(1);
+        t.insert(key, open.saturating_add(1));
         drop(t);
         Some(SourceGuard {
             table: self.sources.clone(),
@@ -396,11 +399,7 @@ impl FrontServer {
         r
     }
 
-    async fn read_body(
-        &self,
-        req: Request<Incoming>,
-        peer: SocketAddr,
-    ) -> Result<Bytes, Rendered> {
+    async fn read_body(&self, req: Request<Incoming>, peer: SocketAddr) -> Result<Bytes, Rendered> {
         let max = self.cfg.limits.max_body;
         if let Some(len) = req
             .headers()
@@ -414,7 +413,10 @@ impl FrontServer {
         let limited = Limited::new(req.into_body(), max);
         match tokio::time::timeout(self.cfg.limits.body_read, limited.collect()).await {
             Ok(Ok(c)) => Ok(c.to_bytes()),
-            Ok(Err(e)) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => {
+            Ok(Err(e))
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some() =>
+            {
                 Err(self.reject(StatusCode::PAYLOAD_TOO_LARGE, "too_large", peer))
             }
             Ok(Err(_)) => Err(self.reject(StatusCode::BAD_REQUEST, "bad_request", peer)),
@@ -441,7 +443,7 @@ impl FrontServer {
             return self.reject(StatusCode::BAD_REQUEST, "bad_request", peer);
         }
         if !self.cfg.allowed_hosts.is_empty() {
-            let ok = host_of(&req).is_some_and(|h| self.cfg.allowed_hosts.iter().any(|a| *a == h));
+            let ok = host_of(&req).is_some_and(|h| self.cfg.allowed_hosts.contains(&h));
             if !ok {
                 return self.reject(StatusCode::MISDIRECTED_REQUEST, "host", peer);
             }
@@ -489,9 +491,12 @@ impl FrontServer {
         let timed_out = || UpstreamError("timed out".into());
         match parsed {
             Parsed::Nonce(kind) => {
-                match tokio::time::timeout(deadline(Duration::ZERO), self.upstream.nonce(meta, kind))
-                    .await
-                    .unwrap_or_else(|_| Err(timed_out()))
+                match tokio::time::timeout(
+                    deadline(Duration::ZERO),
+                    self.upstream.nonce(meta, kind),
+                )
+                .await
+                .unwrap_or_else(|_| Err(timed_out()))
                 {
                     Ok(n) => api::render_nonce(&n),
                     Err(e) => self.upstream_failed(&e),
@@ -530,6 +535,105 @@ impl FrontServer {
                     Err(e) => self.upstream_failed(&e),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upstream::{
+        BoxFuture, ForwardedJoin, ForwardedResume, IssuedNonce, JoinReply, ResumeReply,
+    };
+
+    struct Never;
+    impl AuthUpstream for Never {
+        fn nonce(
+            &self,
+            _: ForwardMeta,
+            _: NonceKind,
+        ) -> BoxFuture<'_, Result<IssuedNonce, UpstreamError>> {
+            Box::pin(core::future::pending())
+        }
+        fn join(
+            &self,
+            _: ForwardMeta,
+            _: ForwardedJoin,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<JoinReply, UpstreamError>> {
+            Box::pin(core::future::pending())
+        }
+        fn poll(
+            &self,
+            _: ForwardMeta,
+            _: [u8; 16],
+            _: Duration,
+        ) -> BoxFuture<'_, Result<JoinReply, UpstreamError>> {
+            Box::pin(core::future::pending())
+        }
+        fn resume(
+            &self,
+            _: ForwardMeta,
+            _: ForwardedResume,
+        ) -> BoxFuture<'_, Result<ResumeReply, UpstreamError>> {
+            Box::pin(core::future::pending())
+        }
+    }
+
+    fn server(per_source: u32, global: usize) -> FrontServer {
+        let c = rcgen::generate_simple_self_signed(vec!["front.test".to_owned()]).unwrap();
+        let key = crate::tls::load_pem(
+            c.cert.pem().as_bytes(),
+            c.signing_key.serialize_pem().as_bytes(),
+        )
+        .unwrap();
+        let tls = crate::tls::server_config(Arc::new(crate::tls::CertResolver::new(key))).unwrap();
+        let mut cfg = FrontConfig::default();
+        cfg.limits.per_source_connections = per_source;
+        cfg.limits.max_connections = global;
+        FrontServer::new(Arc::new(Never), tls, cfg)
+    }
+
+    #[test]
+    fn the_connection_table_holds_only_sources_with_open_connections() {
+        let peer: SocketAddr = "203.0.113.7:5000".parse().unwrap();
+        let same_64: SocketAddr = "[2001:db8:1:2::1]:1".parse().unwrap();
+        let other_64: SocketAddr = "[2001:db8:1:2:ffff::9]:2".parse().unwrap();
+        // A refusing cap leaves nothing behind.
+        let s = server(0, 16);
+        assert!(s.admit(peer).is_none());
+        assert!(lock(&s.sources).is_empty());
+        // Per-source counting (IPv6 by /64), released on drop.
+        let s = server(1, 16);
+        let a = s.admit(peer).unwrap();
+        assert!(s.admit(peer).is_none());
+        let b = s.admit(same_64).unwrap();
+        assert!(s.admit(other_64).is_none(), "same /64 as b");
+        assert_eq!(lock(&s.sources).len(), 2);
+        drop(a);
+        drop(b);
+        assert!(lock(&s.sources).is_empty());
+        assert!(s.admit(peer).is_some());
+        // The global cap, independent of sources.
+        let s = server(8, 1);
+        let _one = s.admit(peer).unwrap();
+        assert!(s.admit("198.51.100.1:1".parse().unwrap()).is_none());
+        assert_eq!(lock(&s.sources).len(), 1);
+    }
+
+    #[test]
+    fn routes_are_exact() {
+        assert_eq!(Route::of("/v1/join"), Some(Route::Join));
+        assert_eq!(Route::of("/v1/resume"), Some(Route::Resume));
+        for p in [
+            "/v1/join/",
+            "//v1/join",
+            "/v1/JOIN",
+            "/v1/join/nonce/x",
+            "",
+            "/",
+        ] {
+            assert_eq!(Route::of(p), None, "{p}");
         }
     }
 }

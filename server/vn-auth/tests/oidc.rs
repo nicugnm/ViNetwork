@@ -63,9 +63,8 @@ fn vector() -> HashMap<String, String> {
 impl Issuer {
     fn new() -> Self {
         let rng = SystemRandom::new();
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-                .unwrap();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .unwrap();
         let es = EcdsaKeyPair::from_pkcs8(
             &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
             pkcs8.as_ref(),
@@ -95,8 +94,10 @@ impl Issuer {
     }
 
     fn jwks(&self) -> Vec<u8> {
-        serde_json::to_vec(&json!({"keys":[self.jwk_es("es-1"), self.jwk_rsa("rsa-1"), self.jwk_ed("ed-1")]}))
-            .unwrap()
+        serde_json::to_vec(
+            &json!({"keys":[self.jwk_es("es-1"), self.jwk_rsa("rsa-1"), self.jwk_ed("ed-1")]}),
+        )
+        .unwrap()
     }
 
     /// Signs `header.claims` with the key the header's `alg` names (unknown algs get an empty signature).
@@ -107,11 +108,21 @@ impl Issuer {
             b64(&serde_json::to_vec(claims).unwrap())
         );
         let sig = match header["alg"].as_str() {
-            Some("ES256") => self.es.sign(&self.rng, si.as_bytes()).unwrap().as_ref().to_vec(),
+            Some("ES256") => self
+                .es
+                .sign(&self.rng, si.as_bytes())
+                .unwrap()
+                .as_ref()
+                .to_vec(),
             Some("RS256") => {
                 let mut s = vec![0u8; self.rsa.public().modulus_len()];
                 self.rsa
-                    .sign(&signature::RSA_PKCS1_SHA256, &self.rng, si.as_bytes(), &mut s)
+                    .sign(
+                        &signature::RSA_PKCS1_SHA256,
+                        &self.rng,
+                        si.as_bytes(),
+                        &mut s,
+                    )
                     .unwrap();
                 s
             }
@@ -173,11 +184,17 @@ fn config() -> OidcConfig {
 }
 
 fn provider(iss: &Issuer) -> OidcProvider {
-    OidcProvider::new(config(), Arc::new(StaticJwks::from_json(&iss.jwks()).unwrap())).unwrap()
+    OidcProvider::new(
+        config(),
+        Arc::new(StaticJwks::from_json(&iss.jwks()).unwrap()),
+    )
+    .unwrap()
 }
 
 async fn check(p: &OidcProvider, j: &Join, token: &str) -> Result<String, OidcError> {
-    p.check(&j.ctx(NOW), token.as_bytes()).await.map(|v| v.subject)
+    p.check(&j.ctx(NOW), token.as_bytes())
+        .await
+        .map(|v| v.subject)
 }
 
 #[tokio::test]
@@ -258,7 +275,11 @@ async fn wrong_issuer_is_refused() {
     let iss = Issuer::new();
     let p = provider(&iss);
     let j = Join::new(1);
-    for bad in ["https://evil.example.test", "https://id.example.test/", "http://id.example.test"] {
+    for bad in [
+        "https://evil.example.test",
+        "https://id.example.test/",
+        "http://id.example.test",
+    ] {
         let mut c = claims(&j);
         c["iss"] = json!(bad);
         let t = iss.sign(&header("ES256", "es-1"), &c);
@@ -290,7 +311,10 @@ async fn tokens_are_bound_to_the_join_nonce_world_and_resume_key() {
     // Another world.
     let mut ctx = j.ctx(NOW);
     ctx.world = WorldId::new(1);
-    assert_eq!(p.check(&ctx, t.as_bytes()).await.map(|_| ()), Err(OidcError::Nonce));
+    assert_eq!(
+        p.check(&ctx, t.as_bytes()).await.map(|_| ()),
+        Err(OidcError::Nonce)
+    );
     // No nonce at all.
     let mut c = claims(&j);
     c.as_object_mut().unwrap().remove("nonce");
@@ -315,7 +339,10 @@ async fn algorithm_confusion_and_header_injection_are_refused() {
         b64(br#"{"alg":"none"}"#),
         b64(&serde_json::to_vec(&c).unwrap())
     );
-    assert!(matches!(check(&p, &j, &t).await, Err(OidcError::Malformed(_))));
+    assert!(matches!(
+        check(&p, &j, &t).await,
+        Err(OidcError::Malformed(_))
+    ));
     // An algorithm the owner did not enable.
     let only_rs = OidcProvider::new(
         OidcConfig::new(ISSUER, CLIENT),
@@ -340,13 +367,19 @@ async fn algorithm_confusion_and_header_injection_are_refused() {
         let mut h = header("ES256", "es-1");
         h[k] = v;
         let t = iss.sign(&h, &c);
-        assert!(matches!(check(&p, &j, &t).await, Err(OidcError::Malformed(_))), "{k}");
+        assert!(
+            matches!(check(&p, &j, &t).await, Err(OidcError::Malformed(_))),
+            "{k}"
+        );
     }
     // Access tokens and other JWT types are not ID tokens.
     let mut h = header("ES256", "es-1");
     h["typ"] = json!("at+jwt");
     let t = iss.sign(&h, &c);
-    assert!(matches!(check(&p, &j, &t).await, Err(OidcError::Malformed(_))));
+    assert!(matches!(
+        check(&p, &j, &t).await,
+        Err(OidcError::Malformed(_))
+    ));
 }
 
 #[tokio::test]
@@ -359,7 +392,12 @@ async fn forged_tampered_and_malformed_tokens_are_refused() {
     let mut evil = claims(&j);
     evil["sub"] = json!("admin");
     let parts: Vec<&str> = t.split('.').collect();
-    let forged = format!("{}.{}.{}", parts[0], b64(&serde_json::to_vec(&evil).unwrap()), parts[2]);
+    let forged = format!(
+        "{}.{}.{}",
+        parts[0],
+        b64(&serde_json::to_vec(&evil).unwrap()),
+        parts[2]
+    );
     assert_eq!(check(&p, &j, &forged).await, Err(OidcError::Signature));
     // Signed by a key the issuer does not publish, under a published kid.
     let other = Issuer::new();
@@ -382,7 +420,10 @@ async fn forged_tampered_and_malformed_tokens_are_refused() {
         iss.ed.sign(si.as_bytes()).to_bytes()
     };
     let dup = format!("{si}.{}", b64(&sig));
-    assert!(matches!(check(&p, &j, &dup).await, Err(OidcError::Malformed(_))));
+    assert!(matches!(
+        check(&p, &j, &dup).await,
+        Err(OidcError::Malformed(_))
+    ));
     for bad in [
         "",
         "a.b",
@@ -392,7 +433,10 @@ async fn forged_tampered_and_malformed_tokens_are_refused() {
         &format!("{}.{}.{}", parts[0], parts[1], "%%%"),
         &format!("{}=.{}.{}", parts[0], parts[1], parts[2]),
     ] {
-        assert!(matches!(check(&p, &j, bad).await, Err(OidcError::Malformed(_))), "{bad:?}");
+        assert!(
+            matches!(check(&p, &j, bad).await, Err(OidcError::Malformed(_))),
+            "{bad:?}"
+        );
     }
     // Subject bounds.
     let mut c = claims(&j);
@@ -425,7 +469,11 @@ async fn independent_rs256_vector_verifies() {
     let nonce = AuthNonce(hex(&v["auth_nonce_hex"]).try_into().unwrap());
     let rk: [u8; 32] = hex(&v["resume_key_hex"]).try_into().unwrap();
     let world = WorldId::new(v["world"].parse().unwrap());
-    assert_eq!(oidc_nonce(&nonce, world, &rk), v["oidc_nonce"], "nonce derivation agrees with Python");
+    assert_eq!(
+        oidc_nonce(&nonce, world, &rk),
+        v["oidc_nonce"],
+        "nonce derivation agrees with Python"
+    );
     let ctx = ProofContext {
         world,
         nonce: &nonce,
@@ -440,7 +488,10 @@ async fn independent_rs256_vector_verifies() {
     let mut bad = v["token"].clone().into_bytes();
     let i = bad.len() - 5;
     bad[i] = if bad[i] == b'A' { b'B' } else { b'A' };
-    assert_eq!(p.check(&ctx, &bad).await.map(|_| ()), Err(OidcError::Signature));
+    assert_eq!(
+        p.check(&ctx, &bad).await.map(|_| ()),
+        Err(OidcError::Signature)
+    );
 }
 
 /// A fake `egress`: serves documents by URL and counts fetches.
@@ -512,7 +563,11 @@ async fn fetched_jwks_follows_issuer_key_rotation_with_a_rate_limited_refresh() 
     );
     let t_es = iss.sign(&header("ES256", "es-2"), &claims(&j));
     assert_eq!(check(&p, &j, &t_es).await, Err(OidcError::UnknownKey));
-    assert_eq!(egress.fetches.load(Ordering::SeqCst), 2, "refresh is rate-limited");
+    assert_eq!(
+        egress.fetches.load(Ordering::SeqCst),
+        2,
+        "refresh is rate-limited"
+    );
     // After the interval the unknown kid triggers exactly one refresh, which finds the new key.
     clock.advance(Duration::from_secs(61));
     let mut c = claims(&j);
@@ -521,7 +576,11 @@ async fn fetched_jwks_follows_issuer_key_rotation_with_a_rate_limited_refresh() 
     let t_es = iss.sign(&header("ES256", "es-2"), &c);
     let ctx_j = j.ctx(clock_now(&clock));
     assert!(p.check(&ctx_j, t_es.as_bytes()).await.is_ok());
-    assert_eq!(egress.fetches.load(Ordering::SeqCst), 3, "one JWKS refetch (discovery cached)");
+    assert_eq!(
+        egress.fetches.load(Ordering::SeqCst),
+        3,
+        "one JWKS refetch (discovery cached)"
+    );
     // Random kids cannot make auth hammer the issuer.
     for i in 0..20 {
         let t = iss.sign(&header("ES256", &format!("random-{i}")), &c);
@@ -564,12 +623,16 @@ async fn jwks_outages_serve_the_last_good_set_and_discovery_checks_the_issuer() 
     assert_eq!(src.keys(false).await.unwrap().len(), 3);
     // ... but not beyond stale_if_error.
     clock.advance(Duration::from_secs(24 * 3600));
-    assert!(matches!(src.keys(false).await, Err(JwksError::Unavailable(_))));
+    assert!(matches!(
+        src.keys(false).await,
+        Err(JwksError::Unavailable(_))
+    ));
     // Discovery naming another issuer is refused; so are non-https locations.
     let egress2 = Arc::new(FakeEgress::default());
     egress2.docs.lock().unwrap().insert(
         format!("{ISSUER}/.well-known/openid-configuration"),
-        serde_json::to_vec(&json!({"issuer": "https://evil.example.test", "jwks_uri": jwks_url})).unwrap(),
+        serde_json::to_vec(&json!({"issuer": "https://evil.example.test", "jwks_uri": jwks_url}))
+            .unwrap(),
     );
     let src2 = FetchedJwks::new(
         ISSUER,
@@ -579,7 +642,10 @@ async fn jwks_outages_serve_the_last_good_set_and_discovery_checks_the_issuer() 
         clock.clone(),
     )
     .unwrap();
-    assert!(matches!(src2.keys(false).await, Err(JwksError::Discovery(_))));
+    assert!(matches!(
+        src2.keys(false).await,
+        Err(JwksError::Discovery(_))
+    ));
     assert!(
         FetchedJwks::new(
             "http://id.example.test",

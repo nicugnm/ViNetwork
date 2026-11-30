@@ -33,15 +33,21 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] } # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+rustix = { workspace = true } # std + process (the workspace entry); secrets-directory ownership checks
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The `[identity]` section is parsed from TOML by the integrator; the tests use the real format.
+toml = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "test-util"] }
 criterion = { workspace = true }
 
 [[bench]]
 name = "token"
+harness = false
+
+[[bench]]
+name = "identity"
 harness = false
 
 [lints]

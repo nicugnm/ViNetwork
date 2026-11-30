@@ -57,7 +57,10 @@ async fn a_deferred_join_answers_pending_with_messages_then_admits() {
     let api = FrontApi::new(svc.clone(), FrontApiConfig::default());
     let c = Client::new(1, 2);
     let reply = api
-        .begin_join(c.join_request(api.join_nonce().unwrap()), Duration::from_secs(2))
+        .begin_join(
+            c.join_request(api.join_nonce().unwrap()),
+            Duration::from_secs(2),
+        )
         .await;
     let FrontJoinReply::Pending { id, progress } = reply else {
         panic!("expected pending, got {reply:?}");
@@ -72,8 +75,14 @@ async fn a_deferred_join_answers_pending_with_messages_then_admits() {
     else {
         panic!("expected pending");
     };
-    assert_eq!(progress, JoinProgress::Deferred(Message::text("Almost there…")));
-    assert!(t.elapsed() < Duration::from_secs(20), "returned on the change, not the budget");
+    assert_eq!(
+        progress,
+        JoinProgress::Deferred(Message::text("Almost there…"))
+    );
+    assert!(
+        t.elapsed() < Duration::from_secs(20),
+        "returned on the change, not the budget"
+    );
     // Then the admission.
     let mut admitted = None;
     for _ in 0..10 {
@@ -106,7 +115,10 @@ async fn a_deferred_join_can_end_in_a_denial_with_the_owners_message() {
     let api = FrontApi::new(svc.clone(), FrontApiConfig::default());
     let c = Client::new(1, 2);
     let FrontJoinReply::Pending { id, .. } = api
-        .begin_join(c.join_request(api.join_nonce().unwrap()), Duration::from_secs(1))
+        .begin_join(
+            c.join_request(api.join_nonce().unwrap()),
+            Duration::from_secs(1),
+        )
         .await
     else {
         panic!("expected pending");
@@ -131,7 +143,10 @@ async fn a_fast_join_answers_directly() {
     let api = FrontApi::new(svc, FrontApiConfig::default());
     let c = Client::new(1, 2);
     let r = api
-        .begin_join(c.join_request(api.join_nonce().unwrap()), Duration::from_secs(2))
+        .begin_join(
+            c.join_request(api.join_nonce().unwrap()),
+            Duration::from_secs(2),
+        )
         .await;
     assert!(matches!(r, FrontJoinReply::Done(JoinOutcome::Admitted(_))));
     assert!(matches!(
@@ -149,6 +164,73 @@ impl WaitlistHook for RankZero {
     ) -> BoxFuture<'static, Result<i32, String>> {
         Box::pin(async { Ok(0) })
     }
+}
+
+fn waitlisted_world(max_players: u32) -> Arc<vn_auth::JoinService> {
+    // The harness has no wait-list parameter: build the service by hand with one.
+    let clock = Arc::new(vn_auth::join::ManualClock::new(common::T0));
+    let mut providers =
+        vn_auth::identity::ProviderRegistry::new(vn_auth::identity::Profile::Production);
+    providers
+        .enable(Arc::new(vn_auth::DeviceKeyProvider::new()))
+        .unwrap();
+    let mut cfg = vn_auth::JoinConfig::new(common::WORLD, vn_auth::identity::Profile::Production);
+    cfg.capacity.max_players = max_players;
+    let deps = vn_auth::JoinDeps {
+        clock,
+        providers,
+        directory: Arc::new(vn_auth::MemoryDirectory::ephemeral(100).unwrap()),
+        addresses: Arc::new(vn_auth::join::StaticAddresses(vec![(
+            "198.51.100.1:40000".parse().unwrap(),
+            "10.0.0.1:40000".parse().unwrap(),
+        )])),
+        hook: None,
+        waitlist_hook: Some(Arc::new(RankZero)),
+        session_floor: 0,
+    };
+    Arc::new(vn_auth::JoinService::new(cfg, deps).unwrap())
+}
+
+/// J4: the wait-list position a deferred client sees follows the list as it moves (it is not frozen at entry).
+#[tokio::test]
+async fn waitlist_positions_move_up_as_players_ahead_are_admitted() {
+    let svc = waitlisted_world(1);
+    let api = FrontApi::new(svc.clone(), FrontApiConfig::default());
+    let mut first = Client::new(1, 2);
+    let g = first.join(&svc).await;
+    let (a, b) = (Client::new(3, 4), Client::new(5, 6));
+    let FrontJoinReply::Pending { id: id_a, progress } = api
+        .begin_join(
+            a.join_request(api.join_nonce().unwrap()),
+            Duration::from_millis(200),
+        )
+        .await
+    else {
+        panic!("expected pending");
+    };
+    assert_eq!(progress, JoinProgress::Waitlisted { position: 1 });
+    let FrontJoinReply::Pending { id: id_b, progress } = api
+        .begin_join(
+            b.join_request(api.join_nonce().unwrap()),
+            Duration::from_millis(200),
+        )
+        .await
+    else {
+        panic!("expected pending");
+    };
+    assert_eq!(progress, JoinProgress::Waitlisted { position: 2 });
+    // The slot frees: `a` is admitted; after the next housekeeping tick `b` is first in line.
+    svc.session_ended(g.session);
+    let FrontJoinReply::Done(JoinOutcome::Admitted(_)) =
+        api.poll_join(id_a, Duration::from_secs(5)).await
+    else {
+        panic!("a not admitted after the slot freed");
+    };
+    svc.tick();
+    let FrontJoinReply::Pending { progress, .. } = api.poll_join(id_b, Duration::ZERO).await else {
+        panic!("b still waits");
+    };
+    assert_eq!(progress, JoinProgress::Waitlisted { position: 1 });
 }
 
 #[tokio::test]
@@ -187,7 +269,10 @@ async fn a_full_world_with_a_waitlist_answers_pending_with_the_position() {
     let g = first.join(&svc).await;
     let c = Client::new(3, 4);
     let FrontJoinReply::Pending { id, progress } = api
-        .begin_join(c.join_request(api.join_nonce().unwrap()), Duration::from_millis(200))
+        .begin_join(
+            c.join_request(api.join_nonce().unwrap()),
+            Duration::from_millis(200),
+        )
         .await
     else {
         panic!("expected pending");
@@ -211,7 +296,10 @@ async fn an_uncollected_admission_ends_its_session_and_frees_the_slot() {
     let api = FrontApi::new(svc.clone(), FrontApiConfig::default());
     let c = Client::new(1, 2);
     let FrontJoinReply::Pending { .. } = api
-        .begin_join(c.join_request(api.join_nonce().unwrap()), Duration::from_secs(1))
+        .begin_join(
+            c.join_request(api.join_nonce().unwrap()),
+            Duration::from_secs(1),
+        )
         .await
     else {
         panic!("expected pending");

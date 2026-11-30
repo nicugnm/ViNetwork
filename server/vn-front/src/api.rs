@@ -146,8 +146,7 @@ fn millis(d: Duration) -> u64 {
 }
 
 fn ceil_secs(d: Duration) -> u64 {
-    d.as_secs()
-        .saturating_add(u64::from(d.subsec_nanos() > 0))
+    d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0))
 }
 
 /// The HTTP status for a refusal reason.
@@ -176,6 +175,26 @@ const KNOWN_REASONS: [&str; 10] = [
     "unknown_join",
 ];
 
+/// Longest message `front` relays (J3: plain text ≤512 B; `auth` already enforces it, this is defence in depth
+/// against an upstream that does not).
+pub const MAX_MESSAGE: usize = 512;
+
+/// `m` cut to at most [`MAX_MESSAGE`] bytes on a character boundary, without control characters other than
+/// newline and tab (plain text; the client core renders it as text, never as markup).
+pub fn bounded_message(m: &str) -> String {
+    let mut out = String::with_capacity(m.len().min(MAX_MESSAGE));
+    for c in m.chars() {
+        if c.is_control() && c != '\n' && c != '\t' {
+            continue;
+        }
+        if out.len().saturating_add(c.len_utf8()) > MAX_MESSAGE {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Renders a refusal.
 pub fn render_refusal(r: &Refusal) -> Rendered {
     let reason = KNOWN_REASONS
@@ -183,16 +202,18 @@ pub fn render_refusal(r: &Refusal) -> Rendered {
         .find(|k| **k == r.reason)
         .copied()
         .unwrap_or("unavailable");
-    let mut body = json!({"status": "denied", "reason": reason});
+    let mut body = serde_json::Map::new();
+    body.insert("status".into(), json!("denied"));
+    body.insert("reason".into(), json!(reason));
     if let Some(m) = &r.message {
-        body["message"] = json!(m);
+        body.insert("message".into(), json!(bounded_message(m)));
     }
     if let Some(d) = r.retry_after {
-        body["retry_after_ms"] = json!(millis(d));
+        body.insert("retry_after_ms".into(), json!(millis(d)));
     }
     Rendered {
         status: status_for(reason),
-        body,
+        body: Value::Object(body),
         retry_after: r.retry_after.map(ceil_secs),
     }
 }
@@ -221,7 +242,7 @@ fn admission(status: &'static str, a: &Admission) -> Value {
 fn progress(p: &Progress) -> Value {
     match p {
         Progress::Checking => json!({"kind": "checking"}),
-        Progress::Deferred(m) => json!({"kind": "deferred", "message": m}),
+        Progress::Deferred(m) => json!({"kind": "deferred", "message": bounded_message(m)}),
         Progress::Waitlisted { position } => json!({"kind": "waitlisted", "position": position}),
     }
 }
@@ -243,7 +264,10 @@ pub fn render_join(r: &JoinReply) -> Rendered {
             body: admission("admitted", a),
             retry_after: None,
         },
-        JoinReply::Pending { join_id, progress: p } => Rendered {
+        JoinReply::Pending {
+            join_id,
+            progress: p,
+        } => Rendered {
             status: StatusCode::ACCEPTED,
             body: json!({
                 "status": "pending",
@@ -295,7 +319,10 @@ mod tests {
         assert_eq!(j.proof, vec![1; 96]);
         assert_eq!(j.nonce, [2; 32]);
         assert_eq!(j.resume_key, [3; 32]);
-        assert!(parse_join(join_json(r#","admin":true"#).as_bytes()).is_err(), "unknown field");
+        assert!(
+            parse_join(join_json(r#","admin":true"#).as_bytes()).is_err(),
+            "unknown field"
+        );
         assert!(
             parse_join(join_json(r#","build":"x""#).as_bytes()).is_err(),
             "duplicate field"
@@ -305,7 +332,10 @@ mod tests {
         let padded = join_json("").replace(&b64(&[3; 32]), &format!("{}=", b64(&[3; 32])));
         assert_eq!(parse_join(padded.as_bytes()), Err(ApiError("resume_key")));
         let bad_provider = join_json("").replace("device-key", "Device Key");
-        assert_eq!(parse_join(bad_provider.as_bytes()), Err(ApiError("provider")));
+        assert_eq!(
+            parse_join(bad_provider.as_bytes()),
+            Err(ApiError("provider"))
+        );
         let bad_build = join_json("").replace("vn/1.0", "vn 1.0");
         assert_eq!(parse_join(bad_build.as_bytes()), Err(ApiError("build")));
         let huge = join_json("").replace(&b64(&[1; 96]), &b64(&vec![1; MAX_PROOF + 1]));
@@ -350,11 +380,35 @@ mod tests {
             message: Some("<script>".into()),
             retry_after: None,
         });
-        assert_eq!(r.body["reason"], "unavailable", "unknown reasons never leak");
+        assert_eq!(
+            r.body["reason"], "unavailable",
+            "unknown reasons never leak"
+        );
         assert_eq!(r.body["message"], "<script>", "plain text, JSON-escaped");
         assert_eq!(status_for("denied"), StatusCode::FORBIDDEN);
         assert_eq!(status_for("refused"), StatusCode::UNAUTHORIZED);
         assert_eq!(status_for("rate_limited"), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn relayed_messages_are_bounded_plain_text() {
+        assert_eq!(bounded_message("Whitelist only"), "Whitelist only");
+        assert_eq!(bounded_message("a\u{0}b\u{1b}[31mc\nd\te"), "ab[31mc\nd\te");
+        let long = bounded_message(&"é".repeat(400));
+        assert!(long.len() <= MAX_MESSAGE);
+        assert_eq!(
+            long.chars().count(),
+            MAX_MESSAGE / 2,
+            "cut on a character boundary"
+        );
+        let r = render_join(&JoinReply::Pending {
+            join_id: [1; 16],
+            progress: Progress::Deferred("x".repeat(2000)),
+        });
+        assert_eq!(
+            r.body["progress"]["message"].as_str().unwrap().len(),
+            MAX_MESSAGE
+        );
     }
 
     proptest! {

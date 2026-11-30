@@ -21,16 +21,21 @@
 //! | [`session`] | SessionIds, the session table and lifecycle (issued, active, linger, closed), SessionBind | T4, T12 |
 //! | [`join`] | the J2 pipeline, `/resume`, session end, the effects outbox | J2, T5 |
 //! | [`front`] | what `front` forwards to: nonces, join with deferral polling, resume | §3.1, J2-J4 |
+//! | [`config`] | the owner's `[identity]` world-config section and the provider-registry builder | J1 |
 //! | [`clock`] | wall clock (system and manual) | — |
 //! | [`secrets`] | `secrets/auth/` (0700/0600) for persisted keys | §5.7 *Secrets* |
 //!
 //! ## Role API for the integrator (`vn-server`)
 //!
-//! 1. Build a [`JoinService`] ([`JoinConfig`], [`JoinDeps`]: providers — [`DeviceKeyProvider`],
+//! 1. Build a [`JoinService`] ([`JoinConfig`], [`JoinDeps`]: providers — parse the owner's `[identity]` section
+//!    as an [`IdentitySection`] and call [`IdentitySection::build`] (built in: [`DeviceKeyProvider`],
 //!    [`oidc::OidcProvider`] with a [`oidc::StaticJwks`] or a [`oidc::FetchedJwks`] over an `egress`-backed
-//!    [`oidc::HttpsFetcher`] — the identity directory, the token address plan and the owner hooks), wrap it in a
-//!    [`front::FrontApi`] and answer `front`'s forwarded requests with it.
-//! 2. Gateways: answer `SessionBind` with [`JoinService::session_bind`] (publish the returned record first); on
+//!    [`oidc::HttpsFetcher`]) — the identity directory, the token address plan and the owner hooks), wrap it in a
+//!    [`front::FrontApi`] and answer `front`'s forwarded requests with it (`vn_front::AuthUpstream`; the reference
+//!    mapping is `server/vn-front/tests/common/mod.rs`).
+//! 2. Gateways: answer `SessionBind` with [`JoinService::session_bind`] (the token's 16-byte private MAC and the
+//!    Hello build, T4; publish the returned record first; the bus field `token_hmac` is 32 bytes wide, its
+//!    encoding of the 16-byte netcode tag is a network-architect NEEDS); on
 //!    `SessionClosed` call [`JoinService::session_closed`]; on gateway link loss or a deny-listed gateway node call
 //!    [`JoinService::gateway_lost`]; on every message or heartbeat from a gateway call
 //!    [`JoinService::gateway_seen`] (the liveness backstop, [`JoinConfig::gateway_ttl`], lingers the sessions of a
@@ -41,11 +46,15 @@
 //!    [`session::SessionEffect::Record`] as a bus `SessionRecord` and send every
 //!    [`session::SessionEffect::Evict`] as a bus `Evict` to that gateway. New receiver links get
 //!    [`JoinService::published_records`].
+//! 5. Management (operator, through `mgmt`): [`JoinService::kick`] (J5) and the runbook's "`front` is suspect"
+//!    step [`JoinService::revoke_resume_tickets`] (TMR-6: every outstanding resume ticket is void at once).
 //!
 //! ## Scope and what is deferred
 //!
 //! - TODO(M2): card messages (J3, FZ-18: needs the client card schema), receipt key sets under the attestation
-//!   root (P6), the reserved issuance share (T8), the asset-manifest digest in the session-signed resource list.
+//!   root (P6), the reserved issuance share (T8), the asset-manifest digest in the session-signed resource list,
+//!   the client-build floor at SessionBind (`auth.floor_denied`), the bus catalogue entries that carry `front`'s
+//!   requests to the `auth` child in the production layout, and an `egress` principal for JWKS fetches.
 //! - TODO(M3): relay pools with probation and attack-time replacement (T6), REBIND route tickets (T9), web-pool
 //!   per-relay caps (T11), plugin identity providers (P8), sessions and the resume-ticket key in the store.
 //!
@@ -75,6 +84,7 @@
 pub mod accounts;
 pub mod capacity;
 pub mod clock;
+pub mod config;
 pub mod front;
 pub mod hook;
 pub mod identity;
@@ -92,6 +102,7 @@ mod util;
 
 pub use accounts::{AccountId, IdentityDirectory, MemoryDirectory};
 pub use capacity::{CapacityConfig, WaitlistHook};
+pub use config::{IdentityBuild, IdentityConfigError, IdentitySection, JwksSection, OidcSection};
 pub use front::{FrontApi, FrontApiConfig, FrontJoinReply, JoinId};
 pub use hook::{
     ConnectionHook, FailPolicy, HookConfig, HookDecision, HookError, HookRequest, JoinProgress,

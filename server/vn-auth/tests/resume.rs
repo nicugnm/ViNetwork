@@ -47,7 +47,9 @@ async fn resume_after_disconnect_gives_a_fresh_token_for_the_same_session() {
     let (svc, _) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    let bound = svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    let bound = svc
+        .session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     assert_eq!(bound.record.status, SessionStatus::Active);
     assert!(svc.session_closed(g.session, GW1));
     assert_eq!(
@@ -60,9 +62,12 @@ async fn resume_after_disconnect_gives_a_fresh_token_for_the_same_session() {
     let opened = svc.open_token(&r.token.bytes[..]).unwrap();
     assert_eq!(opened.user.session, g.session);
     // The old token's MAC no longer binds; the new one binds on another gateway.
-    assert!(svc.session_bind(g.session, GW2, &g.token.mac).is_err());
+    assert!(
+        svc.session_bind(g.session, GW2, &g.token.mac, common::BUILD)
+            .is_err()
+    );
     assert_eq!(
-        svc.session_bind(g.session, GW2, &r.token.mac)
+        svc.session_bind(g.session, GW2, &r.token.mac, common::BUILD)
             .unwrap()
             .player,
         g.player
@@ -81,7 +86,8 @@ async fn pop_resume_replay_attempts_all_fail() {
     let (svc, _) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     svc.session_closed(g.session, GW1);
     let next = key(3);
     let captured = c.resume_request(svc.resume_nonce().unwrap(), &next);
@@ -134,7 +140,8 @@ async fn pop_resume_replay_attempts_all_fail() {
         ResumeDenial::Session(ResumeRefusal::NotResumable)
     );
     // Once the new token binds, the old ticket is still spent.
-    svc.session_bind(g.session, GW2, &r.token.mac).unwrap();
+    svc.session_bind(g.session, GW2, &r.token.mac, common::BUILD)
+        .unwrap();
     let mut old = captured;
     old.nonce = svc.resume_nonce().unwrap();
     old.next_key = key(78).verifying_key().to_bytes();
@@ -152,7 +159,8 @@ async fn nonces_tickets_and_keys_are_checked() {
     let (svc, clock) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     // A join nonce does not satisfy a resume.
     let req = c.resume_request(svc.nonce().unwrap(), &key(3));
     assert!(matches!(refused(svc.resume(req)), ResumeDenial::Nonce(_)));
@@ -163,19 +171,31 @@ async fn nonces_tickets_and_keys_are_checked() {
     // A truncated ticket, a weak or unchanged next key.
     let mut req = c.resume_request(svc.resume_nonce().unwrap(), &key(3));
     req.ticket.pop();
-    assert!(matches!(refused(svc.resume(req)), ResumeDenial::BadRequest(_)));
+    assert!(matches!(
+        refused(svc.resume(req)),
+        ResumeDenial::BadRequest(_)
+    ));
     let mut req = c.resume_request(svc.resume_nonce().unwrap(), &key(3));
     let mut weak = [0u8; 32];
     weak[0] = 1;
     req.next_key = weak;
-    assert!(matches!(refused(svc.resume(req)), ResumeDenial::BadRequest(_)));
+    assert!(matches!(
+        refused(svc.resume(req)),
+        ResumeDenial::BadRequest(_)
+    ));
     let same = c.resume.clone();
     let req = c.resume_request(svc.resume_nonce().unwrap(), &same);
-    assert!(matches!(refused(svc.resume(req)), ResumeDenial::BadRequest(_)));
+    assert!(matches!(
+        refused(svc.resume(req)),
+        ResumeDenial::BadRequest(_)
+    ));
     // A ticket from another world's auth.
     let (other, _) = build(|cfg| cfg.world = vn_types::WorldId::new(1), None);
     let req = c.resume_request(other.resume_nonce().unwrap(), &key(3));
-    assert!(matches!(refused(other.resume(req)), ResumeDenial::Ticket(_)));
+    assert!(matches!(
+        refused(other.resume(req)),
+        ResumeDenial::Ticket(_)
+    ));
     // An expired ticket (24 h).
     clock.advance(Duration::from_secs(24 * 3600));
     let req = c.resume_request(svc.resume_nonce().unwrap(), &key(3));
@@ -190,7 +210,8 @@ async fn resuming_an_active_session_evicts_its_old_gateway() {
     let (svc, _) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     let _ = c.resume(&svc, 3);
     let fx = svc.drain_effects();
     assert!(fx.contains(&SessionEffect::Evict(vn_auth::Eviction {
@@ -199,7 +220,11 @@ async fn resuming_an_active_session_evicts_its_old_gateway() {
         reason: EvictionReason::Resumed,
     })));
     assert_eq!(records(&fx), vec![(g.session.get(), SessionStatus::Linger)]);
-    assert_eq!(svc.bound_gateway(g.session), None, "GW1's inputs are no longer accepted");
+    assert_eq!(
+        svc.bound_gateway(g.session),
+        None,
+        "GW1's inputs are no longer accepted"
+    );
 }
 
 /// TMR-6 runbook: when `front` is suspect, the resume-ticket key is revoked and every outstanding ticket is void.
@@ -208,7 +233,8 @@ async fn revoking_the_resume_ticket_key_voids_outstanding_tickets() {
     let (svc, _) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     svc.revoke_resume_tickets().unwrap();
     let req = c.resume_request(svc.resume_nonce().unwrap(), &key(3));
     assert_eq!(
@@ -218,7 +244,8 @@ async fn revoking_the_resume_ticket_key_voids_outstanding_tickets() {
     // A fresh /join works and its ticket resumes.
     let mut c2 = Client::new(1, 5);
     let g2 = c2.join(&svc).await;
-    svc.session_bind(g2.session, GW1, &g2.token.mac).unwrap();
+    svc.session_bind(g2.session, GW1, &g2.token.mac, common::BUILD)
+        .unwrap();
     assert_eq!(c2.resume(&svc, 6).session, g2.session);
 }
 
@@ -227,11 +254,13 @@ async fn daily_ticket_key_rotation_keeps_outstanding_tickets_valid() {
     let (svc, clock) = build(|cfg| cfg.gateway_ttl = None, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     // 23 h later the client resumes (fresh 24 h ticket), then the daily rotation happens.
     clock.advance(Duration::from_secs(23 * 3600));
     let r = c.resume(&svc, 3);
-    svc.session_bind(g.session, GW2, &r.token.mac).unwrap();
+    svc.session_bind(g.session, GW2, &r.token.mac, common::BUILD)
+        .unwrap();
     clock.advance(Duration::from_secs(3600));
     let report = svc.tick();
     assert!(
@@ -242,7 +271,11 @@ async fn daily_ticket_key_rotation_keeps_outstanding_tickets_valid() {
         "{:?}",
         report.resume_rotation
     );
-    assert_eq!(c.resume(&svc, 4).session, g.session, "overlap keeps the ticket valid");
+    assert_eq!(
+        c.resume(&svc, 4).session,
+        g.session,
+        "overlap keeps the ticket valid"
+    );
 }
 
 #[tokio::test]
@@ -250,7 +283,8 @@ async fn lingering_ends_and_then_resume_and_bind_are_refused() {
     let (svc, clock) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     svc.gateway_seen(GW1);
     svc.session_closed(g.session, GW1);
     svc.drain_effects();
@@ -275,7 +309,8 @@ async fn a_kicked_session_cannot_resume() {
     let (svc, _) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     assert!(svc.kick(g.session));
     let req = c.resume_request(svc.resume_nonce().unwrap(), &key(3));
     assert_eq!(
@@ -300,7 +335,8 @@ async fn closed_sessions_free_their_rows_so_the_table_never_fills() {
     for round in 0..10u8 {
         let mut c = Client::new(100 + round, 2);
         let g = c.join(&svc).await;
-        svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+        svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+            .unwrap();
         svc.gateway_seen(GW1);
         assert!(svc.session_closed(g.session, GW1));
         clock.advance(Duration::from_secs(31));
@@ -329,7 +365,8 @@ async fn an_unused_token_frees_its_session_after_the_bind_deadline() {
     clock.advance(Duration::from_secs(41)); // token 30 s + bind grace 10 s
     assert_eq!(svc.tick().expired, 1);
     assert!(
-        svc.session_bind(g.session, GW1, &g.token.mac).is_err(),
+        svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+            .is_err(),
         "too late"
     );
     other.join(&svc).await;
@@ -344,7 +381,8 @@ async fn sessions_of_a_lost_gateway_linger_and_resume_onto_its_replacement() {
     let (svc, _) = build(|_| {}, None);
     let mut c = Client::new(1, 2);
     let g = c.join(&svc).await;
-    svc.session_bind(g.session, GW1, &g.token.mac).unwrap();
+    svc.session_bind(g.session, GW1, &g.token.mac, common::BUILD)
+        .unwrap();
     assert_eq!(svc.gateway_lost(GW1), 1);
     assert_eq!(
         records(&svc.drain_effects()),
@@ -352,7 +390,10 @@ async fn sessions_of_a_lost_gateway_linger_and_resume_onto_its_replacement() {
     );
     let r = c.resume(&svc, 3);
     let replacement = GatewayId(99);
-    assert!(svc.session_bind(g.session, replacement, &r.token.mac).is_ok());
+    assert!(
+        svc.session_bind(g.session, replacement, &r.token.mac, common::BUILD)
+            .is_ok()
+    );
     assert_eq!(svc.bound_gateway(g.session), Some(replacement));
 }
 
@@ -363,8 +404,10 @@ async fn gateway_liveness_backstop_and_reconcile() {
     let mut b = Client::new(3, 4);
     let ga = a.join(&svc).await;
     let gb = b.join(&svc).await;
-    svc.session_bind(ga.session, GW1, &ga.token.mac).unwrap();
-    svc.session_bind(gb.session, GW2, &gb.token.mac).unwrap();
+    svc.session_bind(ga.session, GW1, &ga.token.mac, common::BUILD)
+        .unwrap();
+    svc.session_bind(gb.session, GW2, &gb.token.mac, common::BUILD)
+        .unwrap();
     // GW2 reports it no longer has b's session (its SessionClosed was lost).
     let live: HashSet<_> = HashSet::new();
     assert_eq!(svc.gateway_sessions(GW2, &live), 1);
@@ -377,7 +420,8 @@ async fn gateway_liveness_backstop_and_reconcile() {
     // A gateway can only close its own sessions.
     let mut c = Client::new(5, 6);
     let gc = c.join(&svc).await;
-    svc.session_bind(gc.session, GW2, &gc.token.mac).unwrap();
+    svc.session_bind(gc.session, GW2, &gc.token.mac, common::BUILD)
+        .unwrap();
     assert!(!svc.session_closed(gc.session, GW1));
     assert_eq!(svc.bound_gateway(gc.session), Some(GW2));
 }
@@ -387,7 +431,8 @@ async fn a_newer_join_supersedes_the_accounts_oldest_session() {
     let (svc, _) = build(|cfg| cfg.max_sessions_per_account = 1, None);
     let mut first = Client::new(1, 2);
     let g1 = first.join(&svc).await;
-    svc.session_bind(g1.session, GW1, &g1.token.mac).unwrap();
+    svc.session_bind(g1.session, GW1, &g1.token.mac, common::BUILD)
+        .unwrap();
     // The same device key joins again (another PC with the same identity, or a crash and rejoin).
     let mut again = Client::new(1, 3);
     let g2 = again.join(&svc).await;
@@ -397,9 +442,15 @@ async fn a_newer_join_supersedes_the_accounts_oldest_session() {
         gateway: GW1,
         reason: EvictionReason::Superseded,
     })));
-    assert_eq!(records(&fx), vec![(g1.session.get(), SessionStatus::Closed)]);
+    assert_eq!(
+        records(&fx),
+        vec![(g1.session.get(), SessionStatus::Closed)]
+    );
     assert_eq!(svc.session_count(), 1);
-    assert!(svc.session_bind(g2.session, GW1, &g2.token.mac).is_ok());
+    assert!(
+        svc.session_bind(g2.session, GW1, &g2.token.mac, common::BUILD)
+            .is_ok()
+    );
     // The superseded session's ticket no longer resumes.
     let req = first.resume_request(svc.resume_nonce().unwrap(), &key(9));
     assert_eq!(

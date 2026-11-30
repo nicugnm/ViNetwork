@@ -34,6 +34,24 @@ pub fn b64url_decode(s: &[u8], max_out: usize) -> Option<Vec<u8>> {
     (v.len() <= max_out).then_some(v)
 }
 
+/// Longest untrusted text put into a log line (threat model §9: "client-supplied text escaped and ≤256 B").
+pub const MAX_LOG_TEXT: usize = 256;
+
+/// `s` escaped (control characters, quotes and backslashes as Rust escapes) and cut to at most
+/// [`MAX_LOG_TEXT`] bytes on a character boundary, with `…` when cut.
+pub fn log_text(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let esc: String = c.escape_debug().collect();
+        if out.len().saturating_add(esc.len()) > MAX_LOG_TEXT {
+            out.push('…');
+            break;
+        }
+        out.push_str(&esc);
+    }
+    out
+}
+
 /// Constant-time equality of two byte strings (length is not secret).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -62,6 +80,10 @@ mod tests {
             b64url_decode(&[b'A'; 100], 3).is_none(),
             "refused before decoding"
         );
+        assert_eq!(log_text("a\nb\"c"), "a\\nb\\\"c");
+        let long = log_text(&"é".repeat(500));
+        assert!(long.len() <= MAX_LOG_TEXT + '…'.len_utf8());
+        assert!(long.ends_with('…'));
         assert!(ct_eq(b"ab", b"ab"));
         assert!(!ct_eq(b"ab", b"ac"));
         assert!(!ct_eq(b"ab", b"abc"));

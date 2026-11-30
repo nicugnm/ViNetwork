@@ -8,14 +8,17 @@
 //!
 //! The gate counts *slots*: live sessions plus unexpired reservations. All operations are O(log n) or O(n) in the
 //! bounded wait-list ([`CapacityConfig::max_waitlist`]); a full wait-list answers `world_full` like a world without
-//! a hook.
+//! a hook. Waiting clients see their position move: [`CapacityGate::refresh_positions`] re-publishes every
+//! position in one ordered pass per housekeeping tick.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use vn_types::{PlayerId, SessionId, UnixMillis};
 
+use crate::hook::JoinProgress;
 use crate::identity::BoxFuture;
 
 /// Reservation lifetime (J4: ≤60 s `[INVENTED]`).
@@ -101,6 +104,8 @@ struct Waiter {
     since: UnixMillis,
     rank: i32,
     tx: oneshot::Sender<(ReservationId, UnixMillis)>,
+    /// Where the login path watches this join's progress (J2: the position is shown at login).
+    progress: Option<Arc<watch::Sender<JoinProgress>>>,
 }
 
 /// The capacity gate.
@@ -205,6 +210,7 @@ impl CapacityGate {
                             since: now,
                             rank,
                             tx,
+                            progress: None,
                         },
                     ),
                 );
@@ -250,6 +256,39 @@ impl CapacityGate {
             self.sessions = self.sessions.saturating_sub(1);
             self.admit_waiters(now);
         }
+    }
+
+    /// Publishes `ticket`'s position into `progress` now and on every [`CapacityGate::refresh_positions`].
+    pub fn watch_position(
+        &mut self,
+        ticket: WaitTicket,
+        progress: Arc<watch::Sender<JoinProgress>>,
+    ) {
+        let Some(position) = self.position(ticket) else {
+            return;
+        };
+        if let Some((_, w)) = self.waiters.get_mut(&ticket) {
+            publish_position(&progress, position);
+            w.progress = Some(progress);
+        }
+    }
+
+    /// Re-publishes every watched waiter's position in one ordered pass (O(n); run once per housekeeping tick).
+    /// Returns how many positions changed.
+    pub fn refresh_positions(&mut self) -> usize {
+        let mut changed = 0usize;
+        for (i, ticket) in self.queue.values().enumerate() {
+            let Some((_, w)) = self.waiters.get(ticket) else {
+                continue;
+            };
+            let (Some(p), Ok(ahead)) = (&w.progress, u32::try_from(i)) else {
+                continue;
+            };
+            if publish_position(p, ahead.saturating_add(1)) {
+                changed = changed.saturating_add(1);
+            }
+        }
+        changed
     }
 
     /// Leaves the wait-list (client gave up).
@@ -310,6 +349,19 @@ impl CapacityGate {
     }
 }
 
+/// Sets `progress` to `Waitlisted{position}`; true if it changed.
+fn publish_position(progress: &watch::Sender<JoinProgress>, position: u32) -> bool {
+    progress.send_if_modified(|p| {
+        let next = JoinProgress::Waitlisted { position };
+        if *p == next {
+            false
+        } else {
+            *p = next;
+            true
+        }
+    })
+}
+
 /// Asks the owner's wait-list hook for a rank, with the J3 decision timeout; a failing hook ranks last.
 pub async fn rank_with_hook(
     hook: &dyn WaitlistHook,
@@ -321,7 +373,7 @@ pub async fn rank_with_hook(
     match tokio::time::timeout(timeout, task).await {
         Ok(Ok(Ok(rank))) => rank,
         other => {
-            tracing::warn!(target: "vn::security", r#type = "auth.hook_error", player = player.get(), ok = matches!(other, Ok(Ok(_))), "wait-list hook failed; ranking last");
+            tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "correct", rule = "J4", player = player.get(), ok = matches!(other, Ok(Ok(_))), "wait-list hook failed; ranking last");
             i32::MAX
         }
     }
@@ -413,6 +465,37 @@ mod tests {
             }
         }
         assert_eq!(order, vec![3, 5, 2, 4]);
+    }
+
+    #[test]
+    fn watched_positions_follow_the_list_in_one_pass() {
+        let mut g = gate(1);
+        let r = reserve(&mut g, 1);
+        assert!(g.commit(r, s(1), T0));
+        let mut waiting = Vec::new();
+        for (n, rank) in [(2u64, 5), (3, 5), (4, 1)] {
+            let Admission::Waitlisted { ticket, admitted } = g.request(p(n), Some(rank), T0) else {
+                panic!("expected the wait-list");
+            };
+            let (tx, rx) = watch::channel(JoinProgress::Checking);
+            g.watch_position(ticket, Arc::new(tx));
+            waiting.push((n, ticket, admitted, rx));
+        }
+        let pos = |w: &(u64, WaitTicket, _, watch::Receiver<JoinProgress>)| w.3.borrow().clone();
+        // At entry each sees its position at that moment; the rank-1 newcomer went ahead of both.
+        assert_eq!(pos(&waiting[0]), JoinProgress::Waitlisted { position: 1 });
+        assert_eq!(pos(&waiting[1]), JoinProgress::Waitlisted { position: 2 });
+        assert_eq!(pos(&waiting[2]), JoinProgress::Waitlisted { position: 1 });
+        assert_eq!(g.refresh_positions(), 2, "players 2 and 3 moved back");
+        assert_eq!(pos(&waiting[0]), JoinProgress::Waitlisted { position: 2 });
+        assert_eq!(pos(&waiting[1]), JoinProgress::Waitlisted { position: 3 });
+        // Player 4 is admitted; the others move up on the next refresh, and an unchanged list changes nothing.
+        g.session_ended(s(1), T0);
+        assert!(waiting[2].2.try_recv().is_ok());
+        assert_eq!(g.refresh_positions(), 2);
+        assert_eq!(pos(&waiting[0]), JoinProgress::Waitlisted { position: 1 });
+        assert_eq!(pos(&waiting[1]), JoinProgress::Waitlisted { position: 2 });
+        assert_eq!(g.refresh_positions(), 0);
     }
 
     #[test]

@@ -184,8 +184,8 @@ pub enum BindError {
     /// Unknown session (never issued or ended): security event (a gateway asserted a session `auth` never made).
     #[error("unknown session")]
     Unknown,
-    /// Token MAC differs from the `/join` record (T4): security event.
-    #[error("token does not match the join record")]
+    /// Token MAC or Hello build differs from the `/join` record (T4): security event.
+    #[error("token or Hello does not match the join record")]
     Mismatch,
     /// Already bound to a gateway, or not waiting for a bind (T12): refused **without** a security event; that
     /// gateway frees the slot.
@@ -307,11 +307,13 @@ impl SessionTable {
         session: SessionId,
         gateway: GatewayId,
         token_mac: &[u8; MAC_BYTES],
+        hello_build: &str,
         now: UnixMillis,
     ) -> Result<SessionChange, BindError> {
         let version = self.version.saturating_add(1);
         let rec = self.map.get_mut(&session).ok_or(BindError::Unknown)?;
-        if !crate::util::ct_eq(&rec.token_mac, token_mac) {
+        // T4: the token's private MAC and the Hello's build must both match the `/join` (or `/resume`) record.
+        if !crate::util::ct_eq(&rec.token_mac, token_mac) || rec.build != hello_build {
             return Err(BindError::Mismatch);
         }
         match rec.phase {
@@ -570,14 +572,14 @@ mod tests {
         assert_eq!(t.insert(rec(1)), Err(SessionError::Duplicate));
         let s = sid(1);
         assert_eq!(
-            t.bind(s, GatewayId(1), &[8; 16], T0).map(|_| ()),
+            t.bind(s, GatewayId(1), &[8; 16], "1", T0).map(|_| ()),
             Err(BindError::Mismatch)
         );
         assert!(BindError::Mismatch.is_security_event());
-        let c = t.bind(s, GatewayId(1), &[7; 16], T0).unwrap();
+        let c = t.bind(s, GatewayId(1), &[7; 16], "1", T0).unwrap();
         assert_eq!(c.status, SessionStatus::Active);
         assert_eq!(c.gateway, Some(GatewayId(1)));
-        let again = t.bind(s, GatewayId(2), &[7; 16], T0).map(|_| ());
+        let again = t.bind(s, GatewayId(2), &[7; 16], "1", T0).map(|_| ());
         assert_eq!(again, Err(BindError::AlreadyBound));
         assert!(
             !BindError::AlreadyBound.is_security_event(),
@@ -585,7 +587,7 @@ mod tests {
         );
         assert_eq!(t.bound_gateway(s), Some(GatewayId(1)));
         assert_eq!(
-            t.bind(sid(2), GatewayId(1), &[7; 16], T0).map(|_| ()),
+            t.bind(sid(2), GatewayId(1), &[7; 16], "1", T0).map(|_| ()),
             Err(BindError::Unknown)
         );
         assert!(t.end(s).is_some());
@@ -598,7 +600,8 @@ mod tests {
         t.insert(rec(1)).unwrap();
         let late = T0.saturating_add(Duration::from_secs(40));
         assert_eq!(
-            t.bind(sid(1), GatewayId(1), &[7; 16], late).map(|_| ()),
+            t.bind(sid(1), GatewayId(1), &[7; 16], "1", late)
+                .map(|_| ()),
             Err(BindError::Expired)
         );
         assert!(!BindError::Expired.is_security_event());
@@ -612,7 +615,10 @@ mod tests {
     fn close_lingers_then_ends_and_only_the_bound_gateway_may_close() {
         let mut t = SessionTable::new(4);
         t.insert(rec(1)).unwrap();
-        let v_bind = t.bind(sid(1), GatewayId(1), &[7; 16], T0).unwrap().version;
+        let v_bind = t
+            .bind(sid(1), GatewayId(1), &[7; 16], "1", T0)
+            .unwrap()
+            .version;
         assert_eq!(t.close(sid(1), GatewayId(9), T0, DEFAULT_LINGER), None);
         let c = t.close(sid(1), GatewayId(1), T0, DEFAULT_LINGER).unwrap();
         assert_eq!(c.status, SessionStatus::Linger);
@@ -639,9 +645,9 @@ mod tests {
         for n in 1..=4 {
             t.insert(rec(n)).unwrap();
         }
-        t.bind(sid(1), GatewayId(1), &[7; 16], T0).unwrap();
-        t.bind(sid(2), GatewayId(1), &[7; 16], T0).unwrap();
-        t.bind(sid(3), GatewayId(2), &[7; 16], T0).unwrap();
+        t.bind(sid(1), GatewayId(1), &[7; 16], "1", T0).unwrap();
+        t.bind(sid(2), GatewayId(1), &[7; 16], "1", T0).unwrap();
+        t.bind(sid(3), GatewayId(2), &[7; 16], "1", T0).unwrap();
         let lost = t.gateway_lost(GatewayId(1), T0, DEFAULT_LINGER);
         assert_eq!(lost.len(), 2);
         assert!(lost.iter().all(|c| c.status == SessionStatus::Linger));
@@ -665,7 +671,7 @@ mod tests {
     fn resume_is_single_use_and_evicts_the_old_gateway() {
         let mut t = SessionTable::new(4);
         t.insert(rec(1)).unwrap();
-        t.bind(sid(1), GatewayId(1), &[7; 16], T0).unwrap();
+        t.bind(sid(1), GatewayId(1), &[7; 16], "1", T0).unwrap();
         assert_eq!(
             t.check_resume(sid(1), &[9; 16], &[1; 32]).map(|_| ()),
             Err(ResumeRefusal::TicketSpent)
@@ -700,11 +706,11 @@ mod tests {
             Err(ResumeRefusal::NotResumable)
         );
         assert_eq!(
-            t.bind(sid(1), GatewayId(2), &[7; 16], T0).map(|_| ()),
+            t.bind(sid(1), GatewayId(2), &[7; 16], "1", T0).map(|_| ()),
             Err(BindError::Mismatch),
             "the old token no longer binds"
         );
-        assert!(t.bind(sid(1), GatewayId(2), &[8; 16], T0).is_ok());
+        assert!(t.bind(sid(1), GatewayId(2), &[8; 16], "1", T0).is_ok());
         assert_eq!(t.bound_gateway(sid(1)), Some(GatewayId(2)));
         assert_eq!(
             t.check_resume(sid(1), &[4; 16], &[3; 32])

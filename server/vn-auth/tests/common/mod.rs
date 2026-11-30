@@ -19,6 +19,8 @@ use vn_types::{UnixMillis, WorldId};
 
 pub const WORLD: WorldId = WorldId::new(0x5157);
 pub const T0: UnixMillis = UnixMillis::new(1_800_000_000_000);
+/// The client build of every join here (and of its Hello at SessionBind, T4).
+pub const BUILD: &str = "vn-client/1.0.0";
 
 pub fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -79,7 +81,7 @@ impl Client {
             proof,
             nonce,
             resume_key: rk,
-            build: "vn-client/1.0.0".into(),
+            build: BUILD.into(),
             peer: "203.0.113.20".parse().unwrap(),
         }
     }

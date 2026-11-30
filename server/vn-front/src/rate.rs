@@ -77,10 +77,9 @@ impl SourceLimiter {
             let (burst, rate) = (self.burst_milli, self.rate_milli_per_s);
             self.buckets.retain(|_, b| {
                 let elapsed = now.saturating_duration_since(b.at);
-                let add = u64::try_from(
-                    elapsed.as_millis().saturating_mul(u128::from(rate)) / 1000,
-                )
-                .unwrap_or(u64::MAX);
+                let add =
+                    u64::try_from(elapsed.as_millis().saturating_mul(u128::from(rate)) / 1000)
+                        .unwrap_or(u64::MAX);
                 b.milli.saturating_add(add) < burst
             });
             if self.buckets.len() >= self.max {
@@ -100,9 +99,7 @@ impl SourceLimiter {
             let ms = if self.rate_milli_per_s == 0 {
                 60_000
             } else {
-                missing
-                    .saturating_mul(1000)
-                    .div_ceil(self.rate_milli_per_s)
+                missing.saturating_mul(1000).div_ceil(self.rate_milli_per_s)
             };
             Err(Duration::from_millis(ms))
         };
@@ -160,9 +157,15 @@ mod tests {
         let mut l = SourceLimiter::new(1, 1, 2);
         l.allow("10.0.0.1".parse().unwrap(), t0).unwrap();
         l.allow("10.0.0.2".parse().unwrap(), t0).unwrap();
-        assert!(l.allow("10.0.0.3".parse().unwrap(), t0).is_err(), "table full of busy sources");
+        assert!(
+            l.allow("10.0.0.3".parse().unwrap(), t0).is_err(),
+            "table full of busy sources"
+        );
         // After the buckets refill, idle sources are pruned and the newcomer fits.
-        assert!(l.allow("10.0.0.3".parse().unwrap(), t0 + Duration::from_secs(2)).is_ok());
+        assert!(
+            l.allow("10.0.0.3".parse().unwrap(), t0 + Duration::from_secs(2))
+                .is_ok()
+        );
         assert!(l.len() <= 2);
     }
 }

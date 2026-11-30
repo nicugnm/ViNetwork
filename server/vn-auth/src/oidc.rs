@@ -48,7 +48,6 @@ use crate::identity::{
     BoxFuture, Claim, IdentityError, IdentityProvider, MAX_CLAIMS, MAX_PROVIDER_ID, Profile,
     ProofContext, VerifiedIdentity,
 };
-use crate::join::SECURITY_TARGET;
 use crate::nonce::AuthNonce;
 use crate::util::{b64url_decode, b64url_encode, ct_eq};
 
@@ -1008,13 +1007,12 @@ impl IdentityProvider for OidcProvider {
                     claims: v.claims,
                 }),
                 Err(e) => {
+                    // The join pipeline writes the security event (`auth.join_denied`, rule J1); this trace keeps
+                    // the OIDC detail (never token contents).
                     tracing::info!(
-                        target: SECURITY_TARGET,
-                        r#type = "auth.identity_refused",
-                        action = "deny",
                         provider = %self.cfg.id,
                         reason = e.reason(),
-                        "OIDC ID token refused"
+                        "auth: OIDC ID token refused"
                     );
                     Err(e.identity_error())
                 }

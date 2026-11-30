@@ -13,7 +13,6 @@ publish.workspace = true
 # B2: a role crate depends only on core/*, runtime/* and vn-bus; `front` never links `auth` (it forwards parsed
 # requests through the `AuthUpstream` seam the vn-server integrator implements).
 [dependencies]
-vn-types = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
@@ -32,6 +31,7 @@ http-body-util = { workspace = true }
 [dev-dependencies]
 # Dev-only edges (arch-lint ignores them): the HTTPS tests drive a real `auth` behind the seam.
 vn-auth = { workspace = true }
+vn-types = { workspace = true }
 ed25519-dalek = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }

@@ -249,6 +249,17 @@ impl Denial {
         }
     }
 
+    /// The governing clause, for the security event's `rule` field (threat model §9).
+    pub fn rule(&self) -> &'static str {
+        match self {
+            Denial::BadRequest(_) | Denial::Unavailable => "J2",
+            Denial::RateLimited { .. } => "T8",
+            Denial::Nonce(_) | Denial::Identity(_) => "J1",
+            Denial::WorldFull { .. } => "J4",
+            Denial::Owner(_) | Denial::HookFailed(_) => "J3",
+        }
+    }
+
     /// The retry hint, if any.
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -661,6 +672,7 @@ impl JoinService {
             target: SECURITY_TARGET,
             r#type = "auth.join_denied",
             action = "deny",
+            rule = d.rule(),
             reason = d.wire_reason(),
             player = player.map(|p| p.get()),
             "join denied"
@@ -755,8 +767,9 @@ impl JoinService {
                     } else {
                         tracing::warn!(
                             target: SECURITY_TARGET,
-                            r#type = "auth.hook_fail_open_refused",
+                            r#type = "auth.hook_fail_open",
                             action = "deny",
+                            rule = "F-1",
                             player = player.get(),
                             "fail = open admits only accounts the hook accepted recently (F-1)"
                         );
@@ -782,7 +795,7 @@ impl JoinService {
     }
 
     fn limited(&self, l: Limited, player: Option<PlayerId>) -> JoinOutcome {
-        tracing::info!(target: SECURITY_TARGET, r#type = "auth.issuance_cap", action = "deny", cap = %l, player = player.map(|p| p.get()), "issuance cap");
+        tracing::info!(target: SECURITY_TARGET, r#type = "auth.issuance_cap", action = "deny", rule = "T8", cap = %l, player = player.map(|p| p.get()), "issuance cap");
         JoinOutcome::Denied(Self::limited_denial(l))
     }
 
@@ -816,9 +829,8 @@ impl JoinService {
             Admission::Reserved { id, .. } => Ok(id),
             Admission::Full { retry_after } => Err(Denial::WorldFull { retry_after }),
             Admission::Waitlisted { ticket, admitted } => {
-                if let Some(position) = lock(&self.capacity).position(ticket) {
-                    progress.send_replace(JoinProgress::Waitlisted { position });
-                }
+                // The position is published now and refreshed by `tick` as the list moves (J4).
+                lock(&self.capacity).watch_position(ticket, progress.clone());
                 let max_wait = lock(&self.capacity).config().max_wait;
                 match tokio::time::timeout(max_wait, admitted).await {
                     Ok(Ok((id, _))) => Ok(id),
@@ -865,7 +877,11 @@ impl JoinService {
         let mut effects = Vec::new();
         for (rec, change) in ended {
             lock(&self.capacity).session_ended(rec.session, now);
-            tracing::info!(target: SECURITY_TARGET, r#type = "auth.session_superseded", action = "close", session = rec.session.get(), player = rec.player.get(), "session superseded by a newer join of the same account");
+            tracing::info!(
+                session = rec.session.get(),
+                player = rec.player.get(),
+                "auth: session superseded by a newer join of the same account"
+            );
             if let (SessionPhase::Active, Some(g)) = (rec.phase, rec.gateway) {
                 effects.push(SessionEffect::Evict(Eviction {
                     session: rec.session,
@@ -922,7 +938,12 @@ impl JoinService {
                 retry_after: self.cfg.capacity.retry_after,
             });
         }
-        tracing::info!(target: SECURITY_TARGET, r#type = "auth.join", action = "none", session = session.get(), player = linked.player.get(), first_join = linked.first_join, "join admitted");
+        tracing::info!(
+            session = session.get(),
+            player = linked.player.get(),
+            first_join = linked.first_join,
+            "auth: join admitted"
+        );
         Ok(JoinGrant {
             session,
             player: linked.player,
@@ -941,8 +962,9 @@ impl JoinService {
     fn resume_denied(&self, d: ResumeDenial, session: Option<SessionId>) -> ResumeOutcome {
         tracing::warn!(
             target: SECURITY_TARGET,
-            r#type = "auth.resume_refused",
+            r#type = "auth.resume_fail",
             action = "deny",
+            rule = "T5",
             reason = d.detail(),
             session = session.map(|s| s.get()),
             "resume refused"
@@ -1021,7 +1043,11 @@ impl JoinService {
             Err(e) => return self.resume_denied(ResumeDenial::Session(e), Some(t.session)),
         };
         self.emit(effects);
-        tracing::info!(target: SECURITY_TARGET, r#type = "auth.resume", action = "none", session = t.session.get(), player = player.get(), "session resumed");
+        tracing::info!(
+            session = t.session.get(),
+            player = player.get(),
+            "auth: session resumed"
+        );
         ResumeOutcome::Resumed(Box::new(ResumeGrant {
             session: t.session,
             player,
@@ -1035,7 +1061,12 @@ impl JoinService {
     /// Runbook "`front` is suspect" (TMR-6): voids every outstanding resume ticket at once (clients `/join` again).
     pub fn revoke_resume_tickets(&self) -> Result<KeyGeneration, crate::keys::RngError> {
         let g = lock(&self.resume_keys).revoke_all(self.clock.now())?;
-        tracing::warn!(target: SECURITY_TARGET, r#type = "auth.resume_keys_revoked", action = "rotate", generation = g.0, "resume-ticket key revoked; outstanding tickets void");
+        // Operator action through the management API, which writes the audited `mgmt` event; this is the
+        // operational trace (the catalogue has no `auth` type for it, threat model §9).
+        tracing::warn!(
+            generation = g.0,
+            "auth: resume-ticket key revoked (runbook, TMR-6); outstanding tickets void"
+        );
         Ok(g)
     }
 
@@ -1043,22 +1074,24 @@ impl JoinService {
     // Gateways and session lifecycle
     // ---------------------------------------------------------------------------------------------------------
 
-    /// `SessionBind{session_id, token_hmac}` from a gateway (T4, T12). Publish the returned record **before**
-    /// answering the bind.
+    /// `SessionBind{session_id, token_hmac}` plus the client's Hello `build` from a gateway (T4, T12): the token's
+    /// private MAC and the Hello build must match the `/join` (or `/resume`) record, and the session binds to
+    /// exactly one gateway. Publish the returned record **before** answering the bind.
     pub fn session_bind(
         &self,
         session: SessionId,
         gateway: GatewayId,
         token_mac: &[u8; MAC_BYTES],
+        hello_build: &str,
     ) -> Result<BindGrant, BindError> {
         let now = self.clock.now();
-        let r = lock(&self.sessions).bind(session, gateway, token_mac, now);
+        let r = lock(&self.sessions).bind(session, gateway, token_mac, hello_build, now);
         match &r {
             Ok(_) => {
                 lock(&self.gateways_seen).insert(gateway, now);
             }
             Err(e) if e.is_security_event() => {
-                tracing::warn!(target: SECURITY_TARGET, r#type = "auth.sessionbind_refused", action = "reject", session = session.get(), gateway = gateway.0, reason = %e, "session bind refused");
+                tracing::warn!(target: SECURITY_TARGET, r#type = "auth.sessionbind_refused", action = "reject", rule = "T4", session = session.get(), gateway = gateway.0, reason = %e, "session bind refused");
             }
             Err(_) => {}
         }
@@ -1139,7 +1172,12 @@ impl JoinService {
                 reason: EvictionReason::Kick,
             })]);
         }
-        tracing::warn!(target: SECURITY_TARGET, r#type = "mgmt.kick", action = "kick", session = session.get(), player = rec.player.get(), "session kicked");
+        // The management API writes the audited `mgmt.kick`; this is the operational trace.
+        tracing::warn!(
+            session = session.get(),
+            player = rec.player.get(),
+            "auth: session kicked"
+        );
         true
     }
 
@@ -1168,7 +1206,8 @@ impl JoinService {
     }
 
     /// Housekeeping, about once per second: key rotation (tokens and resume tickets), capacity and nonce expiry,
-    /// session expiry (unused tokens, finished lingers) and the gateway liveness backstop.
+    /// wait-list position updates (J4), session expiry (unused tokens, finished lingers) and the gateway liveness
+    /// backstop.
     pub fn tick(&self) -> TickReport {
         let now = self.clock.now();
         let mut report = TickReport {
@@ -1180,6 +1219,7 @@ impl JoinService {
             Err(e) => tracing::error!(error = %e, "resume-ticket key rotation failed"),
         }
         lock(&self.nonces).prune(now);
+        lock(&self.capacity).refresh_positions();
         if let Some(ttl) = self.cfg.gateway_ttl {
             let stale: Vec<GatewayId> = lock(&self.gateways_seen)
                 .iter()
