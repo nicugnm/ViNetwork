@@ -4,7 +4,7 @@
 **up to 50,000 players in one world**, sharded by the map's counties and regions, with copies of crowded areas and a
 cluster that starts as a single process and grows across machines.
 
-> **Status: in active development (milestone M1 nearly done, M2 in progress).** The networking, the server cluster runtime,
+> **Status: in active development. M0 done, M1 and M2 functionally working with known issues; M3–M5 next.** The networking, the server cluster runtime,
 > the scripting runtime and the SDK are being built **game-agnostic first**, using a mock world and a mock client. The
 > GTA VI client adapter is **on hold**: GTA VI is console-only (released 2026-11-19, no PC version), and Rockstar's
 > 2026 mod guidelines limit multiplayer modding to its licensed Creator Platform. See [Legal and platform](#legal-and-platform).
@@ -94,14 +94,14 @@ Milestones are defined in [`instruction/spec/contracts.md` §6](instruction/spec
 | Milestone | Scope | Status |
 |---|---|---|
 | **M0** Foundations | workspace, toolchain pin (Rust 1.100.1), licence policy (`deny.toml`), SPDX/D3DX9/architecture/dynamic-dependency lints with self-tests, CI gate | ✅ done |
-| **M1** Cluster of one + mock client | secure transport (`vn-net`), cluster bus with mTLS (`vn-bus`), map partitions and replication (`vn-spatial`, `vn-repl`), cell worker with handoffs, journals and checkpoints, single-voter Raft cell manager, embedded store, CA, auth, management socket, relay, gateway, `vn-server` supervisor/children/sandbox, mock world, bots, client core, adapter ABI (C, plus a C++23 stub adapter), M1 exit-test suite | 🟡 nearly done. Works end to end (bots connect, move and hand off). Known issues: velocity validation rejects honest movement when ticks stall under CPU starvation; one A3 check flags honest handoffs (test marked ignored). Reviews in progress. |
-| **M2** Scripting and primitives | IDL (`vn-idl`: WIT → Rust/Luau/TS/docs), v0 SDK API (`sdk/api`), Luau runtime and sandbox, `vn-tsc` (TypeScript → Luau), KV, HTTP egress (SSRF-safe), assets | 🟡 in progress. The crates exist and are tested. **Not yet:** scripts running inside a live server or client, the HTTPS join/resume front, identity providers (device-key, OIDC), `vn new/build/check/verify`, `vn backup/restore`, templates and example gamemodes, Luau fuzzing. |
+| **M1** Cluster of one + mock client | secure transport (`vn-net`), cluster bus with mTLS (`vn-bus`), map partitions and replication (`vn-spatial`, `vn-repl`), cell worker with handoffs, journals and checkpoints, single-voter Raft cell manager, embedded store, CA, auth, management socket, relay, gateway, `vn-server` supervisor/children/sandbox, mock world, bots, client core, adapter ABI (C, plus a C++23 stub adapter), M1 exit-test suite, 12 fuzz targets, `SECURITY.md` | 🟡 **working, hardening in progress.** 200 bots at tick p99 ≈ 1.3 ms (release); kill -9 of any child recovers with the same entities; worlds restart after a stop; the seccomp (x32-safe) + Landlock sandbox gates public exposure. **Open:** a restarted worker's checkpoints are refused when the host wall clock steps (tick clock anchored to wall time); the edge's token-expiry clock is anchored at start; killing cm/store/auth drops connected sessions; a disconnecting client keeps its avatar until stop; one fuzz target (fz27) crashes. |
+| **M2** Scripting and primitives | IDL (`vn-idl`: WIT → Rust/Luau/TS/docs), v0 SDK API (`sdk/api`), Luau runtime with a binding **generated from the IDL**, `vn-tsc` (TypeScript → Luau), client scripting with capability ceiling and verified asset download, KV, HTTP egress (SSRF-safe), assets, HTTPS `/join`/`/resume` front with proof-of-possession, device-key and OIDC identity providers, `vn new/build/check/verify/doctor`, templates, example gamemodes | 🟡 **working.** The freeroam example runs in **Luau and TypeScript on server and client** with net events both ways; hot reload 24–70 ms. **Open:** lease/receipt primitives (P4/P6), service-scope scripts, the `/join` front in the production child layout and its session lifecycle, `vn backup/restore`, security-event writer. |
 | **M3** Distributed | multi-host bus, enrollment, store replication, off-site relays, plugin host and SDK, tenant separation, `vn doctor` | ⬜ not started |
 | **M4** Layers and 50k | placer, copies (layers), drain, deferred admission, cell split/merge, 3-voter HA, crowd and scale benchmarks | ⬜ not started (static cells only today) |
 | **M5** Platform | network management API, server list, launcher + TUF updater, voice | ⬜ not started |
 | Hold | GTA VI adapter, overlay, UI | ⏸ on hold (legal/platform) |
 
-The workspace currently builds on Linux with about 1,300 passing tests, clippy `-D warnings`, rustfmt, cargo-deny and the
+The workspace currently builds on Linux with about 1,600 passing tests, clippy `-D warnings`, rustfmt, cargo-deny and the
 project lints all clean (`tools/ci/run-all.sh`).
 
 ## Quickstart (Linux, verified)
@@ -134,15 +134,33 @@ To run the production child layout locally instead of one process, add `--childr
 
 Run the full gate like CI does: `tools/ci/run-all.sh`.
 
+## Run an example gamemode (verified)
+
+```bash
+B=$CARGO_TARGET_DIR/debug
+$B/vn --data-dir ./world world init --profile dev
+# build the Luau freeroam example into the world's resources (TypeScript examples need Node 22 + tools/vn-tsc)
+$B/vn build sdk/examples/freeroam-luau --out ./world/resources/example-freeroam-luau
+$B/vn-server run --profile dev --data-dir ./world          # prints the world id
+
+# a headless client: downloads and verifies the client bundle, runs the client script, types chat commands
+$B/vn-mock-client --server 127.0.0.1:47000 --token-key-file world/run/dev/token.key --world-id <WORLD_ID> \
+  --manifest-key "$(cat world/run/dev/assets-manifest.pub)" --assets-ca world/run/dev/assets-ca.pem \
+  --scenario idle --frames 600 --script-command "240:say hello" --script-command "300:car 1"
+# → [server] Welcome to freeroam. …   /say echoes back   /car 1 spawns a vehicle
+
+$B/vn --data-dir ./world admin reload    # hot reload after rebuilding a resource (dev profile)
+```
+
 ## Scripting examples (API v0, subject to change)
 
 Resources are written in **Luau** or **TypeScript**. TypeScript is compiled to Luau by `vn-tsc`, so both run in the same
 sandboxed VM on the server and on the client. The API is defined once in WIT ([`sdk/api`](sdk/api)), and the typings and docs
 are generated into [`sdk/types`](sdk/types).
 
-> These examples follow the v0 API generated from the IDL (`sdk/types`). Two pieces are still M2 work in progress:
-> running resources inside a live `vn-server`, since the runtime is tested in isolation today, and replacing the runtime's
-> hand-written Luau binding with the one generated from the IDL, since it currently spells logging as `vn.log(level, msg)`.
+> The runtime's Luau binding is generated from the IDL, so these calls are exactly what `sdk/types` documents. Complete,
+> runnable gamemodes are in [`sdk/examples`](sdk/examples): `freeroam-luau`, `freeroam-ts` and the non-normative
+> `economy-safely`.
 
 `vn-resource.toml`, the resource manifest:
 
@@ -190,8 +208,8 @@ on("resource.start", () => {
 ```
 
 Owner-specific systems, such as a database-backed economy, are built by the server owner on these primitives: plugin
-services or HTTP for their own database, idempotency keys, fenced leases, and attested caller context. Non-normative SDK
-examples of this are planned for M2/M3.
+services or HTTP for their own database, idempotency keys, fenced leases, and attested caller context. See the non-normative
+[`sdk/examples/economy-safely`](sdk/examples/economy-safely).
 
 ## Repository layout
 

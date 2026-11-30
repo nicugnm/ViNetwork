@@ -19,8 +19,7 @@ vn build sdk/examples/freeroam-luau --out /tmp/freeroam-dist
 vn verify sdk/examples/freeroam-luau --bundle /tmp/freeroam-dist
 ```
 
-**Status (2026-11-30):** the examples type-check (TypeScript) or compile (Luau) against the generated SDK, build
-into bundles and verify byte for byte. They do not run in a world yet: the sim and client executors of `vn-server`
-and `vn-client-core` do not load scripts yet, and the runtime's Luau binding is being moved to the generated one.
-Spawn points, vehicle model names, area-set names and the economy service's host are invented placeholders; none
-of them is a game fact.
+**Status (2026-11-30):** the examples build, verify byte for byte and **run in a live world**: both freeroam examples
+run on server and client in the one-process and child layouts (tests/vn-it `m2_demo`), with hot reload. Spawn points,
+vehicle model names, area-set names and the economy service's host are invented placeholders; none of them is a game
+fact. `economy-safely` needs the lease and receipt primitives (P4/P6), which are not implemented yet.
