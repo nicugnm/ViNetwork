@@ -106,7 +106,10 @@ fn read_tree(dir: &Path, diags: &mut Diags) -> BTreeMap<String, Vec<u8>> {
 /// The `(path, sha256 tag)` list a record declares, or why it is malformed.
 fn listed_files(record: &Value) -> Result<Vec<(String, String)>, String> {
     let entry = |v: &Value| -> Result<(String, String), String> {
-        let p = v.get("path").and_then(Value::as_str).ok_or("file entry without path")?;
+        let p = v
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("file entry without path")?;
         let s = v
             .get("sha256")
             .and_then(Value::as_str)
@@ -114,7 +117,9 @@ fn listed_files(record: &Value) -> Result<Vec<(String, String)>, String> {
             .ok_or("file entry without a sha256:<hex> digest")?;
         Ok((p.to_owned(), s.to_owned()))
     };
-    let mut out = vec![entry(record.get("manifest").ok_or("record has no manifest")?)?];
+    let mut out = vec![entry(
+        record.get("manifest").ok_or("record has no manifest")?,
+    )?];
     let sides = record
         .get("sides")
         .and_then(Value::as_object)
@@ -171,7 +176,10 @@ pub fn verify(
         return None;
     }
     let Some(record_bytes) = shipped.get(RECORD_FILE) else {
-        diags.error(None, format!("{}: no {RECORD_FILE}: not a bundle", bundle_dir.display()));
+        diags.error(
+            None,
+            format!("{}: no {RECORD_FILE}: not a bundle", bundle_dir.display()),
+        );
         return None;
     };
     if record_bytes.len() > bundle::MAX_RECORD || !codec::is_canonical(record_bytes) {
@@ -186,7 +194,10 @@ pub fn verify(
         }
     };
     if record.get("format").and_then(Value::as_str) != Some(bundle::FORMAT) {
-        diags.error(Some(RECORD_FILE), format!("format is not {}", bundle::FORMAT));
+        diags.error(
+            Some(RECORD_FILE),
+            format!("format is not {}", bundle::FORMAT),
+        );
         return None;
     }
     let listed = match listed_files(&record) {
@@ -296,7 +307,10 @@ pub fn verify(
             }
         };
         let Some(tc) = &shipped_tc else {
-            diags.error(Some(RECORD_FILE), "TypeScript sides without toolchain digests");
+            diags.error(
+                Some(RECORD_FILE),
+                "TypeScript sides without toolchain digests",
+            );
             return None;
         };
         for ts in &rebuilt.ts_sides {
@@ -324,7 +338,10 @@ pub fn verify(
             match tsc.verify(&ts.request, &expect_path, &bundle_dir.join(side)) {
                 Ok(r) if r.ok => {}
                 Ok(r) => {
-                    diags.error(None, format!("vn-tsc verify ({side} side): {}", r.problems.join("; ")));
+                    diags.error(
+                        None,
+                        format!("vn-tsc verify ({side} side): {}", r.problems.join("; ")),
+                    );
                     return None;
                 }
                 Err(e) => {
@@ -359,7 +376,10 @@ pub fn verify(
                 }
             }
             Ok(_) => {
-                diags.error(Some(SIGNATURE_FILE), "the envelope does not sign this bundle record");
+                diags.error(
+                    Some(SIGNATURE_FILE),
+                    "the envelope does not sign this bundle record",
+                );
                 return None;
             }
             Err(e) => {
@@ -413,18 +433,26 @@ pub fn verify(
 }
 
 /// Adds or replaces `reference`'s entry in `lock` (written through a temporary file and a rename).
-pub fn write_lock(lock: &Path, reference: &str, digest: &[u8; 32], envelope: &[u8]) -> Result<(), String> {
+pub fn write_lock(
+    lock: &Path,
+    reference: &str,
+    digest: &[u8; 32],
+    envelope: &[u8],
+) -> Result<(), String> {
     let mut doc = match std::fs::metadata(lock) {
         Ok(m) if m.len() > MAX_LOCK => return Err(format!("{}: too large", lock.display())),
         Ok(_) => {
             let text = std::fs::read(lock).map_err(|e| format!("{}: {e}", lock.display()))?;
-            let v: Value = serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", lock.display()))?;
+            let v: Value =
+                serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", lock.display()))?;
             if v.get("format").and_then(Value::as_str) != Some(LOCK_FORMAT) {
                 return Err(format!("{}: not a {LOCK_FORMAT} file", lock.display()));
             }
             v
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"format": LOCK_FORMAT, "resources": {}}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            json!({"format": LOCK_FORMAT, "resources": {}})
+        }
         Err(e) => return Err(format!("{}: {e}", lock.display())),
     };
     let env: Value = serde_json::from_slice(envelope).map_err(|e| e.to_string())?;
@@ -433,7 +461,10 @@ pub fn write_lock(lock: &Path, reference: &str, digest: &[u8; 32], envelope: &[u
         .and_then(Value::as_object_mut)
         .ok_or_else(|| format!("{}: no resources table", lock.display()))?;
     let mut entry = Map::new();
-    entry.insert("bundle".into(), Value::String(format!("sha256:{}", codec::hex(digest))));
+    entry.insert(
+        "bundle".into(),
+        Value::String(format!("sha256:{}", codec::hex(digest))),
+    );
     entry.insert("attestation".into(), env);
     resources.insert(reference.to_owned(), Value::Object(entry));
     let mut text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
@@ -455,27 +486,39 @@ pub fn write_lock(lock: &Path, reference: &str, digest: &[u8; 32], envelope: &[u
             .set_permissions(std::fs::Permissions::from_mode(0o644))
             .map_err(|e| e.to_string())?;
     }
-    tmp.persist(lock).map_err(|e| format!("{}: {e}", lock.display()))?;
+    tmp.persist(lock)
+        .map_err(|e| format!("{}: {e}", lock.display()))?;
     Ok(())
 }
 
 /// Checks the attestation for `reference` in `lock` against `vk` (what a node's intake does with `resources.lock`).
 #[cfg(test)]
-pub fn lock_attests(lock: &Path, reference: &str, digest: &[u8; 32], vk: &ed25519_dalek::VerifyingKey) -> bool {
+pub fn lock_attests(
+    lock: &Path,
+    reference: &str,
+    digest: &[u8; 32],
+    vk: &ed25519_dalek::VerifyingKey,
+) -> bool {
     let Ok(text) = std::fs::read(lock) else {
         return false;
     };
     let Ok(v) = serde_json::from_slice::<Value>(&text) else {
         return false;
     };
-    let Some(entry) = v.pointer(&format!("/resources/{}", reference.replace('~', "~0").replace('/', "~1"))) else {
+    let Some(entry) = v.pointer(&format!(
+        "/resources/{}",
+        reference.replace('~', "~0").replace('/', "~1")
+    )) else {
         return false;
     };
     let want = format!("sha256:{}", codec::hex(digest));
     if entry.get("bundle").and_then(Value::as_str) != Some(want.as_str()) {
         return false;
     }
-    let Some(env) = entry.get("attestation").and_then(|e| codec::canonical(e).ok()) else {
+    let Some(env) = entry
+        .get("attestation")
+        .and_then(|e| codec::canonical(e).ok())
+    else {
         return false;
     };
     let Ok(env) = Envelope::parse(&env) else {
@@ -487,4 +530,209 @@ pub fn lock_attests(lock: &Path, reference: &str, digest: &[u8; 32], vk: &ed2551
     env.payload_type == ATTESTATION_TYPE
         && env.signed_by(vk)
         && stmt.get("bundle").and_then(Value::as_str) == Some(want.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sign::tests::write_key;
+
+    const MANIFEST: &str = "[resource]\nname = \"acme-v\"\nversion = \"1.2.3\"\napi = \"0.1\"\npublisher = \"acme\"\n\n\
+                            [sides.sim]\nentry = \"src/sim/main.luau\"\n\n[sides.client]\nentry = \"src/client/main.luau\"\n";
+
+    /// A Luau-only resource (no Node needed) in `dir`.
+    fn resource(dir: &Path) {
+        for (p, text) in [
+            ("vn-resource.toml", MANIFEST),
+            (
+                "src/sim/main.luau",
+                "local util = require(\"../shared/util\")\nreturn util.twice(2)\n",
+            ),
+            ("src/client/main.luau", "return nil\n"),
+            (
+                "src/shared/util.luau",
+                "local M = {}\nfunction M.twice(x: number): number return x * 2 end\nreturn M\n",
+            ),
+        ] {
+            let f = dir.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        src: PathBuf,
+        out: PathBuf,
+        lock: PathBuf,
+        key: OperatorKey,
+        sdk: Sdk,
+    }
+
+    /// Builds the resource into `out`, signed by a fresh operator key.
+    fn built() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("acme-v");
+        resource(&src);
+        let key = OperatorKey::load(&write_key(tmp.path(), "op.pem")).unwrap();
+        let sdk = Sdk::locate(None).unwrap();
+        let out = tmp.path().join("dist");
+        let res = Resource::load(&src, Some(&out)).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut d = Diags::default();
+        let b = bundle::build(&sdk, &res, work.path(), &mut d)
+            .unwrap_or_else(|| panic!("{}", d.render()));
+        bundle::write(&b, &out, Some(&key)).unwrap();
+        let lock = tmp.path().join("resources.lock");
+        Fixture {
+            _tmp: tmp,
+            src,
+            out,
+            lock,
+            key,
+            sdk,
+        }
+    }
+
+    fn run(f: &Fixture, key: Option<&OperatorKey>) -> (Option<Verified>, Diags) {
+        let res = Resource::load(&f.src, Some(&f.out)).unwrap();
+        let mut d = Diags::default();
+        let v = verify(&f.sdk, &res, &f.out, key, &f.lock, &mut d);
+        (v, d)
+    }
+
+    fn record_digest(f: &Fixture) -> [u8; 32] {
+        codec::sha256(&std::fs::read(f.out.join(RECORD_FILE)).unwrap())
+    }
+
+    #[test]
+    fn a_luau_bundle_verifies_and_the_attestation_checks_out() {
+        let f = built();
+        let (v, d) = run(&f, Some(&f.key));
+        let v = v.unwrap_or_else(|| panic!("{}", d.render()));
+        assert_eq!(v.attested.as_deref(), Some(f.lock.as_path()));
+        // The manifest, two sim modules (main, shared util) and two client modules (main, shared util).
+        assert_eq!(v.files, 5, "{v:?}");
+        let digest = record_digest(&f);
+        assert!(lock_attests(
+            &f.lock,
+            "acme-v@1.2.3",
+            &digest,
+            &f.key.verifying_key()
+        ));
+        // Another key's attestation, another digest or another reference: no.
+        let other = OperatorKey::load(&write_key(f._tmp.path(), "other.pem")).unwrap();
+        assert!(!lock_attests(
+            &f.lock,
+            "acme-v@1.2.3",
+            &digest,
+            &other.verifying_key()
+        ));
+        assert!(!lock_attests(
+            &f.lock,
+            "acme-v@1.2.3",
+            &[0; 32],
+            &f.key.verifying_key()
+        ));
+        assert!(!lock_attests(
+            &f.lock,
+            "acme-v@1.2.4",
+            &digest,
+            &f.key.verifying_key()
+        ));
+        // Without a key: verified, nothing attested, the lock untouched.
+        let before = std::fs::read(&f.lock).unwrap();
+        let (v, _) = run(&f, None);
+        assert!(v.unwrap().attested.is_none());
+        assert_eq!(std::fs::read(&f.lock).unwrap(), before);
+    }
+
+    #[test]
+    fn tampered_bundles_are_refused() {
+        let f = built();
+        let sim = f.out.join("sim/src/sim/main.luau");
+        let original = std::fs::read(&sim).unwrap();
+        // A changed file.
+        std::fs::write(&sim, b"return 3\n").unwrap();
+        let (v, d) = run(&f, None);
+        assert!(v.is_none());
+        assert!(
+            d.render().contains("differs from the digest in the record"),
+            "{}",
+            d.render()
+        );
+        std::fs::write(&sim, &original).unwrap();
+        // An extra file.
+        std::fs::write(f.out.join("sim/extra.luau"), b"return 1\n").unwrap();
+        let (v, d) = run(&f, None);
+        assert!(v.is_none());
+        assert!(d.render().contains("not in its record"), "{}", d.render());
+        std::fs::remove_file(f.out.join("sim/extra.luau")).unwrap();
+        // A missing file.
+        std::fs::remove_file(&sim).unwrap();
+        let (v, d) = run(&f, None);
+        assert!(v.is_none());
+        assert!(
+            d.render().contains("missing from the bundle"),
+            "{}",
+            d.render()
+        );
+        std::fs::write(&sim, &original).unwrap();
+        // A signature over another record.
+        let sig = std::fs::read(f.out.join(SIGNATURE_FILE)).unwrap();
+        let other = f.key.envelope(bundle::PAYLOAD_TYPE, b"{}").unwrap();
+        std::fs::write(f.out.join(SIGNATURE_FILE), other).unwrap();
+        let (v, d) = run(&f, None);
+        assert!(v.is_none());
+        assert!(
+            d.render().contains("does not sign this bundle record"),
+            "{}",
+            d.render()
+        );
+        std::fs::write(f.out.join(SIGNATURE_FILE), sig).unwrap();
+        // Restored: verifies again.
+        assert!(run(&f, None).0.is_some());
+    }
+
+    #[test]
+    fn a_rebuild_that_differs_from_the_shipped_bundle_is_refused() {
+        let f = built();
+        // The publisher's source changed after the bundle shipped: the rebuild is not the shipped bundle.
+        std::fs::write(f.src.join("src/client/main.luau"), "return 1\n").unwrap();
+        let (v, d) = run(&f, Some(&f.key));
+        assert!(v.is_none());
+        assert!(d.render().contains("not byte-identical"), "{}", d.render());
+        assert!(!f.lock.exists(), "nothing is attested on a failure");
+    }
+
+    #[test]
+    fn unknown_toolchain_digests_are_refused() {
+        let f = built();
+        // A record claiming a vn-tsc build by a toolchain this SDK does not pin.
+        let mut rec: Value =
+            serde_json::from_slice(&std::fs::read(f.out.join(RECORD_FILE)).unwrap()).unwrap();
+        let z = format!("sha256:{}", "0".repeat(64));
+        rec.as_object_mut().unwrap().insert(
+            "toolchain".into(),
+            json!({"vn_tsc": z, "typescript": z, "lualib": z, "types": z}),
+        );
+        std::fs::write(f.out.join(RECORD_FILE), codec::canonical(&rec).unwrap()).unwrap();
+        std::fs::remove_file(f.out.join(SIGNATURE_FILE)).unwrap();
+        let (v, d) = run(&f, None);
+        assert!(v.is_none());
+        assert!(
+            d.render().contains("unknown vn_tsc digest"),
+            "{}",
+            d.render()
+        );
+        // A record that is not canonical JSON is refused before anything else.
+        std::fs::write(f.out.join(RECORD_FILE), b"{ \"format\": \"vn-bundle/1\" }").unwrap();
+        let (v, d) = run(&f, None);
+        assert!(v.is_none());
+        assert!(
+            d.render().contains("not a canonical bundle record"),
+            "{}",
+            d.render()
+        );
+    }
 }

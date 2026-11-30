@@ -57,10 +57,12 @@ const TODO_RESTORE: &str = "vn restore: not implemented yet. TODO(M2): vn-store 
 pub fn backup(o: &BackupOptions) -> Result<String, BackupError> {
     if o.secrets && o.plaintext {
         return Err(BackupError::Usage(
-            "vn backup: --secrets is refused without encryption (ADR-0008 §D6); drop --plaintext".to_owned(),
+            "vn backup: --secrets is refused without encryption (ADR-0008 §D6); drop --plaintext"
+                .to_owned(),
         ));
     }
-    let mut a = admin::Admin::connect(&o.socket).map_err(|e| BackupError::Failed(format!("vn backup: {e}")))?;
+    let mut a = admin::Admin::connect(&o.socket)
+        .map_err(|e| BackupError::Failed(format!("vn backup: {e}")))?;
     let req = BackupRequest {
         secrets: o.secrets,
         plugin_data: o.plugin_data,
@@ -75,8 +77,9 @@ pub fn backup(o: &BackupOptions) -> Result<String, BackupError> {
     };
     drop(a);
     let src = archive_path(&o.world, &r.file)?;
-    let want = codec::parse_sha256_tag(&r.sha256)
-        .ok_or_else(|| BackupError::Failed("vn backup: the server sent a malformed digest".to_owned()))?;
+    let want = codec::parse_sha256_tag(&r.sha256).ok_or_else(|| {
+        BackupError::Failed("vn backup: the server sent a malformed digest".to_owned())
+    })?;
     let data = read_bounded(&src, r.bytes)?;
     if codec::sha256(&data) != want {
         return Err(BackupError::Failed(format!(
@@ -160,7 +163,9 @@ pub struct RestoreOptions {
 /// `vn restore`: preconditions, then TODO(M2).
 pub fn restore(o: &RestoreOptions) -> Result<String, BackupError> {
     let Some(from) = &o.from else {
-        return Err(BackupError::Usage("vn restore: name the backup archive to restore".to_owned()));
+        return Err(BackupError::Usage(
+            "vn restore: name the backup archive to restore".to_owned(),
+        ));
     };
     match std::fs::symlink_metadata(from) {
         Ok(m) if m.is_file() => {}
@@ -170,7 +175,12 @@ pub fn restore(o: &RestoreOptions) -> Result<String, BackupError> {
                 from.display()
             )));
         }
-        Err(e) => return Err(BackupError::Usage(format!("vn restore: {}: {e}", from.display()))),
+        Err(e) => {
+            return Err(BackupError::Usage(format!(
+                "vn restore: {}: {e}",
+                from.display()
+            )));
+        }
     }
     if admin::socket_alive(&o.socket) {
         return Err(BackupError::Usage(format!(
@@ -208,7 +218,14 @@ mod tests {
             archive_path(w, "2026-11-30.vnbak").unwrap(),
             PathBuf::from("/w/data/backups/2026-11-30.vnbak")
         );
-        for bad in ["", "..", "../secrets/ca/intermediate.key.pem", "/etc/passwd", "a/b", "a\\b"] {
+        for bad in [
+            "",
+            "..",
+            "../secrets/ca/intermediate.key.pem",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+        ] {
             assert!(archive_path(w, bad).is_err(), "{bad:?}");
         }
     }

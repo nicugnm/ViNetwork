@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative example (D11, ADR-0004 §e): the schema of an owner-built economy that keeps its money in the
+// owner's own service, reached over HTTP. Clients send ids, counts and clicks only; prices, payouts and balances
+// never appear here.
+/// A shop counter and a delivery job, backed by the owner's economy service.
+package example:economy-safely@0.1.0;
+
+/// Net events of the economy example.
+interface types {
+  /// A purchase click at a shop counter. Attested (P6): the gateway issues a single-use receipt over this exact
+  /// record, and the owner's service reads the player, item and count from the verified receipt, not from the
+  /// script.
+  /// @vn net-event dir=client->sim rate=1/s burst=2 max-bytes=8 attest audience=https://economy.owner.example
+  record buy-request {
+    /// An item id of the owner's catalog.
+    /// @vn range=1..500
+    item: u16,
+    /// @vn range=1..10
+    count: u8,
+  }
+
+  /// Take the delivery job of a route at its depot: one runner per route, world-wide (a fenced lease).
+  /// @vn net-event dir=client->sim rate=1/s burst=1 max-bytes=8
+  record take-job {
+    /// @vn range=1..16
+    route: u8,
+  }
+
+  /// Hand the crate in at the route's drop-off. Attested, like `buy-request`.
+  /// @vn net-event dir=client->sim rate=1/s burst=1 max-bytes=8 attest audience=https://economy.owner.example
+  record deliver {
+    /// @vn range=1..16
+    route: u8,
+  }
+
+  /// What a request led to.
+  enum outcome {
+    purchased,
+    declined,
+    job-taken,
+    job-busy,
+    delivered,
+    not-your-job,
+    too-far,
+    unavailable,
+    failed,
+  }
+
+  /// The outcome, for the player's log.
+  /// @vn net-event dir=sim->client max-bytes=16
+  record notice {
+    outcome: outcome,
+    /// The route, or 0.
+    /// @vn range=0..16
+    route: u8,
+  }
+}

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+/// {{name}}: the resource's own schema (ADR-0006 §3b). Every client->server event is validated against it
+/// (shape, sizes, ranges, rate) before a handler runs.
+package {{ns}}:{{pkg}}@0.1.0;
+
+/// Net events of {{name}}.
+interface types {
+  /// A client asks the server for a greeting.
+  /// @vn net-event dir=client->sim rate=1/s burst=2 max-bytes=48
+  record hello {
+    /// @vn max-len=32
+    name: string,
+  }
+
+  /// The server's answer.
+  /// @vn net-event dir=sim->client max-bytes=128
+  record greeting {
+    /// @vn max-len=96
+    text: string,
+  }
+}

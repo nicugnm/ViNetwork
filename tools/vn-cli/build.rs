@@ -56,7 +56,12 @@ fn main() {
     }
     out.push_str("];\n");
     // The API train these templates target (`sdk/api/api.lock.json` "train"), for `vn new` without an SDK checkout.
-    let lock = manifest.join("..").join("..").join("sdk").join("api").join("api.lock.json");
+    let lock = manifest
+        .join("..")
+        .join("..")
+        .join("sdk")
+        .join("api")
+        .join("api.lock.json");
     println!("cargo:rerun-if-changed={}", lock.display());
     let train = std::fs::read_to_string(&lock)
         .ok()
@@ -66,7 +71,10 @@ fn main() {
             Some(rest.get(..rest.find('"')?)?.to_owned())
         })
         .unwrap_or_else(|| "0.1.0".to_owned());
-    let _ = writeln!(out, "/// The API train of the SDK `vn` was built from.\npub const API_TRAIN: &str = {train:?};");
+    let _ = writeln!(
+        out,
+        "/// The API train of the SDK `vn` was built from.\npub const API_TRAIN: &str = {train:?};"
+    );
     let dest = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("templates.rs");
     if let Err(e) = std::fs::write(&dest, out) {
         println!("cargo:warning=cannot write {}: {e}", dest.display());

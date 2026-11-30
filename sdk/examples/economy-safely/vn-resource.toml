@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Non-normative example (D11, ADR-0004 §e): an economy whose money lives in the owner's own service, reached over
+# HTTP through `egress`. The framework stores no balance, ledger or inventory; there is no `kv` here on purpose.
+
+[resource]
+name = "example-economy-safely"
+version = "0.1.0"
+api = "0.1"
+publisher = "example"
+schema = "schema.wit"
+
+[sides.sim]
+entry = "src/sim/main.ts"
+# Map data the owner supplies [INVENTED set names]: where the counters, depots and drop-offs are.
+areas = ["example-economy-safely.counters", "example-economy-safely.depots", "example-economy-safely.drop-offs"]
+
+[sides.client]
+entry = "src/client/main.ts"
+
+[capabilities]
+# `http` to reach the owner's service; `leases` for one runner per route. The operator grants both in world config.
+request = ["http", "leases"]
+
+[capabilities.http]
+# Exact HTTPS hosts. `egress` resolves them, refuses private and internal addresses, and injects the credential the
+# operator configured for this resource and host: no API token lives in this resource, its config or its bundle.
+destinations = ["economy.owner.example"]
+
+[config.economy_url]
+type = "string"
+default = "https://economy.owner.example"
+max-len = 128
+description = "Base URL of the owner's economy service (its host must be an http destination above)"
+
+[config.job_ttl_s]
+type = "int"
+default = 900
+min = 60
+max = 3600
+description = "How long a runner holds a route before the lease expires"

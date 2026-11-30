@@ -63,7 +63,10 @@ impl Sdk {
             return if is_sdk(&p) {
                 Ok(Sdk { root: p })
             } else {
-                Err(format!("${SDK_ENV}={}: no sdk/api directory there", p.display()))
+                Err(format!(
+                    "${SDK_ENV}={}: no sdk/api directory there",
+                    p.display()
+                ))
             };
         }
         let built_from = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -150,7 +153,10 @@ mod tests {
     fn api_rules() {
         let v = |s| ApiVersion::parse(s).unwrap();
         assert!(api_compatible(v("0.1"), v("0.1")));
-        assert!(!api_compatible(v("0.1"), v("0.2")), "0.x minors are breaking");
+        assert!(
+            !api_compatible(v("0.1"), v("0.2")),
+            "0.x minors are breaking"
+        );
         assert!(!api_compatible(v("0.2"), v("0.1")));
         assert!(api_compatible(v("1.2"), v("1.4")));
         assert!(!api_compatible(v("1.5"), v("1.4")));

@@ -117,10 +117,23 @@ fn load(sdk: &Sdk, res: &Resource, diags: &mut Diags) -> Option<vn_idl::front::L
     if failed { None } else { Some(loaded) }
 }
 
-/// Lints the resource schema against `sdk/api` (for resources without TypeScript).
-pub fn check_schema(sdk: &Sdk, res: &Resource, diags: &mut Diags) {
-    if res.manifest.schema.is_some() {
-        let _ = load(sdk, res, diags);
+/// Compiles the resource schema into its bundle outputs ([`crate::schema`]): `Some(None)` without a schema, `None`
+/// (with findings) when it does not load, lint or compile.
+pub fn compile_schema(
+    sdk: &Sdk,
+    res: &Resource,
+    diags: &mut Diags,
+) -> Option<Option<crate::schema::SchemaOut>> {
+    let Some(path) = res.manifest.schema.as_ref().map(|s| s.as_str().to_owned()) else {
+        return Some(None);
+    };
+    let loaded = load(sdk, res, diags)?;
+    match crate::schema::compile(&loaded.api, &Grants::only(grants(res))) {
+        Ok(out) => Some(out),
+        Err(e) => {
+            diags.error(Some(&path), format!("schema: {e}"));
+            None
+        }
     }
 }
 

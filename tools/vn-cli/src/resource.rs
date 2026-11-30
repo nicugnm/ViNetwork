@@ -75,7 +75,10 @@ impl Resource {
         let Some(bytes) = files.get(MANIFEST_FILE) else {
             diags.error(
                 None,
-                format!("{}: no {MANIFEST_FILE} (is this a resource directory?)", root.display()),
+                format!(
+                    "{}: no {MANIFEST_FILE} (is this a resource directory?)",
+                    root.display()
+                ),
             );
             return Err(diags);
         };
@@ -135,7 +138,10 @@ fn walk(
     diags: &mut Diags,
 ) {
     if depth > MAX_DEPTH {
-        diags.error(None, format!("{}: nested deeper than {MAX_DEPTH}", dir.display()));
+        diags.error(
+            None,
+            format!("{}: nested deeper than {MAX_DEPTH}", dir.display()),
+        );
         return;
     }
     let entries = match std::fs::read_dir(dir) {
@@ -200,7 +206,10 @@ fn walk(
             }
             *total = total.saturating_add(meta.len());
             if *total > MAX_TOTAL_BYTES {
-                diags.error(None, format!("the resource holds more than {MAX_TOTAL_BYTES} bytes"));
+                diags.error(
+                    None,
+                    format!("the resource holds more than {MAX_TOTAL_BYTES} bytes"),
+                );
                 return;
             }
             match std::fs::read(&p) {
@@ -232,16 +241,22 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let d = tmp.path().join("r");
         res(&d);
-        for skipped in ["dist/x.luau", ".git/config", "node_modules/a/b.ts", "src/.hidden"] {
+        for skipped in [
+            "dist/x.luau",
+            ".git/config",
+            "node_modules/a/b.ts",
+            "src/.hidden",
+        ] {
             let p = d.join(skipped);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, "x").unwrap();
         }
         std::fs::write(d.join("resources.lock"), "{}").unwrap();
         let r = Resource::load(&d, None).unwrap();
+        // Exactly the two sources, in path order.
         assert_eq!(
             r.files.keys().cloned().collect::<Vec<_>>(),
-            vec![MANIFEST_FILE.to_owned(), "src/sim/main.luau".to_owned()]
+            vec!["src/sim/main.luau".to_owned(), MANIFEST_FILE.to_owned()]
         );
         assert_eq!(r.manifest.name.as_str(), "acme-x");
         let before = r.source_digest();
@@ -259,7 +274,11 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path().join("secret.txt"), d.join("src/sim/leak.luau"))
             .unwrap();
         let e = Resource::load(&d, None).unwrap_err();
-        assert!(e.render().contains("symlinks are refused"), "{}", e.render());
+        assert!(
+            e.render().contains("symlinks are refused"),
+            "{}",
+            e.render()
+        );
         std::fs::remove_file(d.join("src/sim/leak.luau")).unwrap();
         std::os::unix::fs::symlink(tmp.path(), d.join("src/up")).unwrap();
         assert!(Resource::load(&d, None).is_err());
@@ -276,7 +295,12 @@ mod tests {
             format!("{MANIFEST}\n[build]\nvn_tsc = \"{z}\"\ntypescript = \"{z}\"\nlualib = \"{z}\"\ntypes = \"{z}\"\n"),
         )
         .unwrap();
-        assert!(Resource::load(&d, None).unwrap_err().render().contains("[build]"));
+        assert!(
+            Resource::load(&d, None)
+                .unwrap_err()
+                .render()
+                .contains("[build]")
+        );
         std::fs::write(d.join(MANIFEST_FILE), "[resource]\nname = \"Bad\"\n").unwrap();
         assert!(Resource::load(&d, None).is_err());
         assert!(Resource::load(&tmp.path().join("missing"), None).is_err());

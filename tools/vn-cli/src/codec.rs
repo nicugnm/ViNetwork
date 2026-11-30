@@ -81,7 +81,7 @@ pub fn base64(bytes: &[u8]) -> String {
 /// Decodes [`base64`] output strictly (canonical padding, no whitespace), refusing anything longer than `max` bytes.
 pub fn unbase64(s: &str, max: usize) -> Option<Vec<u8>> {
     let b = s.as_bytes();
-    if b.len() % 4 != 0 || b.len() / 4 * 3 > max.saturating_add(3) {
+    if !b.len().is_multiple_of(4) || b.len() / 4 * 3 > max.saturating_add(3) {
         return None;
     }
     let val = |c: u8| -> Option<u32> {

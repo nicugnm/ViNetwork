@@ -59,13 +59,15 @@ pub struct Vars {
 
 fn wit_word(w: &str) -> bool {
     w.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && w.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && w.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 impl Vars {
     /// Derives the variables from a resource name.
     pub fn new(name: &str, publisher: Option<&str>, api: &str) -> Result<Vars, String> {
-        vn_types::ResourceId::new(name).map_err(|e| format!("invalid resource name {name:?}: {e}"))?;
+        vn_types::ResourceId::new(name)
+            .map_err(|e| format!("invalid resource name {name:?}: {e}"))?;
         let Some((ns, pkg)) = name.split_once('-') else {
             return Err(format!(
                 "resource names are <namespace>-<name> (e.g. acme-{name}), so the resource's WIT package is \
@@ -85,7 +87,9 @@ impl Vars {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
-            return Err(format!("invalid publisher {publisher:?}: a-z, 0-9 and '-', at most 64 bytes"));
+            return Err(format!(
+                "invalid publisher {publisher:?}: a-z, 0-9 and '-', at most 64 bytes"
+            ));
         }
         Ok(Vars {
             name: name.to_owned(),
@@ -148,7 +152,10 @@ fn read_dir_text(
     for p in paths {
         let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         if meta.file_type().is_symlink() {
-            return Err(format!("{}: symlinks are refused in templates", p.display()));
+            return Err(format!(
+                "{}: symlinks are refused in templates",
+                p.display()
+            ));
         }
         if meta.is_dir() {
             read_dir_text(&p, base, out, total)?;
@@ -181,7 +188,10 @@ pub fn create(
     let files = files(template, templates_dir)?;
     match std::fs::symlink_metadata(target) {
         Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
-            return Err(format!("{} exists and is not a directory", target.display()));
+            return Err(format!(
+                "{} exists and is not a directory",
+                target.display()
+            ));
         }
         Ok(_) => {
             let empty = std::fs::read_dir(target)
@@ -202,7 +212,11 @@ pub fn create(
     let mut written = Vec::new();
     for (rel, text) in &files {
         let rel = vars.apply(rel);
-        if rel.split('/').any(|s| s.is_empty() || s == "." || s == "..") || rel.starts_with('/') {
+        if rel
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == "..")
+            || rel.starts_with('/')
+        {
             return Err(format!("template path {rel:?} escapes the target"));
         }
         let p = target.join(&rel);
@@ -240,13 +254,21 @@ mod tests {
     #[test]
     fn names_map_to_wit_packages() {
         let v = Vars::new("acme-hello", None, "0.1").unwrap();
-        assert_eq!((v.ns.as_str(), v.pkg.as_str(), v.publisher.as_str()), ("acme", "hello", "acme"));
+        assert_eq!(
+            (v.ns.as_str(), v.pkg.as_str(), v.publisher.as_str()),
+            ("acme", "hello", "acme")
+        );
         assert!(Vars::new("acme-big-shop", Some("acme-studio"), "0.1").is_ok());
-        for bad in ["hello", "Acme-x", "acme_x-y", "acme-1x", "acme-", "-x", "acme--x", "acme-x_y"] {
+        for bad in [
+            "hello", "Acme-x", "acme_x-y", "acme-1x", "acme-", "-x", "acme--x", "acme-x_y",
+        ] {
             assert!(Vars::new(bad, None, "0.1").is_err(), "{bad}");
         }
         assert!(Vars::new("acme-x", Some("Bad Pub"), "0.1").is_err());
-        assert_eq!(v.apply("{{ns}}:{{pkg}} {{name}} {{api}}"), "acme:hello acme-hello 0.1");
+        assert_eq!(
+            v.apply("{{ns}}:{{pkg}} {{name}} {{api}}"),
+            "acme:hello acme-hello 0.1"
+        );
     }
 
     #[test]
@@ -259,6 +281,10 @@ mod tests {
         let manifest = std::fs::read_to_string(t.join("vn-resource.toml")).unwrap();
         assert!(manifest.contains("name = \"acme-hello\""));
         assert!(!manifest.contains("{{"));
-        assert!(create("luau-basic", None, &v, &t).unwrap_err().contains("not empty"));
+        assert!(
+            create("luau-basic", None, &v, &t)
+                .unwrap_err()
+                .contains("not empty")
+        );
     }
 }

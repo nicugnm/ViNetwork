@@ -26,6 +26,7 @@ mod diag;
 mod doctor;
 mod luau;
 mod resource;
+mod schema;
 mod sdk;
 mod sign;
 mod template;
@@ -356,6 +357,11 @@ enum AdminCmd {
     },
     /// Keyed-service partition maps.
     Partitions,
+    /// Hot-reload the world's resources from `<world>/resources/` (dev; every changed one, or only RESOURCE).
+    Reload {
+        /// Only this resource.
+        resource: Option<String>,
+    },
     /// Tail the world's logs.
     Logs {
         /// Most entries per request.
@@ -517,6 +523,15 @@ fn run_admin(path: &std::path::Path, a: &AdminArgs) -> Result<(), Failure> {
             admin::check_limit(*limit).map_err(admin_fail)?;
         }
         AdminCmd::Status | AdminCmd::Leases { .. } | AdminCmd::Partitions => {}
+        AdminCmd::Reload { resource } => {
+            if let Some(r) = resource
+                && vn_types::ResourceId::new(r).is_err()
+            {
+                return Err(Failure::Error(format!(
+                    "vn admin reload: {r:?} is not a resource name"
+                )));
+            }
+        }
     }
     let mut c = admin::Admin::connect(path).map_err(admin_fail)?;
     match &a.cmd {
@@ -582,6 +597,50 @@ fn run_admin(path: &std::path::Path, a: &AdminArgs) -> Result<(), Failure> {
         AdminCmd::Partitions => {
             let v = c.partitions().map_err(admin_fail)?;
             print_value(a.json, &v, admin::render_partitions);
+            Ok(())
+        }
+        AdminCmd::Reload { resource } => {
+            let v = c.reload(resource.as_deref()).map_err(admin_fail)?;
+            print_value(a.json, &v, |v| {
+                let list = |k: &str| {
+                    v.get(k)
+                        .and_then(serde_json::Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default()
+                };
+                let took = v
+                    .get("took_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or_else(|| "not every executor".to_owned(), |ms| format!("{ms} ms"));
+                format!(
+                    "generation {}: reloaded [{}] started [{}] stopped [{}]; applied by {}/{} executors in {took}\n{}",
+                    v.get("generation")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    list("reloaded"),
+                    list("started"),
+                    list("stopped"),
+                    v.get("applied")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    v.get("executors")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0),
+                    v.get("errors")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|e| e
+                            .iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(|e| format!("error: {e}\n"))
+                            .collect::<String>())
+                        .unwrap_or_default()
+                )
+            });
             Ok(())
         }
         AdminCmd::Logs {
@@ -740,7 +799,8 @@ fn report(d: &diag::Diags, notes: bool) {
 }
 
 fn locate_sdk(cmd: &str, flag: Option<&PathBuf>) -> Result<sdk::Sdk, Failure> {
-    sdk::Sdk::locate(flag.map(PathBuf::as_path)).map_err(|e| Failure::Error(format!("vn {cmd}: {e}")))
+    sdk::Sdk::locate(flag.map(PathBuf::as_path))
+        .map_err(|e| Failure::Error(format!("vn {cmd}: {e}")))
 }
 
 fn work_dir(cmd: &str) -> Result<tempfile::TempDir, Failure> {
@@ -750,10 +810,17 @@ fn work_dir(cmd: &str) -> Result<tempfile::TempDir, Failure> {
         .map_err(|e| Failure::Error(format!("vn {cmd}: work directory: {e}")))
 }
 
-fn load_resource(cmd: &str, dir: &std::path::Path, exclude: &std::path::Path) -> Result<resource::Resource, Failure> {
+fn load_resource(
+    cmd: &str,
+    dir: &std::path::Path,
+    exclude: &std::path::Path,
+) -> Result<resource::Resource, Failure> {
     resource::Resource::load(dir, Some(exclude)).map_err(|d| {
         report(&d, false);
-        Failure::Error(format!("vn {cmd}: {} is not a buildable resource", dir.display()))
+        Failure::Error(format!(
+            "vn {cmd}: {} is not a buildable resource",
+            dir.display()
+        ))
     })
 }
 
@@ -776,10 +843,18 @@ fn cmd_new(a: &NewArgs) -> Result<(), Failure> {
     };
     let vars = template::Vars::new(name, a.publisher.as_deref(), &api)
         .map_err(|e| Failure::Error(format!("vn new: {e}")))?;
-    let target = a.dir.clone().unwrap_or_else(|| PathBuf::from(".")).join(name);
+    let target = a
+        .dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(name);
     let written = template::create(t, a.templates.as_deref(), &vars, &target)
         .map_err(|e| Failure::Error(format!("vn new: {e}")))?;
-    outln!("created {} from template {t} ({} files)", target.display(), written.len());
+    outln!(
+        "created {} from template {t} ({} files)",
+        target.display(),
+        written.len()
+    );
     outln!("next: vn check {0} && vn build {0}", target.display());
     Ok(())
 }
@@ -801,10 +876,12 @@ fn cmd_build(a: &BuildArgs) -> Result<(), Failure> {
             diags.count(diag::Level::Error)
         )));
     };
-    bundle::write(&built, &out, key.as_ref()).map_err(|e| Failure::Error(format!("vn build: {e}")))?;
-    let signed = key
-        .as_ref()
-        .map_or_else(|| ", unsigned".to_owned(), |k| format!(", signed by {}", k.key_id()));
+    bundle::write(&built, &out, key.as_ref())
+        .map_err(|e| Failure::Error(format!("vn build: {e}")))?;
+    let signed = key.as_ref().map_or_else(
+        || ", unsigned".to_owned(),
+        |k| format!(", signed by {}", k.key_id()),
+    );
     outln!(
         "built {} -> {} ({} files{signed})",
         built.display_ref(),
@@ -853,17 +930,25 @@ fn cmd_verify(a: &VerifyArgs) -> Result<(), Failure> {
     let bundle_dir = a.bundle.clone().unwrap_or_else(|| dir.join("dist"));
     let key = sign::OperatorKey::configured(a.key.as_deref())
         .map_err(|e| Failure::Error(format!("vn verify: {e}")))?;
-    let lock = a.lock.clone().unwrap_or_else(|| PathBuf::from("resources.lock"));
+    let lock = a
+        .lock
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("resources.lock"));
     let res = load_resource("verify", &dir, &bundle_dir)?;
     let mut diags = diag::Diags::default();
     let v = verify::verify(&sdk, &res, &bundle_dir, key.as_ref(), &lock, &mut diags);
     report(&diags, true);
     match v {
         Some(v) => {
-            let att = v
-                .attested
-                .map_or_else(|| "; not attested".to_owned(), |p| format!("; attested in {}", p.display()));
-            outln!("verified {} ({} files byte-identical{att})", v.reference, v.files);
+            let att = v.attested.map_or_else(
+                || "; not attested".to_owned(),
+                |p| format!("; attested in {}", p.display()),
+            );
+            outln!(
+                "verified {} ({} files byte-identical{att})",
+                v.reference,
+                v.files
+            );
             Ok(())
         }
         None => Err(Failure::Error(format!(
@@ -1083,8 +1168,13 @@ mod tests {
             Err(Failure::Error(_))
         ));
         // Implemented commands are not TODOs any more: with missing arguments they are usage errors.
-        assert!(matches!(dispatch(&parse(&["new"])), Err(Failure::Error(m)) if m.contains("usage")));
-        assert!(matches!(dispatch(&parse(&["new", "luau-basic"])), Err(Failure::Error(_))));
+        assert!(
+            matches!(dispatch(&parse(&["new"])), Err(Failure::Error(m)) if m.contains("usage"))
+        );
+        assert!(matches!(
+            dispatch(&parse(&["new", "luau-basic"])),
+            Err(Failure::Error(_))
+        ));
         assert!(matches!(
             dispatch(&parse(&["restore"])),
             Err(Failure::Error(m)) if m.contains("archive")

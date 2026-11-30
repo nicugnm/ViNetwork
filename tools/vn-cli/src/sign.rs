@@ -54,7 +54,9 @@ impl OperatorKey {
             return Err(format!("operator key {shown}: not a regular file"));
         }
         if meta.len() > MAX_KEY_FILE {
-            return Err(format!("operator key {shown}: larger than {MAX_KEY_FILE} bytes"));
+            return Err(format!(
+                "operator key {shown}: larger than {MAX_KEY_FILE} bytes"
+            ));
         }
         #[cfg(unix)]
         {
@@ -178,9 +180,9 @@ impl Envelope {
     pub fn signed_by(&self, vk: &VerifyingKey) -> bool {
         let id = key_id(vk);
         let pae = codec::pae(&self.payload_type, &self.payload);
-        self.signatures.iter().any(|(k, sig)| {
-            *k == id && vk.verify_strict(&pae, &Signature::from_bytes(sig)).is_ok()
-        })
+        self.signatures
+            .iter()
+            .any(|(k, sig)| *k == id && vk.verify_strict(&pae, &Signature::from_bytes(sig)).is_ok())
     }
 }
 
@@ -236,7 +238,11 @@ pub(crate) mod tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(OperatorKey::load(&p).unwrap_err().contains("chmod 600"));
         let junk = dir.path().join("junk.pem");
-        std::fs::write(&junk, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n").unwrap();
+        std::fs::write(
+            &junk,
+            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(OperatorKey::load(&junk).is_err());
         assert!(OperatorKey::load(&dir.path().join("missing.pem")).is_err());

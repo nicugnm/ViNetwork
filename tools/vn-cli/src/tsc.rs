@@ -206,7 +206,10 @@ fn run(mut cmd: Command, timeout: Duration) -> Result<Ran, String> {
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("vn-tsc did not finish within {} s", timeout.as_secs()));
+                return Err(format!(
+                    "vn-tsc did not finish within {} s",
+                    timeout.as_secs()
+                ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(format!("waiting for vn-tsc: {e}")),
@@ -223,7 +226,9 @@ fn tail(bytes: &[u8]) -> String {
     let s = String::from_utf8_lossy(bytes);
     let s = s.trim();
     let start = s.len().saturating_sub(2000);
-    let start = (start..=s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+    let start = (start..=s.len())
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(s.len());
     s[start..].to_owned()
 }
 
@@ -238,7 +243,11 @@ impl Tsc {
             })?,
         };
         let home = tsc_home().ok_or("cannot tell where vn-tsc is: set $VN_TSC_HOME")?;
-        let cli = home.join("stage").join("build").join("vn-tsc").join("cli.js");
+        let cli = home
+            .join("stage")
+            .join("build")
+            .join("vn-tsc")
+            .join("cli.js");
         if !cli.is_file() {
             return Err(format!(
                 "vn-tsc is not built ({} is missing): run `node tools/vn-tsc/scripts/build.mjs` in the SDK, or set \
@@ -320,7 +329,10 @@ impl Tsc {
         let resp: CompileResponse = serde_json::from_slice(&r.stdout)
             .map_err(|e| format!("vn-tsc compile: bad response: {e}"))?;
         if resp.v != 1 {
-            return Err(format!("vn-tsc speaks protocol {}, this vn speaks 1", resp.v));
+            return Err(format!(
+                "vn-tsc speaks protocol {}, this vn speaks 1",
+                resp.v
+            ));
         }
         Ok((resp, req_path))
     }

@@ -98,7 +98,7 @@ impl Diags {
     /// Every line, errors first, in a stable order.
     pub fn render(&self) -> String {
         let mut sorted: Vec<&Diag> = self.0.iter().collect();
-        sorted.sort_by(|a, b| a.level.cmp(&b.level));
+        sorted.sort_by_key(|d| d.level);
         let mut s = String::new();
         for d in sorted {
             s.push_str(&d.to_string());

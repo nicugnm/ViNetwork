@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Non-normative example (D11): a freeroam gamemode in TypeScript. Same behaviour as ../freeroam-luau (see README: one difference).
+
+[resource]
+name = "example-freeroam-ts"
+version = "0.1.0"
+api = "0.1"
+publisher = "example"
+schema = "schema.wit"
+
+[sides.sim]
+entry = "src/sim/main.ts"
+
+[sides.client]
+entry = "src/client/main.ts"
+
+# Gamemode knobs the operator can change in world config without a rebuild.
+[config.chat_radius_m]
+type = "number"
+default = 60
+min = 5
+max = 500
+description = "How far a chat line carries (metres, visibility-bounded)"
+
+[config.respawn_delay_ms]
+type = "int"
+default = 3000
+min = 0
+max = 30000
+description = "Delay between a respawn request and the respawn"
+
+[config.respawn_cooldown_ms]
+type = "int"
+default = 20000
+min = 0
+max = 600000
+description = "Shortest time between two respawns of one player"
+
+[config.tip_interval_ms]
+type = "int"
+default = 120000
+min = 10000
+max = 3600000
+description = "How often the world-wide tip changes"

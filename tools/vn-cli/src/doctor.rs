@@ -83,7 +83,12 @@ fn check(name: &'static str, status: Status, detail: impl Into<String>) -> Check
 pub fn render(checks: &[Check]) -> String {
     let mut s = String::new();
     for c in checks {
-        s.push_str(&format!("{:4}  {:18} {}\n", c.status.label(), c.name, c.detail));
+        s.push_str(&format!(
+            "{:4}  {:18} {}\n",
+            c.status.label(),
+            c.name,
+            c.detail
+        ));
     }
     let fails = checks.iter().filter(|c| c.status == Status::Fail).count();
     let warns = checks.iter().filter(|c| c.status == Status::Warn).count();
@@ -113,11 +118,19 @@ fn path_problem(p: &Path) -> Option<String> {
         return Some(format!("{} is a symlink", p.display()));
     }
     if m.uid() != euid() {
-        return Some(format!("{} is owned by uid {}, not this user", p.display(), m.uid()));
+        return Some(format!(
+            "{} is owned by uid {}, not this user",
+            p.display(),
+            m.uid()
+        ));
     }
     // Sockets are reachable by mode too; directories, files and sockets all need group/other bits cleared.
     if m.mode() & 0o077 != 0 {
-        return Some(format!("{} has mode {:o} (group/other access)", p.display(), m.mode() & 0o777));
+        return Some(format!(
+            "{} has mode {:o} (group/other access)",
+            p.display(),
+            m.mode() & 0o777
+        ));
     }
     None
 }
@@ -162,7 +175,11 @@ fn tree_problems(dir: &Path, limit_entries: usize) -> Vec<String> {
 
 fn perm_check(name: &'static str, dir: &Path) -> Check {
     if !dir.exists() {
-        return check(name, Status::Skip, format!("{} does not exist", dir.display()));
+        return check(
+            name,
+            Status::Skip,
+            format!("{} does not exist", dir.display()),
+        );
     }
     let probs = tree_problems(dir, 20_000);
     if probs.is_empty() {
@@ -210,7 +227,11 @@ fn stray_private_keys(world_dir: &Path) -> Vec<PathBuf> {
 
 fn bind_check(cfg: &world::WorldConfig) -> Check {
     let Ok(addr) = cfg.edge.bind.parse::<SocketAddr>() else {
-        return check("exposure.bind", Status::Fail, format!("edge.bind {:?} is not an address", cfg.edge.bind));
+        return check(
+            "exposure.bind",
+            Status::Fail,
+            format!("edge.bind {:?} is not an address", cfg.edge.bind),
+        );
     };
     let ip = addr.ip();
     if ip.is_loopback() {
@@ -218,10 +239,16 @@ fn bind_check(cfg: &world::WorldConfig) -> Check {
             check(
                 "exposure.bind",
                 Status::Warn,
-                format!("edge.public = true but the edge binds loopback {addr}: players cannot reach it"),
+                format!(
+                    "edge.public = true but the edge binds loopback {addr}: players cannot reach it"
+                ),
             )
         } else {
-            check("exposure.bind", Status::Ok, format!("edge on loopback {addr}: not reachable from the network"))
+            check(
+                "exposure.bind",
+                Status::Ok,
+                format!("edge on loopback {addr}: not reachable from the network"),
+            )
         }
     } else if ip.is_unspecified() {
         check(
@@ -233,7 +260,11 @@ fn bind_check(cfg: &world::WorldConfig) -> Check {
             ),
         )
     } else if cfg.edge.public {
-        check("exposure.bind", Status::Ok, format!("public world, edge on {addr} (TD4 gate applies)"))
+        check(
+            "exposure.bind",
+            Status::Ok,
+            format!("public world, edge on {addr} (TD4 gate applies)"),
+        )
     } else {
         check(
             "exposure.bind",
@@ -326,7 +357,9 @@ fn landlock_check(public: bool) -> Check {
             Some(n) if n < 3 => check(
                 "sandbox.landlock",
                 Status::Warn,
-                format!("Landlock ABI {n}: truncate(2) is not mediated (ABI 3) and signals are not scoped (ABI 6)"),
+                format!(
+                    "Landlock ABI {n}: truncate(2) is not mediated (ABI 3) and signals are not scoped (ABI 6)"
+                ),
             ),
             Some(n) if n < 6 => check(
                 "sandbox.landlock",
@@ -363,10 +396,19 @@ fn self_test_check(o: &Options, public: bool) -> Check {
             "vn-server not found (--server-bin or $VN_SERVER_BIN): the TD4 self-test was not run",
         );
     };
-    let out = run_with_timeout(Command::new(&bin).args(["self-test", "--json"]), Duration::from_secs(120));
+    let out = run_with_timeout(
+        Command::new(&bin).args(["self-test", "--json"]),
+        Duration::from_secs(120),
+    );
     let (code, stdout) = match out {
         Ok(v) => v,
-        Err(e) => return check("sandbox.self-test", Status::Fail, format!("{}: {e}", bin.display())),
+        Err(e) => {
+            return check(
+                "sandbox.self-test",
+                Status::Fail,
+                format!("{}: {e}", bin.display()),
+            );
+        }
     };
     let summary: serde_json::Value = match serde_json::from_slice(&stdout) {
         Ok(v) => v,
@@ -374,7 +416,10 @@ fn self_test_check(o: &Options, public: bool) -> Check {
             return check(
                 "sandbox.self-test",
                 Status::Fail,
-                format!("{} self-test exited {code:?} without a JSON summary", bin.display()),
+                format!(
+                    "{} self-test exited {code:?} without a JSON summary",
+                    bin.display()
+                ),
             );
         }
     };
@@ -382,13 +427,20 @@ fn self_test_check(o: &Options, public: bool) -> Check {
         .get("children")
         .and_then(serde_json::Value::as_array)
         .map_or(0, Vec::len);
-    match summary.get("public_refused").and_then(serde_json::Value::as_str) {
+    match summary
+        .get("public_refused")
+        .and_then(serde_json::Value::as_str)
+    {
         None if code == Some(0) => check(
             "sandbox.self-test",
             Status::Ok,
             format!("{children} sandboxed children passed; public exposure allowed"),
         ),
-        None => check("sandbox.self-test", Status::Fail, format!("self-test exited {code:?}")),
+        None => check(
+            "sandbox.self-test",
+            Status::Fail,
+            format!("self-test exited {code:?}"),
+        ),
         Some(why) => check(
             "sandbox.self-test",
             if public { Status::Fail } else { Status::Warn },
@@ -397,7 +449,10 @@ fn self_test_check(o: &Options, public: bool) -> Check {
     }
 }
 
-fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<(Option<i32>, Vec<u8>), String> {
+fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<(Option<i32>, Vec<u8>), String> {
     use std::io::Read as _;
     let mut child = cmd
         .stdin(std::process::Stdio::null())
@@ -434,12 +489,20 @@ pub fn run(o: &Options) -> Vec<Check> {
     let w = &o.world;
     match std::fs::symlink_metadata(w) {
         Err(e) => {
-            out.push(check("world.dir", Status::Fail, format!("{}: {e} (run `vn world init`)", w.display())));
+            out.push(check(
+                "world.dir",
+                Status::Fail,
+                format!("{}: {e} (run `vn world init`)", w.display()),
+            ));
             return out;
         }
         Ok(_) => match path_problem(w) {
             Some(p) => out.push(check("world.dir", Status::Fail, p)),
-            None => out.push(check("world.dir", Status::Ok, format!("{}: owner only", w.display()))),
+            None => out.push(check(
+                "world.dir",
+                Status::Ok,
+                format!("{}: owner only", w.display()),
+            )),
         },
     }
     let cfg = std::fs::read_to_string(w.join(world::CONFIG_FILE))
@@ -450,12 +513,21 @@ pub fn run(o: &Options) -> Vec<Check> {
             out.push(check(
                 "world.config",
                 Status::Ok,
-                format!("world {} ({}), profile {}", c.world.id, c.world.name, c.world.profile.as_str()),
+                format!(
+                    "world {} ({}), profile {}",
+                    c.world.id,
+                    c.world.name,
+                    c.world.profile.as_str()
+                ),
             ));
             (Some(c.world.profile), c.edge.public)
         }
         Err(e) => {
-            out.push(check("world.config", Status::Fail, format!("{}: {e}", world::CONFIG_FILE)));
+            out.push(check(
+                "world.config",
+                Status::Fail,
+                format!("{}: {e}", world::CONFIG_FILE),
+            ));
             (None, false)
         }
     };
@@ -464,7 +536,11 @@ pub fn run(o: &Options) -> Vec<Check> {
     out.push(perm_check("perm.run", &w.join("run")));
     let keys = stray_private_keys(w);
     if keys.is_empty() {
-        out.push(check("root-key", Status::Ok, "no private key outside secrets/ in the world directory"));
+        out.push(check(
+            "root-key",
+            Status::Ok,
+            "no private key outside secrets/ in the world directory",
+        ));
     } else {
         let list: Vec<String> = keys.iter().map(|k| k.display().to_string()).collect();
         let production = profile != Some(world::Profile::Dev);
@@ -483,7 +559,11 @@ pub fn run(o: &Options) -> Vec<Check> {
     }
     let leaked = secret_env_names(std::env::vars());
     if leaked.is_empty() {
-        out.push(check("env.secrets", Status::Ok, "no key material in the environment"));
+        out.push(check(
+            "env.secrets",
+            Status::Ok,
+            "no key material in the environment",
+        ));
     } else {
         out.push(check(
             "env.secrets",
@@ -521,13 +601,25 @@ mod tests {
     #[test]
     fn secret_like_environment_is_named_never_printed() {
         let vars = vec![
-            ("VN_OPERATOR_KEY_FILE".to_owned(), "/home/op/key.pem".to_owned()),
-            ("VN_TOKEN_KEY".to_owned(), "0123456789abcdef0123456789abcdef".to_owned()),
-            ("ROOT".to_owned(), "-----BEGIN PRIVATE KEY-----\nabc".to_owned()),
+            (
+                "VN_OPERATOR_KEY_FILE".to_owned(),
+                "/home/op/key.pem".to_owned(),
+            ),
+            (
+                "VN_TOKEN_KEY".to_owned(),
+                "0123456789abcdef0123456789abcdef".to_owned(),
+            ),
+            (
+                "ROOT".to_owned(),
+                "-----BEGIN PRIVATE KEY-----\nabc".to_owned(),
+            ),
             ("PATH".to_owned(), "/usr/bin".to_owned()),
             ("KEYBOARD".to_owned(), "us".to_owned()),
         ];
-        assert_eq!(secret_env_names(vars), vec!["ROOT".to_owned(), "VN_TOKEN_KEY".to_owned()]);
+        assert_eq!(
+            secret_env_names(vars),
+            vec!["ROOT".to_owned(), "VN_TOKEN_KEY".to_owned()]
+        );
     }
 
     #[cfg(unix)]
@@ -554,24 +646,60 @@ mod tests {
         let rk = checks.iter().find(|c| c.name == "root-key").unwrap();
         assert_eq!(rk.status, Status::Warn, "{rk:?}");
         assert!(rk.detail.contains("offline/root-ca.key.pem"));
-        for name in ["world.dir", "world.config", "perm.secrets", "perm.data", "perm.run", "exposure.bind"] {
+        for name in [
+            "world.dir",
+            "world.config",
+            "perm.secrets",
+            "perm.data",
+            "perm.run",
+            "exposure.bind",
+        ] {
             let c = checks.iter().find(|c| c.name == name).unwrap();
             assert_eq!(c.status, Status::Ok, "{c:?}");
         }
-        // A production world with the key still inside: a failure.
+        // A production world: `vn world init` refuses to put the root key inside it (T4secu-13), so it starts clean.
         let pdir = tmp.path().join("p");
+        let media = tmp.path().join("offline-media");
+        std::fs::create_dir_all(&media).unwrap();
         o.world_dir = pdir.clone();
         o.profile = world::Profile::Production;
-        o.root_key = world::RootKeyOut::File(pdir.join("offline").join("root-ca.key.pem"));
-        std::fs::create_dir_all(pdir.join("offline")).unwrap();
-        world::init(&o).unwrap_or_else(|_| panic!("explicit in-world key path is still allowed for the test"));
-        let checks = run(&Options {
-            world: pdir,
+        o.root_key = world::RootKeyOut::File(media.join("root-ca.key.pem"));
+        world::init(&o).unwrap();
+        let prod = Options {
+            world: pdir.clone(),
             self_test: false,
             ..Options::default()
-        });
+        };
+        let rk = run(&prod)
+            .into_iter()
+            .find(|c| c.name == "root-key")
+            .unwrap();
+        assert_eq!(rk.status, Status::Ok, "{rk:?}");
+        // The operator copies the key back into the world directory: a failure, naming the file.
+        std::fs::create_dir_all(pdir.join("offline")).unwrap();
+        std::fs::copy(
+            media.join("root-ca.key.pem"),
+            pdir.join("offline").join("root-ca.key.pem"),
+        )
+        .unwrap();
+        let checks = run(&prod);
         assert!(failed(&checks));
-        assert_eq!(checks.iter().find(|c| c.name == "root-key").unwrap().status, Status::Fail);
+        let rk = checks.iter().find(|c| c.name == "root-key").unwrap();
+        assert_eq!(rk.status, Status::Fail, "{rk:?}");
+        assert!(rk.detail.contains("root-ca.key.pem"), "{rk:?}");
+        // So does a private key anywhere else in the world directory outside secrets/.
+        std::fs::remove_file(pdir.join("offline").join("root-ca.key.pem")).unwrap();
+        std::fs::copy(
+            media.join("root-ca.key.pem"),
+            pdir.join("logs").join("backup.pem"),
+        )
+        .unwrap();
+        let rk = run(&prod)
+            .into_iter()
+            .find(|c| c.name == "root-key")
+            .unwrap();
+        assert_eq!(rk.status, Status::Fail, "{rk:?}");
+        assert!(rk.detail.contains("backup.pem"), "{rk:?}");
     }
 
     #[cfg(unix)]
@@ -600,7 +728,10 @@ mod tests {
         let s = checks.iter().find(|c| c.name == "perm.secrets").unwrap();
         assert_eq!(s.status, Status::Fail, "{s:?}");
         assert!(s.detail.contains("intermediate.key.pem"));
-        assert_eq!(checks.iter().find(|c| c.name == "root-key").unwrap().status, Status::Ok);
+        assert_eq!(
+            checks.iter().find(|c| c.name == "root-key").unwrap().status,
+            Status::Ok
+        );
     }
 
     #[test]

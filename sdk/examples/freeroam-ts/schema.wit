@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative example (D11): a freeroam gamemode's schema. Every client->sim event is validated against it at the
+// gateway and again in the sim host (shape, sizes, ranges, rate) before a handler runs.
+/// Freeroam: chat, vehicles on request, respawns, nameplates and a world-wide tip line.
+package example:freeroam-ts@0.1.0;
+
+/// Net events, components and state records of the freeroam example.
+interface types {
+  use vn:types/core@0.1.0.{entity-id, player-id, time-ms, vec3};
+
+  /// A chat line typed by a player.
+  /// @vn net-event dir=client->sim rate=1/s burst=3 max-bytes=160
+  record chat-say {
+    /// @vn max-len=140
+    text: string,
+  }
+
+  /// A chat line relayed by the server to the players near the speaker.
+  /// @vn net-event dir=sim->client max-bytes=224
+  record chat-line {
+    speaker: player-id,
+    /// @vn max-len=140
+    text: string,
+    /// A server message, not a player's.
+    system: bool,
+  }
+
+  /// Ask for a vehicle from the server's list (clients pick an index, never a model name).
+  /// @vn net-event dir=client->sim rate=1/s burst=1 max-bytes=8
+  record vehicle-request {
+    /// @vn range=0..3
+    choice: u8,
+  }
+
+  /// Ask to be put back at the arrival point.
+  /// @vn net-event dir=client->sim rate=1/s burst=1 max-bytes=8
+  record respawn-request {
+    /// @vn range=0..1
+    confirm: u8,
+  }
+
+  /// Shown above a player's ped: replicated to nearby clients.
+  /// @vn component replicate=nearby persist=false max-bytes=64 space-change=keep
+  record nameplate {
+    /// @vn max-len=24
+    label: string,
+    /// @vn range=0..15
+    color: u8,
+  }
+
+  /// Per-player gamemode state on the ped. A component migrates with the entity across cells; an executor-local
+  /// table would be lost at the next handoff.
+  /// @vn component replicate=none persist=false max-bytes=64 space-change=keep
+  record rider {
+    /// Where the player arrived (respawns go back here).
+    home: vec3,
+    /// The vehicle this player last requested, if any.
+    vehicle: option<entity-id>,
+    /// When the last respawn was granted (world time, `time.now`; 0 = never).
+    last-respawn: time-ms,
+  }
+
+  /// The tip every client shows: world-wide replicated state instead of a broadcast to every player.
+  /// @vn state scope=world max-bytes=32 view=true
+  record status {
+    /// @vn range=0..15
+    tip: u8,
+    /// @vn range=0..1000000
+    rotations: u32,
+  }
+}

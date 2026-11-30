@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# {{name}}: created by `vn new mixed`. The manifest format is ADR-0004 §g; `vn check` validates it.
+
+[resource]
+name = "{{name}}"
+version = "0.1.0"
+api = "{{api}}"
+publisher = "{{publisher}}"
+# The resource's own schema: net events, components, state records. `vn build` generates `@gen/{{name}}` from it.
+schema = "schema.wit"
+
+[sides.sim]
+entry = "src/sim/main.luau"
+
+[sides.client]
+entry = "src/client/main.ts"
+
+# Capabilities beyond the baseline API are requested here and granted by the operator in world config, e.g.
+# [capabilities]
+# request = ["kv"]

@@ -705,6 +705,60 @@ mod tests {
         assert_eq!(parse_world_id(&cfg.world.id), Some(r.world));
     }
 
+    /// T4secu-13: a production world never gets its root CA key inside the world directory, however the path is
+    /// spelled; dev worlds keep the old default.
+    #[cfg(unix)]
+    #[test]
+    fn production_worlds_keep_the_root_key_out_of_the_world_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("w");
+        let mut o = opts(&dir);
+        o.profile = Profile::Production;
+        // No destination: refused (the old default was <world>/offline/root-ca.key.pem).
+        o.root_key = RootKeyOut::Default;
+        assert!(matches!(init(&o), Err(InitError::Invalid(m)) if m.contains("--root-key-out")));
+        // Inside, directly, through `..`, or through a symlink into the world directory: refused.
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(tmp.path().join("media")).unwrap();
+        std::os::unix::fs::symlink(&dir, tmp.path().join("alias")).unwrap();
+        for inside in [
+            dir.join("offline").join("root-ca.key.pem"),
+            dir.join("root.pem"),
+            tmp.path()
+                .join("media")
+                .join("..")
+                .join("w")
+                .join("root.pem"),
+            tmp.path().join("alias").join("root.pem"),
+        ] {
+            o.root_key = RootKeyOut::File(inside.clone());
+            assert!(
+                matches!(init(&o), Err(InitError::Invalid(_))),
+                "{} must be refused",
+                inside.display()
+            );
+            assert!(!inside.exists(), "{}", inside.display());
+        }
+        assert!(
+            !dir.join(CONFIG_FILE).exists(),
+            "a refused init writes nothing"
+        );
+        // Outside: accepted, and nothing private is left in the world directory.
+        let key = tmp.path().join("media").join("root.pem");
+        o.root_key = RootKeyOut::File(key.clone());
+        let r = init(&o).unwrap();
+        assert_eq!(r.root_key_file.as_deref(), Some(key.as_path()));
+        assert!(fs::read_to_string(&key).unwrap().contains("PRIVATE KEY"));
+        assert!(!dir.join("offline").exists());
+        // Dev worlds still default to <world>/offline/.
+        let dev = tmp.path().join("d");
+        let r = init(&opts(&dev)).unwrap();
+        assert_eq!(
+            r.root_key_file,
+            Some(dev.join("offline").join("root-ca.key.pem"))
+        );
+    }
+
     #[test]
     fn bad_options_create_nothing() {
         let tmp = tempfile::tempdir().unwrap();

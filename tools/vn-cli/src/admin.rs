@@ -381,6 +381,17 @@ mod unix {
             to_value(&r)
         }
 
+        /// `reload` (dev hot reload of the world's resources, contracts §5.6; audited by the server).
+        pub fn reload(&mut self, resource: Option<&str>) -> Result<Value, AdminError> {
+            let args = match resource {
+                Some(r) => serde_json::json!({ "resource": r }),
+                None => serde_json::json!({}),
+            };
+            self.client
+                .call("reload", args)
+                .map_err(|e| self.map("reload", e))
+        }
+
         /// `logs` ([INVENTED] shape, see the module docs).
         pub fn logs(&mut self, q: &LogsQuery) -> Result<LogsPage, AdminError> {
             let args = to_value(q)?;
@@ -1042,7 +1053,11 @@ pub(crate) mod tests {
             let sock_dir = deep.join("run").join("mgmt");
             std::fs::create_dir_all(&sock_dir).unwrap();
             let path = sock_dir.join("mgmt.sock");
-            assert!(path.as_os_str().len() > crate::admin::unix::SUN_PATH_MAX, "{}", path.display());
+            assert!(
+                path.as_os_str().len() > crate::admin::unix::SUN_PATH_MAX,
+                "{}",
+                path.display()
+            );
             // Missing socket in an existing directory, and a missing directory: "not running", not an I/O error.
             assert_eq!(
                 Admin::connect(&path).unwrap_err(),
