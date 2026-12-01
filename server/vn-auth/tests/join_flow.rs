@@ -29,6 +29,8 @@ struct Setup {
     hook: Option<Arc<dyn ConnectionHook>>,
     waitlist: Option<Arc<dyn WaitlistHook>>,
     profile: Profile,
+    /// The service's clock (default: a new one at `T0`).
+    clock: Option<Arc<ManualClock>>,
 }
 
 impl Setup {
@@ -38,11 +40,15 @@ impl Setup {
             hook: None,
             waitlist: None,
             profile: Profile::Dev,
+            clock: None,
         }
     }
 
     fn build(self) -> (Arc<JoinService>, Arc<ManualClock>) {
-        let clock = Arc::new(ManualClock::new(T0));
+        let clock = self
+            .clock
+            .clone()
+            .unwrap_or_else(|| Arc::new(ManualClock::new(T0)));
         let mut providers = ProviderRegistry::new(self.profile);
         if self.profile == Profile::Dev {
             providers
@@ -232,7 +238,7 @@ impl WaitlistHook for RankByName {
         &self,
         player: PlayerId,
         _since: UnixMillis,
-    ) -> BoxFuture<'static, Result<i32, String>> {
+    ) -> BoxFuture<'static, Result<i32, HookError>> {
         Box::pin(async move { Ok(i32::try_from(player.get() % 1000).unwrap()) })
     }
 }
@@ -356,6 +362,111 @@ async fn hook_timeout_fails_closed() {
     let d = denied(svc.join(req(&svc, "a"), None).await);
     assert!(matches!(d, Denial::HookFailed(_)));
     assert_eq!(d.wire_reason(), "retry");
+}
+
+/// A wait-list bridge answering with a fixed error (`NotConfigured` or a failure).
+struct WaitlistAnswers(HookError);
+impl WaitlistHook for WaitlistAnswers {
+    fn on_waitlist(
+        &self,
+        _player: PlayerId,
+        _since: UnixMillis,
+    ) -> BoxFuture<'static, Result<i32, HookError>> {
+        let e = self.0.clone();
+        Box::pin(async move { Err(e) })
+    }
+}
+
+/// P1 (wave 5, QA5-exit): J3 applies to a *configured* hook. A bridge whose world has no handler-capable resource
+/// answers `NotConfigured` and the join is admitted as without a hook, under either fail policy, and nothing is
+/// recorded for F-1; a configured hook whose handler is missing or fails still denies with retry (fail closed). The
+/// same for J4: an unconfigured wait-list hook leaves a full world answering `world_full`, a failing configured one
+/// still wait-lists (ranked last). Before the fix the always-installed script bridge turned "no handler" into a
+/// failure: every join through `front` was denied with retry.
+#[tokio::test]
+async fn an_unconfigured_hook_is_no_hook_and_a_failing_configured_hook_fails_closed() {
+    for fail in [FailPolicy::Closed, FailPolicy::Open] {
+        let (mut s, seen) = hooked(Err(HookError::NotConfigured), None);
+        s.cfg.hook.fail = fail;
+        let (svc, _) = s.build();
+        admitted(svc.join(req(&svc, "a"), None).await);
+        assert_eq!(seen.lock().unwrap().len(), 1, "the bridge was asked");
+        assert_eq!(svc.load(), (1, 0, 0), "admitted with its reservation");
+    }
+    // F-1: an account admitted without a hook is not "recently accepted by the hook".
+    let mut s = Setup::dev();
+    s.hook = Some(Arc::new(NotConfiguredThenFailing {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    s.cfg.hook.fail = FailPolicy::Open;
+    let (svc, _) = s.build();
+    admitted(svc.join(req(&svc, "a"), None).await);
+    let d = denied(svc.join(req(&svc, "a"), None).await);
+    assert_eq!(d.wire_reason(), "retry", "F-1 history came from no hook");
+    // A configured hook without a handler (the bridge's own failure) fails closed.
+    let (s, _) = hooked(
+        Err(HookError::Failed(
+            "no connection.request handler answered".into(),
+        )),
+        None,
+    );
+    let (svc, _) = s.build();
+    let d = denied(svc.join(req(&svc, "a"), None).await);
+    assert!(matches!(d, Denial::HookFailed(_)), "{d:?}");
+    assert_eq!(d.wire_reason(), "retry");
+    assert_eq!(svc.load(), (0, 0, 0), "a failed hook holds no reservation");
+
+    // J4 in a full world.
+    let mut s = Setup::dev();
+    s.cfg.capacity.max_players = 1;
+    s.waitlist = Some(Arc::new(WaitlistAnswers(HookError::NotConfigured)));
+    let (svc, _) = s.build();
+    admitted(svc.join(req(&svc, "a"), None).await);
+    let d = denied(svc.join(req(&svc, "b"), None).await);
+    assert_eq!(
+        d.wire_reason(),
+        "world_full",
+        "no wait-list hook configured"
+    );
+    let mut s = Setup::dev();
+    s.cfg.capacity.max_players = 1;
+    s.waitlist = Some(Arc::new(WaitlistAnswers(HookError::Failed(
+        "no connection.waitlist handler answered".into(),
+    ))));
+    let (svc, _) = s.build();
+    let first = admitted(svc.join(req(&svc, "a"), None).await);
+    let progress = Arc::new(watch::channel(JoinProgress::Checking).0);
+    let mut rx = progress.subscribe();
+    let svc2 = svc.clone();
+    let r = req(&svc, "b");
+    let waiting = tokio::spawn(async move { svc2.join(r, Some(progress)).await });
+    rx.wait_for(|p| matches!(p, JoinProgress::Waitlisted { .. }))
+        .await
+        .unwrap();
+    svc.session_ended(first.session);
+    admitted(waiting.await.unwrap());
+}
+
+/// "Not configured" on its first call (the hook resource is not loaded yet), then a failing configured hook.
+struct NotConfiguredThenFailing {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ConnectionHook for NotConfiguredThenFailing {
+    fn on_request(
+        &self,
+        _req: HookRequest,
+        _join: PendingJoin,
+    ) -> BoxFuture<'static, Result<HookDecision, HookError>> {
+        let first = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            Err(if first {
+                HookError::NotConfigured
+            } else {
+                HookError::Failed("db down".into())
+            })
+        })
+    }
 }
 
 /// Accepts its first `accept_first` calls, then fails (an owner backend that goes down).
@@ -497,4 +608,104 @@ async fn token_key_rotation_is_published() {
         svc.open_token(&before.token.bytes[..]).is_ok(),
         "overlap keeps outstanding tokens valid"
     );
+}
+
+/// Defers the first join for `defer_for`, then accepts; accepts later joins at once.
+struct DeferFirst {
+    calls: Arc<Mutex<u32>>,
+    defer_for: Duration,
+    clock: Arc<ManualClock>,
+}
+
+impl ConnectionHook for DeferFirst {
+    fn on_request(
+        &self,
+        _req: HookRequest,
+        join: PendingJoin,
+    ) -> BoxFuture<'static, Result<HookDecision, HookError>> {
+        let first = {
+            let mut c = self.calls.lock().unwrap();
+            *c += 1;
+            *c == 1
+        };
+        let (d, clock) = (self.defer_for, self.clock.clone());
+        Box::pin(async move {
+            if first {
+                join.defer(Message::text("Checking the whitelist…"));
+                tokio::time::sleep(d).await;
+                clock.advance(d);
+            }
+            Ok(HookDecision::Accept)
+        })
+    }
+}
+
+/// Records the `since` of every wait-list call.
+struct SinceRecorder(Arc<Mutex<Vec<(u64, UnixMillis)>>>);
+impl WaitlistHook for SinceRecorder {
+    fn on_waitlist(
+        &self,
+        player: PlayerId,
+        since: UnixMillis,
+    ) -> BoxFuture<'static, Result<i32, HookError>> {
+        self.0.lock().unwrap().push((player.get(), since));
+        Box::pin(async move { Ok(0) })
+    }
+}
+
+/// J3 (ADR-0004 rev 4.2 §d.4.1, RA ruling 2): a deferred join holds no capacity while it waits; its accept re-runs
+/// capacity with the original `since`: in a world that filled meanwhile it re-enters the wait-list (ranked with the
+/// first `since`) and is admitted when a slot frees. Before the fix the deferred join held its reservation for the
+/// whole deferral, so the second player was refused `world_full`.
+#[tokio::test(start_paused = true)]
+async fn a_deferral_releases_the_reservation_and_an_accept_in_a_full_world_waits_with_its_original_since()
+ {
+    let mut s = Setup::dev();
+    s.cfg.capacity.max_players = 1;
+    let sinces = Arc::new(Mutex::new(Vec::new()));
+    s.waitlist = Some(Arc::new(SinceRecorder(sinces.clone())));
+    let calls = Arc::new(Mutex::new(0));
+    // The hook needs the service's clock: build once to get it, then rebuild with the hook on that clock.
+    let clock = Arc::new(ManualClock::new(T0));
+    s.clock = Some(clock.clone());
+    s.hook = Some(Arc::new(DeferFirst {
+        calls,
+        defer_for: Duration::from_secs(30),
+        clock: clock.clone(),
+    }));
+    let (svc, _) = s.build();
+    let progress = Arc::new(watch::channel(JoinProgress::Checking).0);
+    let mut rx = progress.subscribe();
+    let svc2 = svc.clone();
+    let ra = req(&svc, "a");
+    let a = tokio::spawn(async move { svc2.join(ra, Some(progress)).await });
+    rx.wait_for(|p| matches!(p, JoinProgress::Deferred(_)))
+        .await
+        .unwrap();
+    // Wait until the release has happened (the pipeline observes the deferral on its own task).
+    for _ in 0..100 {
+        if svc.load().1 == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        svc.load(),
+        (0, 0, 0),
+        "a deferred join holds no reservation"
+    );
+    // Another player takes the free slot meanwhile.
+    let b = admitted(svc.join(req(&svc, "b"), None).await);
+    // A's hook accepts after 30 s: the world is full, A waits in the list ranked with its first `since`.
+    rx.wait_for(|p| matches!(p, JoinProgress::Waitlisted { .. }))
+        .await
+        .unwrap();
+    let recorded = sinces.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(
+        recorded[0].1, T0,
+        "re-entry ranks with the original since, not the time of the accept"
+    );
+    svc.session_ended(b.session);
+    admitted(a.await.unwrap());
 }

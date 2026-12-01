@@ -6,7 +6,7 @@ package example:freeroam-luau@0.1.0;
 
 /// Net events, components and state records of the freeroam example.
 interface types {
-  use vn:types/core@0.1.0.{entity-id, player-id, time-ms, vec3};
+  use vn:types/core@0.1.1.{entity-id, player-id, time-ms, vec3};
 
   /// A chat line typed by a player.
   /// @vn net-event dir=client->sim rate=1/s burst=3 max-bytes=160

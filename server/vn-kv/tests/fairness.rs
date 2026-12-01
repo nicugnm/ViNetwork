@@ -140,11 +140,26 @@ fn hostile_resources_at_their_limits_in_batches() {
 struct Measured {
     polite: Vec<u64>,
     checkpoint: Vec<u64>,
+    /// Hostile writes acked during the measurement window.
     hostile_ok: u64,
+    /// Hostile writes refused at a limit during the measurement window.
     hostile_limited: u64,
+    /// How long the hostile resources took to reach their limits (before the window opened).
+    pressure_after: Duration,
 }
 
+/// The longest the hostile resources may take to reach their limits before the measurement starts `[INVENTED]`.
+/// Idle, they do within a fraction of a second; on a loaded host (the gate runs 16 test jobs) a resource needs its
+/// 400-write burst plus the refill before its bucket runs dry, which can take several seconds.
+const PRESSURE_DEADLINE: Duration = Duration::from_secs(60);
+
+/// P9 under wall-clock load (wave 5, P5): the measurement window opens only once EVERY hostile resource has been
+/// refused at its limit, and the hostile writers keep going through the window; the run fails if the limits are
+/// not reached within [`PRESSURE_DEADLINE`]. Before, a fixed 2 s from the start was measured, and under a loaded
+/// host the hostile resources had not reached their limits yet, so the latencies were measured without the claimed
+/// pressure (and the test failed on "never reached their limits").
 async fn hostile_run(engine: Arc<dyn Engine>, hostile_n: usize, run_for: Duration) -> Measured {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     let svc = Arc::new(
         KvService::open(
             engine,
@@ -155,28 +170,41 @@ async fn hostile_run(engine: Arc<dyn Engine>, hostile_n: usize, run_for: Duratio
         )
         .unwrap(),
     );
-    let stop_at = Instant::now() + run_for;
+    let stop = Arc::new(AtomicBool::new(false));
+    let measuring = Arc::new(AtomicBool::new(false));
+    // Per hostile resource: refusals at a limit since the start (the pressure gate).
+    let refused: Arc<Vec<AtomicU64>> =
+        Arc::new((0..hostile_n).map(|_| AtomicU64::new(0)).collect());
     let mut tasks = Vec::new();
-    // Each hostile resource runs 8 concurrent writers, so it sits at its rate limit and pending cap; values are
-    // the largest allowed, on a 4-key working set (the in-memory test engine copies its map on every durable
-    // commit, so a large working set would measure that copy instead of the scheduler).
+    // Each hostile resource runs 8 concurrent writers, so it exceeds its write rate (200/s, burst 400) and sits at
+    // that limit; values are the largest allowed, on a 4-key working set (the in-memory test engine copies its map on
+    // every durable commit, so a large working set would measure that copy instead of the scheduler).
     for i in 0..hostile_n {
         for lane in 0..8u32 {
-            let svc = svc.clone();
+            let (svc, stop, measuring, refused) = (
+                svc.clone(),
+                stop.clone(),
+                measuring.clone(),
+                refused.clone(),
+            );
             tasks.push(tokio::spawn(async move {
                 let name = format!("hostile{i}");
                 let me = p(&name);
                 let value = vec![0xCD; 16 * 1024];
                 let (mut ok, mut limited, mut n) = (0u64, 0u64, lane);
-                while Instant::now() < stop_at {
+                while !stop.load(Relaxed) {
                     let now = vn_types::UnixMillis::now().get();
+                    let in_window = measuring.load(Relaxed);
                     match svc
                         .write(&me, set(&name, &(n % 4).to_le_bytes(), &value, now))
                         .await
                     {
-                        Ok(_) => ok += 1,
+                        Ok(_) => ok += u64::from(in_window),
                         Err(KvError::RateLimited { retry_after_ms }) => {
-                            limited += 1;
+                            limited += u64::from(in_window);
+                            if let Some(r) = refused.get(i) {
+                                r.fetch_add(1, Relaxed);
+                            }
                             tokio::time::sleep(Duration::from_millis(retry_after_ms.max(1))).await;
                         }
                         Err(e) => panic!("hostile write failed: {e:?}"),
@@ -187,6 +215,25 @@ async fn hostile_run(engine: Arc<dyn Engine>, hostile_n: usize, run_for: Duratio
             }));
         }
     }
+    // The pressure gate: every hostile resource refused at its limit at least once.
+    let started = Instant::now();
+    loop {
+        if refused.iter().all(|r| r.load(Relaxed) > 0) {
+            break;
+        }
+        if started.elapsed() >= PRESSURE_DEADLINE {
+            stop.store(true, Relaxed);
+            let per: Vec<u64> = refused.iter().map(|r| r.load(Relaxed)).collect();
+            panic!(
+                "the hostile resources did not reach their limits within {PRESSURE_DEADLINE:?} (refusals per \
+                 resource {per:?}): the rate limit does not engage, or this host cannot produce the load"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let pressure_after = started.elapsed();
+    measuring.store(true, Relaxed);
+    let stop_at = Instant::now() + run_for;
     let polite = {
         let svc = svc.clone();
         tokio::spawn(async move {
@@ -234,6 +281,11 @@ async fn hostile_run(engine: Arc<dyn Engine>, hostile_n: usize, run_for: Duratio
             lat
         })
     };
+    // The window closes when the polite and checkpoint writers are done; the hostile writers ran through it.
+    let polite = polite.await.unwrap();
+    let checkpoint = checkpoint.await.unwrap();
+    measuring.store(false, Relaxed);
+    stop.store(true, Relaxed);
     let (mut hostile_ok, mut hostile_limited) = (0, 0);
     for t in tasks {
         let (o, l) = t.await.unwrap();
@@ -241,10 +293,11 @@ async fn hostile_run(engine: Arc<dyn Engine>, hostile_n: usize, run_for: Duratio
         hostile_limited += l;
     }
     let m = Measured {
-        polite: polite.await.unwrap(),
-        checkpoint: checkpoint.await.unwrap(),
+        polite,
+        checkpoint,
         hostile_ok,
         hostile_limited,
+        pressure_after,
     };
     svc.shutdown();
     m
@@ -254,8 +307,9 @@ fn report(label: &str, mut m: Measured) -> (u64, u64) {
     let (pp50, pp99) = (pct(&mut m.polite, 0.5), pct(&mut m.polite, 0.99));
     let (cp50, cp99) = (pct(&mut m.checkpoint, 0.5), pct(&mut m.checkpoint, 0.99));
     println!(
-        "{label}: polite KV ack p50 {:.2} ms p99 {:.2} ms (n={}); checkpoint ack p50 {:.2} ms p99 {:.2} ms (n={}); \
-         hostile writes acked {} refused-at-limit {}",
+        "{label}: hostile resources at their limits after {:.2} s; in the window: polite KV ack p50 {:.2} ms p99 \
+         {:.2} ms (n={}); checkpoint ack p50 {:.2} ms p99 {:.2} ms (n={}); hostile writes acked {} refused-at-limit {}",
+        m.pressure_after.as_secs_f64(),
         pp50 as f64 / 1000.0,
         pp99 as f64 / 1000.0,
         m.polite.len(),
@@ -271,10 +325,14 @@ fn report(label: &str, mut m: Measured) -> (u64, u64) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hostile_resources_at_their_limits_wall_clock_mem() {
     let m = hostile_run(Arc::new(MemEngine::new()), 20, Duration::from_secs(2)).await;
+    // `hostile_run` opened the window only once every hostile resource had been refused at its limit; they must
+    // still be refused during the 2 s window, or the latencies were not measured under the claimed pressure.
     assert!(
         m.hostile_limited > 0,
-        "the hostile resources never reached their limits"
+        "the hostile resources were not at their limits during the measurement window (acked {} in it)",
+        m.hostile_ok
     );
+    assert!(!m.polite.is_empty() && !m.checkpoint.is_empty());
     let (pp99, cp99) = report("mem engine, 20 hostile resources", m);
     // ADR-0008 §D2 budgets (one voter): KV ack p99 ≤ 20 ms, checkpoint ack p99 ≤ 50 ms. They are asserted as such
     // in optimised builds; an unoptimised build spends most of each batch in envelope hashing and the test engine's

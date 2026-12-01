@@ -23,8 +23,8 @@ use vn_repl::{
     AuthorityChanged, AuthorityLink, AuthorityView, CellDelta, CheckpointBatch, CheckpointEntity,
     ComponentValue, EntityRecord, EntityUpdate, InboundLink, Keyframe, KeyframeEntry, LadderAction,
     LiveReport, LiveState, MovementValidator, OfferCopy, OfferHeader, OfferRefusal, OfferSigner,
-    Outcome, Outgoing, QuantKin, ReplEvent, SignedOffer, StreamOutbox, Tombstone, Verdict,
-    VerifiedRecord,
+    Outcome, Outgoing, QuantKin, ReplEvent, Signature64, SignedOffer, StreamOutbox, Tombstone,
+    Verdict, VerifiedRecord,
 };
 use vn_spatial::{Vec2, ghost_targets, handoff_target};
 use vn_types::{
@@ -83,6 +83,20 @@ pub enum EntityState {
     Active,
     /// Offered to another Cell, waiting for Accept.
     Offering(Offering),
+    /// Accepted from a source, waiting for its Commit (ADR-0003 rev 4.2, H6-2). Provisional: applies forwarded
+    /// owner updates and is checkpointed, but is not ticked, published, ghosted, handed on or announced.
+    Arriving(Arriving),
+}
+
+/// An accepted Offer whose Commit has not arrived.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Arriving {
+    /// The source's signed Offer.
+    pub offer: SignedOffer,
+    /// When it was accepted.
+    pub since: Tick,
+    /// When the `Accept` was last (re)sent.
+    pub last_accept: Tick,
 }
 
 /// An Offer in flight.
@@ -92,8 +106,8 @@ pub struct Offering {
     pub offer: SignedOffer,
     /// When it was made.
     pub since: Tick,
-    /// `Query` sent.
-    pub queried: bool,
+    /// When the last `Query` was sent (they repeat every `offer_query_after`, H6-1).
+    pub last_query: Option<Tick>,
     /// Escalated to the cell manager.
     pub escalated: bool,
     /// Owner updates buffered (also forwarded to the target).
@@ -111,12 +125,16 @@ pub struct Hosted {
     pub inbound: InboundLink,
     /// The signed Offers that brought it here (≤16, ends with `inbound` if that is an Offer).
     pub lineage: Lineage,
+    /// The source's Commit of the inbound Offer, once received (H6-2; `None` while ARRIVING and for other proofs).
+    pub commit: Option<Signature64>,
     mover: MovementValidator,
     ladder: vn_repl::FailureLadder,
     published: Option<QuantKin>,
     /// The metadata last published on the stream and its change version (`crate::meta`).
     published_meta: Option<(EntityMeta, u32)>,
-    ghost_told: BTreeMap<CellId, AuthorityEpoch>,
+    /// Per neighbour **lease** (not Cell: a new lease starts with an empty view, so it is told again), the epoch
+    /// whose `AuthorityChanged` rode in a ghost to it.
+    ghost_told: BTreeMap<(CellId, LeaseEpoch), AuthorityEpoch>,
     ghosted_to: BTreeSet<CellId>,
     retry_after: Option<Tick>,
     last_failure: Option<Tick>,
@@ -150,6 +168,7 @@ impl Hosted {
             record,
             state: EntityState::Active,
             inbound,
+            commit: None,
             lineage,
             mover,
             ladder: vn_repl::FailureLadder::default(),
@@ -181,6 +200,41 @@ impl Hosted {
     /// True if ACTIVE.
     pub fn is_active(&self) -> bool {
         matches!(self.state, EntityState::Active)
+    }
+    /// True while ARRIVING (accepted, no Commit yet; H6-2).
+    pub fn is_arriving(&self) -> bool {
+        matches!(self.state, EntityState::Arriving(_))
+    }
+    /// True if this Cell holds the entity as its live copy: ACTIVE, or ARRIVING (the source removes it on the Accept).
+    /// A census over `is_held` counts a transferring entity at its target from the target's acceptance on, exactly as
+    /// an ACTIVE-only census did before ADR-0003 rev 4.2 added the ARRIVING hop (only the Offer in flight is
+    /// uncounted).
+    pub fn is_held(&self) -> bool {
+        self.is_active() || self.is_arriving()
+    }
+    /// The `(previous holder, link)` this Cell announces the entity with (ADR-0003 rev 4.2 §3.2 item 6): the committed
+    /// link of its inbound Offer, once the Commit is held, or its Resolve. `None` for a spawn, an arrival without the
+    /// Commit, an Offer-proven entity whose Commit this Cell never saw (restored by a planned migration: its
+    /// subscribers follow it by continuity; new ones fetch), and a bare decision (H6-3: no such link any more).
+    pub fn authority_link(&self) -> Option<(Option<CellId>, AuthorityLink)> {
+        match &self.inbound {
+            InboundLink::Offer(o) => {
+                let commit = self.commit?;
+                if !self.is_active() && !matches!(self.state, EntityState::Offering(_)) {
+                    return None;
+                }
+                Some((
+                    Some(o.header.source.cell),
+                    AuthorityLink::Committed(vn_repl::CommittedLink {
+                        header: o.header,
+                        signer: o.signer,
+                        commit,
+                    }),
+                ))
+            }
+            InboundLink::Resolve(r) => Some((None, AuthorityLink::Resolve(*r))),
+            InboundLink::Fresh | InboundLink::Decision(_) => None,
+        }
     }
 }
 
@@ -235,6 +289,9 @@ pub struct Cell {
     subscribers: BTreeMap<Endpoint, Subscriber>,
     last_published: Tick,
     removed: Vec<EntityId>,
+    /// Entities handed off by a committed transfer, with the tick of the Commit: published as removed after
+    /// `departure_grace` (the target announces them first).
+    departed: Vec<(EntityId, Tick)>,
     changes: Vec<AuthorityChanged>,
     last_checkpoint: Option<Tick>,
     inflight: Option<Inflight>,
@@ -250,6 +307,34 @@ pub struct Cell {
     drain_stamp: Option<CheckpointStamp>,
     /// The final checkpoint is durable: the worker surrenders the lease and drops the Cell.
     pub(crate) drained: bool,
+    /// When the drain began (the settle phase waits for transfers in flight up to `drain_settle_max`).
+    drain_started: Option<Tick>,
+    /// The final checkpoint was written with every transfer settled (no OFFERING, no ARRIVING entity): the successor
+    /// restores it at the same continuity (`ReleaseReason::Migrated`, ADR-0003 §D3 rev 4.2).
+    pub(crate) drain_settled: bool,
+    /// A planned-migration successor (`GrantMode::Migrate`) waiting for its predecessor's final checkpoint: when the
+    /// `CheckpointRecover` was (re)sent.
+    migrating_in: Option<Tick>,
+    /// The next Offer attempt id of this lease (H6-1: from 1, +1 per signed Offer, reset with the lease).
+    next_attempt: u32,
+    /// Per source lease, the highest attempt id seen in an Offer or a Query (H6-1: an attempt not above it is
+    /// refused and never accepted, so a refusal is final).
+    seen_attempts: std::collections::HashMap<CellLeaseToken, u32>,
+    /// Counters of the transfer machine (frames addressed to another lease, stale answers).
+    pub(crate) counters: TransferCounters,
+}
+
+/// Transfer-machine counters of one Cell (ADR-0003 rev 4.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferCounters {
+    /// Frames addressed to another lease epoch of this Cell, dropped (H6-6, `bus.stale_addressed`).
+    pub stale_addressed: u64,
+    /// Answers for an attempt this Cell is not offering, dropped (H6-1, `repl.stale_answer`).
+    pub stale_answers: u64,
+    /// Commits verified (H6-2).
+    pub commits: u64,
+    /// Arrivals discarded after `Cancelled` (H6-2).
+    pub cancelled: u64,
 }
 
 fn v2(p: Vec3) -> Vec2 {
@@ -286,6 +371,7 @@ impl Cell {
             subscribers: BTreeMap::new(),
             last_published: now,
             removed: Vec::new(),
+            departed: Vec::new(),
             changes: Vec::new(),
             last_checkpoint: None,
             inflight: None,
@@ -295,16 +381,48 @@ impl Cell {
             draining: false,
             drain_stamp: None,
             drained: false,
+            drain_started: None,
+            drain_settled: false,
+            migrating_in: None,
+            next_attempt: 1,
+            seen_attempts: std::collections::HashMap::new(),
+            counters: TransferCounters::default(),
         }
     }
 
     /// Starts a planned drain: the Cell stops applying owner updates, accepting Offers and starting handoffs,
     /// writes a final checkpoint and, once it is durable, is surrendered ([`Cell::drained`]).
-    pub(crate) fn begin_drain(&mut self) {
+    pub(crate) fn begin_drain(&mut self, now: Tick) {
         if !self.draining {
             tracing::info!(cell = %self.id, lease = %self.lease, "draining for migration");
+            self.drain_started = Some(now);
         }
         self.draining = true;
+    }
+
+    /// True if no transfer of this Cell is in flight: no entity OFFERING (its source side) or ARRIVING (its target
+    /// side). A drain writes its final checkpoint once settled, so the successor can restore it at the same
+    /// continuity (ADR-0003 §D3 rev 4.2).
+    fn transfers_settled(&self) -> bool {
+        self.entities
+            .values()
+            .all(|h| matches!(h.state, EntityState::Active))
+    }
+
+    /// A planned-migration successor (`GrantMode::Migrate`): RECOVERING until the predecessor's final checkpoint
+    /// arrives, then ACTIVE with that state as it is (no sweep).
+    pub(crate) fn begin_migrating_in(&mut self, now: Tick) {
+        self.migrating_in = Some(now);
+    }
+
+    /// True while a `GrantMode::Migrate` successor waits for its predecessor's final checkpoint.
+    pub fn is_migrating_in(&self) -> bool {
+        self.migrating_in.is_some()
+    }
+
+    /// Transfer-machine counters (ADR-0003 rev 4.2).
+    pub fn transfer_counters(&self) -> TransferCounters {
+        self.counters
     }
 
     /// True while a planned drain runs.
@@ -377,19 +495,22 @@ impl Cell {
         }
     }
 
-    fn lease_current(&self, ctx: &TickCtx<'_>, tok: CellLeaseToken) -> bool {
-        vn_repl::AuthorityContext::current_lease(ctx.view, tok.cell) == Some(tok.lease_epoch)
-    }
-
     fn sender(&self, ctx: &mut TickCtx<'_>, env: &Envelope) -> Option<CellLeaseToken> {
         let tok = match (env.from, env.lease) {
             (Endpoint::Cell(c), Some(t)) if t.cell == c => t,
             _ => return None,
         };
-        if self.lease_current(ctx, tok) {
+        let current = vn_repl::AuthorityContext::current_lease(ctx.view, tok.cell);
+        if current == Some(tok.lease_epoch) {
             Some(tok)
         } else {
-            if let Some(e) = entity_of(&env.body) {
+            // W3code-8: only a lease the receiver's map has definitely superseded is a security event (the same rule
+            // as `vn_repl::AuthorityView`'s `A3.lease`). The bus checked the token when the frame arrived; a Cell
+            // released while the frame waited (planned migration: the map drops a released lease), or a lease this map
+            // has not learned yet, is a race with a map delta: the frame is dropped, never reported.
+            if current.is_some_and(|c| c > tok.lease_epoch)
+                && let Some(e) = entity_of(&env.body)
+            {
                 self.repl_event(
                     ctx,
                     ReplEvent {
@@ -409,6 +530,7 @@ impl Cell {
     pub(crate) fn rebind_lease(&mut self, lease: LeaseEpoch) {
         if lease > self.lease {
             self.lease = lease;
+            self.next_attempt = 1;
             self.inflight = None;
             for s in self.subscribers.values_mut() {
                 s.outbox.request_resync();
@@ -513,19 +635,76 @@ impl Cell {
                 let m = m.clone();
                 self.on_offer(src, *m, ctx);
             }
-            Message::Accept { entity, epoch } | Message::Have { entity, epoch } => {
+            // H6-6: a transfer frame addressed to another lease of this Cell (a predecessor, or a successor this
+            // Cell is not yet) is dropped silently and counted; a replacement never answers for its predecessor.
+            Message::Accept { to, .. }
+            | Message::Have { to, .. }
+            | Message::Refused { to, .. }
+            | Message::Query { to, .. }
+            | Message::Commit { to, .. }
+            | Message::Cancelled { to, .. }
+                if !vn_repl::same_continuity(ctx.view.continuity(self.id), to, self.token()) =>
+            {
+                self.counters.stale_addressed = self.counters.stale_addressed.saturating_add(1);
+                tracing::debug!(cell = %self.id, lease = %self.lease, to = ?to, entity = ?entity_of(&env.body), from = ?env.lease, "transfer frame addressed to another lease: dropped");
+            }
+            Message::Accept {
+                entity,
+                epoch,
+                attempt,
+                ..
+            }
+            | Message::Have {
+                entity,
+                epoch,
+                attempt,
+                ..
+            } => {
                 if let Some(src) = self.sender(ctx, &env) {
-                    self.on_accept(src, entity, epoch, ctx);
+                    self.on_accept(src, entity, epoch, attempt, ctx);
                 }
             }
-            Message::Refused { entity, epoch } => {
+            Message::Refused {
+                entity,
+                epoch,
+                attempt,
+                ..
+            } => {
                 if let Some(src) = self.sender(ctx, &env) {
-                    self.on_refused(src, entity, epoch, ctx);
+                    self.on_refused(src, entity, epoch, attempt, ctx);
                 }
             }
-            Message::Query { entity, epoch } => {
+            Message::Query {
+                entity,
+                epoch,
+                attempt,
+                ..
+            } => {
+                if self.phase != CellPhase::Recovering
+                    && let Some(src) = self.sender(ctx, &env)
+                {
+                    self.on_query(src, entity, epoch, attempt, ctx);
+                }
+            }
+            Message::Commit {
+                entity,
+                epoch,
+                attempt,
+                commit,
+                ..
+            } => {
                 if let Some(src) = self.sender(ctx, &env) {
-                    self.on_query(src, entity, epoch, ctx);
+                    self.on_commit(src, entity, epoch, attempt, commit, ctx);
+                }
+            }
+            Message::Cancelled {
+                entity,
+                epoch,
+                attempt,
+                ..
+            } => {
+                if let Some(src) = self.sender(ctx, &env) {
+                    self.on_cancelled(src, entity, epoch, attempt, ctx);
                 }
             }
             Message::Forwarded { update, received } => {
@@ -574,7 +753,9 @@ impl Cell {
             Message::CheckpointRecovered {
                 lease_epoch, batch, ..
             } if env.from == Endpoint::Store => {
-                if lease_epoch == self.lease
+                if lease_epoch == self.lease && self.migrating_in.is_some() {
+                    self.restore_migrated(batch.map(|b| *b), ctx);
+                } else if lease_epoch == self.lease
                     && let Some(b) = batch
                 {
                     self.committed = Committed {
@@ -602,7 +783,7 @@ impl Cell {
         match state {
             Some(EntityState::Active) => self.apply_owner(u, ctx.now, ctx),
             Some(EntityState::Offering(of)) => {
-                let target = of.offer.header.target;
+                let target = of.offer.header.target.cell;
                 let fwd = Message::Forwarded {
                     update: u,
                     received: ctx.now,
@@ -625,6 +806,9 @@ impl Cell {
                     self.send(ctx, Endpoint::Cell(f.target), fwd);
                 }
             }
+            // An ARRIVING entity's owner updates still reach its source (the gateway follows the announcement, which
+            // comes with the Commit); a direct one here is dropped.
+            Some(EntityState::Arriving(_)) => {}
         }
     }
 
@@ -636,7 +820,8 @@ impl Cell {
         ctx: &mut TickCtx<'_>,
     ) {
         let from_source = self.entities.get(&u.entity).is_some_and(|h| {
-            h.is_active() && matches!(&h.inbound, InboundLink::Offer(o) if o.header.source == src)
+            (h.is_active() || h.is_arriving())
+                && matches!(&h.inbound, InboundLink::Offer(o) if vn_repl::serves(ctx.view, o.header.source, src))
         });
         if from_source && !self.draining && !ctx.book.is_poisoned(u.entity) {
             // Validate on the source's receive tick: the extra hop must not look like a slower client.
@@ -779,24 +964,72 @@ impl Cell {
         ctx.slot.end_step();
     }
 
-    // --- transfer machine: target side ---------------------------------------------------------------------
+    // --- transfer machine: target side (ADR-0003 rev 4.2: H6-1 attempts, H6-2 Commit/ARRIVING, H6-6 addressing) --
+
+    /// Raises the highest attempt seen from source lease `src` (H6-1); returns the previous value.
+    fn see_attempt(&mut self, src: CellLeaseToken, attempt: u32) -> u32 {
+        const MAX_SOURCES: usize = 4096;
+        if !self.seen_attempts.contains_key(&src) && self.seen_attempts.len() >= MAX_SOURCES {
+            // Bounded: forget the leases the map no longer lists as current (their Offers fail the lease check), and
+            // if every one is current, the oldest lease epoch.
+            if let Some(old) = self
+                .seen_attempts
+                .keys()
+                .min_by_key(|t| t.lease_epoch)
+                .copied()
+            {
+                self.seen_attempts.remove(&old);
+            }
+        }
+        let seen = self.seen_attempts.entry(src).or_insert(0);
+        let before = *seen;
+        *seen = (*seen).max(attempt);
+        before
+    }
 
     fn on_offer(&mut self, src: CellLeaseToken, m: OfferMsg, ctx: &mut TickCtx<'_>) {
         let e = m.offer.header.entity;
         let k = m.offer.header.epoch;
-        let refuse = |cell: &Cell, ctx: &mut TickCtx<'_>| {
+        let attempt = m.offer.header.attempt;
+        let refuse = |cell: &Cell, ctx: &mut TickCtx<'_>, why: &'static str| {
+            tracing::debug!(cell = %cell.id, entity = %e, attempt, from = %src.cell, why, phase = ?cell.phase, "offer refused");
             cell.send(
                 ctx,
                 Endpoint::Cell(src.cell),
                 Message::Refused {
                     entity: e,
                     epoch: k,
+                    attempt,
+                    to: src,
                 },
             );
         };
+        // A duplicate of an Offer we already accepted (the same attempt): repeat the Accept.
+        if let Some(h) = self.entities.get(&e)
+            && matches!(&h.inbound, InboundLink::Offer(o) if *o == m.offer)
+        {
+            self.send(
+                ctx,
+                Endpoint::Cell(src.cell),
+                Message::Accept {
+                    entity: e,
+                    epoch: h.record.authority_epoch,
+                    attempt,
+                    to: src,
+                },
+            );
+            return;
+        }
+        // H6-1: an attempt not above the highest seen from this source lease is refused and never accepted, so a
+        // `Refused` (also one sent as the answer to a Query) is final for that attempt.
+        let seen = self.see_attempt(src, attempt);
+        if attempt == 0 || attempt <= seen {
+            refuse(self, ctx, "attempt");
+            return;
+        }
         if self.draining {
             // Nothing new arrives in a Cell that is being migrated (its final checkpoint is the sweep's input).
-            refuse(self, ctx);
+            refuse(self, ctx, "draining");
             return;
         }
         if m.record.id != e
@@ -813,51 +1046,39 @@ impl Cell {
                     rule: "A3.offer_state",
                 },
             );
-            refuse(self, ctx);
+            refuse(self, ctx, "state");
             return;
         }
-        if let Some(h) = self.entities.get(&e) {
-            // A duplicate of an Offer we already accepted: repeat the Accept.
-            if matches!(&h.inbound, InboundLink::Offer(o) if *o == m.offer) {
-                self.send(
-                    ctx,
-                    Endpoint::Cell(src.cell),
-                    Message::Accept {
-                        entity: e,
-                        epoch: h.record.authority_epoch,
-                    },
-                );
-            } else {
-                refuse(self, ctx);
-            }
+        if self.entities.contains_key(&e)
+            || self.phase != CellPhase::Active
+            || self.entities.len() >= ctx.cfg.max_entities_per_cell
+        {
+            refuse(self, ctx, "held_or_phase_or_full");
             return;
         }
-        if self.phase != CellPhase::Active || self.entities.len() >= ctx.cfg.max_entities_per_cell {
-            refuse(self, ctx);
-            return;
-        }
+        // H6-6: `check_offer` compares the Offer's target with this Cell's whole token (cell and lease epoch).
         match self
             .view
-            .check_offer(ctx.view, src, &m.offer, self.id, ctx.now)
+            .check_offer(ctx.view, src, &m.offer, self.token(), ctx.now)
         {
             Ok(()) => {}
             Err(OfferRefusal::NotVerified(fetch)) => {
                 if let Some(f) = fetch {
                     self.send(ctx, Endpoint::CellManager, Message::Fetch(f));
                 }
-                refuse(self, ctx);
+                refuse(self, ctx, "not_verified");
                 return;
             }
             Err(OfferRefusal::Invalid(ev)) => {
                 self.repl_event(ctx, ev);
-                refuse(self, ctx);
+                refuse(self, ctx, "invalid");
                 return;
             }
             Err(OfferRefusal::Lease(_, ev)) => {
                 if let Some(ev) = ev {
                     self.repl_event(ctx, ev);
                 }
-                refuse(self, ctx);
+                refuse(self, ctx, "lease");
                 return;
             }
         }
@@ -871,11 +1092,11 @@ impl Cell {
             .is_some_and(|d| d <= h_m);
         // TODO(M4): deferred admission at group edges (contracts L7, V4; ADR-0003 §D5).
         let Ok(next) = k.pair_successor() else {
-            refuse(self, ctx);
+            refuse(self, ctx, "epoch");
             return;
         };
         if !inside {
-            refuse(self, ctx);
+            refuse(self, ctx, "not_inside");
             return;
         }
         let window = m.window_points();
@@ -898,30 +1119,17 @@ impl Cell {
             .is_none()
             .then(|| crate::meta::controller_of(&record))
             .flatten();
-        self.view.record_local(
-            e,
-            VerifiedRecord {
-                epoch: next,
-                holder: self.token(),
-                position: Some(pos),
-                position_tick: ctx.now,
-                speed,
-                updated: ctx.now,
-            },
-        );
-        self.changes.push(AuthorityChanged {
-            entity: e,
-            epoch: next,
-            holder: self.token(),
-            previous: Some(src.cell),
-            position: pos,
-            tick: ctx.now,
-            link: AuthorityLink::Offer(m.offer),
-        });
         let lineage = extend_lineage(&m.lineage, m.offer);
         self.rtj.arrived(m.offer, lineage.clone(), ctx.now);
         self.ghosts.remove(&e);
         let mut hosted = Hosted::new(record, InboundLink::Offer(m.offer), lineage, mover);
+        // H6-2: provisional until the source's Commit. No announcement, no stream, no ghosts, no ticks, no onward
+        // Offer; the verified view keeps naming the source until the Commit arrives.
+        hosted.state = EntityState::Arriving(Arriving {
+            offer: m.offer,
+            since: ctx.now,
+            last_accept: ctx.now,
+        });
         hosted.applied_seq = hosted.record.owner_seq;
         if let Some(session) = arrived_revoked {
             // An avatar whose ownership the source's ladder revoked: the hold continues here (its gateway is learnt
@@ -933,7 +1141,7 @@ impl Cell {
             });
         }
         // The source already knows the new epoch.
-        hosted.ghost_told.insert(src.cell, next);
+        hosted.ghost_told.insert((src.cell, src.lease_epoch), next);
         self.entities.insert(e, hosted);
         self.send(
             ctx,
@@ -941,9 +1149,153 @@ impl Cell {
             Message::Accept {
                 entity: e,
                 epoch: next,
+                attempt,
+                to: src,
             },
         );
-        tracing::debug!(cell = %self.id, entity = %e, epoch = %next, from = %src.cell, "accepted handoff");
+        tracing::debug!(cell = %self.id, entity = %e, epoch = %next, from = %src.cell, attempt, "accepted handoff (arriving)");
+    }
+
+    /// The source's Commit for an ARRIVING attempt: verify it, go ACTIVE, announce (H6-2).
+    fn on_commit(
+        &mut self,
+        src: CellLeaseToken,
+        e: EntityId,
+        k: AuthorityEpoch,
+        attempt: u32,
+        commit: Signature64,
+        ctx: &mut TickCtx<'_>,
+    ) {
+        let Some(EntityState::Arriving(arr)) = self.entities.get(&e).map(|h| h.state.clone())
+        else {
+            // ACTIVE already (a repeated Commit), or not ours: nothing to do.
+            return;
+        };
+        let header = arr.offer.header;
+        if !vn_repl::serves(ctx.view, header.source, src)
+            || header.epoch != k
+            || header.attempt != attempt
+        {
+            self.counters.stale_answers = self.counters.stale_answers.saturating_add(1);
+            return;
+        }
+        let link = vn_repl::CommittedLink {
+            header,
+            signer: arr.offer.signer,
+            commit,
+        };
+        if !vn_repl::AuthorityContext::verify_commit(ctx.view, &link) {
+            self.repl_event(
+                ctx,
+                ReplEvent {
+                    kind: vn_repl::ReplEventKind::PairViolation,
+                    entity: e,
+                    sender: Some(src),
+                    rule: "A3.commit",
+                },
+            );
+            return;
+        }
+        let token = self.token();
+        let now = ctx.now;
+        let Some(h) = self.entities.get_mut(&e) else {
+            return;
+        };
+        h.state = EntityState::Active;
+        h.commit = Some(commit);
+        let epoch = h.record.authority_epoch;
+        let pos = h.record.kin.pos;
+        let speed = h.speed();
+        self.counters.commits = self.counters.commits.saturating_add(1);
+        self.view.record_local(
+            e,
+            VerifiedRecord {
+                epoch,
+                holder: token,
+                position: Some(pos),
+                position_tick: now,
+                speed,
+                updated: now,
+            },
+        );
+        // ADR-0003 rev 4.2 §3.2 item 3: announce with the committed link (third parties accept nothing else).
+        self.changes.push(AuthorityChanged {
+            entity: e,
+            epoch,
+            holder: token,
+            previous: Some(src.cell),
+            position: pos,
+            tick: now,
+            link: AuthorityLink::Committed(link),
+        });
+        tracing::debug!(cell = %self.id, entity = %e, %epoch, attempt, "commit received: active");
+    }
+
+    /// `CellFenced` named the source lease of ARRIVING entities: that source can neither commit nor cancel any more,
+    /// so the arrival is in the sweep's hands. Until the sweep resolves ARRIVING winners itself (rev 4.2 §3.9 item 7:
+    /// "every ARRIVING winner gets a Resolve", `LiveState::Arriving`, `SweepAction::Discard`), such an arrival becomes
+    /// ACTIVE here, which is exactly the pre-amendment behaviour the current sweep rules decide on (it is reported as
+    /// a live holder at *k* + 1 with the Offer as its inbound link). Without this an honest source crash between
+    /// Accept and Commit left the entity ARRIVING for ever (found by `sim_chaos::single_worker_crash_*`).
+    pub(crate) fn source_fenced(&mut self, fenced: CellLeaseToken, now: Tick) {
+        let token = self.token();
+        let promote: Vec<(EntityId, SignedOffer)> = self
+            .entities
+            .iter()
+            .filter_map(|(e, h)| match h.state {
+                EntityState::Arriving(a)
+                    if a.offer.header.source.cell == fenced.cell
+                        && a.offer.header.source.lease_epoch <= fenced.lease_epoch =>
+                {
+                    Some((*e, a.offer))
+                }
+                _ => None,
+            })
+            .collect();
+        for (e, offer) in promote {
+            let Some(h) = self.entities.get_mut(&e) else {
+                continue;
+            };
+            h.state = EntityState::Active;
+            let (epoch, pos, speed) = (h.record.authority_epoch, h.record.kin.pos, h.speed());
+            self.view.record_local(
+                e,
+                VerifiedRecord {
+                    epoch,
+                    holder: token,
+                    position: Some(pos),
+                    position_tick: now,
+                    speed,
+                    updated: now,
+                },
+            );
+            // No announcement: without the Commit there is no committed link (rev 4.2 §3.2 item 6), so third parties
+            // see a gap and fetch until the sweep re-certifies the entity.
+            tracing::info!(cell = %self.id, entity = %e, %epoch, source = %offer.header.source.cell, "arrival whose source was fenced: active, left to the sweep");
+        }
+    }
+
+    /// `Cancelled` for an ARRIVING attempt: the source kept the entity; discard it without a tombstone (H6-2).
+    fn on_cancelled(
+        &mut self,
+        src: CellLeaseToken,
+        e: EntityId,
+        k: AuthorityEpoch,
+        attempt: u32,
+        ctx: &TickCtx<'_>,
+    ) {
+        let cancel = self.entities.get(&e).is_some_and(|h| {
+            matches!(h.state, EntityState::Arriving(a)
+                if vn_repl::serves(ctx.view, a.offer.header.source, src)
+                    && a.offer.header.epoch == k
+                    && a.offer.header.attempt == attempt)
+        });
+        if cancel {
+            self.entities.remove(&e);
+            self.rtj.forget_incoming(e);
+            self.counters.cancelled = self.counters.cancelled.saturating_add(1);
+            tracing::debug!(cell = %self.id, entity = %e, attempt, "arrival cancelled by its source");
+        }
     }
 
     fn on_query(
@@ -951,15 +1303,26 @@ impl Cell {
         src: CellLeaseToken,
         e: EntityId,
         k: AuthorityEpoch,
+        attempt: u32,
         ctx: &mut TickCtx<'_>,
     ) {
-        let accepted = self
-            .rtj
-            .incoming(e)
-            .is_some_and(|i| i.offer.header.source.cell == src.cell && i.offer.header.epoch == k)
-            || self.entities.get(&e).is_some_and(|h| {
-                matches!(&h.inbound, InboundLink::Offer(o) if o.header.source.cell == src.cell && o.header.epoch == k)
-            });
+        let view = ctx.view;
+        let is_it = |o: &SignedOffer| {
+            vn_repl::serves(view, o.header.source, src)
+                && o.header.epoch == k
+                && o.header.attempt == attempt
+        };
+        let accepted = self.rtj.incoming(e).is_some_and(|i| is_it(&i.offer))
+            || self
+                .entities
+                .get(&e)
+                .is_some_and(|h| matches!(&h.inbound, InboundLink::Offer(o) if is_it(o)));
+        if !accepted {
+            // H6-1: a Query for an attempt we never accepted raises the highest seen, so a delayed copy of that Offer
+            // is refused too: the `Refused` sent now is final.
+            self.see_attempt(src, attempt);
+        }
+        tracing::debug!(cell = %self.id, entity = %e, attempt, from = %src.cell, accepted, "query answered");
         match (accepted, k.pair_successor()) {
             (true, Ok(next)) => self.send(
                 ctx,
@@ -967,6 +1330,8 @@ impl Cell {
                 Message::Have {
                     entity: e,
                     epoch: next,
+                    attempt,
+                    to: src,
                 },
             ),
             _ => self.send(
@@ -975,6 +1340,8 @@ impl Cell {
                 Message::Refused {
                     entity: e,
                     epoch: k,
+                    attempt,
+                    to: src,
                 },
             ),
         }
@@ -984,6 +1351,15 @@ impl Cell {
 
     fn start_offer(&mut self, e: EntityId, target: CellId, ctx: &mut TickCtx<'_>) {
         let token = self.token();
+        // H6-6: the Offer names the target's current lease from the map (no lease known, no Offer).
+        let Some(target_lease) = vn_repl::AuthorityContext::current_lease(ctx.view, target) else {
+            return;
+        };
+        let target = CellLeaseToken {
+            cell: target,
+            lease_epoch: target_lease,
+        };
+        let attempt = self.next_attempt;
         let Some(h) = self.entities.get_mut(&e) else {
             return;
         };
@@ -993,7 +1369,9 @@ impl Cell {
             source: token,
             target,
             decision: None,
+            attempt,
         };
+        self.next_attempt = self.next_attempt.saturating_add(1);
         let offer = header.sign(ctx.signer);
         let msg = OfferMsg::new(
             offer,
@@ -1006,7 +1384,7 @@ impl Cell {
         h.state = EntityState::Offering(Offering {
             offer,
             since: ctx.now,
-            queried: false,
+            last_query: None,
             escalated: false,
             buffer: VecDeque::new(),
         });
@@ -1014,8 +1392,12 @@ impl Cell {
         let inbound = h.inbound;
         let lineage = h.lineage.clone();
         self.rtj.offer(offer, copy, inbound, lineage, ctx.now);
-        self.send(ctx, Endpoint::Cell(target), Message::Offer(Box::new(msg)));
-        tracing::debug!(cell = %self.id, entity = %e, %target, "offer");
+        self.send(
+            ctx,
+            Endpoint::Cell(target.cell),
+            Message::Offer(Box::new(msg)),
+        );
+        tracing::debug!(cell = %self.id, entity = %e, target = %target.cell, attempt, "offer");
     }
 
     fn on_accept(
@@ -1023,42 +1405,97 @@ impl Cell {
         src: CellLeaseToken,
         e: EntityId,
         epoch: AuthorityEpoch,
+        attempt: u32,
         ctx: &mut TickCtx<'_>,
     ) {
-        let Some(h) = self.entities.get(&e) else {
-            return;
-        };
-        let EntityState::Offering(of) = &h.state else {
-            return;
-        };
-        if of.offer.header.target != src.cell || !epoch.is_pair_successor_of(of.offer.header.epoch)
-        {
-            // A3: the source accepts only an acknowledgement for k + 1 from its target.
-            self.repl_event(
-                ctx,
-                ReplEvent {
-                    kind: vn_repl::ReplEventKind::PairViolation,
-                    entity: e,
-                    sender: Some(src),
-                    rule: "A3.accept",
-                },
-            );
-            return;
+        let offering = self.entities.get(&e).and_then(|h| match &h.state {
+            EntityState::Offering(of) => Some(of.offer),
+            _ => None,
+        });
+        match offering {
+            // The outstanding attempt, from its target: commit (H6-2).
+            Some(offer)
+                if offer.header.attempt == attempt
+                    && vn_repl::serves(ctx.view, offer.header.target, src) =>
+            {
+                if !epoch.is_pair_successor_of(offer.header.epoch) {
+                    // A3: the source accepts only an acknowledgement for k + 1 (the right attempt, wrong epoch).
+                    self.repl_event(
+                        ctx,
+                        ReplEvent {
+                            kind: vn_repl::ReplEventKind::PairViolation,
+                            entity: e,
+                            sender: Some(src),
+                            rule: "A3.accept",
+                        },
+                    );
+                    return;
+                }
+                let Some(h) = self.entities.get(&e) else {
+                    return;
+                };
+                let pos = h.record.kin.pos;
+                let speed = h.speed();
+                let link = offer.header.commit(ctx.signer);
+                self.entities.remove(&e);
+                // The target announces e only once it holds the Commit (H6-2), one hop after this: publishing the
+                // removal now would make subscribers (the gateway mirror) drop e, and refuse its owner's input as
+                // `D9.owner_only`, before the new holder's `AuthorityChanged` arrives. The removal is published after
+                // `departure_grace`; meanwhile owner input still reaches this Cell, which forwards it to the target.
+                self.departed.push((e, ctx.now));
+                self.rtj.accepted(e, ctx.now, ctx.cfg.forwarding_ttl);
+                self.rtj.committed(e, link.commit);
+                self.view.record_local(
+                    e,
+                    VerifiedRecord {
+                        epoch,
+                        holder: src,
+                        position: Some(pos),
+                        position_tick: ctx.now,
+                        speed,
+                        updated: ctx.now,
+                    },
+                );
+                self.send_commit(ctx, &offer, link.commit);
+                tracing::debug!(cell = %self.id, entity = %e, %epoch, attempt, target = %src.cell, "accept: committed, entity handed off");
+            }
+            _ => {
+                if let Some((offer, commit)) = self.rtj.commit_of(e, attempt)
+                    && vn_repl::serves(ctx.view, offer.header.target, src)
+                {
+                    // A repeated Accept for an attempt we committed (the Commit was lost): send it again.
+                    self.send_commit(ctx, &offer, commit);
+                } else if self.entities.contains_key(&e) {
+                    // We hold the entity and will never commit this attempt: the target discards its arrival.
+                    tracing::debug!(cell = %self.id, entity = %e, attempt, target = %src.cell, "accept for an attempt not outstanding: cancelled");
+                    self.send(
+                        ctx,
+                        Endpoint::Cell(src.cell),
+                        Message::Cancelled {
+                            entity: e,
+                            epoch: AuthorityEpoch::new(epoch.get().saturating_sub(1)),
+                            attempt,
+                            to: src,
+                        },
+                    );
+                } else {
+                    self.counters.stale_answers = self.counters.stale_answers.saturating_add(1);
+                }
+            }
         }
-        let pos = h.record.kin.pos;
-        let speed = h.speed();
-        self.entities.remove(&e);
-        self.removed.push(e);
-        self.rtj.accepted(e, ctx.now, ctx.cfg.forwarding_ttl);
-        self.view.record_local(
-            e,
-            VerifiedRecord {
-                epoch,
-                holder: src,
-                position: Some(pos),
-                position_tick: ctx.now,
-                speed,
-                updated: ctx.now,
+    }
+
+    fn send_commit(&self, ctx: &mut TickCtx<'_>, offer: &SignedOffer, commit: Signature64) {
+        let h = offer.header;
+        self.send(
+            ctx,
+            Endpoint::Cell(h.target.cell),
+            Message::Commit {
+                entity: h.entity,
+                epoch: h.epoch,
+                attempt: h.attempt,
+                commit,
+                to: h.target,
             },
         );
     }
@@ -1068,21 +1505,34 @@ impl Cell {
         src: CellLeaseToken,
         e: EntityId,
         k: AuthorityEpoch,
+        attempt: u32,
         ctx: &mut TickCtx<'_>,
     ) {
+        let now = ctx.now;
+        let window = ctx.cfg.offer_refuse_window;
         let Some(h) = self.entities.get_mut(&e) else {
+            self.counters.stale_answers = self.counters.stale_answers.saturating_add(1);
             return;
         };
         let EntityState::Offering(of) = &h.state else {
+            self.counters.stale_answers = self.counters.stale_answers.saturating_add(1);
             return;
         };
-        if of.offer.header.target != src.cell || of.offer.header.epoch != k {
+        // H6-1: only a refusal of exactly the outstanding attempt, from its target, within the refuse window.
+        let fresh = now.checked_since(of.since).is_some_and(|d| d <= window);
+        if !vn_repl::serves(ctx.view, of.offer.header.target, src)
+            || of.offer.header.epoch != k
+            || of.offer.header.attempt != attempt
+            || !fresh
+        {
+            self.counters.stale_answers = self.counters.stale_answers.saturating_add(1);
             return;
         }
         let buffered: Vec<(Tick, OwnerUpdate)> = of.buffer.iter().copied().collect();
         h.state = EntityState::Active;
         h.retry_after = Some(ctx.now.saturating_add(ctx.cfg.offer_retry_after));
         self.rtj.cancel(e);
+        tracing::debug!(cell = %self.id, entity = %e, attempt, target = %src.cell, "offer refused: active again");
         for (t, u) in buffered {
             self.apply_owner(u, t, ctx);
         }
@@ -1126,12 +1576,7 @@ impl Cell {
     }
 
     fn change_for(&self, e: EntityId, h: &Hosted, now: Tick) -> Option<AuthorityChanged> {
-        let (previous, link) = match &h.inbound {
-            InboundLink::Fresh => return None,
-            InboundLink::Offer(o) => (Some(o.header.source.cell), AuthorityLink::Offer(*o)),
-            InboundLink::Decision(d) => (None, AuthorityLink::Decision(*d)),
-            InboundLink::Resolve(r) => (None, AuthorityLink::Resolve(*r)),
-        };
+        let (previous, link) = h.authority_link()?;
         Some(AuthorityChanged {
             entity: e,
             epoch: h.record.authority_epoch,
@@ -1220,6 +1665,7 @@ impl Cell {
                     {
                         self.entities.remove(&entity);
                         self.removed.push(entity);
+                        tracing::info!(cell = %self.id, entity = %entity, %upto, "sweep: dropped (another Cell won)");
                     }
                 }
                 SweepAction::ReleaseCopy { entity, upto } => {
@@ -1236,7 +1682,87 @@ impl Cell {
                 }
             }
         }
+        if self.draining {
+            // The entity set changed after (or while) the final checkpoint was written: write it again, so the
+            // surrender never drops state the store does not have.
+            self.drain_stamp = None;
+            self.drained = false;
+        }
         self.phase = CellPhase::Active;
+    }
+
+    /// `GrantMode::Migrate` (ADR-0003 §D3 rev 4.2): the predecessor's final checkpoint, written with every transfer
+    /// settled, is restored **as it is** at this lease of the same continuity: entities ACTIVE with their proofs and
+    /// lineages, the Offer copies as accepted outgoing RTJ entries (with their Commits, so a repeated Accept addressed
+    /// to the predecessor still gets the Commit again), incoming entries for Offer-proven arrivals (so their sources
+    /// are acknowledged after our first checkpoint), tombstones. No sweep and no Resolve: links naming the
+    /// predecessor's lease serve this one.
+    fn restore_migrated(&mut self, batch: Option<CheckpointBatch>, ctx: &mut TickCtx<'_>) {
+        let now = ctx.now;
+        let token = self.token();
+        if let Some(b) = batch {
+            self.committed = Committed {
+                entities: b
+                    .entities
+                    .iter()
+                    .map(|e| (e.record.id, e.record.authority_epoch))
+                    .collect(),
+                tombstones: b.tombstones.iter().map(|t| t.entity).collect(),
+            };
+            self.tombstones = b.tombstones.iter().copied().collect();
+            for e in b.entities.iter() {
+                let id = e.record.id;
+                if self.entities.len() >= ctx.cfg.max_entities_per_cell {
+                    break;
+                }
+                let pos = e.record.kin.pos;
+                let mover = MovementValidator::new(&ctx.cfg.movement, pos, now);
+                let mut hosted = Hosted::new(e.record.clone(), e.inbound, e.lineage.clone(), mover);
+                hosted.applied_seq = hosted.record.owner_seq;
+                if let InboundLink::Offer(o) = e.inbound {
+                    self.rtj.arrived(o, e.lineage.clone(), now);
+                }
+                self.view.record_local(
+                    id,
+                    VerifiedRecord {
+                        epoch: e.record.authority_epoch,
+                        holder: token,
+                        position: Some(pos),
+                        position_tick: now,
+                        speed: 0.0,
+                        updated: now,
+                    },
+                );
+                self.entities.insert(id, hosted);
+            }
+            for c in b.offer_copies.iter() {
+                let e = c.offer.header.entity;
+                if self.entities.contains_key(&e) {
+                    continue;
+                }
+                self.rtj
+                    .offer(c.offer, c.record.clone(), c.inbound, c.lineage.clone(), now);
+                self.rtj.accepted(e, now, ctx.cfg.forwarding_ttl);
+                // Only a Commit that verifies is kept (C6 does not check it yet: brief step 5).
+                if let Some(commit) = c.commit {
+                    let link = vn_repl::CommittedLink {
+                        header: c.offer.header,
+                        signer: c.offer.signer,
+                        commit,
+                    };
+                    if vn_repl::AuthorityContext::verify_commit(ctx.view, &link) {
+                        self.rtj.committed(e, commit);
+                    }
+                }
+            }
+        }
+        self.migrating_in = None;
+        self.phase = CellPhase::Active;
+        // Our stream starts at this lease: subscribers resubscribe on the map change and get a keyframe.
+        for s in self.subscribers.values_mut() {
+            s.outbox.request_resync();
+        }
+        tracing::info!(cell = %self.id, lease = %self.lease, entities = self.entities.len(), "migrated in at the same continuity: final checkpoint restored as it is");
     }
 
     // --- checkpoints ---------------------------------------------------------------------------------------
@@ -1330,9 +1856,27 @@ impl Cell {
                 .checked_since(f.sent)
                 .is_some_and(|d| d >= ctx.cfg.checkpoint_retry)
         });
-        // A drain writes its final checkpoint at once (after any checkpoint in flight was answered).
-        let drain_due = self.draining && self.drain_stamp.is_none() && self.inflight.is_none();
-        if self.phase != CellPhase::Active || !((due && retry_ok) || drain_due) {
+        // A drain writes its final checkpoint once every transfer in flight settled (the successor then continues at
+        // the same continuity, ADR-0003 §D3 rev 4.2), or once `drain_settle_max` passed (then the release is an
+        // ordinary one and the cell manager sweeps it); always after any checkpoint in flight was answered.
+        let settled = self.transfers_settled();
+        let settle_over = self.drain_started.is_none_or(|t| {
+            ctx.now
+                .checked_since(t)
+                .is_some_and(|d| d >= ctx.cfg.drain_settle_max)
+        });
+        let drain_due = self.draining
+            && self.drain_stamp.is_none()
+            && self.inflight.is_none()
+            && (settled || settle_over);
+        // While draining, only the final checkpoint is written (a regular one would become the final one unsettled).
+        let write = if self.draining {
+            // ... or a retry of an unanswered final checkpoint.
+            drain_due || (self.drain_stamp.is_some() && self.inflight.is_some() && retry_ok)
+        } else {
+            due && retry_ok
+        };
+        if self.phase != CellPhase::Active || !write {
             return;
         }
         let tomb_ttl = ctx.cfg.tombstone_ttl;
@@ -1352,7 +1896,7 @@ impl Cell {
         let entities: Vec<CheckpointEntity> = self
             .entities
             .values()
-            .filter(|h| h.is_active())
+            .filter(|h| h.is_active() || h.is_arriving())
             .map(|h| CheckpointEntity {
                 record: h.record.clone(),
                 inbound: h.inbound,
@@ -1388,6 +1932,7 @@ impl Cell {
         if self.draining {
             // The newest checkpoint of a drain is its final one (a retry replaces the stamp).
             self.drain_stamp = Some(inflight.stamp);
+            self.drain_settled = settled;
         }
         self.inflight = Some(inflight);
         self.last_checkpoint = Some(now);
@@ -1404,6 +1949,24 @@ impl Cell {
 
     /// One 30 Hz step after the inbox was applied.
     pub(crate) fn step(&mut self, ctx: &mut TickCtx<'_>) {
+        if let Some(sent) = self.migrating_in
+            && ctx.now.checked_since(sent).is_some_and(|d| {
+                d >= ctx
+                    .cfg
+                    .checkpoint_retry
+                    .min(vn_types::TickSpan::from_secs(1))
+            })
+        {
+            // A migrating-in successor keeps asking for its predecessor's final checkpoint until the store answers.
+            self.migrating_in = Some(ctx.now);
+            let (cell, lease_epoch) = (self.id, self.lease);
+            ctx.out.push(Envelope {
+                from: Endpoint::Cell(cell),
+                to: Endpoint::Store,
+                lease: None,
+                body: Message::CheckpointRecover { cell, lease_epoch },
+            });
+        }
         if self.phase == CellPhase::Recovering {
             // RECOVERING: no writes, no publishing, no transfers (A4).
             return;
@@ -1424,32 +1987,66 @@ impl Cell {
         if !self.draining {
             self.regrant(ctx);
         }
-        // Offer timeouts.
+        // Offer timeouts: Queries repeat every `offer_query_after` while OFFERING (H6-1), escalation after 1 s.
         let mut queries = Vec::new();
         let mut escalations = Vec::new();
-        for (id, h) in self.entities.iter_mut() {
-            if let EntityState::Offering(of) = &mut h.state {
-                let age = now.checked_since(of.since).unwrap_or_default();
-                if age >= ctx.cfg.offer_query_after && !of.queried {
-                    of.queried = true;
-                    queries.push((*id, of.offer.header.target, of.offer.header.epoch));
+        let mut accepts = Vec::new();
+        for h in self.entities.values_mut() {
+            match &mut h.state {
+                EntityState::Offering(of) => {
+                    let age = now.checked_since(of.since).unwrap_or_default();
+                    let due = of.last_query.map_or(age >= ctx.cfg.offer_query_after, |t| {
+                        now.checked_since(t)
+                            .is_some_and(|d| d >= ctx.cfg.offer_query_after)
+                    });
+                    if due {
+                        of.last_query = Some(now);
+                        queries.push(of.offer.header);
+                    }
+                    if age >= ctx.cfg.offer_escalate_after && !of.escalated {
+                        of.escalated = true;
+                        escalations.push(of.offer);
+                    }
+                    let keep = ctx.cfg.offer_buffer_max;
+                    of.buffer
+                        .retain(|(t, _)| now.checked_since(*t).is_none_or(|d| d < keep));
                 }
-                if age >= ctx.cfg.offer_escalate_after && !of.escalated {
-                    of.escalated = true;
-                    escalations.push(of.offer);
+                // H6-2: an ARRIVING target repeats its Accept until the Commit (or a Cancelled) arrives.
+                EntityState::Arriving(arr) => {
+                    if now
+                        .checked_since(arr.last_accept)
+                        .is_some_and(|d| d >= ctx.cfg.accept_repeat)
+                    {
+                        arr.last_accept = now;
+                        accepts.push((arr.offer.header, h.record.authority_epoch));
+                    }
+                    // TODO(rev 4.2 §3.2 item 5, §3.9): `AuthorityEscalate{side: Target}` after
+                    // `offer_escalate_after`, relayed by the cell manager.
                 }
-                let keep = ctx.cfg.offer_buffer_max;
-                of.buffer
-                    .retain(|(t, _)| now.checked_since(*t).is_none_or(|d| d < keep));
+                EntityState::Active => {}
             }
         }
-        for (e, target, k) in queries {
+        for hd in queries {
             self.send(
                 ctx,
-                Endpoint::Cell(target),
+                Endpoint::Cell(hd.target.cell),
                 Message::Query {
-                    entity: e,
-                    epoch: k,
+                    entity: hd.entity,
+                    epoch: hd.epoch,
+                    attempt: hd.attempt,
+                    to: hd.target,
+                },
+            );
+        }
+        for (hd, next) in accepts {
+            self.send(
+                ctx,
+                Endpoint::Cell(hd.source.cell),
+                Message::Accept {
+                    entity: hd.entity,
+                    epoch: next,
+                    attempt: hd.attempt,
+                    to: hd.source,
                 },
             );
         }
@@ -1474,7 +2071,12 @@ impl Cell {
         for (e, t) in offers {
             self.start_offer(e, t, ctx);
         }
-        self.publish_ghosts(ctx);
+        // W3code-8: a draining Cell publishes nothing (its entities are frozen and its final checkpoint is what the
+        // successor restores). Every frame it published precedes the final checkpoint write, so none can overtake
+        // the surrender on its way to a neighbour that already applied the release.
+        if !self.draining {
+            self.publish_ghosts(ctx);
+        }
         let ttl = ctx.cfg.ghost_ttl;
         self.ghosts
             .retain(|_, g| now.checked_since(g.updated).is_none_or(|d| d < ttl));
@@ -1483,7 +2085,9 @@ impl Cell {
         for f in fetches {
             self.send(ctx, Endpoint::CellManager, Message::Fetch(f));
         }
-        self.publish_stream(ctx);
+        if !self.draining {
+            self.publish_stream(ctx);
+        }
         self.rtj.expire(now, ctx.cfg.rtj_retention);
         self.checkpoint(ctx);
     }
@@ -1575,12 +2179,13 @@ impl Cell {
             let epoch = h.record.authority_epoch;
             let mut told = Vec::new();
             for t in &targets {
-                let changed = if h.ghost_told.get(t) == Some(&epoch) {
+                let tok = map.lease(*t).map(|l| (*t, l.lease_epoch));
+                let changed = if tok.is_some_and(|k| h.ghost_told.get(&k) == Some(&epoch)) {
                     None
                 } else {
                     change
                 };
-                told.push(*t);
+                told.extend(tok);
                 sends.push((
                     *t,
                     GhostMsg {
@@ -1590,7 +2195,6 @@ impl Cell {
                         speed,
                         tick: now,
                         changed,
-                        to: *t,
                     },
                 ));
             }
@@ -1602,6 +2206,12 @@ impl Cell {
                 for t in told {
                     h.ghost_told.insert(t, epoch);
                 }
+                // Bounded: an entry is forgotten once its neighbour's lease is no longer current (that lease's view is
+                // gone; its successor is told again). A neighbour that leaves and re-enters the ghost set under the
+                // same lease is not told twice: its view accepted the announcement already (a replayed Resolve
+                // would be refused there).
+                h.ghost_told
+                    .retain(|(c, l), _| map.lease(*c).is_some_and(|x| x.lease_epoch == *l));
                 h.ghosted_to = new_set;
             }
         }
@@ -1645,6 +2255,17 @@ impl Cell {
                 components,
             });
         }
+        let grace = ctx.cfg.departure_grace;
+        let now = ctx.now;
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.departed)
+            .into_iter()
+            .partition(|(_, t)| now.checked_since(*t).is_some_and(|d| d >= grace));
+        self.departed = wait;
+        self.removed.extend(
+            due.into_iter()
+                .map(|(e, _)| e)
+                .filter(|e| !self.entities.contains_key(e)),
+        );
         let delta = Arc::new(CellDelta {
             cell: self.id,
             lease_epoch: self.lease,
@@ -1693,7 +2314,7 @@ impl Cell {
         // RTJ entries naming the fenced Cell, and RTJ entries of named entities (C4 plus the stale-batch case).
         for o in self.rtj.outgoing_all() {
             let e = o.offer.header.entity;
-            if o.offer.header.target != fenced && !named.contains(&e) {
+            if o.offer.header.target.cell != fenced && !named.contains(&e) {
                 continue;
             }
             let offering = self.entities.get(&e).is_some_and(
@@ -1712,6 +2333,7 @@ impl Cell {
                     record: o.copy.clone(),
                     inbound: o.inbound,
                     lineage: o.lineage.clone(),
+                    commit: o.commit,
                 })
             } else {
                 continue;
@@ -1749,7 +2371,7 @@ impl Cell {
                 continue;
             }
             let state = match &h.state {
-                EntityState::Active => LiveState::Active {
+                EntityState::Active | EntityState::Arriving(_) => LiveState::Active {
                     epoch: h.record.authority_epoch,
                     inbound: h.inbound,
                     record: h.record.clone(),
@@ -1792,15 +2414,13 @@ impl Cell {
         let entries: Vec<KeyframeEntry> = p
             .entities
             .iter()
+            // H6-2: an ARRIVING entity is not published (it is announced with its Commit).
+            .filter(|(_, h)| !h.is_arriving())
             .filter_map(|(id, h)| {
                 let kin = ctx.cfg.quant.quantize(&h.record.kin).ok()?;
-                let (previous, link) = match &h.inbound {
-                    InboundLink::Fresh => (None, None),
-                    InboundLink::Offer(o) => {
-                        (Some(o.header.source.cell), Some(AuthorityLink::Offer(*o)))
-                    }
-                    InboundLink::Decision(d) => (None, Some(AuthorityLink::Decision(*d))),
-                    InboundLink::Resolve(r) => (None, Some(AuthorityLink::Resolve(*r))),
+                let (previous, link) = match h.authority_link() {
+                    Some((p, l)) => (p, Some(l)),
+                    None => (None, None),
                 };
                 let mut components: Vec<ComponentValue> = h
                     .record

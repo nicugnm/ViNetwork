@@ -113,8 +113,12 @@ fn offer(k: &Keys, id: u64, epoch: u32, target: CellId) -> SignedOffer {
             cell: OTHER,
             lease_epoch: LeaseEpoch::new(1),
         },
-        target,
+        target: CellLeaseToken {
+            cell: target,
+            lease_epoch: LeaseEpoch::new(1),
+        },
         decision: None,
+        attempt: 1,
     }
     .sign(&k.neighbour)
 }
@@ -364,6 +368,7 @@ async fn poisoned_batches_are_refused_and_capture_nothing() {
         record: record(70_000, 4, 30.0, 100),
         inbound: InboundLink::Fresh,
         lineage: Lineage::empty(),
+        commit: None,
     }])
     .unwrap();
     cases.push(("foreign offer copy", copy, WRITER));
@@ -571,8 +576,12 @@ fn arb_link() -> impl Strategy<Value = InboundLink> {
                         cell: CellId::new(c),
                         lease_epoch: LeaseEpoch::new(l),
                     },
-                    target: CELL,
+                    target: CellLeaseToken {
+                        cell: CELL,
+                        lease_epoch: LeaseEpoch::new(1),
+                    },
                     decision: None,
+                    attempt: c,
                 },
                 signer: NodeId::new(c),
                 signature: vn_repl::Signature64([7; 64]),

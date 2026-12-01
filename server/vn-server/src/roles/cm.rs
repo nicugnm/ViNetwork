@@ -92,12 +92,102 @@ pub async fn run(
         auto_place: true,
         ..CmBusConfig::default()
     };
-    let cmbus = CmBus::new(cm, bus.clone(), cfg);
+    let cmbus = CmBus::new(cm.clone(), bus.clone(), cfg);
+    // P4: the fenced-lease authority lives in the cell manager's process (contracts §5.4 "the single authority");
+    // the cm grants it every `vn.leases/authority` partition and journals through its log.
+    cmbus.install_fence(Box::new(crate::fence::CmFence::new(
+        vn_services::fence::AuthorityConfig::default(),
+    )));
     match bus.take_inbox() {
         Some(inbox) => {
-            tokio::spawn(cmbus.clone().run(inbox, stop));
+            tokio::spawn(cmbus.clone().run(inbox, stop.clone()));
         }
         None => tracing::error!("cell manager: bus inbox already taken"),
     }
+    tokio::spawn(serve_partitions(cm, bus, stop));
     cmbus
+}
+
+/// Keyed-service partitions P of a world (fixed at first deploy; contracts §5.4 default 1024 `[INVENTED]` there,
+/// 16 for a cluster of one here, as the dev and child layouts have always opened the cell manager with).
+pub const SERVICE_PARTITIONS: u16 = 16;
+
+/// How often the cell manager looks for services nodes without their keyed-service partitions `[INVENTED]`.
+const PARTITION_SCAN: std::time::Duration = std::time::Duration::from_secs(1);
+/// Partition grants proposed per scan (each is one log entry) `[INVENTED]`.
+const GRANTS_PER_SCAN: usize = 256;
+
+/// Keyed-service partitions for the services nodes of a cluster of one (contracts §5.4): every partition `0..P` goes
+/// to the live services node (the newest one), and the grant is sent to it as `PartitionLeaseGrant` (the
+/// cell-manager library grants on request but sends no grant). A partition still held by a dead node is granted
+/// once the cell manager lets it be reassigned (its node session expired or the node exited). TODO(M3): several
+/// services nodes share the partitions (placement), and the grant travels in the partition map.
+pub async fn serve_partitions(cm: Arc<CellManager>, bus: Bus, mut stop: watch::Receiver<bool>) {
+    let mut sent: std::collections::HashMap<(NodeId, u16), vn_types::LeaseEpoch> =
+        std::collections::HashMap::new();
+    let mut iv = tokio::time::interval(PARTITION_SCAN);
+    iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = iv.tick() => {}
+            _ = stop.changed() => {}
+        }
+        if *stop.borrow() {
+            return;
+        }
+        let parts = cm.world().map_or(0, |w| w.service_partitions);
+        let Some(node) = bus
+            .links()
+            .iter()
+            .filter(|l| l.peer().has_role(vn_types::Role::Services))
+            .map(|l| l.peer().node())
+            .max_by_key(|n| n.get())
+        else {
+            continue;
+        };
+        if !cm.is_live(node) {
+            continue;
+        }
+        sent.retain(|(n, _), _| *n == node);
+        let mut proposed = 0usize;
+        for p in 0..parts {
+            if sent.contains_key(&(node, p)) {
+                continue;
+            }
+            if proposed >= GRANTS_PER_SCAN {
+                break;
+            }
+            proposed += 1;
+            let epoch = match cm.grant_partition(p, node).await {
+                Ok(e) => e,
+                Err(CmError::Refused(Refusal::LeaseHeld)) => {
+                    // Already held: by this node (a lost grant message: re-send it) or by another one.
+                    match cm.read(|s| s.partition(p).copied()) {
+                        Some(l) if l.holder == Some(node) => l.lease_epoch,
+                        _ => continue,
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(partition = p, %node, error = %e, "keyed-service partition not granted yet");
+                    continue;
+                }
+            };
+            let Some(link) = bus.link_to(node) else { break };
+            let g = vn_bus::msg::PartitionLeaseGrant {
+                partition: p,
+                holder: node,
+                lease_epoch: epoch,
+                map_version: 0,
+            };
+            if link
+                .try_send(&g, vn_bus::SendMeta::at(cm.now_tick()))
+                .is_ok()
+            {
+                sent.insert((node, p), epoch);
+            }
+        }
+        if proposed > 0 {
+            tracing::info!(%node, granted = sent.len(), of = parts, "keyed-service partitions granted to the services node");
+        }
+    }
 }

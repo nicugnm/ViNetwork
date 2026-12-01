@@ -214,6 +214,18 @@ pub enum Msg {
         /// The step's body (≤ [`MAX_BACKUP_BODY`] bytes).
         body: Vec<u8>,
     },
+    /// (to `plugins`) the plugin worker of its [`Msg::PluginSpawn`] runs as `pid` (a sandboxed `plugin-N` child).
+    PluginSpawned {
+        /// The request.
+        req: u32,
+        /// The worker's pid.
+        pid: u32,
+    },
+    /// (to `plugins`) the plugin worker `pid` exited (the plugin host restarts it; the supervisor never does).
+    PluginExited {
+        /// The worker's pid.
+        pid: u32,
+    },
     /// (to `mgmt`) the answer to its [`Msg::ReloadRequest`]: a `vn_mgmt::backend::ReloadOutcome` (JSON).
     ReloadResult {
         /// The request.
@@ -331,6 +343,20 @@ pub enum Msg {
         req: u32,
         /// JSON (≤ [`MAX_RELOAD_OUTCOME`] bytes).
         outcome: Vec<u8>,
+    },
+    /// (from `plugins`) start the plugin worker of `group` (its index in `[[plugins.plugin]]` group order) with the
+    /// attached descriptor as its IPC socket (one descriptor attached). Answered by [`Msg::PluginSpawned`] or
+    /// [`Msg::Failed`].
+    PluginSpawn {
+        /// Request id (echoed by the answer).
+        req: u32,
+        /// The group's index.
+        group: u16,
+    },
+    /// (from `plugins`) kill the plugin worker `pid` (only a worker of this world's plugin host).
+    PluginKill {
+        /// The worker's pid.
+        pid: u32,
     },
     /// A request failed.
     Failed {
@@ -531,6 +557,24 @@ impl Msg {
             Msg::Load { sessions } => {
                 o.push(29);
                 u32le(&mut o, *sessions);
+            }
+            Msg::PluginSpawn { req, group } => {
+                o.push(31);
+                u32le(&mut o, *req);
+                o.extend_from_slice(&group.to_le_bytes());
+            }
+            Msg::PluginSpawned { req, pid } => {
+                o.push(32);
+                u32le(&mut o, *req);
+                u32le(&mut o, *pid);
+            }
+            Msg::PluginKill { pid } => {
+                o.push(33);
+                u32le(&mut o, *pid);
+            }
+            Msg::PluginExited { pid } => {
+                o.push(34);
+                u32le(&mut o, *pid);
             }
             Msg::Backup { req, step, body } => {
                 o.push(30);
@@ -815,6 +859,16 @@ impl Msg {
                 peer_kind: r.u8()?,
             },
             29 => Msg::Load { sessions: r.u32()? },
+            31 => Msg::PluginSpawn {
+                req: r.u32()?,
+                group: u16::from_le_bytes(r.take(2)?.try_into().map_err(|_| Malformed("u16"))?),
+            },
+            32 => Msg::PluginSpawned {
+                req: r.u32()?,
+                pid: r.u32()?,
+            },
+            33 => Msg::PluginKill { pid: r.u32()? },
+            34 => Msg::PluginExited { pid: r.u32()? },
             30 => Msg::Backup {
                 req: r.u32()?,
                 step: r.u8()?,
@@ -983,6 +1037,10 @@ mod tests {
                 peer_kind: 6,
             },
             Msg::Load { sessions: 12 },
+            Msg::PluginSpawn { req: 5, group: 2 },
+            Msg::PluginSpawned { req: 5, pid: 4242 },
+            Msg::PluginKill { pid: 4242 },
+            Msg::PluginExited { pid: 4242 },
             Msg::Backup {
                 req: 4,
                 step: BACKUP_WRITE,

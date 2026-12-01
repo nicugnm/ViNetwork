@@ -9,14 +9,18 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
 use vn_adapter_mock::natives::{
     NATIVE_CONSENT_INDICATOR, NATIVE_CONSENT_PROMPTS, NATIVE_ECHO, NATIVE_FORBIDDEN_CALLS,
 };
-use vn_client_core::assets::MemFetch;
-use vn_client_core::devassets::{AssetsDouble, DevResource};
+use vn_client_core::assets::https::FetchError;
+use vn_client_core::assets::{Fetch, MemFetch};
+use vn_client_core::devassets::{AssetsDouble, DevResource, SignedResource};
 use vn_client_core::devserver::{DevScripts, DevServerConfig};
 use vn_client_core::scriptwire::{ResourceList, ScriptEvent};
 use vn_client_core::{ConsentKind, DisconnectReason, NativeValue, ResourceStatus};
@@ -122,6 +126,8 @@ fn a_client_resource_runs_in_session_and_script_events_travel_both_ways() {
     let _ = std::fs::remove_dir_all(&cache);
     let mut cfg = scripts_config(None);
     cfg.tls_roots_pem = Some(assets.ca_pem());
+    // A development host on a local dev world: its loopback assets origin needs the host's dev flag (W3secu-2).
+    cfg.allow_private_dev_origins = true;
     cfg.cache_dir = Some(cache.clone());
     let mut rig = Rig::with_server("scenario=idle", cfg, server);
     rig.scripts().declare_events(rid("hello"), hello_events());
@@ -709,13 +715,229 @@ fn production_worlds_never_fetch_assets_from_private_addresses() {
     };
     assert!(why.contains("non-public"), "{why}");
     assert_eq!(assets.requests(), 0, "no request reached the origin");
+    assert_eq!(assets.connections(), 0, "nothing dialled the origin");
     assert_eq!(rig.scripts().stats().integrity_failures, 0);
-    // A dev world may use a loopback origin.
+    // A dev world on a development host (the host's explicit flag) may use a loopback origin.
     let mut cfg = scripts_config(None);
     cfg.tls_roots_pem = Some(assets.ca_pem());
+    cfg.allow_private_dev_origins = true;
     let mut rig = Rig::new("scenario=idle", cfg);
     assert!(rig.scripts().set_profile(true));
     rig.scripts().on_resource_list(origin_list);
     running(&mut rig, "hello");
     assert!(assets.requests() >= 3);
+}
+
+/// A transport that records what each request asked for and serves nothing. A naive transport would honour
+/// `allow_private` as given, so this shows exactly what the script host asks for (W3secu-2: the job-level rule).
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<(String, bool)>>>);
+
+impl Fetch for Recorder {
+    fn get(
+        &self,
+        origin: &str,
+        _path: &str,
+        _max: u64,
+        allow_private: bool,
+        _cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, FetchError> {
+        if let Ok(mut v) = self.0.lock() {
+            v.push((origin.to_owned(), allow_private));
+        }
+        Err(FetchError::NotFound)
+    }
+}
+
+impl Recorder {
+    fn asked(&self) -> Vec<(String, bool)> {
+        self.0.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+/// The dev-server double (it always announces the dev profile in `Welcome`) listing `signed` at `origin`.
+fn dev_world_listing(origin: String, signed: &SignedResource) -> DevServerConfig {
+    DevServerConfig {
+        scripts: DevScripts {
+            list: Some(ResourceList {
+                origin,
+                resources: vec![signed.entry(&[])],
+            }),
+            greet: Vec::new(),
+        },
+        ..DevServerConfig::default()
+    }
+}
+
+/// Run until `name` failed; its reason.
+fn refused(rig: &mut Rig, name: &str) -> String {
+    let id = rid(name);
+    rig.until(WAIT, &format!("{name} refused"), |st| {
+        matches!(st.scripts.status(&id), Some(ResourceStatus::Failed(_)))
+    });
+    match rig.scripts().status(&id) {
+        Some(ResourceStatus::Failed(why)) => why,
+        other => panic!("{name}: {other:?}"),
+    }
+}
+
+/// A world on the internet (the in-memory network places the game server on a public address).
+fn public_server() -> SocketAddr {
+    SocketAddr::from(([1, 1, 1, 1], 40_000))
+}
+
+/// W3secu-2 regression: a server announcing `dev` names an assets origin on the player's own machine. A client with
+/// the web PKI roots and no host flag never dials it, whether the game server is on loopback (the HTTPS transport's
+/// gate) or on the internet (there the script host does not even ask for a private origin).
+#[test]
+fn a_server_claiming_dev_never_gets_a_private_origin_fetch_from_a_web_pki_client() {
+    let hello = client_resource("hello", "", HELLO);
+    let signed = signer().sign(&hello).unwrap();
+    let assets = AssetsDouble::spawn().unwrap();
+    assets.publish(&signed);
+
+    // The real HTTPS transport with the web PKI roots, a local game server claiming dev.
+    let mut rig = Rig::with_server(
+        "scenario=idle",
+        scripts_config(None),
+        dev_world_listing(assets.origin(), &signed),
+    );
+    let why = refused(&mut rig, "hello");
+    assert!(why.contains("non-public"), "{why}");
+    assert_eq!(rig.scripts().stats().integrity_failures, 0);
+    drop(rig);
+
+    // A public game server claiming dev: the script host asks for public addresses only.
+    let rec = Recorder::default();
+    let mut cfg = scripts_config(None);
+    cfg.fetch = Some(Box::new(rec.clone()));
+    let mut rig = Rig::with_server_at(
+        "scenario=idle",
+        cfg,
+        dev_world_listing(assets.origin(), &signed),
+        public_server(),
+    );
+    refused(&mut rig, "hello");
+    assert!(!rig.scripts().private_origins_allowed());
+    let asked = rec.asked();
+    assert!(!asked.is_empty(), "the job reached the transport");
+    assert!(
+        asked
+            .iter()
+            .all(|(o, private)| *o == assets.origin() && !private),
+        "a public world's dev claim asked for a private origin: {asked:?}"
+    );
+    drop(rig);
+
+    // The same world over HTTPS: refused before any connection.
+    let mut rig = Rig::with_server_at(
+        "scenario=idle",
+        scripts_config(None),
+        dev_world_listing(assets.origin(), &signed),
+        public_server(),
+    );
+    let why = refused(&mut rig, "hello");
+    assert!(why.contains("non-public"), "{why}");
+    assert_eq!(
+        (assets.requests(), assets.connections()),
+        (0, 0),
+        "nothing ever dialled the private origin"
+    );
+}
+
+/// W3secu-2 regression (wave 5): a host that pins the assets roots but did not set its dev flag never dials a private
+/// origin, even for a dev world on loopback with the right CA. Before the fix `HttpsFetch` inferred the dev
+/// permission from pinned roots and the script host asked whenever `Welcome` said `dev`: the resource below ran.
+/// The job-level rule is checked too: a public world claiming dev makes a pinned-roots host ask for nothing private.
+#[test]
+fn pinned_roots_without_the_host_dev_flag_never_dial_a_private_origin() {
+    let hello = client_resource("hello", "", HELLO);
+    let signed = signer().sign(&hello).unwrap();
+    let assets = AssetsDouble::spawn().unwrap();
+    assets.publish(&signed);
+
+    let mut cfg = scripts_config(None);
+    cfg.tls_roots_pem = Some(assets.ca_pem());
+    let mut rig = Rig::with_server(
+        "scenario=idle",
+        cfg,
+        dev_world_listing(assets.origin(), &signed),
+    );
+    let why = refused(&mut rig, "hello");
+    assert!(why.contains("non-public"), "{why}");
+    assert_eq!(
+        (assets.requests(), assets.connections()),
+        (0, 0),
+        "nothing ever dialled the private origin"
+    );
+    let s = rig.scripts().stats();
+    assert_eq!((s.resources_running, s.integrity_failures), (0, 0), "{s:?}");
+    drop(rig);
+
+    // Before the fix the job asked for a private origin on the server's word alone (`profile == Dev`).
+    let rec = Recorder::default();
+    let mut cfg = scripts_config(None);
+    cfg.tls_roots_pem = Some(assets.ca_pem());
+    cfg.fetch = Some(Box::new(rec.clone()));
+    let mut rig = Rig::with_server_at(
+        "scenario=idle",
+        cfg,
+        dev_world_listing(assets.origin(), &signed),
+        public_server(),
+    );
+    refused(&mut rig, "hello");
+    assert!(!rig.scripts().private_origins_allowed());
+    let asked = rec.asked();
+    assert!(
+        !asked.is_empty() && asked.iter().all(|(_, private)| !private),
+        "{asked:?}"
+    );
+}
+
+/// A true local dev world still works: a development host (pinned CA and the explicit dev flag) in session with a
+/// dev world on loopback downloads, verifies and runs its resources from the loopback origin. The flag is the host's
+/// explicit choice, so it also holds for a dev world at any other address.
+#[test]
+fn a_local_dev_world_on_a_development_host_runs_its_resources() {
+    let hello = client_resource("hello", "", HELLO);
+    let signed = signer().sign(&hello).unwrap();
+    let assets = AssetsDouble::spawn().unwrap();
+    assets.publish(&signed);
+
+    let mut cfg = scripts_config(None);
+    cfg.tls_roots_pem = Some(assets.ca_pem());
+    cfg.allow_private_dev_origins = true;
+    let mut rig = Rig::with_server(
+        "scenario=idle",
+        cfg,
+        dev_world_listing(assets.origin(), &signed),
+    );
+    running(&mut rig, "hello");
+    assert!(rig.scripts().private_origins_allowed());
+    assert!(assets.requests() >= 3 && assets.connections() >= 3);
+    let s = rig.scripts().stats();
+    assert_eq!(
+        (
+            s.resources_running,
+            s.resources_failed,
+            s.integrity_failures
+        ),
+        (1, 0, 0),
+        "{s:?}"
+    );
+    drop(rig);
+
+    let rec = Recorder::default();
+    let mut cfg = scripts_config(None);
+    cfg.allow_private_dev_origins = true;
+    cfg.fetch = Some(Box::new(rec.clone()));
+    let mut rig = Rig::with_server_at(
+        "scenario=idle",
+        cfg,
+        dev_world_listing(assets.origin(), &signed),
+        public_server(),
+    );
+    refused(&mut rig, "hello");
+    assert!(rig.scripts().private_origins_allowed());
+    assert!(rec.asked().iter().all(|(_, private)| *private));
 }

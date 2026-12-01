@@ -70,6 +70,7 @@ pub mod guard;
 pub mod host;
 pub mod idem;
 pub mod idl;
+pub mod join;
 pub mod limits;
 pub mod manifest;
 pub mod monitor;

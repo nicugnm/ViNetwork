@@ -9,6 +9,8 @@
 //! | auth → gateway | [`LaneMsg::TokenKeys`] | the `/join` connect-token keys the gateway accepts (T3) |
 //! | front → auth | [`LaneMsg::Call`] | a parsed `/join`, `/join/poll`, `/resume` or nonce request (`vn_front::AuthUpstream`) |
 //! | auth → front | [`LaneMsg::Reply`] | its answer |
+//! | auth ↔ services | [`LaneMsg::Hook`] / [`LaneMsg::HookReply`] | owner login hooks J3/J4 (`crate::hook_lane`) |
+//! | services ↔ store | [`LaneMsg::IdemClaim`] / [`LaneMsg::IdemAnswer`] | durable idempotency keys, P3 (`crate::idem_lane`) |
 //!
 //! **Transport.** In the production layout a lane is a `SOCK_SEQPACKET` pair the supervisor creates and passes to
 //! exactly the two children (`crate::control::Msg::Lane`, `SCM_RIGHTS`), like a bus link but without mTLS: the
@@ -86,12 +88,44 @@ pub enum LaneMsg {
         /// The answer.
         reply: FrontAnswer,
     },
+    /// auth → services: an owner login hook call (J3 / J4; `crate::hook_lane`).
+    Hook {
+        /// Request id (echoed).
+        id: u64,
+        /// The call.
+        call: crate::hook_lane::HookCall,
+    },
+    /// services → auth: a deferral update (not final) or the answer of hook call `id`.
+    HookReply {
+        /// The request id.
+        id: u64,
+        /// The reply.
+        reply: crate::hook_lane::HookReply,
+    },
+    /// services → store: claim an idempotency key before a call runs (P3, `crate::idem_lane`).
+    IdemClaim {
+        /// Request id (echoed).
+        id: u64,
+        /// The scope (the service).
+        scope: String,
+        /// The key (the CallId).
+        key: Vec<u8>,
+    },
+    /// store → services: the claim's outcome.
+    IdemAnswer {
+        /// The request id.
+        id: u64,
+        /// Fresh, seen, full or failed.
+        outcome: crate::idem_lane::IdemOutcome,
+    },
 }
 
 /// A `front` request, as `vn_front` parsed it (re-checked at `auth`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "k")]
 pub enum FrontCall {
+    /// The signed receipt key set (`GET /v1/receipt-keys`, P6).
+    ReceiptKeys,
     /// A fresh nonce (`resume`: for `/resume`).
     Nonce {
         /// Client address.
@@ -174,6 +208,11 @@ pub struct RefusalWire {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "k")]
 pub enum FrontAnswer {
+    /// The signed receipt key set (`vn_receipt::KeySet::sign` bytes, ≤ 64 KiB + 128).
+    ReceiptKeys {
+        /// The encoded, signed `ReceiptKeySet`.
+        signed: Vec<u8>,
+    },
     /// A nonce.
     Nonce {
         /// 32 bytes.

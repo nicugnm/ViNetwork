@@ -106,6 +106,8 @@ The latest verified checkpoint (wave 4b, 2026-12-01) builds on Linux with **1,90
 One architecture-lint violation is open and tracked: `vn-plugin-host` (a server role crate) depends on the `vn-idl`
 tool crate for its runtime validators (contracts B2); the fix moves the IR and validators into a runtime crate. The
 process-level exit suites (`tests/ci/exit-suites.sh`) passed for M1 (20/20) and the M2 demo/examples (4/4).
+Commits after that checkpoint marked "WIP" are wave-5 work in progress and are **not verified** (the last QA run of
+it: 2,028 tests pass, 6 fail with known owners; see `instruction/handoff/wave5/QA5-exit.md`).
 
 ## Quickstart (Linux, verified)
 

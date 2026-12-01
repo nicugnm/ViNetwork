@@ -45,7 +45,7 @@ use crate::upstream::{AuthUpstream, ForwardMeta, NonceKind, UpstreamError};
 /// How long a draining connection may take to finish after shutdown `[INVENTED]`.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(10);
 
-/// The routes `front` serves (all `POST`).
+/// The routes `front` serves (`POST`, except `GET /v1/receipt-keys`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     /// `/v1/join/nonce`.
@@ -58,6 +58,8 @@ pub enum Route {
     ResumeNonce,
     /// `/v1/resume`.
     Resume,
+    /// `GET /v1/receipt-keys`: the signed receipt key set for owner backends (P6).
+    ReceiptKeys,
 }
 
 impl Route {
@@ -69,6 +71,7 @@ impl Route {
             "/v1/join/poll" => Some(Self::JoinPoll),
             "/v1/resume/nonce" => Some(Self::ResumeNonce),
             "/v1/resume" => Some(Self::Resume),
+            "/v1/receipt-keys" => Some(Self::ReceiptKeys),
             _ => None,
         }
     }
@@ -436,7 +439,12 @@ impl FrontServer {
         let Some(route) = Route::of(req.uri().path()) else {
             return self.reject(StatusCode::NOT_FOUND, "not_found", peer);
         };
-        if req.method() != Method::POST {
+        let method = if route == Route::ReceiptKeys {
+            Method::GET
+        } else {
+            Method::POST
+        };
+        if req.method() != method {
             return self.reject(StatusCode::METHOD_NOT_ALLOWED, "method", peer);
         }
         if req.uri().query().is_some() {
@@ -464,6 +472,7 @@ impl FrontServer {
             Join(crate::upstream::ForwardedJoin),
             Poll([u8; 16]),
             Resume(crate::upstream::ForwardedResume),
+            ReceiptKeys,
         }
         let parsed = match route {
             Route::JoinNonce => Ok(Parsed::Nonce(NonceKind::Join)),
@@ -471,6 +480,7 @@ impl FrontServer {
             Route::Join => api::parse_join(&body).map(Parsed::Join),
             Route::JoinPoll => api::parse_poll(&body).map(Parsed::Poll),
             Route::Resume => api::parse_resume(&body).map(Parsed::Resume),
+            Route::ReceiptKeys => Ok(Parsed::ReceiptKeys),
         };
         let parsed = match parsed {
             Ok(p) => p,
@@ -532,6 +542,15 @@ impl FrontServer {
                     .unwrap_or_else(|_| Err(timed_out()))
                 {
                     Ok(r) => api::render_resume(&r),
+                    Err(e) => self.upstream_failed(&e),
+                }
+            }
+            Parsed::ReceiptKeys => {
+                match tokio::time::timeout(deadline(Duration::ZERO), self.upstream.receipt_keys())
+                    .await
+                    .unwrap_or_else(|_| Err(timed_out()))
+                {
+                    Ok(signed) => api::render_receipt_keys(&signed),
                     Err(e) => self.upstream_failed(&e),
                 }
             }
@@ -625,6 +644,13 @@ mod tests {
     fn routes_are_exact() {
         assert_eq!(Route::of("/v1/join"), Some(Route::Join));
         assert_eq!(Route::of("/v1/resume"), Some(Route::Resume));
+        // Wave 5 (P6): the signed receipt key set for owner backends, without a body.
+        assert_eq!(Route::of("/v1/receipt-keys"), Some(Route::ReceiptKeys));
+        assert!(!Route::ReceiptKeys.has_body());
+        let r = crate::api::render_receipt_keys(&[1, 2, 3]);
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.body["format"], "vn-receipt-keyset/1");
+        assert_eq!(r.body["signed"], "AQID");
         for p in [
             "/v1/join/",
             "//v1/join",

@@ -160,8 +160,12 @@ fn bench_report_verify(c: &mut Criterion) {
             cell: CellId::new(1),
             lease_epoch: LeaseEpoch::new(2),
         },
-        target: CellId::new(2),
+        target: vn_types::CellLeaseToken {
+            cell: CellId::new(2),
+            lease_epoch: LeaseEpoch::new(1),
+        },
         decision: None,
+        attempt: 1,
     };
     let offer = header.sign(&signer);
     c.bench_function("report_offer_verify", |b| {

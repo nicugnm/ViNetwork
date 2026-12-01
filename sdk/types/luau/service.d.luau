@@ -22,10 +22,11 @@ export type SessionId = number
 -- A fencing epoch (P4).
 -- `vn:types/core.epoch`, since 0.1.0
 export type Epoch = number
--- Milliseconds: tick-derived for `time.now`, UTC for `time.wall` (SR9).
+-- Milliseconds: world time (tick × 1000 / 30) for `time.now`, the UTC wall clock for `time.wall` (SR9, ADR-0012 D12).
 -- `vn:types/core.time-ms`, since 0.1.0
 export type TimeMs = number
--- Simulation tick, `floor((t - t0) * 30)` (C§2.5).
+-- Simulation tick: monotonic, about 30 per second of running time, skipping ahead at a whole-world restart; not
+-- `(wall - t0) * 30` and not a unique id (C§2.5, ADR-0012 D12).
 -- `vn:types/core.tick`, since 0.1.0
 export type Tick = number
 -- A CallId or a `durableKey(...)` digest (P3).
@@ -539,13 +540,27 @@ export type LogNamespace = {
 
 -- namespace `time`
 export type TimeNamespace = {
-	-- Tick-derived time in ms; identical on every executor for one tick.
+	-- `vn.time.now()` returns **world time** in milliseconds: the current tick × 1000 / 30. On the server every script
+	-- that runs in the same tick sees the same value; on clients it is the session's estimate and is not authoritative.
+	-- World time never runs backwards and advances at about real speed, but it is **not a clock**: it does not advance
+	-- while the world is down, and a whole-world restart moves it forward by about 30-60 seconds (more after restoring a
+	-- backup). Do not turn it into a date, do not compare it with `vn.time.wall()`, and do not use it (or the tick) as a
+	-- unique id; use `vn.callId()` or `vn.durableKey(...)`.
+	--
+	-- Entity timers (`timers.arm`) and lease cooldowns count world time. If the world restarts while one is pending, it
+	-- keeps its remaining world time, so it fires later in real time by however long the world was down; timers that
+	-- were due during the skipped seconds fire as soon as the world is back. `timers.after`, `timers.every` and
+	-- `vn.sleep` belong to the running script and are gone after any restart, reload or move.
 	-- `vn:runtime/time#now`, since 0.1.0; baseline (`time`); cost: cheap
 	now: () -> TimeMs,
-	-- UTC wall clock in ms.
+	-- `vn.time.wall()` returns the UTC wall clock in milliseconds. Use it for anything that must hold in real time across
+	-- restarts (a ban that ends at a given hour, a daily reward) and for every timestamp you store in KV, send over HTTP or
+	-- write to your database. The wall clock can step when the host's clock is corrected, so do not use it to measure
+	-- short intervals; use `vn.time.now()` for that.
 	-- `vn:runtime/time#wall`, since 0.1.0; baseline (`time`); cost: cheap
 	wall: () -> TimeMs,
-	-- The current simulation tick.
+	-- The current simulation tick (world time = tick × 1000 / 30). Like world time it skips ahead at a whole-world
+	-- restart and is not a unique id (ADR-0012 D12).
 	-- `vn:runtime/time#tick`, since 0.1.0; baseline (`time`); cost: cheap
 	tick: () -> Tick,
 }

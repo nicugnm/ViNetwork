@@ -72,6 +72,29 @@ const MAX_ORPHANS: usize = 65_536;
 /// verify the new holder first (`[INVENTED]`); then the Cell kicks again and the avatar goes.
 const KICK_GRACE: Duration = Duration::from_secs(1);
 
+/// Invariant I1 (ADR-0012 D5): a worker runs each tick at most once. A HELD clock reads `horizon − 1` until the cell
+/// manager commits a higher horizon, and a clock read can repeat a tick; a pass whose tick has not moved past the
+/// last tick run only polls the bus (the binding asks the cell manager for a higher horizon) and sleeps.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TickGate {
+    last: Option<Tick>,
+}
+
+impl TickGate {
+    /// True (and records `now`) if `now` is past the last tick run.
+    pub fn admit(&mut self, now: Tick) -> bool {
+        if self.last.is_some_and(|l| now <= l) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+    /// The last tick run.
+    pub fn last(&self) -> Option<Tick> {
+        self.last
+    }
+}
+
 /// A session `auth` closed, remembered for avatars restored after the close.
 #[derive(Debug, Clone, Copy)]
 struct Closed {
@@ -136,6 +159,8 @@ pub struct WorkerStats {
     pub census_sum: AtomicU64,
     /// Avatars despawned because their session closed.
     pub despawned: AtomicU64,
+    /// Passes skipped because the clock had not moved past the last tick run (HELD at the horizon, I1).
+    pub held_skips: AtomicU64,
 }
 
 /// The census hash of one entity (splitmix64; order-independent sums detect loss and duplication).
@@ -266,6 +291,9 @@ pub fn run_blocking(
         wc.borrow_mut().set_hook(Box::new(h.clone()));
     }
     let mut scripts = spec.scripts.clone().map(|hub| {
+        // P4 (the cell manager's lease authority) and §5.2 (service calls) over this worker's bus.
+        let authority: Arc<dyn vn_services::fence_host::AuthorityClient> =
+            crate::fence::bus_client(bus.clone(), spec.cm);
         crate::scripts::sim::SimScripts::new(
             &spec.name,
             spec.node,
@@ -273,6 +301,10 @@ pub fn run_blocking(
             spec.clock,
             wc.clone(),
             hub,
+            crate::scripts::sim::SimLinks {
+                bus: Some(bus.clone()),
+                authority: Some(authority),
+            },
         )
     });
     let mut b = match WorkerBinding::new(bus, mirror, BindingConfig::new(spec.cm, spec.store)) {
@@ -298,8 +330,26 @@ pub fn run_blocking(
     tracing::info!(node = %spec.node, "cell worker running (30 Hz)");
     let mut last_report = Instant::now();
     let mut window = stats.ticks.snapshot();
+    let mut gate = TickGate::default();
     while !*stop.borrow() {
         let now = spec.clock.now();
+        if !gate.admit(now) {
+            // I1: this tick already ran (HELD at the horizon). Poll only (the binding probes the cell manager for a
+            // higher horizon; inbound waits in the worker's bounded inbox) and sleep to the next tick's start, which a
+            // HELD clock answers with its re-check interval.
+            stats.held_skips.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut w = wc.borrow_mut();
+                b.poll(&mut w, now);
+            }
+            let next = Tick::new(now.get().saturating_add(1));
+            let due = spec.clock.start_of(next);
+            let wait = due
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_millis(1), Duration::from_millis(100));
+            std::thread::sleep(wait);
+            continue;
+        }
         let started = Instant::now();
         if let Some(h) = &hook {
             h.0.lock()
@@ -417,7 +467,7 @@ pub fn run_blocking(
             if c.phase() == CellPhase::Active {
                 cells += 1;
                 for (e, h) in c.entities() {
-                    if !h.is_active() {
+                    if !h.is_held() {
                         continue;
                     }
                     entities += 1;
@@ -559,7 +609,7 @@ fn sweep_orphans(
             continue;
         }
         for h in c.entities().values() {
-            if h.is_active()
+            if h.is_held()
                 && let Some(s) = vn_cell_worker::meta::controller_of(&h.record)
             {
                 controllers.insert(s);
@@ -752,4 +802,48 @@ fn place(
         }
     }
     placed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vn_types::time::{ClusterClock, Timeline};
+
+    /// I1 regression (H1a follow-up): a HELD clock keeps answering `horizon − 1`, and the worker loop ran that tick
+    /// again on every 100 ms re-check. The gate admits each tick once; reads that do not move are refused until a
+    /// higher horizon releases the clock.
+    #[test]
+    fn a_held_clock_never_runs_the_same_tick_twice() {
+        let clock = TickClock::cluster(ClusterClock::new(Timeline::new(
+            Instant::now(),
+            Duration::from_secs(40),
+        )));
+        let at = clock.now();
+        assert!(clock.observe_horizon(Tick::new(at.get() + 2)));
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(clock.held(), "the timeline is past the horizon");
+        let mut gate = TickGate::default();
+        let held_at = clock.now();
+        assert_eq!(
+            held_at,
+            Tick::new(at.get() + 1),
+            "reads stay at horizon − 1"
+        );
+        assert!(gate.admit(held_at), "the first read of a tick runs");
+        for _ in 0..5 {
+            assert!(
+                !gate.admit(clock.now()),
+                "a HELD re-read never runs the tick again"
+            );
+        }
+        // A higher horizon releases the clock: the next tick runs, once.
+        assert!(clock.observe_horizon(Tick::new(at.get() + 1_000_000)));
+        let next = clock.now();
+        assert!(next > held_at);
+        assert!(gate.admit(next));
+        assert!(!gate.admit(next));
+        assert_eq!(gate.last(), Some(next));
+        // A read below the last tick run (never happens with ClusterClock, which never goes back) is refused too.
+        assert!(!gate.admit(held_at));
+    }
 }

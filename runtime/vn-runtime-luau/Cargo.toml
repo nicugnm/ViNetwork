@@ -17,6 +17,11 @@ vn-api = { workspace = true }
 # D8 / ADR-0004: Luau is the only dialect; deny.toml bans every other mlua dialect feature.
 mlua = { workspace = true }
 
+# Contracts §5.10 budgets CPU: the entry deadline counts the thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`) through
+# rustix's safe API (no `unsafe` here); elsewhere the wall clock decides.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["time"] }
+
 [dev-dependencies]
 vn-runtime-core = { workspace = true, features = ["fakes"] }
 proptest = { workspace = true }

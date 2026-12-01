@@ -48,9 +48,10 @@ pub mod wire;
 
 pub use authority::{
     AuthorityChanged, AuthorityContext, AuthorityFetch, AuthorityLink, AuthorityRecord,
-    AuthorityRecordBody, AuthorityView, DecisionId, Digest32, FetchId, Offer, OfferHeader,
-    OfferRefusal, OfferSigner, Outcome, ReplEvent, ReplEventKind, Resolve, ResolveBody,
-    Signature64, SignedOffer, VSample, Verdict, VerifiedRecord, ViewConfig,
+    AuthorityRecordBody, AuthorityView, CommittedLink, DecisionId, Digest32, FetchId,
+    OFFER_COMMIT_DOMAIN, Offer, OfferHeader, OfferRefusal, OfferSigner, Outcome, ReplEvent,
+    ReplEventKind, Resolve, ResolveBody, Signature64, SignedOffer, VSample, Verdict,
+    VerifiedRecord, ViewConfig, is_dead, link_alive, same_continuity, serves,
 };
 pub use checkpoint::{
     BatchContext, BatchError, BatchRules, CheckpointBatch, CheckpointEntity, InboundLink, Lineage,

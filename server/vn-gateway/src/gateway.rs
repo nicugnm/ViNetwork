@@ -223,6 +223,23 @@ pub enum Effect {
     Security(AggregatedEvent),
 }
 
+/// The outcome of the attest step of one `@vn attest` event.
+enum Attest {
+    /// A receipt was minted.
+    Minted(Box<vn_bus::msg::Receipt>),
+    /// Delivered without a receipt (over the cap, or none could be minted).
+    Without,
+    /// The session was refused and kicked (sustained excess).
+    Kicked,
+}
+
+/// The system UTC wall clock in ms (read fresh for every receipt).
+fn system_wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Counters.
 #[derive(Debug, Default, Clone)]
 pub struct GatewayStats {
@@ -234,6 +251,13 @@ pub struct GatewayStats {
     pub script_events_in: u64,
     /// Script events refused (undeclared, invalid, too large, rate).
     pub script_events_refused: u64,
+    /// Gateway receipts minted for `@vn attest` events (P6).
+    pub receipts_minted: u64,
+    /// `@vn attest` events over the attest cap, delivered without a receipt (runtime-architect ruling, P6).
+    pub receipts_over_cap: u64,
+    /// `@vn attest` events delivered without a receipt because none could be minted (no receipt key yet, record
+    /// above 768 bytes, no player).
+    pub receipts_unavailable: u64,
     /// Script events queued to clients.
     pub script_events_out: u64,
     /// Script events dropped (unknown session, full EVENTS queue).
@@ -338,6 +362,10 @@ pub struct Gateway {
     effects: Vec<Effect>,
     latest_tick: Tick,
     stats: GatewayStats,
+    /// The gateway's receipt signer (P6); `None` until the edge installs one (no receipts are minted).
+    minter: Option<vn_receipt::Minter>,
+    /// The UTC wall clock read fresh for every receipt (`exp`).
+    wall_ms: fn() -> u64,
     /// Fault injection for the I1 containment test: events of this type panic inside the containment unit.
     #[cfg(test)]
     pub(crate) inject_panic_type: Option<u16>,
@@ -394,6 +422,8 @@ impl Gateway {
             effects: Vec::new(),
             latest_tick: Tick::new(0),
             stats: GatewayStats::default(),
+            minter: None,
+            wall_ms: system_wall_ms,
             #[cfg(test)]
             inject_panic_type: None,
             cfg,
@@ -1146,6 +1176,16 @@ impl Gateway {
         if !s.rates.admit_script(&ev.resource, &ev.event, rate, now) {
             return self.refuse_script(conn, EventReject::Rate, now);
         }
+        // P6: a receipt for `@vn attest` events, after the attest cap (contracts §5.11). Over the cap the event is still
+        // delivered, without a receipt (runtime-architect ruling, wave 5); a sustained excess kicks.
+        let receipt = match schema.attest.as_deref() {
+            None => None,
+            Some(audience) => match self.attest(conn, &ev.event, audience, &payload, now) {
+                Attest::Minted(r) => Some(r),
+                Attest::Without => None,
+                Attest::Kicked => return,
+            },
+        };
         self.stats.script_events_in = self.stats.script_events_in.saturating_add(1);
         self.route_to_player_cell(
             conn,
@@ -1154,9 +1194,87 @@ impl Gateway {
                 resource: ev.resource,
                 event: ev.event,
                 payload,
+                receipt,
             },
             now,
         );
+    }
+
+    /// The attest cap and the receipt of one accepted `@vn attest` event of `conn` (P6).
+    fn attest(
+        &mut self,
+        conn: ClientId,
+        event: &str,
+        audience: &str,
+        record: &[u8],
+        now: Instant,
+    ) -> Attest {
+        let Some(s) = self.sessions.get_mut(&conn) else {
+            return Attest::Without;
+        };
+        let (session, player) = (s.session, s.player);
+        match s.limiter.on_attest(now) {
+            CapVerdict::Accept => {}
+            CapVerdict::Drop(_) => {
+                self.stats.receipts_over_cap = self.stats.receipts_over_cap.saturating_add(1);
+                return Attest::Without;
+            }
+            CapVerdict::Kick(_) => {
+                // A sustained excess over the attest cap: refused and kicked like any sustained rate excess.
+                self.refuse_script(conn, EventReject::AttestCap, now);
+                return Attest::Kicked;
+            }
+        }
+        let (Some(player), Some(minter)) = (player, self.minter.as_mut()) else {
+            self.stats.receipts_unavailable = self.stats.receipts_unavailable.saturating_add(1);
+            return Attest::Without;
+        };
+        if record.len() > vn_receipt::MAX_RECORD {
+            // The IDL lint keeps `@vn attest` events ≤768 B; a larger record cannot be attested.
+            self.stats.receipts_unavailable = self.stats.receipts_unavailable.saturating_add(1);
+            return Attest::Without;
+        }
+        let minted = minter.mint(&vn_receipt::MintRequest {
+            session,
+            player,
+            event_type: event,
+            audience,
+            record,
+            tick: self.latest_tick,
+            now_wall_ms: (self.wall_ms)(),
+            lifetime_ms: vn_receipt::MAX_LIFETIME_MS,
+        });
+        match minted.map(|env| vn_receipt::ReceiptEnvelope::decode(&env)) {
+            Ok(Ok(env)) => {
+                self.stats.receipts_minted = self.stats.receipts_minted.saturating_add(1);
+                Attest::Minted(Box::new(env.receipt))
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.stats.receipts_unavailable = self.stats.receipts_unavailable.saturating_add(1);
+                Attest::Without
+            }
+        }
+    }
+
+    /// Installs the gateway's receipt signer (P6): `vn_receipt::Minter::resuming(world, this NodeId, receipt key,
+    /// high-water)`. Until one is installed, attest events are delivered without receipts.
+    pub fn set_receipt_minter(&mut self, minter: vn_receipt::Minter) {
+        self.minter = Some(minter);
+    }
+
+    /// The public receipt key `auth` publishes in the key set, if a signer is installed.
+    pub fn receipt_public_key(&self) -> Option<[u8; 32]> {
+        self.minter.as_ref().map(vn_receipt::Minter::public_key)
+    }
+
+    /// The last `attest_seq` issued (0: none).
+    pub fn attest_seq(&self) -> u64 {
+        self.minter.as_ref().map_or(0, vn_receipt::Minter::last_seq)
+    }
+
+    /// Replaces the wall clock receipts read for `exp` (tests).
+    pub fn set_wall_clock(&mut self, wall_ms: fn() -> u64) {
+        self.wall_ms = wall_ms;
     }
 
     fn refuse_script(&mut self, conn: ClientId, r: EventReject, now: Instant) {

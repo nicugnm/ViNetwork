@@ -9,9 +9,9 @@ use proptest::prelude::*;
 use sha2::{Digest, Sha256};
 use vn_repl::{
     AuthorityChanged, AuthorityContext, AuthorityFetch, AuthorityLink, AuthorityRecord,
-    AuthorityRecordBody, AuthorityView, DecisionId, Digest32, OfferHeader, OfferRefusal,
-    OfferSigner, Outcome, ReplEventKind, Resolve, ResolveBody, Signature64, SignedOffer,
-    ViewConfig,
+    AuthorityRecordBody, AuthorityView, CommittedLink, DecisionId, Digest32, OfferHeader,
+    OfferRefusal, OfferSigner, Outcome, ReplEventKind, Resolve, ResolveBody, Signature64,
+    SignedOffer, ViewConfig,
 };
 use vn_types::{
     AuthorityEpoch, CellId, CellLeaseToken, EntityId, EntityIdBlock, EntityIdBlockIndex,
@@ -44,6 +44,8 @@ const CM_SECRET: u64 = 0xc0ffee;
 /// Cells 1..=4 in a row, 100 m each; cell c is held by node c at lease epoch 1.
 struct World {
     leases: HashMap<CellId, LeaseEpoch>,
+    /// `continuity_epoch` per Cell (ADR-0003 §D3 rev 4.2); absent = unknown.
+    continuity: HashMap<CellId, LeaseEpoch>,
     decisions: HashSet<(DecisionId, EntityId, CellId)>,
     blocks: Vec<EntityIdBlock>,
 }
@@ -54,6 +56,7 @@ impl World {
             leases: (1..=4)
                 .map(|c| (CellId::new(c), LeaseEpoch::new(1)))
                 .collect(),
+            continuity: HashMap::new(),
             decisions: HashSet::new(),
             blocks: vec![EntityIdBlock {
                 index: EntityIdBlockIndex::new(1).unwrap(),
@@ -119,6 +122,14 @@ impl AuthorityContext for World {
     fn verify_decision(&self, d: DecisionId, e: EntityId, c: CellId) -> bool {
         self.decisions.contains(&(d, e, c))
     }
+    fn verify_commit(&self, l: &CommittedLink) -> bool {
+        // The signer must hold the source Cell (node c holds cell c at every lease) and the Commit must be its key's.
+        l.signer == NodeId::new(l.header.source.cell.get())
+            && l.commit == NodeKey(l.signer).sign(&l.header.commit_digest())
+    }
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.continuity.get(&cell).copied()
+    }
     fn verify_cm(&self, d: &Digest32, s: &Signature64) -> bool {
         *s == mac(CM_SECRET, d)
     }
@@ -149,10 +160,11 @@ fn transfer(
         entity: e,
         epoch: AuthorityEpoch::new(k),
         source: w.token(from),
-        target: CellId::new(to),
+        target: w.token(to),
         decision: None,
+        attempt: 1,
     }
-    .sign(&NodeKey(NodeId::new(from)));
+    .commit(&NodeKey(NodeId::new(from)));
     AuthorityChanged {
         entity: e,
         epoch: AuthorityEpoch::new(k + 1),
@@ -160,8 +172,21 @@ fn transfer(
         previous: Some(CellId::new(from)),
         position: pos,
         tick: Tick::new(tick),
-        link: AuthorityLink::Offer(offer),
+        link: AuthorityLink::Committed(offer),
     }
+}
+
+/// The signed Offer `from → to` of `e` at `k` (what the target checks; third parties never take it as a link).
+fn offer_of(w: &World, e: EntityId, k: u32, from: u32, to: u32) -> SignedOffer {
+    OfferHeader {
+        entity: e,
+        epoch: AuthorityEpoch::new(k),
+        source: w.token(from),
+        target: w.token(to),
+        decision: None,
+        attempt: 1,
+    }
+    .sign(&NodeKey(NodeId::new(from)))
 }
 
 fn spawned_view(w: &World) -> AuthorityView {
@@ -257,29 +282,43 @@ fn byzantine_plus_one_with_correct_previous_captures_nothing() {
     let cases: Vec<(AuthorityLink, &str)> = vec![
         // Forged Offer "from cell 1" signed with the Byzantine node's key.
         (
-            AuthorityLink::Offer(SignedOffer {
+            AuthorityLink::Committed(CommittedLink {
                 signer: NodeId::new(1),
                 ..OfferHeader {
                     entity: ent(),
                     epoch: AuthorityEpoch::ZERO,
                     source: w.token(1),
-                    target: CellId::new(byz),
+                    target: w.token(byz),
                     decision: None,
+                    attempt: 1,
                 }
-                .sign(&byz_key)
+                .commit(&byz_key)
             }),
             "forged signature",
         ),
         // A genuine Offer from 1 that names cell 2, replayed by 4.
         (
             match transfer(&w, ent(), 0, 1, 2, near4, 10).link {
-                l @ AuthorityLink::Offer(_) => l,
+                l @ AuthorityLink::Committed(_) => l,
                 _ => unreachable!(),
             },
             "replayed offer naming another target",
         ),
-        // A made-up decision id.
-        (AuthorityLink::Decision(DecisionId(99)), "unknown decision"),
+        // A committed link bound to a made-up decision id (H6-3: the binding fails).
+        (
+            AuthorityLink::Committed(
+                OfferHeader {
+                    entity: ent(),
+                    epoch: AuthorityEpoch::ZERO,
+                    source: w.token(1),
+                    target: w.token(byz),
+                    decision: Some(DecisionId(99)),
+                    attempt: 1,
+                }
+                .commit(&NodeKey(NodeId::new(1))),
+            ),
+            "unknown decision",
+        ),
     ];
     for (link, what) in cases {
         let mut v = spawned_view(&w);
@@ -325,7 +364,7 @@ fn epoch_inflation_is_a_gap_and_the_record_refutes_it() {
         previous: Some(CellId::new(1)),
         position: center(4),
         tick: Tick::new(10),
-        link: AuthorityLink::Decision(DecisionId(1)),
+        link: transfer(&w, ent(), 49, 1, 4, center(4), 10).link,
     };
     let verdict = v.on_authority_changed(&w, w.token(4), &claim, Tick::new(10));
     assert_eq!(verdict.outcome, Outcome::Gap);
@@ -527,11 +566,8 @@ fn records_only_answer_own_fetches() {
 fn target_side_offer_pair_check() {
     let w = World::new();
     let mut v = spawned_view(&w);
-    let me = CellId::new(2);
-    let good = match transfer(&w, ent(), 0, 1, 2, center(2), 2).link {
-        AuthorityLink::Offer(o) => o,
-        _ => unreachable!(),
-    };
+    let me = w.token(2);
+    let good = offer_of(&w, ent(), 0, 1, 2);
     assert_eq!(
         v.check_offer(&w, w.token(1), &good, me, Tick::new(2)),
         Ok(())
@@ -626,11 +662,14 @@ proptest! {
                 }
                 Step::Byz { epoch_delta, previous, link_kind } => {
                     let link = match link_kind {
-                        0 => AuthorityLink::Decision(DecisionId(5)),
-                        1 => AuthorityLink::Offer(OfferHeader {
+                        0 => AuthorityLink::Committed(OfferHeader {
                             entity: ent(), epoch: AuthorityEpoch::new(epoch), source: w.token(previous.min(4)),
-                            target: CellId::new(4), decision: None,
-                        }.sign(&NodeKey(NodeId::new(4)))),
+                            target: w.token(4), decision: Some(DecisionId(5)), attempt: 1,
+                        }.commit(&NodeKey(NodeId::new(4)))),
+                        1 => AuthorityLink::Committed(OfferHeader {
+                            entity: ent(), epoch: AuthorityEpoch::new(epoch), source: w.token(previous.min(4)),
+                            target: w.token(4), decision: None, attempt: 1,
+                        }.commit(&NodeKey(NodeId::new(4)))),
                         2 => transfer(&w, ent(), epoch, holder, if holder == 3 { 2 } else { holder + 1 }, center(4), t).link,
                         _ => AuthorityLink::Resolve(Resolve {
                             body: ResolveBody { entity: ent(), epoch: AuthorityEpoch::new(epoch + epoch_delta + 1),
@@ -744,13 +783,14 @@ fn ed25519_offer_signatures() {
         entity: ent(),
         epoch: AuthorityEpoch::new(3),
         source: w.token(1),
-        target: CellId::new(2),
+        target: w.token(2),
         decision: None,
+        attempt: 1,
     }
     .sign(&s);
     assert!(verify(&s.public(), &o.header.digest(), &o.signature));
     let other = OfferHeader {
-        target: CellId::new(3),
+        target: w.token(3),
         ..o.header
     };
     assert!(!verify(&s.public(), &other.digest(), &o.signature));
@@ -768,18 +808,24 @@ fn offer_digest_matches_the_bus_definition() {
             cell: CellId::new(11),
             lease_epoch: LeaseEpoch::new(3),
         },
-        target: CellId::new(12),
+        target: CellLeaseToken {
+            cell: CellId::new(12),
+            lease_epoch: LeaseEpoch::new(5),
+        },
         decision: Some(DecisionId(99)),
+        attempt: 0x0a0b_0c0d,
     };
     let mut h = Sha256::new();
-    h.update(b"vn-bus/offer-digest/v1\0");
+    h.update(b"vn-bus/offer-digest/v2\0");
     h.update(0x0102_0304_0506u64.to_le_bytes());
     h.update(7u32.to_le_bytes());
     h.update(11u32.to_le_bytes());
     h.update(3u32.to_le_bytes());
     h.update(12u32.to_le_bytes());
+    h.update(5u32.to_le_bytes());
     h.update([1u8]);
     h.update(99u64.to_le_bytes());
+    h.update(0x0a0b_0c0du32.to_le_bytes());
     let expected: [u8; 32] = h.finalize().into();
     assert_eq!(header.digest().0, expected);
     let none = OfferHeader {
@@ -787,15 +833,31 @@ fn offer_digest_matches_the_bus_definition() {
         ..header
     };
     let mut h = Sha256::new();
-    h.update(b"vn-bus/offer-digest/v1\0");
+    h.update(b"vn-bus/offer-digest/v2\0");
     h.update(0x0102_0304_0506u64.to_le_bytes());
     h.update(7u32.to_le_bytes());
     h.update(11u32.to_le_bytes());
     h.update(3u32.to_le_bytes());
     h.update(12u32.to_le_bytes());
+    h.update(5u32.to_le_bytes());
     h.update([0u8]);
+    h.update(0x0a0b_0c0du32.to_le_bytes());
     let expected: [u8; 32] = h.finalize().into();
     assert_eq!(none.digest().0, expected);
+    // The Commit digest covers the same header under its own domain (H6-2): never equal to the Offer digest.
+    let mut h = Sha256::new();
+    h.update(b"vn-bus/offer-commit/v1\0");
+    h.update(0x0102_0304_0506u64.to_le_bytes());
+    h.update(7u32.to_le_bytes());
+    h.update(11u32.to_le_bytes());
+    h.update(3u32.to_le_bytes());
+    h.update(12u32.to_le_bytes());
+    h.update(5u32.to_le_bytes());
+    h.update([0u8]);
+    h.update(0x0a0b_0c0du32.to_le_bytes());
+    let expected: [u8; 32] = h.finalize().into();
+    assert_eq!(none.commit_digest().0, expected);
+    assert_ne!(none.commit_digest(), none.digest());
 }
 
 /// T4code-9: a fetch that races an honest handoff. The receiver saw the target's `AuthorityChanged{k+1}` as a gap
@@ -831,4 +893,176 @@ fn a_record_racing_an_honest_handoff_is_refetched_without_an_event() {
         (r.epoch, r.holder.cell),
         (AuthorityEpoch::new(1), CellId::new(2))
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// ADR-0003 revision 4.2: committed links for third parties (H6-2, trace b1/b2) and continuity (H6-6, H6-11, H6-12)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A view that verified `e` held by Cell `holder` at epoch `holder - 1` (a spawn in Cell 1, then honest handoffs
+/// `1 → 2 → … → holder`).
+fn view_at(w: &World, holder: u32) -> AuthorityView {
+    let mut v = spawned_view(w);
+    for h in 2..=holder {
+        let t = 10 * u64::from(h);
+        let ch = transfer(w, ent(), h - 2, h - 1, h, center(h), t);
+        assert_eq!(
+            v.on_authority_changed(w, w.token(h), &ch, Tick::new(t))
+                .outcome,
+            Outcome::Accepted
+        );
+    }
+    v
+}
+
+/// b1 (H6-2): Byzantine Z (Cell 4) received A's (Cell 3) Offer, answered Refused, and announces
+/// `AuthorityChanged{k+1, Z, previous A}` anyway, with (a) A's Offer signature in the Commit slot and (b) a random
+/// signature. A refuser holds no Commit, so both are refused with `repl.pair_violation` by every third party (a
+/// gateway's view and Cell B's are the same `AuthorityView`), and no view changes.
+#[test]
+fn h6_2_refuser_cannot_announce() {
+    let w = World::new();
+    let k = 2u32; // A = Cell 3 holds e at epoch 2.
+    let header = OfferHeader {
+        entity: ent(),
+        epoch: AuthorityEpoch::new(k),
+        source: w.token(3),
+        target: w.token(4),
+        decision: None,
+        attempt: 1,
+    };
+    let offer = header.sign(&NodeKey(NodeId::new(3)));
+    let forged = [
+        (
+            CommittedLink {
+                header,
+                signer: offer.signer,
+                commit: offer.signature,
+            },
+            "the Offer signature in the Commit slot",
+        ),
+        (
+            CommittedLink {
+                header,
+                signer: NodeId::new(3),
+                commit: Signature64([0x42; 64]),
+            },
+            "a random signature",
+        ),
+    ];
+    for (link, what) in forged {
+        for observer in ["gateway", "cell B"] {
+            let mut v = view_at(&w, 3);
+            let before = *v.verified(ent()).unwrap();
+            let claim = AuthorityChanged {
+                entity: ent(),
+                epoch: AuthorityEpoch::new(k + 1),
+                holder: w.token(4),
+                previous: Some(CellId::new(3)),
+                position: Vec3::new(305.0, 50.0, 0.0),
+                tick: Tick::new(40),
+                link: AuthorityLink::Committed(link),
+            };
+            let verdict = v.on_authority_changed(&w, w.token(4), &claim, Tick::new(40));
+            assert_eq!(
+                verdict.event.map(|e| (e.kind, e.rule)),
+                Some((ReplEventKind::PairViolation, "A3.link_sig")),
+                "{observer}: {what}"
+            );
+            assert_ne!(verdict.outcome, Outcome::Accepted, "{observer}: {what}");
+            assert_eq!(
+                v.last_verified(ent()).copied(),
+                Some(before),
+                "{observer}: {what}: the view changed"
+            );
+        }
+    }
+    // The real Commit from A is accepted (the control).
+    let mut v = view_at(&w, 3);
+    let honest = transfer(&w, ent(), k, 3, 4, Vec3::new(305.0, 50.0, 0.0), 40);
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(4), &honest, Tick::new(40))
+            .outcome,
+        Outcome::Accepted
+    );
+}
+
+/// b2 (H6-2): Z then offers e at k + 1 to B. B's view still names A at k (no committed announcement reached it), so B
+/// refuses the Offer (a gap and a fetch, no capture); A stays the only holder in B's view.
+#[test]
+fn h6_2_refuser_cannot_hand_on() {
+    let w = World::new();
+    let mut b = view_at(&w, 3); // B = Cell 2; its view: e held by A = Cell 3 at epoch 2.
+    let z_offer = OfferHeader {
+        entity: ent(),
+        epoch: AuthorityEpoch::new(3),
+        source: w.token(4),
+        target: w.token(2),
+        decision: None,
+        attempt: 1,
+    }
+    .sign(&NodeKey(NodeId::new(4)));
+    let r = b.check_offer(&w, w.token(4), &z_offer, w.token(2), Tick::new(50));
+    assert!(
+        matches!(r, Err(OfferRefusal::NotVerified(_))),
+        "B accepted Z's hand-on: {r:?}"
+    );
+    assert_eq!(b.last_verified(ent()).unwrap().holder, w.token(3));
+}
+
+/// H6-6 / §3.2 item 6: a committed link naming the target's **earlier lease of the same continuity** (a planned
+/// migration between the Commit and the announcement, or a keyframe restating it) serves the successor; the same
+/// link after a **fence** of that lease (a replacement replaying its predecessor's link, H6-12 trace x2) is a gap with
+/// no event and no view change.
+#[test]
+fn a_committed_link_serves_only_the_same_continuity() {
+    let mut w = World::new();
+    let link = transfer(&w, ent(), 2, 3, 4, Vec3::new(305.0, 50.0, 0.0), 40);
+    // Cell 4 moved to lease 2 by a planned migration: continuity 1.
+    w.leases.insert(CellId::new(4), LeaseEpoch::new(2));
+    w.continuity.insert(CellId::new(4), LeaseEpoch::new(1));
+    let mut v = view_at(&w, 3);
+    let mut claim = link;
+    claim.holder = w.token(4);
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(4), &claim, Tick::new(40))
+            .outcome,
+        Outcome::Accepted,
+        "same continuity"
+    );
+    // The same, but lease 1 of Cell 4 was fenced: lease 2 starts a new continuity.
+    w.continuity.insert(CellId::new(4), LeaseEpoch::new(2));
+    let mut v = view_at(&w, 3);
+    let before = *v.verified(ent()).unwrap();
+    let verdict = v.on_authority_changed(&w, w.token(4), &claim, Tick::new(40));
+    assert_eq!(verdict.outcome, Outcome::Gap, "a fenced predecessor's link");
+    assert!(verdict.event.is_none(), "a gap, never an event");
+    assert_eq!(v.last_verified(ent()).copied(), Some(before));
+}
+
+/// H6-11: a committed link whose **source** lease was fenced is dead: it proves nothing on the +1 path (a gap, the
+/// receiver fetches; only the sweep carries the entity forward with a Resolve).
+#[test]
+fn a_dead_source_lease_proves_nothing_on_the_plus_one_path() {
+    let mut w = World::new();
+    let mut v = view_at(&w, 3);
+    let claim = transfer(&w, ent(), 2, 3, 4, Vec3::new(305.0, 50.0, 0.0), 40);
+    // Cell 3's lease 1 was fenced (CellFenced raised its continuity at once; no new grant yet).
+    w.continuity.insert(CellId::new(3), LeaseEpoch::new(2));
+    let verdict = v.on_authority_changed(&w, w.token(4), &claim, Tick::new(40));
+    assert_eq!(verdict.outcome, Outcome::Gap);
+    assert!(verdict.event.is_none());
+    assert_eq!(v.last_verified(ent()).unwrap().holder, w.token(3));
+}
+
+/// The bare signed Offer and the bare decision id are no longer links: their old wire tags do not decode.
+#[test]
+fn bare_offer_and_bare_decision_links_do_not_decode() {
+    use vn_types::{Decode, Reader};
+    for tag in [0u8, 1] {
+        let mut bytes = vec![tag];
+        bytes.extend_from_slice(&[0u8; 160]);
+        let mut r = Reader::new(&bytes);
+        assert!(AuthorityLink::decode(&mut r).is_err(), "tag {tag}");
+    }
 }

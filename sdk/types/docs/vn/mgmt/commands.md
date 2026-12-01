@@ -3,9 +3,10 @@
 
 # `vn:mgmt/commands`
 
-> since 0.1.0 · capability baseline · sides: client, service, sim · role: import
+> since 0.1.0, deprecated since 0.1.1 · capability baseline · sides: client, service, sim · role: import
 
 Command registration on every side (`commands.register(name, { side, permission, args })`).
+Deprecated: commands move to `vn:runtime/commands` at train 0.2.0 (ADR-0006 revision 4.2 §11).
 
 Scripts reach it as `commands` from `@vn/client` (TS: `import { commands } from "@vn/client"`).
 
@@ -22,13 +23,13 @@ Scripts reach it as `commands` from `@vn/client` (TS: `import { commands } from 
 **TypeScript**
 
 ```ts
-register(name: CommandName, opts: CommandOpts, fn: (this: void, inv: Invocation) => void): Subscription
+register(name: CommandsCommandName, opts: CommandsCommandOpts, fn: (this: void, inv: CommandsDispatchInvocation) => void): Subscription
 ```
 
 **Luau**
 
 ```luau
-register: (name: CommandName, opts: CommandOpts, fn: ((inv: Invocation) -> ())) -> Subscription
+register: (name: CommandsCommandName, opts: CommandsCommandOpts, fn: ((inv: CommandsDispatchInvocation) -> ())) -> Subscription
 ```
 
 ## Types
@@ -40,13 +41,13 @@ since 0.1.0 · `@vn max-len=32`
 **TypeScript**
 
 ```ts
-export type CommandName = string;
+export type CommandsCommandName = string;
 ```
 
 **Luau**
 
 ```luau
-export type CommandName = string
+export type CommandsCommandName = string
 ```
 
 ### `command-opts` (record)
@@ -62,7 +63,7 @@ since 0.1.0 · `@vn options`
 **TypeScript**
 
 ```ts
-export interface CommandOpts {
+export interface CommandsCommandOpts {
     readonly permission?: string;
     readonly help?: string;
     readonly console?: boolean;
@@ -72,7 +73,7 @@ export interface CommandOpts {
 **Luau**
 
 ```luau
-export type CommandOpts = {
+export type CommandsCommandOpts = {
 	permission: string?,
 	help: string?,
 	console: boolean?,

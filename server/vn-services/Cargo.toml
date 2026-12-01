@@ -19,6 +19,8 @@ vn-receipt = { workspace = true }
 vn-bus = { workspace = true }
 # services.json (method declarations) until vn build ships the IDL's service methods.
 serde_json = { workspace = true }
+# schema.json (the bundle's IR fragment, ADR-0006 rev 4.2 §11): service declarations and the argument validator.
+vn-idl-ir = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # stable partition hash: hash(key) mod P must never change across versions or processes (contracts §2.5)
@@ -30,6 +32,9 @@ proptest = { workspace = true }
 vn-runtime-luau = { workspace = true }
 vn-runtime-core = { workspace = true, features = ["fakes"] }
 ed25519-dalek = { workspace = true }
+# schema.json fixtures: WIT → IR fragment with the real toolchain (tests only, like vn-plugin-host).
+vn-idl = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

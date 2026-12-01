@@ -21,11 +21,29 @@
 //! refused by `auth` until the card schema exists); no handler, an undecodable answer or a full queue → `HookError`
 //! (the fail policy decides). A rank answer is an `i32`; anything else is an error and the join keeps its order.
 //!
-//! **Not yet:** `defer{message}` from a script needs the runtime to pass the `pending-join` handle (the generated
-//! dispatcher passes `nil` today) and the `pending-join.defer/update` host functions (NEEDS runtime). The queue's
-//! other end runs where the service executor runs; vn-server starts no service executor yet (the integration that
-//! wires service scripts into vn-server does), so no world binds these hooks to scripts yet: `crate::front` builds
-//! `JoinService` without hooks. The binding and its behaviour are tested here against a real Luau service executor.
+//! **Configured or not (J3: "a *configured* hook that fails ... denies").** The hooks are configured when the world's
+//! current resources include one with a service side that is approved for `connection.hook` (the only grant under
+//! which `connection.onRequest` / `onWaitlist` exist, [`configured_in`]), read from the resource hub at every call
+//! ([`presence`]: reloads count). Without one no handler can exist, and the bridge answers
+//! `HookError::NotConfigured` at once: `JoinService` runs the join without step 4 (and a full world answers
+//! `world_full`, J4). With one, everything else — the resource not started yet or failed to start, a handler that
+//! throws or never registered, a full queue, the script side gone — is a failure of a configured hook and meets the
+//! fail policy. In the child layout the services child decides and answers "not configured" over the hook lane (a
+//! world whose resources could not be read counts as configured); while no services child is reachable `auth`
+//! cannot know, and the call fails (fail policy). Plugin connection hooks (M3) are not wired yet; when they are,
+//! they count as configured too.
+//!
+//! **Where it runs (wave 5).** The one-process layout builds `JoinService` with [`ScriptHooks::owner_hooks`] and the
+//! services node serves the [`HookHost`] from its executor's loop (`crate::roles::services::run_blocking`). In the
+//! child layout `auth` builds it with `crate::hook_lane::LaneHooks`, which reach the services child's
+//! [`ScriptHooks`] over a lane the supervisor passes to both (`crate::hook_lane`).
+//!
+//! **Deferral (J3, ADR-0004 rev 4.2 §d.4.1).** The handler gets a live `pending-join` handle
+//! (`Executor::deliver_join_request`); its `join:defer(m)` / `join:update(m)` reach `auth`'s
+//! [`vn_auth::hook::PendingJoin`] through [`JoinBridge`] (newest message wins; a non-message argument shows `auth`'s
+//! default text). A call after the handle died is ignored and logged once (`auth.hook_error`, rule J3). Releasing
+//! the reservation on deferral and re-running capacity on accept are `auth`'s (`JoinService`). The binding and its
+//! behaviour are tested here against a real Luau service executor.
 
 use std::sync::Arc;
 
@@ -44,6 +62,7 @@ enum Call {
         player: PlayerId,
         claims: Vec<(String, String)>,
         build: String,
+        join: PendingJoin,
         reply: oneshot::Sender<HostFuture<Option<vn_api::connect::hooks::Decision>>>,
     },
     Waitlist {
@@ -53,10 +72,43 @@ enum Call {
     },
 }
 
+/// Whether the hooks are configured now (see the module docs): `false` only when no handler can exist.
+pub type Presence = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// True if `res` has a resource whose service side may register `connection.onRequest` / `onWaitlist` (approved for
+/// `connection.hook`; the runtime binds them only on the service side under that grant).
+pub fn configured_in(res: &crate::resources::WorldResources) -> bool {
+    res.resources.iter().any(|r| {
+        !r.manifest.services.is_empty()
+            && res.approvals.get(r.name()).is_some_and(|a| {
+                a.capabilities
+                    .contains(&vn_runtime_core::capability::Capability::ConnectionHook)
+            })
+    })
+}
+
+/// [`configured_in`] the hub's current generation, at every call (a reload that adds or removes the hook resource
+/// takes effect for the next join).
+pub fn presence(hub: Arc<crate::scripts::ResourceHub>) -> Presence {
+    Arc::new(move || configured_in(&hub.current().1))
+}
+
+/// A world without resources: never configured.
+pub fn never() -> Presence {
+    Arc::new(|| false)
+}
+
+/// Unknown (the world has resources but they could not be read, so the hook resource may be among them): always
+/// configured, every failure meets the fail policy.
+pub fn always() -> Presence {
+    Arc::new(|| true)
+}
+
 /// `auth`'s end: the world's `connection.request` / `connection.waitlist` handlers in scripts.
 #[derive(Clone)]
 pub struct ScriptHooks {
     tx: mpsc::Sender<Call>,
+    presence: Presence,
 }
 
 impl core::fmt::Debug for ScriptHooks {
@@ -76,19 +128,56 @@ impl core::fmt::Debug for HookHost {
     }
 }
 
-/// A connected pair (bounded by [`HOOK_QUEUE`]).
+/// A connected pair (bounded by [`HOOK_QUEUE`]) whose hooks always count as configured (every failure meets the
+/// fail policy); the live world uses [`channel_with`] and [`presence`].
 pub fn channel() -> (ScriptHooks, HookHost) {
+    channel_with(always())
+}
+
+/// A connected pair whose hooks are configured while `presence` says so.
+pub fn channel_with(presence: Presence) -> (ScriptHooks, HookHost) {
     let (tx, rx) = mpsc::channel(HOOK_QUEUE);
-    (ScriptHooks { tx }, HookHost { rx })
+    (ScriptHooks { tx, presence }, HookHost { rx })
 }
 
 impl ScriptHooks {
+    /// True while a handler can exist (see the module docs).
+    pub fn configured(&self) -> bool {
+        (self.presence)()
+    }
+
     /// As the owner hooks `crate::front` passes to `JoinService`.
     pub fn owner_hooks(&self) -> crate::front::OwnerHooks {
         crate::front::OwnerHooks {
             request: Some(Arc::new(self.clone())),
             waitlist: Some(Arc::new(self.clone())),
         }
+    }
+}
+
+/// `auth`'s pending join behind a script's live `pending-join` handle (J3 deferral).
+struct JoinBridge(PendingJoin);
+
+/// A script's message as `auth`'s: `None` (not a `message`) becomes the empty text, for which `auth` shows its
+/// default deferral text and logs the substitution.
+fn message(m: Option<vn_api::connect::hooks::Message>) -> Message {
+    use vn_api::connect::hooks::Message as M;
+    match m {
+        Some(M::Text(t)) => Message::Text(t),
+        Some(M::Card(c)) => Message::Card(c),
+        None => Message::Text(String::new()),
+    }
+}
+
+impl vn_runtime_core::join::PendingJoinHost for JoinBridge {
+    fn defer(&self, m: Option<vn_api::connect::hooks::Message>) {
+        self.0.defer(message(m));
+    }
+    fn update(&self, m: Option<vn_api::connect::hooks::Message>) {
+        self.0.update(message(m));
+    }
+    fn ignored(&self, method: vn_runtime_core::join::JoinMethod) {
+        tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "ignore", rule = "J3", method = ?method, "a connection hook used its pending-join handle after the decision or deadline");
     }
 }
 
@@ -105,13 +194,18 @@ impl ConnectionHook for ScriptHooks {
     fn on_request(
         &self,
         req: HookRequest,
-        _join: PendingJoin,
+        join: PendingJoin,
     ) -> vn_auth::identity::BoxFuture<'static, Result<HookDecision, HookError>> {
+        if !self.configured() {
+            // No resource can register `connection.onRequest`: no hook (J3), not a failed one.
+            return Box::pin(core::future::ready(Err(HookError::NotConfigured)));
+        }
         let (reply, answer) = oneshot::channel();
         let call = Call::Request {
             player: req.player,
             claims: req.claims.into_iter().map(|c| (c.key, c.value)).collect(),
             build: req.build,
+            join,
             reply,
         };
         let queued = self.tx.try_send(call);
@@ -135,7 +229,11 @@ impl vn_auth::WaitlistHook for ScriptHooks {
         &self,
         player: PlayerId,
         since: UnixMillis,
-    ) -> vn_auth::identity::BoxFuture<'static, Result<i32, String>> {
+    ) -> vn_auth::identity::BoxFuture<'static, Result<i32, HookError>> {
+        if !self.configured() {
+            // No resource can register `connection.onWaitlist`: a full world answers `world_full` (J4).
+            return Box::pin(core::future::ready(Err(HookError::NotConfigured)));
+        }
         let (reply, answer) = oneshot::channel();
         let queued = self.tx.try_send(Call::Waitlist {
             player,
@@ -144,13 +242,11 @@ impl vn_auth::WaitlistHook for ScriptHooks {
         });
         Box::pin(async move {
             if queued.is_err() {
-                return Err("the script hook queue is full".into());
+                return Err(HookError::Failed("the script hook queue is full".into()));
             }
-            let fut = answer
-                .await
-                .map_err(|_| "the script side went away".to_owned())?;
+            let fut = answer.await.map_err(|_| HookError::Aborted)?;
             fut.await
-                .ok_or_else(|| "no connection.waitlist handler answered".to_owned())
+                .ok_or_else(|| HookError::Failed("no connection.waitlist handler answered".into()))
         })
     }
 }
@@ -159,8 +255,7 @@ impl HookHost {
     /// Delivers every queued call to `exec`'s handlers (on the executor's thread, before [`Executor::pump`]).
     /// Returns how many were delivered.
     pub fn serve(&mut self, exec: &Executor) -> usize {
-        use vn_api::connect::hooks::{Dispatch as _, PendingJoin as Handle};
-        use vn_api::connect::identity_provider::Claim;
+        use vn_api::connect::hooks::Dispatch as _;
         let mut n = 0;
         while let Ok(call) = self.rx.try_recv() {
             n += 1;
@@ -169,17 +264,15 @@ impl HookHost {
                     player,
                     claims,
                     build,
+                    join,
                     reply,
                 } => {
-                    let claims = claims
-                        .into_iter()
-                        .map(|(key, value)| Claim { key, value })
-                        .collect();
-                    let fut = exec.deliver().on_request(
-                        vn_api::types::core::PlayerId(player.get()),
+                    // The handler gets a live `pending-join` handle bound to auth's pending join (J3).
+                    let fut = exec.deliver_join_request(
+                        player,
                         claims,
                         build,
-                        &Handle { rep: 0 },
+                        Arc::new(JoinBridge(join)),
                     );
                     let _ = reply.send(fut);
                 }
@@ -202,7 +295,7 @@ impl HookHost {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::rc::Rc;
     use std::time::Duration;
@@ -223,6 +316,15 @@ mod tests {
     const GATE: &str = r#"
 local vn = require("@vn/service")
 vn.connection.onRequest(function(player, claims, build, join)
+    if build == "defer" then
+        join:defer({ tag = "text", val = "checking your whitelist" })
+        join:update({ tag = "text", val = "almost there" })
+        return { tag = "accept" }
+    end
+    if build == "defer-bad" then
+        join:defer(42)
+        return { tag = "deny", val = { tag = "text", val = "not today" } }
+    end
     if player == 13 then
         return { tag = "deny", val = { tag = "text", val = "banned by the owner" } }
     end
@@ -245,7 +347,17 @@ end)
 "#;
 
     /// A service executor with the `gate` resource (granted `connection.hook`) on its own thread, serving `host`.
-    fn service(mut host: HookHost) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+    pub(crate) fn service(
+        host: HookHost,
+    ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
+        service_with(host, GATE)
+    }
+
+    /// As [`service`] with `script` as the `gate` resource's service code.
+    pub(crate) fn service_with(
+        mut host: HookHost,
+        script: &'static str,
+    ) -> (std::thread::JoinHandle<()>, std::sync::mpsc::Sender<()>) {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
         let h = std::thread::spawn(move || {
@@ -274,7 +386,7 @@ end)
             approval.capabilities.insert(Capability::ConnectionHook);
             exec.load(LoadRequest {
                 manifest,
-                bundle: Bundle::new([("gate.luau", GATE)]).unwrap(),
+                bundle: Bundle::new([("gate.luau", script)]).unwrap(),
                 approval,
                 provenance: None,
                 config: BTreeMap::new(),
@@ -307,9 +419,48 @@ end)
         }
     }
 
-    fn pending() -> PendingJoin {
+    pub(crate) fn pending() -> PendingJoin {
         let (tx, _rx) = tokio::sync::watch::channel(vn_auth::hook::JoinProgress::Checking);
         PendingJoin::new(Arc::new(tx))
+    }
+
+    /// J3 deferral (ADR-0004 rev 4.2 §d.4.1): the handler's live `pending-join` handle reaches auth's pending join;
+    /// before the bridge the handle was `rep 0` (not live) and `join:defer` reached nothing.
+    #[tokio::test]
+    async fn a_script_deferral_reaches_auths_pending_join_and_the_newest_message_wins() {
+        use vn_auth::hook::JoinProgress;
+        let (hooks, host) = channel();
+        let (thread, stop) = service(host);
+        let (tx, rx) = tokio::sync::watch::channel(JoinProgress::Checking);
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            hooks.on_request(req(5, "defer", vec![]), PendingJoin::new(Arc::new(tx))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r, Ok(HookDecision::Accept));
+        assert_eq!(
+            *rx.borrow(),
+            JoinProgress::Deferred(Message::Text("almost there".into())),
+            "defer then update: the newest message wins"
+        );
+        // A non-message argument: auth shows its default text.
+        let (tx, rx) = tokio::sync::watch::channel(JoinProgress::Checking);
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            hooks.on_request(req(6, "defer-bad", vec![]), PendingJoin::new(Arc::new(tx))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r, Ok(HookDecision::Deny(Message::Text("not today".into()))));
+        match &*rx.borrow() {
+            JoinProgress::Deferred(Message::Text(t)) => {
+                assert!(!t.is_empty(), "default text shown")
+            }
+            other => panic!("expected a deferral with the default text, got {other:?}"),
+        }
+        let _ = stop.send(());
+        thread.join().unwrap();
     }
 
     #[tokio::test]
@@ -365,5 +516,110 @@ end)
         .await
         .unwrap();
         assert!(r.is_err(), "{r:?}");
+        assert_ne!(r, Err(HookError::NotConfigured), "a configured hook failed");
+    }
+
+    /// A `connection.hook` resource whose code registers no handler (or whose handler throws).
+    const SILENT: &str = r#"
+local vn = require("@vn/service")
+vn.connection.onRequest(function(player, claims, build, join)
+    if build == "boom" then
+        error("owner bug")
+    end
+    return nil
+end)
+"#;
+
+    /// P1 (wave 5, QA5-exit): with no `connection.hook` resource in the world the bridge answers "not configured" at
+    /// once (`JoinService` then joins as without a hook) and queues nothing; with one, a handler that answers
+    /// nothing or throws is a failure of a configured hook (the fail policy decides), never "not configured".
+    /// Before the fix every join of a world without hook resources failed closed ("no handler answered").
+    #[tokio::test]
+    async fn without_a_hook_resource_the_bridge_is_not_configured_and_with_one_a_silent_handler_fails()
+     {
+        let (hooks, mut host) = channel_with(never());
+        let r = hooks.on_request(req(5, "1", vec![]), pending()).await;
+        assert_eq!(r, Err(HookError::NotConfigured));
+        let rank = hooks
+            .on_waitlist(
+                PlayerId::new(5).unwrap(),
+                UnixMillis::new(1_800_000_000_000),
+            )
+            .await;
+        assert_eq!(rank, Err(HookError::NotConfigured));
+        assert!(host.rx.try_recv().is_err(), "nothing was queued");
+
+        let (hooks, host) = channel_with(always());
+        let (thread, stop) = service_with(host, SILENT);
+        for build in ["1", "boom"] {
+            let r = tokio::time::timeout(
+                Duration::from_secs(10),
+                hooks.on_request(req(5, build, vec![]), pending()),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(r, Err(HookError::Failed(_))), "{build}: {r:?}");
+        }
+        // The resource registered no wait-list handler: a failure (ranked last by auth), not "not configured".
+        let rank = tokio::time::timeout(
+            Duration::from_secs(10),
+            hooks.on_waitlist(
+                PlayerId::new(5).unwrap(),
+                UnixMillis::new(1_800_000_000_000),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rank, Err(HookError::Failed(_))), "{rank:?}");
+        let _ = stop.send(());
+        thread.join().unwrap();
+    }
+
+    fn built(name: &str, manifest: &str) -> crate::resources::BuiltResource {
+        crate::resources::BuiltResource {
+            dir: std::path::PathBuf::from(name),
+            manifest: Manifest::parse(manifest).unwrap(),
+            manifest_text: manifest.as_bytes().to_vec(),
+            digest: [0; 32],
+            sides: BTreeMap::new(),
+            events_json: None,
+            events: Vec::new(),
+            signed: false,
+            schema_json: None,
+            services_json: None,
+        }
+    }
+
+    /// The hooks are configured only by a resource with a service side AND the `connection.hook` approval.
+    #[test]
+    fn a_hook_is_configured_by_a_service_side_resource_approved_for_connection_hook() {
+        use crate::resources::WorldResources;
+        use vn_types::ResourceId;
+        let service = "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\
+                       [sides.service.gate]\nentry = \"gate.luau\"\nplacement = \"singleton\"\n";
+        let sim = "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\
+                   [sides.sim]\nentry = \"main.luau\"\n";
+        let granted = || {
+            let mut a = Approval::default();
+            a.capabilities.insert(Capability::ConnectionHook);
+            a
+        };
+        let world = |manifest: &str, approval: Approval| {
+            let mut res = WorldResources::default();
+            res.resources.push(built("gate", manifest));
+            res.approvals
+                .insert(ResourceId::new("gate").unwrap(), approval);
+            res
+        };
+        assert!(!configured_in(&WorldResources::default()), "no resources");
+        assert!(configured_in(&world(service, granted())));
+        assert!(
+            !configured_in(&world(service, Approval::default())),
+            "not approved"
+        );
+        assert!(
+            !configured_in(&world(sim, granted())),
+            "no service side: the hook cannot be registered"
+        );
     }
 }

@@ -49,10 +49,14 @@ members = [
     "runtime/vn-runtime-luau",
     "runtime/vn-api",
     "runtime/vn-receipt",
+    # the API IR, tags and run-time validators split out of tools/vn-idl (contracts §3.3 B2)
+    "runtime/vn-idl-ir",
     # native plugins (M3: ADR-0001 §2, ADR-0006 §5): shared ABI/wire/IPC, the Rust plugin SDK and its template
     "runtime/vn-plugin",
     "runtime/vn-plugin-sdk",
     "sdk/templates/plugin-rust",
+    # P6 receipt test vectors shared by the Rust and the Node (sdk/receipt) verifiers (ADR-0006 §10)
+    "sdk/receipt/vectors",
     # tools
     "tools/vn-cli",
     "tools/vn-bot",
@@ -126,6 +130,7 @@ vn-plugin = { path = "runtime/vn-plugin" }
 vn-plugin-sdk = { path = "runtime/vn-plugin-sdk" }
 vn-plugin-host = { path = "server/vn-plugin-host" }
 vn-idl = { path = "tools/vn-idl" }
+vn-idl-ir = { path = "runtime/vn-idl-ir" }
 
 # --- external crates ---------------------------------------------------------------------------------
 # Every version and licence checked on crates.io 2026-11-29 (D10 allow-list, ADR-0001 §11). Cargo.lock pins

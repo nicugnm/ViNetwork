@@ -133,7 +133,11 @@ async fn scenario(mode: Mode) -> Paths {
         lost.is_empty() && dup.is_empty(),
         "lost {lost:?} dup {dup:?}"
     );
-    assert_eq!(c.routes.misrouted, 0);
+    assert_eq!(
+        c.routes.misrouted, 0,
+        "{:?}; misroutes {:#?}",
+        c.routes, c.misroutes
+    );
     assert_eq!(c.routes.corrections, 0, "honest movement was rejected");
     assert!(c.live_bus_events().is_empty());
     assert!(g.events.is_empty(), "{:?}", g.events);

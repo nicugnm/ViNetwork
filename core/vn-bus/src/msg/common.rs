@@ -4,9 +4,9 @@
 use core::fmt;
 
 use vn_types::{
-    AuthorityEpoch, BoundedString, CellId, CellLeaseToken, Decode, DecodeError, Encode,
-    EncodeError, EntityId, NodeId, PlayerId, Reader, ResourceId, SessionId, SpaceRef, Tick,
-    UnixMillis, Vec3, WorldId, Writer,
+    AuthorityEpoch, BoundedString, CellLeaseToken, Decode, DecodeError, Encode, EncodeError,
+    EntityId, NodeId, PlayerId, Reader, ResourceId, SessionId, SpaceRef, Tick, UnixMillis, Vec3,
+    WorldId, Writer,
 };
 
 // One definition (wave-2 reconciliation): the signature, digest and decision-id types, the A3 decision link and
@@ -238,15 +238,17 @@ impl Receipt {
     }
 }
 
-/// The Offer digest the source signs (contracts A3 pair continuity): SHA-256 over
-/// `"vn-bus/offer-digest/v1\0"` ‖ entity u64 ‖ *k* u32 ‖ source cell u32 ‖ source lease_epoch u32 ‖ target u32 ‖
-/// decision (tag u8, u64), little-endian. The one implementation is [`OfferHeader::digest`].
+/// The Offer digest the source signs (contracts A3 pair continuity; ADR-0003 rev 4.2): SHA-256 over
+/// `"vn-bus/offer-digest/v2\0"` ‖ entity u64 ‖ *k* u32 ‖ source (cell u32, lease_epoch u32) ‖ target (cell u32,
+/// lease_epoch u32) ‖ decision (tag u8 [, u64]) ‖ attempt u32, little-endian. The one implementation is
+/// [`OfferHeader::digest`].
 pub fn offer_digest(
     entity: EntityId,
     epoch: AuthorityEpoch,
     source: CellLeaseToken,
-    target: CellId,
+    target: CellLeaseToken,
     decision: Option<DecisionId>,
+    attempt: u32,
 ) -> Digest32 {
     OfferHeader {
         entity,
@@ -254,6 +256,7 @@ pub fn offer_digest(
         source,
         target,
         decision,
+        attempt,
     }
     .digest()
 }

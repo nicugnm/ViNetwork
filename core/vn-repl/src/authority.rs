@@ -8,13 +8,15 @@
 //! - `AuthorityChanged{entity, epoch, holder, previous, link}` (and RESYNC keyframe entries) is accepted without a fetch
 //!   only if `epoch = last + 1`, `previous = last holder`, the claimed position is inside the sender's dilated lease
 //!   bounds and reachable from the last verified position (`≤ v_max × elapsed × 1.1 + H`), **and** `link` verifies:
-//!   the previous holder's signed Offer naming the sender, or a cell-manager decision id (bounds only, no
-//!   reachability, for discontinuous moves).
+//!   the previous holder's **committed link** (its Commit over the Offer header, ADR-0003 rev 4.2 H6-2) whose header
+//!   continues the verified record and names the sender's lease or an earlier one of its continuity, from a source
+//!   lease that is not dead (H6-11); a header with a cm decision id is bound to that transfer and skips
+//!   reachability (H6-3). A bare signed Offer or a bare decision id is no link.
 //! - Anything else is a **gap**: the entity becomes unknown, the last verified record is kept, and an
 //!   [`AuthorityFetch`] goes to the cell manager, which answers with a signed [`AuthorityRecord`]. Fetches are
 //!   coalesced per entity and rate-limited per receiver. **Gaps never raise a security event.**
-//! - [`Resolve`] (cm-signed, carried in the winner's next `AuthorityChanged`) needs: entity match, winner = sender,
-//!   winner lease_epoch current, `epoch > last`, an unseen decision id.
+//! - [`Resolve`] (cm-signed, carried in the winner's next `AuthorityChanged`) needs: entity match, winner = sender
+//!   (or an earlier lease of its continuity), winner lease_epoch current, `epoch > last`, an unseen decision id.
 //! - Security events ([`ReplEventKind`]) only for pair-rule violations, invalid links, records that refute a claim,
 //!   failed Resolves, stale leases and unseen-id spawns (threat model §9 `repl` family).
 //!
@@ -129,8 +131,11 @@ fn digest_of(domain: &[u8], body: &impl Encode) -> Digest32 {
     Digest32(h.finalize().into())
 }
 
-/// Domain tag of the Offer digest (shared with `vn-bus`).
-pub const OFFER_DIGEST_DOMAIN: &[u8] = b"vn-bus/offer-digest/v1\0";
+/// Domain tag of the Offer digest (shared with `vn-bus`). Version 2 (ADR-0003 rev 4.2, H6-1/H6-6): the header names
+/// the target's lease and carries the attempt id.
+pub const OFFER_DIGEST_DOMAIN: &[u8] = b"vn-bus/offer-digest/v2\0";
+/// Domain tag of the source's Commit over an Offer header (ADR-0003 rev 4.2, H6-2).
+pub const OFFER_COMMIT_DOMAIN: &[u8] = b"vn-bus/offer-commit/v1\0";
 
 /// Signs Offer digests with the local node's certificate key (A3 pair continuity).
 pub trait OfferSigner {
@@ -144,7 +149,8 @@ pub trait OfferSigner {
 // Messages
 // ---------------------------------------------------------------------------------------------------------------
 
-/// The signed part of an Offer (A3: entity, *k*, source cell and lease_epoch, target cell, decision id).
+/// The signed part of an Offer (A3: entity, *k*, source cell and lease_epoch, target cell and lease_epoch, decision
+/// id, attempt; ADR-0003 rev 4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OfferHeader {
     /// The entity.
@@ -153,10 +159,14 @@ pub struct OfferHeader {
     pub epoch: AuthorityEpoch,
     /// The source Cell and its lease epoch.
     pub source: CellLeaseToken,
-    /// The target Cell.
-    pub target: CellId,
+    /// The target Cell and the lease epoch the source saw it under (H6-6: a link serves only that lease or a later
+    /// one of the same continuity).
+    pub target: CellLeaseToken,
     /// The cm decision behind the transfer, if any (Space changes, teleports); `None` for internal handoffs.
     pub decision: Option<DecisionId>,
+    /// The attempt id (H6-1): a counter per source (cell, lease_epoch), from 1, +1 for every Offer the Cell signs.
+    /// Every answer names it, so an answer to an earlier attempt never acts on a later one.
+    pub attempt: u32,
 }
 
 impl Encode for OfferHeader {
@@ -165,7 +175,8 @@ impl Encode for OfferHeader {
         self.epoch.encode(w)?;
         self.source.encode(w)?;
         self.target.encode(w)?;
-        self.decision.encode(w)
+        self.decision.encode(w)?;
+        w.write_u32(self.attempt)
     }
 }
 impl<'de> Decode<'de> for OfferHeader {
@@ -174,18 +185,32 @@ impl<'de> Decode<'de> for OfferHeader {
             entity: EntityId::decode(r)?,
             epoch: AuthorityEpoch::decode(r)?,
             source: CellLeaseToken::decode(r)?,
-            target: CellId::decode(r)?,
+            target: CellLeaseToken::decode(r)?,
             decision: Option::<DecisionId>::decode(r)?,
+            attempt: r.read_u32()?,
         })
     }
 }
 
 impl OfferHeader {
-    /// The Offer digest the source signs: SHA-256 over `"vn-bus/offer-digest/v1\0"` ‖ entity u64 ‖ *k* u32 ‖ source
-    /// cell u32 ‖ source lease_epoch u32 ‖ target u32 ‖ decision (tag u8, u64), all little-endian. Byte-identical to
-    /// `vn_bus::msg::common::offer_digest`, so Offers verify on either side of the bus.
+    /// The Offer digest the source signs: SHA-256 over `"vn-bus/offer-digest/v2\0"` ‖ entity u64 ‖ *k* u32 ‖ source
+    /// (cell u32, lease_epoch u32) ‖ target (cell u32, lease_epoch u32) ‖ decision (tag u8 [, u64]) ‖ attempt u32, all
+    /// little-endian (33 or 41 header bytes). Byte-identical to `vn_bus::msg::common::offer_digest`.
     pub fn digest(&self) -> Digest32 {
         digest_of(OFFER_DIGEST_DOMAIN, self)
+    }
+    /// The digest of the source's **Commit** (H6-2): SHA-256 over `"vn-bus/offer-commit/v1\0"` ‖ the same header
+    /// encoding. The source signs it once, when it receives Accept or Have for this attempt.
+    pub fn commit_digest(&self) -> Digest32 {
+        digest_of(OFFER_COMMIT_DOMAIN, self)
+    }
+    /// Signs the Commit of this header with the source's certificate key.
+    pub fn commit(self, signer: &(impl OfferSigner + ?Sized)) -> CommittedLink {
+        CommittedLink {
+            header: self,
+            signer: signer.node(),
+            commit: signer.sign(&self.commit_digest()),
+        }
     }
     /// Signs the header.
     pub fn sign(self, signer: &(impl OfferSigner + ?Sized)) -> SignedOffer {
@@ -222,6 +247,37 @@ impl<'de> Decode<'de> for SignedOffer {
             header: OfferHeader::decode(r)?,
             signer: NodeId::decode(r)?,
             signature: Signature64::decode(r)?,
+        })
+    }
+}
+
+/// A **committed link** (ADR-0003 rev 4.2, H6-2): an Offer header with the source's Commit signature over
+/// [`OfferHeader::commit_digest`]. The source signs it only after the target accepted that attempt, so a target that
+/// refused (or never answered) can never present one: this, not the bare signed Offer, is the "+1" link third
+/// parties, the store and the cell manager accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CommittedLink {
+    /// The Offer header the Commit covers.
+    pub header: OfferHeader,
+    /// The node whose certificate key signed (must have held `header.source`).
+    pub signer: NodeId,
+    /// The Commit signature.
+    pub commit: Signature64,
+}
+
+impl Encode for CommittedLink {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.header.encode(w)?;
+        self.signer.encode(w)?;
+        self.commit.encode(w)
+    }
+}
+impl<'de> Decode<'de> for CommittedLink {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            header: OfferHeader::decode(r)?,
+            signer: NodeId::decode(r)?,
+            commit: Signature64::decode(r)?,
         })
     }
 }
@@ -444,13 +500,16 @@ impl<'de> Decode<'de> for Resolve {
     }
 }
 
-/// The evidence an `AuthorityChanged` carries (A3 "decision link").
+/// The evidence an `AuthorityChanged` carries (A3; ADR-0003 rev 4.2 §2.1, H6-2/H6-3).
+///
+/// Only two kinds exist: the previous holder's **committed link** (its Commit over the Offer header, signed once the
+/// target accepted that attempt; a transfer under a cm decision is a committed link whose header carries the decision
+/// id) and a cm **Resolve**. The bare signed Offer (H6-2: a target that refused could present it) and the bare
+/// decision id (H6-3: not bound to the transfer) are gone; their wire tags 0 and 1 do not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AuthorityLink {
-    /// The previous holder's signed Offer naming the sender (continuous moves: handoffs).
-    Offer(SignedOffer),
-    /// A cm decision id (discontinuous moves: Space changes, teleports, interior and Instance transitions).
-    Decision(DecisionId),
+    /// The previous holder's committed link naming the sender (or an earlier lease of the sender's continuity).
+    Committed(CommittedLink),
     /// A cm Resolve (A4).
     Resolve(Resolve),
 }
@@ -458,17 +517,13 @@ pub enum AuthorityLink {
 impl Encode for AuthorityLink {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
         match self {
-            AuthorityLink::Offer(o) => {
-                w.write_u8(0)?;
-                o.encode(w)
-            }
-            AuthorityLink::Decision(d) => {
-                w.write_u8(1)?;
-                d.encode(w)
-            }
             AuthorityLink::Resolve(r) => {
                 w.write_u8(2)?;
                 r.encode(w)
+            }
+            AuthorityLink::Committed(l) => {
+                w.write_u8(3)?;
+                l.encode(w)
             }
         }
     }
@@ -476,9 +531,9 @@ impl Encode for AuthorityLink {
 impl<'de> Decode<'de> for AuthorityLink {
     fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
         match r.read_u8()? {
-            0 => Ok(AuthorityLink::Offer(SignedOffer::decode(r)?)),
-            1 => Ok(AuthorityLink::Decision(DecisionId::decode(r)?)),
             2 => Ok(AuthorityLink::Resolve(Resolve::decode(r)?)),
+            3 => Ok(AuthorityLink::Committed(CommittedLink::decode(r)?)),
+            // 0 (bare signed Offer) and 1 (bare decision id) were removed by ADR-0003 rev 4.2 (H6-2, H6-3).
             _ => Err(DecodeError::InvalidValue {
                 what: "AuthorityLink",
             }),
@@ -717,8 +772,64 @@ pub trait AuthorityContext {
     fn verify_decision(&self, decision: DecisionId, entity: EntityId, holder: CellId) -> bool;
     /// Verifies a cell-manager signature.
     fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool;
+    /// Verifies a Commit (H6-2): `link.signer` held `link.header.source` at that lease epoch and the Commit signature
+    /// over [`OfferHeader::commit_digest`] verifies with its certificate key. Fails closed by default.
+    fn verify_commit(&self, link: &CommittedLink) -> bool {
+        let _ = link;
+        false
+    }
     /// Unseen Spawn rule: `entity` is from a block granted to `node` that admits it at `now` (window + 2 s).
     fn id_block_admits(&self, entity: EntityId, node: NodeId, now: Tick) -> bool;
+    /// The `continuity_epoch` of `cell` in the receiver's map (ADR-0003 §D3 rev 4.2, H6-11): the lease epoch since
+    /// which the Cell's state is continuous. A planned migration and an intact resume keep it; a grant after a fence
+    /// raises it, and a receiver raises it itself on `CellFenced` (to the fenced lease + 1). `None`: the receiver knows
+    /// no continuity for the Cell, so only exact tokens serve and only the current lease counts as alive
+    /// ([`serves`], [`link_alive`]).
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        let _ = cell;
+        None
+    }
+}
+
+/// True if a link or an addressed frame naming `named` serves the holder `holder` (ADR-0003 §D3 rev 4.2, H6-6): the
+/// same token, or an earlier lease of the same Cell **of the same continuity** (`continuity ≤ named < holder`: a
+/// planned migration or an intact resume in between). A lease from before a fence never serves its successor.
+pub fn same_continuity(
+    continuity: Option<LeaseEpoch>,
+    named: CellLeaseToken,
+    holder: CellLeaseToken,
+) -> bool {
+    named == holder
+        || (named.cell == holder.cell
+            && named.lease_epoch < holder.lease_epoch
+            && continuity.is_some_and(|c| c <= named.lease_epoch))
+}
+
+/// [`same_continuity`] with the continuity from `ctx`.
+pub fn serves(
+    ctx: &(impl AuthorityContext + ?Sized),
+    named: CellLeaseToken,
+    holder: CellLeaseToken,
+) -> bool {
+    same_continuity(ctx.continuity_epoch(holder.cell), named, holder)
+}
+
+/// True if a signature made under `signer` is **dead** (ADR-0003 §D7 rev 4.2, H6-11): its lease epoch is below the
+/// Cell's `continuity_epoch` (the lease was fenced, so only the sweep carries what it signed forward). With no
+/// continuity known, a lease below the Cell's current one counts as dead too (fail closed: a gap, never an accepted
+/// link).
+pub fn is_dead(ctx: &(impl AuthorityContext + ?Sized), signer: CellLeaseToken) -> bool {
+    match ctx.continuity_epoch(signer.cell) {
+        Some(c) => signer.lease_epoch < c,
+        None => ctx
+            .current_lease(signer.cell)
+            .is_some_and(|cur| signer.lease_epoch < cur),
+    }
+}
+
+/// The negation of [`is_dead`].
+pub fn link_alive(ctx: &(impl AuthorityContext + ?Sized), signer: CellLeaseToken) -> bool {
+    !is_dead(ctx, signer)
 }
 
 /// Receiver parameters (`[INVENTED]` defaults from contracts A3, ADR-0003 §D6, ADR-0002 §D9).
@@ -1016,6 +1127,26 @@ impl AuthorityView {
         }
     }
 
+    /// A planned migration (same continuity, ADR-0003 §D3 rev 4.2) moved the verified holder to a later lease of its
+    /// Cell: the record follows it without a gap or a fetch. A later lease of another continuity (after a fence) is
+    /// not followed: the replacement proves its holdings with a Resolve.
+    fn rebind_continuous(
+        &mut self,
+        ctx: &(impl AuthorityContext + ?Sized),
+        entity: EntityId,
+        sender: CellLeaseToken,
+    ) {
+        if let Some(e) = self.entries.get_mut(&entity)
+            && !e.unknown
+            && let Some(last) = e.last.as_mut()
+            && last.holder.cell == sender.cell
+            && last.holder.lease_epoch < sender.lease_epoch
+            && serves(ctx, last.holder, sender)
+        {
+            last.holder = sender;
+        }
+    }
+
     /// Marks `entity` unknown (keeping its last verified record) and returns a fetch if one is due.
     fn gap(&mut self, entity: EntityId, claim: Option<Claim>, now: Tick) -> Verdict {
         if !self.entries.contains_key(&entity) && self.entries.len() >= self.cfg.max_entities {
@@ -1113,6 +1244,7 @@ impl AuthorityView {
         if let Err(v) = self.lease_check(ctx, sender, msg.entity) {
             return v;
         }
+        self.rebind_continuous(ctx, msg.entity, sender);
         if msg.holder != sender {
             return self.violation(
                 ReplEventKind::PairViolation,
@@ -1161,39 +1293,60 @@ impl AuthorityView {
             return self.gap(msg.entity, Some(claim), now);
         }
         let h = self.cfg.hysteresis(last.speed);
-        let continuous = match &msg.link {
-            AuthorityLink::Offer(o) => {
-                if !ctx.verify_offer(o) {
-                    return self.violation(
-                        ReplEventKind::PairViolation,
-                        "A3.link_sig",
-                        msg.entity,
-                        sender,
-                        now,
-                    );
-                }
-                let hd = &o.header;
-                if hd.entity != msg.entity
-                    || hd.target != sender.cell
-                    || hd.source.cell != last.holder.cell
-                    || hd.epoch != last.epoch
-                {
-                    return self.violation(
-                        ReplEventKind::PairViolation,
-                        "A3.link",
-                        msg.entity,
-                        sender,
-                        now,
-                    );
-                }
-                if hd.source.lease_epoch != last.holder.lease_epoch {
-                    // The previous holder was re-granted since we verified it: not an attack, just unknown to us.
-                    return self.gap(msg.entity, Some(claim), now);
-                }
-                true
-            }
-            AuthorityLink::Decision(d) => {
-                if !ctx.verify_decision(*d, msg.entity, sender.cell) {
+        // ADR-0003 rev 4.2 §3.2 item 6 (H6-2): the link must be the previous holder's **committed** link.
+        let AuthorityLink::Committed(link) = &msg.link else {
+            // (A Resolve returned above.)
+            return self.gap(msg.entity, Some(claim), now);
+        };
+        if !ctx.verify_commit(link) {
+            // The Offer signature in the Commit slot, a random signature, or a signer that did not hold the source
+            // lease: a refuser or a forger presenting a transfer that was never committed.
+            return self.violation(
+                ReplEventKind::PairViolation,
+                "A3.link_sig",
+                msg.entity,
+                sender,
+                now,
+            );
+        }
+        let hd = &link.header;
+        // The committed header must continue exactly the last verified record: same entity, k, source Cell, and a
+        // target that is the sender's Cell.
+        if hd.entity != msg.entity
+            || hd.epoch != last.epoch
+            || hd.source.cell != last.holder.cell
+            || hd.target.cell != sender.cell
+        {
+            return self.violation(
+                ReplEventKind::PairViolation,
+                "A3.link",
+                msg.entity,
+                sender,
+                now,
+            );
+        }
+        // The source lease: the one we verified, or the same continuity (a planned migration of the previous holder
+        // in between). Another lease (re-granted after a fence) or a dead lease (H6-11): unknown to us, a gap.
+        let (older, newer) = if hd.source.lease_epoch <= last.holder.lease_epoch {
+            (hd.source, last.holder)
+        } else {
+            (last.holder, hd.source)
+        };
+        if !serves(ctx, older, newer) || is_dead(ctx, hd.source) {
+            return self.gap(msg.entity, Some(claim), now);
+        }
+        // The target lease: the sender's, or an earlier one of its continuity (keyframes after a migration restate
+        // the link). A predecessor from before a fence (a replacement replaying its predecessor's link, H6-12a) or
+        // a later lease: a gap, never an accepted claim.
+        if !serves(ctx, hd.target, sender) {
+            return self.gap(msg.entity, Some(claim), now);
+        }
+        // H6-3: a transfer under a cm decision is a committed link bound to exactly that transfer; it skips
+        // reachability (discontinuous move), bounds still apply.
+        let continuous = match hd.decision {
+            None => true,
+            Some(d) => {
+                if !ctx.verify_decision(d, msg.entity, sender.cell) {
                     return self.violation(
                         ReplEventKind::PairViolation,
                         "A3.decision",
@@ -1204,7 +1357,6 @@ impl AuthorityView {
                 }
                 false
             }
-            AuthorityLink::Resolve(_) => false,
         };
         if !ctx.in_bounds(sender.cell, msg.position, h) {
             return self.gap(msg.entity, Some(claim), now);
@@ -1265,7 +1417,7 @@ impl AuthorityView {
             .and_then(|e| e.last)
             .map(|l| l.epoch);
         let ok = b.entity == msg.entity
-            && b.winner == sender
+            && serves(ctx, b.winner, sender)
             && b.epoch == msg.epoch
             && last_epoch.is_none_or(|k| b.epoch > k)
             && !self.decisions.contains(&b.decision)
@@ -1302,7 +1454,8 @@ impl AuthorityView {
         Verdict::of(Outcome::Accepted)
     }
 
-    /// A RESYNC keyframe entry: the same fields as `AuthorityChanged`; restating the verified view is fine.
+    /// A RESYNC keyframe entry: the same fields as `AuthorityChanged`; restating the verified view is fine (also from a
+    /// later lease of the holder's continuity: a planned migration).
     pub fn on_keyframe_entry(
         &mut self,
         ctx: &impl AuthorityContext,
@@ -1310,6 +1463,7 @@ impl AuthorityView {
         msg: &AuthorityChanged,
         now: Tick,
     ) -> Verdict {
+        self.rebind_continuous(ctx, msg.entity, sender);
         if let Some(last) = self.verified(msg.entity).copied()
             && last.epoch == msg.epoch
             && last.holder == sender
@@ -1347,6 +1501,7 @@ impl AuthorityView {
         if let Err(v) = self.lease_check(ctx, sender, entity) {
             return v;
         }
+        self.rebind_continuous(ctx, entity, sender);
         if self.entries.contains_key(&entity) {
             return self.observe(entity, sender, Some(epoch), pos, speed, sender_tick, now);
         }
@@ -1530,14 +1685,19 @@ impl AuthorityView {
         ctx: &impl AuthorityContext,
         sender: CellLeaseToken,
         offer: &SignedOffer,
-        me: CellId,
+        me: CellLeaseToken,
         now: Tick,
     ) -> Result<(), OfferRefusal> {
         let entity = offer.header.entity;
         if let Err(v) = self.lease_check(ctx, sender, entity) {
             return Err(OfferRefusal::Lease(v.outcome, v.event));
         }
-        if offer.header.target != me || offer.header.source != sender || !ctx.verify_offer(offer) {
+        // H6-6: the Offer names this Cell's lease, or an earlier lease of the same continuity (a planned migration
+        // between the source's map read and the delivery); a predecessor from before a fence is never served.
+        if !serves(ctx, offer.header.target, me)
+            || offer.header.source != sender
+            || !ctx.verify_offer(offer)
+        {
             return Err(OfferRefusal::Invalid(ReplEvent {
                 kind: ReplEventKind::PairViolation,
                 entity,

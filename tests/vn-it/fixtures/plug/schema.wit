@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Test fixture (tests/vn-it/tests/m3_plugins.rs): garage operations attested for the acme-garage plugin.
+/// The plugin call fixture.
+package test:plug@0.1.0;
+
+/// Net events of the fixture.
+interface types {
+  /// A garage operation (0 park, 1 list, 2 take, 3 park with an over-long plate), attested for the garage plugin
+  /// so the call acts for the verified player (P6).
+  /// @vn net-event dir=client->sim rate=4/s burst=8 max-bytes=32 attest audience=plugin:acme-garage/garage
+  record garage-op {
+    /// @vn range=0..10
+    op: u8,
+    /// @vn max-len=16
+    plate: string,
+  }
+}

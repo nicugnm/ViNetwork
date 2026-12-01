@@ -12,11 +12,14 @@
 //! vn-mock-client --dev-server --script-dir my-resource --frames 300      # + a client resource from a directory
 //! ```
 //!
-//! Client scripting (`vn_core_scripts_enable`, core ABI 1.2): with `--dev-server --script-dir <dir>` the double lists
-//! each directory as a resource (named by its `vn-resource.toml`), serves its files from a loopback HTTPS assets
-//! double under a manifest signed with a fresh key, and sends each resource a `greeting` event; the client
-//! downloads, verifies and runs them. Against another server pass its manifest keys (`--manifest-key`) and, for a
-//! private assets origin, its CA (`--assets-ca`).
+//! Client scripting (`vn_core_scripts_enable`, core ABI 1.2; the dev-origins flag is 1.3): with
+//! `--dev-server --script-dir <dir>` the double lists each directory as a resource (named by its `vn-resource.toml`),
+//! serves its files from a loopback HTTPS assets double under a manifest signed with a fresh key, and sends each
+//! resource a `greeting` event; the client downloads, verifies and runs them. Against another server pass its
+//! manifest keys (`--manifest-key`) and, for an origin with its own CA, that CA (`--assets-ca`). A private (loopback
+//! or LAN) assets origin is used only in the dev/loopback modes (`--dev-server`, `--server` with a dev token key),
+//! where this host sets `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS`; with `--token-file` assets come from
+//! public addresses only (W3secu-2).
 //!
 //! The session runs over vn-net (netcode 1.03 handshake from a 2,048-byte connect token, ChaCha20-Poly1305). Until
 //! `vn-server run` serves clients and `auth`'s `/join` hands out tokens (wave-2 hand-off), `--dev-server` starts the
@@ -157,10 +160,26 @@ struct ScriptSetup {
     keys: Vec<[u8; 32]>,
     roots_pem: Vec<u8>,
     world_id: u64,
+    /// `vn_core_scripts_config.flags` ([`scripts_flags`]).
+    flags: u32,
     /// The greetings the dev-server double sends (one per served resource).
     greetings: u64,
     /// Resources whose net events the host declares (the `--script-dir` ones).
     served: Vec<vn_types::ResourceId>,
+}
+
+/// `vn_core_scripts_config.flags` for this run (W3secu-2). The host's dev flag
+/// (`VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS`: a dev world may serve assets from a loopback or private origin)
+/// only in the dev/loopback modes, where the world is the developer's own: `--dev-server` (the in-process double on
+/// 127.0.0.1) and `--server` with a dev connect-token key (loopback only, `mint_dev_token`). Never with
+/// `--token-file`: a token from some server's `/join` says nothing the client can trust about that world, and
+/// `--assets-ca` alone does not make a host a development host.
+fn scripts_flags(args: &Args) -> u32 {
+    if args.dev_server || (args.server.is_some() && args.token_key_file.is_some()) {
+        VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS
+    } else {
+        0
+    }
 }
 
 /// The net events of a `--script-dir` resource [INVENTED test protocol of the dev-server double]: `greeting
@@ -498,6 +517,7 @@ fn main() -> Result<()> {
             keys,
             roots_pem,
             world_id,
+            flags: scripts_flags(&args),
             greetings: dev_scripts.greet.len() as u64,
             served: dev_scripts
                 .greet
@@ -628,9 +648,17 @@ fn main() -> Result<()> {
         } else {
             ""
         };
+        eprintln!(
+            "vn-mock-client: private assets origins of dev worlds: {}",
+            if sc.flags & VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS != 0 {
+                "allowed (dev/loopback mode)"
+            } else {
+                "refused (public origins only)"
+            }
+        );
         let cfg = vn_core_scripts_config {
             struct_size: size_of::<vn_core_scripts_config>() as u32,
-            flags: 0,
+            flags: sc.flags,
             world_id: sc.world_id,
             world_name: vn_str::of(world_name),
             trusted_keys: keys.as_ptr(),
@@ -867,4 +895,63 @@ fn main() -> Result<()> {
         bail!("expected a session with >= {want} remote entities, saw {max_remote}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags_of(argv: &[&str]) -> u32 {
+        let args =
+            Args::try_parse_from(std::iter::once("vn-mock-client").chain(argv.iter().copied()))
+                .unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+        scripts_flags(&args)
+    }
+
+    /// W3secu-2: the host dev flag only in the dev/loopback modes. A token from a server's `/join` never gets it, with
+    /// or without the server's assets CA.
+    #[test]
+    fn the_private_dev_origins_flag_is_set_only_in_dev_and_loopback_modes() {
+        let key = "ab".repeat(32);
+        let dev = VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS;
+        assert_eq!(flags_of(&["--dev-server"]), dev);
+        assert_eq!(flags_of(&["--dev-server", "--manifest-key", &key]), dev);
+        assert_eq!(
+            flags_of(&[
+                "--server",
+                "127.0.0.1:30120",
+                "--token-key-file",
+                "token.key",
+                "--world-id",
+                "7",
+                "--manifest-key",
+                &key,
+                "--assets-ca",
+                "ca.pem",
+            ]),
+            dev
+        );
+        for argv in [
+            &[
+                "--token-file",
+                "join.token",
+                "--manifest-key",
+                &key,
+                "--world-id",
+                "7",
+            ][..],
+            &[
+                "--token-file",
+                "join.token",
+                "--manifest-key",
+                &key,
+                "--world-id",
+                "7",
+                "--assets-ca",
+                "ca.pem",
+            ][..],
+        ] {
+            assert_eq!(flags_of(argv), 0, "{argv:?}");
+        }
+    }
 }

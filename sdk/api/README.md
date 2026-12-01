@@ -2,7 +2,7 @@
 # sdk/api: the ViNetwork v0 API in WIT
 
 The single source of the framework API (ADR-0006 rev 4.1, contracts §5.3 and §5.13). The `vn:*`
-packages share one version train (`0.1.0`), and every item carries `@since` or `@unstable`.
+packages share one version train (`0.1.1`), and every item carries `@since` or `@unstable`.
 `tools/vn-idl` turns these files into the IR (`api.json`), Rust host traits and validators,
 TypeScript typings for TSTL, Luau types and glue, Markdown docs and `api.lock.json`. The generated
 output is checked in under `sdk/types/`.
@@ -16,7 +16,7 @@ output is checked in under `sdk/types/`.
 | `vn:spatial`, `vn:players` | queries, area sets, Spaces; players, sessions, identity claims |
 | `vn:leases`, `vn:links`, `vn:instances` | fenced leases (P4); links, locks and placement hints (P5); Instances |
 | `vn:kv`, `vn:http`, `vn:services` | KV (P9), HTTP via egress (P7), exports, resource services and plugin services (P8) |
-| `vn:connect`, `vn:mgmt`, `vn:client`, `vn:diag` | connection hooks and identity providers, command registration, client storage, the client error report |
+| `vn:connect`, `vn:mgmt`, `vn:client`, `vn:diag` | connection hooks and identity providers, command registration (deprecated in 0.1.1: it moves to `vn:runtime/commands` at 0.2.0, ADR-0006 revision 4.2 §11), client storage, the client error report |
 | `vn:api` | the side worlds `client`, `sim`, `service` and `shared` |
 
 There are no gameplay, money, item or database APIs (D11, contracts F2). Owners build those on

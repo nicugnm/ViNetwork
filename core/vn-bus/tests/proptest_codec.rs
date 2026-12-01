@@ -64,6 +64,7 @@ fn samples_round_trip_body_and_frame() {
             ver: m.version(),
             tick: Tick::new(9),
             lease,
+            to: m.rule().addressed.then(|| sample_token(2, 1)),
             trace: TraceContext {
                 trace_id: [1; 16],
                 span_id: [2; 8],
@@ -140,7 +141,15 @@ fn offer_digest_binds_every_input() {
             ..h
         },
         msg::OfferHeader {
-            target: CellId::new(3),
+            target: sample_token(3, 1),
+            ..h
+        },
+        msg::OfferHeader {
+            target: sample_token(2, 2),
+            ..h
+        },
+        msg::OfferHeader {
+            attempt: h.attempt + 1,
             ..h
         },
         msg::OfferHeader {
@@ -158,7 +167,7 @@ fn offer_digest_binds_every_input() {
     assert_eq!(other.digest(), d);
     // The bus's helper and vn-repl's header digest are the same function (one definition).
     assert_eq!(
-        msg::offer_digest(h.entity, h.epoch, h.source, h.target, h.decision),
+        msg::offer_digest(h.entity, h.epoch, h.source, h.target, h.decision, h.attempt),
         d
     );
     let body = |winner| msg::ResolveBody {
@@ -273,6 +282,7 @@ proptest! {
             ver: SchemaVersion::new(ver),
             tick: Tick::new(tick),
             lease: lease.map(|(c, e)| CellLeaseToken { cell: CellId::new(c), lease_epoch: LeaseEpoch::new(e) }),
+            to: None,
             trace: TraceContext { trace_id: trace.0, span_id: trace.1, flags: trace.2 },
             rpc,
         };

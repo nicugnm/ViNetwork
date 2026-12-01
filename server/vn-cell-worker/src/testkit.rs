@@ -243,7 +243,7 @@ impl FakeStore {
 
     fn handle(&mut self, env: Envelope, now: Tick, out: &mut Vec<Envelope>) {
         match env.body {
-            Message::LeaseInfo { cell, lease } => self.view.set_lease(cell, lease),
+            Message::LeaseInfo { cell, lease, .. } => self.view.set_lease(cell, lease),
             Message::IdBlock(b) => self.view.add_block(b, now),
             Message::CheckpointWrite(batch) => {
                 let cell = batch.cell;
@@ -472,6 +472,8 @@ pub struct SimConfig {
     pub speed: f32,
     /// Ticks between random heading changes.
     pub turn_every: u64,
+    /// Adjusts the workers' configuration before the cluster starts (timing variants of trace replays).
+    pub tweak: Option<fn(&mut WorkerConfig)>,
 }
 
 impl Default for SimConfig {
@@ -483,6 +485,7 @@ impl Default for SimConfig {
             entities: 24,
             speed: 8.0,
             turn_every: 300,
+            tweak: None,
         }
     }
 }
@@ -543,7 +546,28 @@ pub struct Sim {
     pub counts: BTreeMap<&'static str, u64>,
     /// Wall time of every worker tick so far (ns), for the tick p99 gate.
     pub tick_ns: Vec<u64>,
+    /// Fault injection on the cluster bus (ADR-0003 rev 4.2 trace replays): decides per envelope, when it would
+    /// be delivered, whether it is delivered, dropped, delayed or replaced. Delayed and injected envelopes are
+    /// not filtered again.
+    pub fault: Option<FaultHook>,
+    delayed: Vec<(Tick, Envelope)>,
 }
+
+/// What the fault hook does with one envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fault {
+    /// Deliver it now.
+    Deliver,
+    /// Lose it.
+    Drop,
+    /// Deliver it this many ticks later.
+    Delay(u64),
+    /// Lose it and deliver these instead, each after its delay in ticks (a scripted peer's answer).
+    Replace(Vec<(u64, Envelope)>),
+}
+
+/// The fault hook: `(envelope, now) -> Fault`.
+pub type FaultHook = Box<dyn FnMut(&Envelope, Tick) -> Fault>;
 
 impl Sim {
     /// Builds a cluster: `workers` nodes, every Cell leased (round robin), entities spawned and owned.
@@ -556,10 +580,13 @@ impl Sim {
             b.max.x as f32,
             b.max.y as f32,
         );
-        let cfg = match WorkerConfig::new(bounds.0 - 1000.0, bounds.1 - 1000.0) {
+        let mut cfg = match WorkerConfig::new(bounds.0 - 1000.0, bounds.1 - 1000.0) {
             Ok(c) => c,
             Err(_) => unreachable_cfg(),
         };
+        if let Some(tweak) = sim.tweak {
+            tweak(&mut cfg);
+        }
         let mut s = Self {
             now: Tick::new(1),
             store: FakeStore::new(map.clone(), cfg.batch_rules),
@@ -591,6 +618,8 @@ impl Sim {
             delivered: 0,
             counts: BTreeMap::new(),
             tick_ns: Vec::new(),
+            fault: None,
+            delayed: Vec::new(),
         };
         for _ in 0..s.sim.workers {
             s.add_worker();
@@ -681,6 +710,8 @@ impl Sim {
                 body: Message::LeaseInfo {
                     cell,
                     lease: Some(lease),
+                    // The fake cell manager has no planned migration: every grant starts a continuity.
+                    continuity: Some(lease.lease_epoch),
                 },
             });
         }
@@ -728,6 +759,7 @@ impl Sim {
                 holder: node,
                 lease_epoch,
             }),
+            continuity: Some(lease_epoch),
         });
         self.bus.push_back(Envelope {
             from: Endpoint::CellManager,
@@ -737,6 +769,7 @@ impl Sim {
                 cell,
                 lease_epoch,
                 holder: node,
+                continuity_epoch: lease_epoch,
                 mode,
             }),
         });
@@ -1315,7 +1348,27 @@ impl Sim {
             let held = std::mem::take(&mut self.held);
             self.bus.extend(held);
         }
-        let pending: Vec<Envelope> = self.bus.drain(..).collect();
+        let mut pending: Vec<Envelope> = Vec::new();
+        for env in self.bus.drain(..).collect::<Vec<_>>() {
+            match self.fault.as_mut().map_or(Fault::Deliver, |f| f(&env, now)) {
+                Fault::Deliver => pending.push(env),
+                Fault::Drop => {}
+                Fault::Delay(n) => self
+                    .delayed
+                    .push((now.saturating_add(TickSpan::from_ticks(n)), env)),
+                Fault::Replace(v) => {
+                    for (n, e) in v {
+                        self.delayed
+                            .push((now.saturating_add(TickSpan::from_ticks(n)), e));
+                    }
+                }
+            }
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.delayed)
+            .into_iter()
+            .partition(|(t, _)| *t <= now);
+        self.delayed = later;
+        pending.extend(due.into_iter().map(|(_, e)| e));
         for env in pending {
             let Some(dest) = self.route(env.to) else {
                 continue;
@@ -1454,6 +1507,15 @@ impl Sim {
         m
     }
 
+    /// Every entity some Cell holds now, in any state (ACTIVE, OFFERING, or ARRIVING: a transfer in flight is held
+    /// by its source until the Accept and by its target from then on; ADR-0003 rev 4.2 adds the ARRIVING hop).
+    pub fn present_entities(&self) -> BTreeSet<EntityId> {
+        self.workers
+            .values()
+            .flat_map(|w| w.cells().flat_map(|c| c.entities().keys().copied()))
+            .collect()
+    }
+
     /// After settling: every entity that was ever committed exists exactly once (C5 "no lost entity").
     ///
     /// An entity exists if some Cell holds it ACTIVE, or OFFERING (a transfer in flight is still held by its
@@ -1525,6 +1587,8 @@ pub fn kind(m: &Message) -> &'static str {
         Message::Have { .. } => "Have",
         Message::Refused { .. } => "Refused",
         Message::Query { .. } => "Query",
+        Message::Commit { .. } => "Commit",
+        Message::Cancelled { .. } => "Cancelled",
         Message::Forwarded { .. } => "Forwarded",
         Message::Ghost(_) => "Ghost",
         Message::GhostDrop { .. } => "GhostDrop",

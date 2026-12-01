@@ -94,6 +94,9 @@ pub struct WorldFile {
     /// `[identity]`: the identity providers (`vn_auth::IdentitySection`).
     #[serde(default)]
     pub identity: Option<vn_auth::IdentitySection>,
+    /// `[plugins]`: approved native plugins (`crate::plugins`).
+    #[serde(default)]
+    pub plugins: crate::plugins::PluginsSection,
 }
 
 /// `[world]`.
@@ -202,6 +205,8 @@ pub struct RunConfig {
     pub single_process: bool,
     /// `[resources]`: which built bundles under `resources/` run, their approvals and config.
     pub resources: crate::resources::ResourcesSection,
+    /// `[plugins]`: approved native plugins (checked by [`crate::plugins::PluginsSection::check`]).
+    pub plugins: crate::plugins::PluginsSection,
     /// `[front] bind`: the HTTPS `/join` front (`crate::front`), if configured.
     pub front_bind: Option<SocketAddr>,
     /// `[identity]` (default: device-key on).
@@ -378,6 +383,10 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
         .as_ref()
         .and_then(|f| f.identity.clone())
         .unwrap_or_default();
+    let plugins = file.as_ref().map(|f| f.plugins.clone()).unwrap_or_default();
+    plugins
+        .check()
+        .map_err(|e| ConfigError::Invalid(format!("[plugins]: {e}")))?;
     let front_bind = match file.as_ref().map(|f| f.front.bind.trim()) {
         None | Some("") => None,
         Some(b) => Some(
@@ -485,6 +494,7 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
         dev_tokens: profile == Profile::Dev || o.dev_tokens,
         single_process,
         resources,
+        plugins,
         front_bind,
         identity,
     })

@@ -16,7 +16,7 @@ use vn_types::{
     OwnershipEpoch, PlayerId, SessionId, Tick,
 };
 
-use super::common::SignedOffer;
+use super::common::{Signature, SignedOffer};
 use crate::authz::{CELL_MANAGER, CELL_WORKER};
 use vn_types::{Role, RoleSet};
 
@@ -40,20 +40,30 @@ bus_message!(foreign Offer {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "ADR-0002 §D9 row 2; A3 pair continuity; ADR-0003 §D7",
+    addressed: required,
 });
 
+// ---- Transfer answers (ADR-0003 rev 4.2: H6-1 attempt ids, H6-6 receiver lease, H6-2 Commit/Cancelled) ----------
+//
+// Every answer names the Offer's **attempt** (a counter per source (cell, lease_epoch)), so an answer to an earlier
+// attempt never acts on a later one, and the **receiving Cell's token** `to` (cell and lease epoch): the receiver
+// drops a frame unless it holds exactly that token now (silently, counted: a replacement never answers for its
+// predecessor). The token travels in the 57-byte frame header (`to_cell, to_lease_epoch`; rule column `addressed`).
+// Schema version 2, no version-1 reader (clean break, brief §0).
+
 wire_struct! {
-    /// `Accept{e, k+1}`: the target took authority at exactly *k* + 1 (A3).
+    /// `Accept{e, k+1, n}`: the target took the Offer's attempt `n` (A3); repeated every `accept_repeat` while the
+    /// target is ARRIVING (no Commit yet).
     pub struct Accept {
         /// The entity.
         pub entity: EntityId,
         /// The issued epoch (*k* + 1).
         pub epoch: AuthorityEpoch,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
+        /// The Offer's attempt id.
+        pub attempt: u32,
     }
 }
-bus_message!(Accept {
+bus_message!(Accept v2 breaking {
     ty: 0x1002,
     max: 64,
     plane: Data,
@@ -64,21 +74,22 @@ bus_message!(Accept {
     stream: None,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0002 §D9 row 2; A3",
+    clause: "ADR-0002 §D9 row 2; A3; ADR-0003 rev 4.2 H6-1/H6-6",
+    addressed: required,
 });
 
 wire_struct! {
-    /// `Have(k+1)`: answer to a `Query`, counts as Accept (ADR-0003 §D7 timeouts).
+    /// `Have(k+1, n)`: answer to a `Query` for attempt `n`; counts as Accept (ADR-0003 §D7 timeouts).
     pub struct Have {
         /// The entity.
         pub entity: EntityId,
-        /// The epoch the target holds.
+        /// The epoch the target holds (*k* + 1).
         pub epoch: AuthorityEpoch,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
+        /// The Offer's attempt id.
+        pub attempt: u32,
     }
 }
-bus_message!(Have {
+bus_message!(Have v2 breaking {
     ty: 0x1003,
     max: 64,
     plane: Data,
@@ -89,7 +100,8 @@ bus_message!(Have {
     stream: None,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0002 §D9 row 2; ADR-0003 §D7",
+    clause: "ADR-0002 §D9 row 2; ADR-0003 §D7; rev 4.2 H6-1/H6-6",
+    addressed: required,
 });
 
 wire_enum_u8! {
@@ -97,7 +109,7 @@ wire_enum_u8! {
     pub enum RefuseReason {
         /// Not admissible (bounds, deferred admission declined).
         NotAdmissible = 0,
-        /// Pair check failed (wrong *k*, bad signature).
+        /// Pair check failed (wrong *k*, bad signature, an attempt not above the highest seen).
         PairCheck = 1,
         /// The target is draining or overloaded.
         Unavailable = 2,
@@ -105,19 +117,20 @@ wire_enum_u8! {
 }
 
 wire_struct! {
-    /// `Refused{e, k}`: A returns to ACTIVE @k (ADR-0003 §D7).
+    /// `Refused{e, k, n}`: final for attempt `n` (the target never accepts an attempt it refused); the source returns
+    /// to ACTIVE @k only if it is still OFFERING exactly that attempt, within `offer_refuse_window`.
     pub struct Refused {
         /// The entity.
         pub entity: EntityId,
         /// The offered epoch *k*.
         pub epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        pub attempt: u32,
         /// Why.
         pub reason: RefuseReason,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
     }
 }
-bus_message!(Refused {
+bus_message!(Refused v2 breaking {
     ty: 0x1004,
     max: 64,
     plane: Data,
@@ -128,21 +141,22 @@ bus_message!(Refused {
     stream: None,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0002 §D9 row 2; ADR-0003 §D7",
+    clause: "ADR-0002 §D9 row 2; ADR-0003 §D7; rev 4.2 H6-1/H6-6",
+    addressed: required,
 });
 
 wire_struct! {
-    /// `Query{e, k}`: sent by A 500 ms after an unanswered Offer (ADR-0003 §D7).
+    /// `Query{e, k, n}`: sent by the source every `offer_query_after` while OFFERING attempt `n`.
     pub struct Query {
         /// The entity.
         pub entity: EntityId,
         /// The offered epoch *k*.
         pub epoch: AuthorityEpoch,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
+        /// The Offer's attempt id.
+        pub attempt: u32,
     }
 }
-bus_message!(Query {
+bus_message!(Query v2 breaking {
     ty: 0x1005,
     max: 64,
     plane: Data,
@@ -153,23 +167,24 @@ bus_message!(Query {
     stream: None,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0002 §D9 row 2; ADR-0003 §D7",
+    clause: "ADR-0002 §D9 row 2; ADR-0003 §D7; rev 4.2 H6-1/H6-6",
+    addressed: required,
 });
 
 wire_struct! {
-    /// `Defer`: not admissible yet (deferred admission, L7); A stays @k (ADR-0003 §D7).
+    /// `Defer{e, k, n}`: not admissible yet (deferred admission, L7); the source stays @k.
     pub struct Defer {
         /// The entity.
         pub entity: EntityId,
         /// The offered epoch *k*.
         pub epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        pub attempt: u32,
         /// Suggested retry delay in ms.
         pub retry_after_ms: u16,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
     }
 }
-bus_message!(Defer {
+bus_message!(Defer v2 breaking {
     ty: 0x1006,
     max: 64,
     plane: Data,
@@ -180,7 +195,65 @@ bus_message!(Defer {
     stream: None,
     monotonic: false,
     delivery: AtMostOnce,
-    clause: "ADR-0003 §D7 deferred admission",
+    clause: "ADR-0003 §D7 deferred admission; rev 4.2 H6-1/H6-6",
+    addressed: required,
+});
+
+wire_struct! {
+    /// `Commit{e, k, n, commit}` (ADR-0003 rev 4.2, H6-2): the source's signature over the Offer header's commit
+    /// digest, sent once it received Accept or Have for attempt `n` (and again on a repeated Accept). The target
+    /// leaves ARRIVING only with it; the committed link is the "+1" evidence third parties accept.
+    pub struct Commit {
+        /// The entity.
+        pub entity: EntityId,
+        /// The offered epoch *k*.
+        pub epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        pub attempt: u32,
+        /// The Commit signature over `OfferHeader::commit_digest`.
+        pub commit: Signature,
+    }
+}
+bus_message!(Commit v2 breaking {
+    ty: 0x1013,
+    max: 112,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_WORKER,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 rev 4.2 H6-2 (Commit); A3 pair continuity",
+    addressed: required,
+});
+
+wire_struct! {
+    /// `Cancelled{e, k, n}` (H6-2): the source holds the entity and did not commit attempt `n` (it was answered
+    /// Refused, superseded, or its Offer ended by a sweep): an ARRIVING target discards it, without a tombstone.
+    pub struct Cancelled {
+        /// The entity.
+        pub entity: EntityId,
+        /// The offered epoch *k*.
+        pub epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        pub attempt: u32,
+    }
+}
+bus_message!(Cancelled v2 breaking {
+    ty: 0x1014,
+    max: 48,
+    plane: Data,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_WORKER,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 rev 4.2 H6-2 (Cancelled)",
+    addressed: required,
 });
 
 bus_message!(foreign AuthorityChanged {
@@ -421,7 +494,7 @@ wire_struct! {
         pub reports: BoundedVec<LiveReport, RTJ_RETURN_MAX_ENTRIES>,
     }
 }
-bus_message!(RtjReturn {
+bus_message!(RtjReturn v2 breaking {
     ty: 0x100E,
     max: 8 * 1024 * 1024,
     plane: Control,
@@ -504,11 +577,9 @@ wire_struct! {
         pub kin: Kinematics,
         /// The source's receive tick.
         pub received: Tick,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
     }
 }
-bus_message!(ForwardedOwner {
+bus_message!(ForwardedOwner v2 breaking {
     ty: 0x1011,
     max: 128,
     plane: Data,
@@ -520,6 +591,7 @@ bus_message!(ForwardedOwner {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "ADR-0003 §D7 owner updates forwarded on the ordered link",
+    addressed: required,
 });
 
 wire_struct! {
@@ -529,11 +601,9 @@ wire_struct! {
         pub entity: EntityId,
         /// Its epoch in that checkpoint.
         pub epoch: AuthorityEpoch,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
     }
 }
-bus_message!(ArrivalCheckpointed {
+bus_message!(ArrivalCheckpointed v2 breaking {
     ty: 0x1012,
     max: 16,
     plane: Data,
@@ -545,4 +615,5 @@ bus_message!(ArrivalCheckpointed {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "C3 Offer copy kept until B's checkpoint has e",
+    addressed: required,
 });

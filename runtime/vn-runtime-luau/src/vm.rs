@@ -11,8 +11,11 @@
 //! - Every load is text-only after the [`crate::ingest`] checks; modules compile in memory when the VM is created.
 //! - Memory: the VM's allocator limit is the budget ceiling (contracts §5.10); values the host builds inside the VM
 //!   go through the same allocator, so they count too.
-//! - CPU: an interrupt checks a flag set by the [`crate::watchdog`] (or deterministic fuel in test mode). Once an
-//!   entry is killed every later interrupt fails again, so `pcall` cannot swallow the kill.
+//! - CPU: an interrupt checks a flag set by the [`crate::watchdog`] (or deterministic fuel in test mode). The
+//!   watchdog fires on the wall clock; on Linux the interrupt then kills only if the entry's thread has used its
+//!   deadline in CPU time (`CLOCK_THREAD_CPUTIME_ID`), and otherwise re-arms for the CPU time left, so time the OS
+//!   gave to other threads is never charged to a script. Once an entry is killed every later interrupt fails again,
+//!   so `pcall` cannot swallow the kill.
 //! - Host functions run under `catch_unwind`; a panic **taints** the VM (A6), and the executor replaces it.
 //!
 //! ## Binding
@@ -126,6 +129,29 @@ impl VmFactory for LuauFactory {
 // CPU budget of the running entry
 // ------------------------------------------------------------------------------------------------------------------
 
+/// The calling thread's CPU time (user + system), from the kernel's per-thread clock (`CLOCK_THREAD_CPUTIME_ID`).
+/// `None` where there is none or it fails: the deadline is then measured on the wall clock.
+#[cfg(target_os = "linux")]
+fn thread_cpu() -> Option<Duration> {
+    use rustix::time::{ClockId, DynamicClockId, clock_gettime_dynamic};
+    // The fallible call: the infallible `clock_gettime` asserts on an error (a sandbox filter, an unusual kernel).
+    let t = clock_gettime_dynamic(DynamicClockId::Known(ClockId::ThreadCPUTime)).ok()?;
+    let secs = u64::try_from(t.tv_sec).ok()?;
+    let nanos = u64::try_from(t.tv_nsec).ok()?;
+    Duration::from_secs(secs).checked_add(Duration::from_nanos(nanos))
+}
+
+/// No per-thread CPU clock on this platform: the deadline is measured on the wall clock.
+#[cfg(not(target_os = "linux"))]
+fn thread_cpu() -> Option<Duration> {
+    None
+}
+
+/// The running entry's budget (contracts §5.10, A6). Without fuel the watchdog fires when the entry's deadline has
+/// passed on the wall clock; the kill then happens only if the entry's thread also **used** that much CPU time. A
+/// thread that was off the CPU (preempted on a loaded host) has its deadline re-armed for the CPU time it has left,
+/// so a script is never killed for time the OS gave to other threads (Q2-regress, wave 5: entries that ran 0.7 ms
+/// were killed after 3.4-5.5 ms in the run queue). Where no per-thread CPU clock exists, the wall clock decides.
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     active: Cell<bool>,
@@ -138,6 +164,12 @@ pub(crate) struct Budget {
     deadline: Cell<Option<Instant>>,
     token: Cell<Option<Token>>,
     fuel_unit: Cell<Duration>,
+    /// The entry's deadline as CPU time.
+    limit: Cell<Duration>,
+    /// The thread's CPU clock when the entry began (`None`: fuel mode, or no CPU clock: wall-clock deadline).
+    cpu0: Cell<Option<Duration>>,
+    /// Who the watchdog reports if the entry is still running far past its deadline (kept for re-arming).
+    overrun: RefCell<Option<Arc<OverrunInfo>>>,
 }
 
 impl Budget {
@@ -147,6 +179,10 @@ impl Budget {
         self.checks.set(0);
         self.fuel_unit.set(fuel_unit);
         self.fallback.set(None);
+        self.limit.set(limits.deadline);
+        self.cpu0
+            .set(limits.fuel.is_none().then(thread_cpu).flatten());
+        *self.overrun.borrow_mut() = overrun;
         let now = Instant::now();
         let at = now.checked_add(limits.deadline);
         self.deadline.set(at);
@@ -162,22 +198,30 @@ impl Budget {
             }
             None => {
                 self.fuel.set(None);
-                match (Watchdog::global(), at) {
-                    (Some(dog), Some(at)) => {
-                        self.token.set(Some(dog.register(
-                            at,
-                            limits.deadline,
-                            self.flag.clone(),
-                            self.seq.get(),
-                            overrun,
-                        )));
-                    }
-                    (None, at) => self.fallback.set(at),
-                    _ => {}
-                }
+                self.arm(at);
             }
         }
         self.active.set(true);
+    }
+
+    /// Arms the watchdog (or the in-interrupt fallback) for the current sequence at `at`.
+    fn arm(&self, at: Option<Instant>) {
+        match (Watchdog::global(), at) {
+            (Some(dog), Some(at)) => {
+                if let Some(old) = self.token.take() {
+                    dog.cancel(old);
+                }
+                self.token.set(Some(dog.register(
+                    at,
+                    self.limit.get(),
+                    self.flag.clone(),
+                    self.seq.get(),
+                    self.overrun.borrow().clone(),
+                )));
+            }
+            (None, at) => self.fallback.set(at),
+            _ => {}
+        }
     }
 
     fn end(&self) {
@@ -185,6 +229,29 @@ impl Budget {
         if let (Some(t), Some(dog)) = (self.token.take(), Watchdog::global()) {
             dog.cancel(t);
         }
+    }
+
+    /// CPU time the entry's thread used since the entry began (`None`: fuel mode or no per-thread CPU clock).
+    fn cpu_used(&self) -> Option<Duration> {
+        let c0 = self.cpu0.get()?;
+        Some(thread_cpu()?.saturating_sub(c0))
+    }
+
+    /// The deadline passed on the wall clock. If the thread has CPU time left (it was preempted), re-arms the
+    /// deadline for that time under a new sequence (the expiry that fired cannot match it) and returns `true`.
+    fn rearm_if_cpu_left(&self) -> bool {
+        let Some(used) = self.cpu_used() else {
+            return false;
+        };
+        let Some(left) = self.limit.get().checked_sub(used).filter(|l| !l.is_zero()) else {
+            return false;
+        };
+        self.seq.set(self.seq.get().wrapping_add(1));
+        self.fallback.set(None);
+        let at = Instant::now().checked_add(left);
+        self.deadline.set(at);
+        self.arm(at);
+        true
     }
 
     /// The interrupt check: `true` kills.
@@ -203,8 +270,9 @@ impl Budget {
                 false
             }
             None => {
-                self.flag.expired(self.seq.get())
-                    || self.fallback.get().is_some_and(|d| Instant::now() >= d)
+                let expired = self.flag.expired(self.seq.get())
+                    || self.fallback.get().is_some_and(|d| Instant::now() >= d);
+                expired && !self.rearm_if_cpu_left()
             }
         };
         if out {
@@ -213,16 +281,20 @@ impl Budget {
         out
     }
 
-    /// Time left in this entry (for nested calls, contracts §5.2 propagation).
+    /// Time left in this entry (for nested calls, contracts §5.2 propagation): CPU time where the thread has a CPU
+    /// clock, else wall time.
     pub(crate) fn remaining(&self) -> Duration {
         match self.fuel.get() {
             Some(f) => self
                 .fuel_unit
                 .get()
                 .saturating_mul(u32::try_from(f).unwrap_or(u32::MAX)),
-            None => self.deadline.get().map_or(Duration::ZERO, |d| {
-                d.saturating_duration_since(Instant::now())
-            }),
+            None => match self.cpu_used() {
+                Some(used) => self.limit.get().saturating_sub(used),
+                None => self.deadline.get().map_or(Duration::ZERO, |d| {
+                    d.saturating_duration_since(Instant::now())
+                }),
+            },
         }
     }
 }
@@ -1015,6 +1087,13 @@ impl LuauVm {
             }
             Entry::Dispatch(d) => {
                 let v = sh.run_dispatch(lua, &d)?;
+                if d.reply.is_some() {
+                    // An async dispatch answers through its reply (a returned promise when it settles,
+                    // `finish_task`); the immediate return value is not the entry's result. Marshalling it recorded a
+                    // spurious "function values cannot cross a VM boundary" error for every TypeScript `async`
+                    // handler (service turns, connection hooks).
+                    return Ok(None);
+                }
                 match v {
                     Some(v) => match val::from_lua_default(&v) {
                         Ok(v) => Ok(Some(val_to_value(&v))),
@@ -1118,13 +1197,16 @@ impl ScriptVm for LuauVm {
         }
         let checks = sh.budget.checks.get();
         let killed = sh.budget.killed.get();
+        // The thread's CPU time where it has a CPU clock (contracts §5.10 budgets CPU; time spent preempted is not
+        // the script's, and must not trigger the A6 unenforceable-deadline restart), else the wall time.
+        let used = sh.budget.cpu_used();
         sh.budget.end();
         let cpu = if fuel_mode {
             self.opts
                 .fuel_unit
                 .saturating_mul(u32::try_from(checks).unwrap_or(u32::MAX))
         } else {
-            started.elapsed()
+            used.unwrap_or_else(|| started.elapsed())
         };
         let status = if sh.tainted.get() {
             EntryStatus::HostFault("a host function panicked".into())
@@ -1156,4 +1238,89 @@ impl ScriptVm for LuauVm {
 /// `TaskId` of a task id (the executor's scheduler key).
 pub(crate) fn task_id(id: u64) -> TaskId {
     TaskId(id)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod budget_tests {
+    use super::*;
+
+    fn limits(deadline: Duration) -> EntryLimits {
+        EntryLimits {
+            deadline,
+            fuel: None,
+        }
+    }
+
+    /// Waits (off the CPU) until the watchdog has fired for the budget's current sequence.
+    fn wait_for_expiry(b: &Budget) {
+        let t = Instant::now();
+        while !b.flag.expired(b.seq.get()) {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "the watchdog never fired"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Regression (Q2-regress, wave 5; m2_primitives lost handler output under host load): an entry whose thread the
+    /// OS keeps off the CPU past the deadline has not used its CPU budget (contracts §5.10) and is not killed; the
+    /// deadline is re-armed for the CPU time left and still kills once the entry really used it. Before the fix the
+    /// wall-clock watchdog killed it (entries that ran 0.7 ms were killed after 3.4-5.5 ms in the run queue).
+    #[test]
+    fn an_entry_kept_off_the_cpu_past_its_deadline_is_not_killed_until_it_used_its_cpu_time() {
+        let deadline = Duration::from_millis(5);
+        let b = Budget::default();
+        b.begin(limits(deadline), Duration::from_nanos(100), None);
+        // Off the CPU (as a preempted thread is) until well past the wall-clock deadline.
+        std::thread::sleep(Duration::from_millis(30));
+        wait_for_expiry(&b);
+        assert!(
+            !b.check(),
+            "killed after using almost no CPU time (cpu used {:?})",
+            b.cpu_used()
+        );
+        assert!(
+            b.remaining() > deadline / 2,
+            "the CPU time left is still most of the deadline, not 0: {:?}",
+            b.remaining()
+        );
+        // Busy: the re-armed deadline kills once the entry has used its CPU time.
+        let t = Instant::now();
+        let mut x = 0u64;
+        while !b.check() {
+            x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "a busy entry was never killed"
+            );
+        }
+        let used = b.cpu_used().expect("Linux has a per-thread CPU clock");
+        assert!(
+            used >= deadline,
+            "killed before using its CPU time: {used:?}"
+        );
+        assert!(b.check(), "once killed, every later check fails again");
+        b.end();
+    }
+
+    /// Time off the CPU is not charged to the entry: the CPU time an entry reports (the executor's ledger charge and
+    /// its A6 unenforceable-deadline check, `cpu > 4 x deadline`) excludes it, so a preempted entry is never taken for
+    /// one stuck in a builtin and its VM is not restarted.
+    #[test]
+    fn time_off_the_cpu_is_not_charged_to_the_entry() {
+        let b = Budget::default();
+        b.begin(
+            limits(Duration::from_millis(4)),
+            Duration::from_nanos(100),
+            None,
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        let used = b.cpu_used().expect("Linux has a per-thread CPU clock");
+        assert!(
+            used < Duration::from_millis(16),
+            "40 ms asleep were charged as CPU: {used:?}"
+        );
+        b.end();
+    }
 }

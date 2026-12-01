@@ -19,7 +19,7 @@ pub const MAX_BATCH_ITEMS: usize = 4096;
 pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
 /// What an item carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ItemKind {
     /// A validated `client->sim` event.
     Event {
@@ -36,6 +36,8 @@ pub enum ItemKind {
         event: String,
         /// The payload value, encoded with `vn_runtime_core::wire::encode_value`.
         payload: Vec<u8>,
+        /// The gateway's receipt for an `@vn attest` event (P6); its attested record is `payload`.
+        receipt: Option<Box<vn_bus::msg::Receipt>>,
     },
     /// An owner update for an entity the session owns.
     Owner {
@@ -74,7 +76,7 @@ impl ItemKind {
 }
 
 /// One item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BatchItem {
     /// Who sent it (Q1).
     pub attribution: Attribution,
@@ -87,7 +89,7 @@ pub struct BatchItem {
 }
 
 /// A batch for one Cell.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClientBatch {
     /// Sending gateway.
     pub gateway: NodeId,

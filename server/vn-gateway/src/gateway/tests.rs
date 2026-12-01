@@ -1332,6 +1332,7 @@ fn script_events_are_declared_validated_rate_limited_and_routed_and_the_resource
         resource,
         event,
         payload,
+        receipt,
     } = &b[0].items[0].kind
     else {
         panic!("{:?}", b[0].items[0].kind);
@@ -1341,6 +1342,7 @@ fn script_events_are_declared_validated_rate_limited_and_routed_and_the_resource
         wire::decode_value(payload).unwrap(),
         Value::record([("text", Value::str("hi"))])
     );
+    assert!(receipt.is_none(), "not an attest event");
     // Undeclared, the wrong direction, an invalid payload, another resource: refused, nothing routed.
     for bad in [
         msg("acme:app/types.nope", "hi"),
@@ -1575,4 +1577,139 @@ fn owner_records_buffered_in_a_gap_collapse_to_the_newest_one_per_entity() {
         items.iter().any(|k| matches!(k, ItemKind::Event { .. })),
         "the buffered event is still delivered: {items:?}"
     );
+}
+
+/// P6 (wave 5): an accepted `@vn attest` script event carries the gateway's receipt over the attested record (the
+/// routed payload bytes), which the reference verifier accepts under a key set naming this gateway; above the attest
+/// cap the event is still delivered, without a receipt (runtime-architect ruling).
+#[test]
+fn attest_script_events_carry_a_verifiable_receipt_and_over_the_cap_go_without_one() {
+    use crate::scripts::ScriptRegistry;
+    use vn_runtime_core::schema::{
+        Direction, EventSchema as Declared, Field, FieldType, RecordSchema,
+    };
+    use vn_runtime_core::value::Value;
+    use vn_runtime_core::wire::ScriptEvent;
+
+    let res = vn_types::ResourceId::new("acme-app").unwrap();
+    let mut buy = Declared::new(
+        "acme:app/types.buy",
+        Direction::ClientToSim,
+        20,
+        20,
+        64,
+        RecordSchema::new(
+            "buy",
+            vec![Field::new("item", FieldType::String { max_len: 8 })],
+        ),
+    )
+    .unwrap();
+    buy.attest = Some("service:acme-app/orders".into());
+    let mut h = harness();
+    let t = h.t0;
+    h.gw.set_script_events(ScriptRegistry::from_declared([(
+        &res,
+        std::slice::from_ref(&buy),
+    )]));
+    // Before a signer is installed: delivered without a receipt.
+    h.bind(1, 1, t);
+    h.place(1, 100, 1, Vec3::new(250.0, 100.0, 0.0), t);
+    let msg = |item: &str| {
+        ScriptEvent {
+            resource: res.clone(),
+            event: "acme:app/types.buy".into(),
+            payload: Value::record([("item", Value::str(item))]),
+        }
+        .seal_c2s()
+        .unwrap()
+    };
+    let receipts = |h: &mut H, t: Instant| -> Vec<(Vec<u8>, Option<Box<vn_bus::msg::Receipt>>)> {
+        h.gw.tick(t);
+        let fx = h.gw.drain_effects();
+        H::batches(&fx)
+            .iter()
+            .flat_map(|b| b.items.iter())
+            .filter_map(|i| match &i.kind {
+                ItemKind::Script {
+                    payload, receipt, ..
+                } => Some((payload.clone(), receipt.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    h.gw.on_message(cid(1), ChannelId::Events, &msg("a"), t);
+    let r = receipts(&mut h, t);
+    assert_eq!(r.len(), 1);
+    assert!(r[0].1.is_none(), "no signer installed yet");
+    assert_eq!(h.gw.stats().receipts_unavailable, 1);
+
+    // With the gateway's signer: a receipt over exactly the routed record bytes.
+    let seed = [7u8; 32];
+    let t = t + Duration::from_secs(2);
+    h.gw.set_receipt_minter(vn_receipt::Minter::resuming(W, GW, &seed, 41));
+    let gw_key = h.gw.receipt_public_key().unwrap();
+    h.gw.on_message(cid(1), ChannelId::Events, &msg("b"), t);
+    let r = receipts(&mut h, t);
+    assert_eq!(r.len(), 1);
+    let (record, receipt) = r.into_iter().next().unwrap();
+    let receipt = *receipt.expect("an attest event carries a receipt");
+    assert_eq!(receipt.attest_seq, 42, "resumes after the high-water mark");
+    assert_eq!((receipt.gateway, receipt.world), (GW, W));
+    assert_eq!(receipt.player, PlayerId::new(1001).unwrap());
+    assert_eq!(receipt.audience.as_str(), "service:acme-app/orders");
+    // The sim rebuilds the envelope from the routed payload; the reference verifier accepts it.
+    let env = vn_receipt::ReceiptEnvelope { receipt, record }
+        .encode()
+        .unwrap();
+    let root = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
+    let now_ms = system_wall_ms();
+    let set = vn_receipt::KeySet {
+        version: 1,
+        keys: vec![vn_receipt::GatewayKey {
+            gateway: GW,
+            key: gw_key,
+            not_before_ms: now_ms - 60_000,
+            not_after_ms: now_ms + 86_400_000,
+        }],
+    };
+    let mut v = vn_receipt::Verifier::new(
+        vn_receipt::VerifierConfig::new(
+            W,
+            "service:acme-app/orders",
+            root.verifying_key().to_bytes(),
+        ),
+        Instant::now() - Duration::from_secs(5),
+    );
+    v.install_keyset(&set.sign(&root).unwrap()).unwrap();
+    let ok = v
+        .verify(
+            &env,
+            &vn_receipt::Expect {
+                event_type: Some("acme:app/types.buy"),
+                bound_gateway: Some(GW),
+                player: None,
+                spend_as: None,
+            },
+            vn_receipt::WallAndMono::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        vn_runtime_core::wire::decode_value(&ok.record).unwrap(),
+        Value::record([("item", Value::str("b"))])
+    );
+
+    // Over the attest cap (2/s, burst 2): every event is delivered, the ones over the cap without a receipt.
+    let t = t + Duration::from_secs(5);
+    for item in ["c", "d", "e", "f"] {
+        h.gw.on_message(cid(1), ChannelId::Events, &msg(item), t);
+    }
+    let r = receipts(&mut h, t);
+    assert_eq!(
+        r.len(),
+        4,
+        "over the cap is delivered (ruling), never dropped"
+    );
+    assert_eq!(r.iter().filter(|(_, rc)| rc.is_some()).count(), 2);
+    assert_eq!(h.gw.stats().receipts_over_cap, 2);
+    assert_eq!(h.gw.stats().receipts_minted, 3);
 }

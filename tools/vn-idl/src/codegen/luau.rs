@@ -133,6 +133,48 @@ function Prelude.dispatch(token: number, ...: any): ...any
 	return fn(...)
 end
 
+-- A resource type handed to handlers (`own<R>` / `borrow<R>` parameters of a dispatch function): returns the
+-- constructor of the script's object for a handle representation. Each method (script name -> WIT name) calls
+-- `host["<iface>#<resource>.<method>"](rep, ...)` and returns nothing; the host ignores calls once the handle is
+-- no longer live. `close()` / `dispose()` do nothing: the handle is borrowed for the handler's duration.
+function Prelude.resource(host: any, path: string, methods: { [string]: string }): (any) -> any
+	local bound: { [string]: any } = {}
+	for name, wit in methods do
+		bound[name] = host[path .. "." .. wit] or false
+	end
+	local function noop(_self: any) end
+	return function(rep: any): any
+		if type(rep) ~= "number" then
+			return nil
+		end
+		local obj: { [string]: any } = { close = noop, dispose = noop }
+		for name, raw in bound do
+			if raw then
+				obj[name] = function(_self: any, ...: any)
+					raw(rep, ...)
+				end
+			else
+				obj[name] = noop
+			end
+		end
+		return table.freeze(obj)
+	end
+end
+
+-- Wraps a handler so the positional arguments listed in `make` (position -> constructor) arrive as objects.
+function Prelude.wrapHandler(fn: any, make: { [number]: (any) -> any }): any
+	if type(fn) ~= "function" then
+		return fn
+	end
+	return function(...: any): ...any
+		local args = table.pack(...)
+		for i, ctor in make do
+			args[i] = ctor(args[i])
+		end
+		return fn(table.unpack(args, 1, args.n))
+	end
+end
+
 -- `on(name, fn, filter?)` over a map of hook name -> raw registration function.
 function Prelude.hooks(map: { [string]: any }): any
 	return function(name: string, fn: any, filter: any): any
@@ -634,9 +676,50 @@ fn mode(f: &Function) -> &'static str {
     }
 }
 
+/// The handle parameters of a dispatch function: `(1-based position, resource path "iface#res", [(script name,
+/// WIT name)])` for every `own<R>` / `borrow<R>` parameter whose resource the IR defines.
+type HandleParam = (usize, String, Vec<(String, String)>);
+
+fn handle_params(index: &Index<'_>, target: &Function) -> Vec<HandleParam> {
+    let mut out = Vec::new();
+    for (n, p) in target.params.iter().enumerate() {
+        let (Ty::Own { r#ref } | Ty::Borrow { r#ref }) = &p.ty else {
+            continue;
+        };
+        let Some(TypeDef {
+            kind: TypeKind::Resource { methods },
+            ..
+        }) = index.ty(r#ref)
+        else {
+            continue;
+        };
+        let methods = methods
+            .iter()
+            .map(|m| (names::camel(&m.name), m.name.clone()))
+            .collect();
+        out.push((
+            n.saturating_add(1),
+            format!("{}#{}", r#ref.iface, r#ref.name),
+            methods,
+        ));
+    }
+    out
+}
+
 /// The glue wrapper body for one host function bound into table `tbl`.
-fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &str) {
+fn glue_fn(
+    out: &mut String,
+    index: &Index<'_>,
+    tbl: &str,
+    i: &Interface,
+    f: &Function,
+    indent: &str,
+) {
     let key = format!("{}#{}", i.path, f.name);
+    // Handlers whose dispatch function takes resource handles get them as objects (`prelude.resource`).
+    let wraps = handler_target(index, i, f)
+        .map(|t| handle_params(index, t))
+        .unwrap_or_default();
     let member = names::camel(&f.name);
     let typed = f.tags.value("typed");
     let handler = f.handler().map(|(p, _, _)| p);
@@ -653,7 +736,11 @@ fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &st
             if Some(p.name.as_str()) == typed {
                 format!("prelude.schemaId({n})")
             } else if Some(p.name.as_str()) == handler {
-                format!("prelude.handler({n})")
+                if wraps.is_empty() {
+                    format!("prelude.handler({n})")
+                } else {
+                    format!("prelude.handler(prelude.wrapHandler({n}, wrap))")
+                }
             } else {
                 n
             }
@@ -679,6 +766,25 @@ fn glue_fn(out: &mut String, tbl: &str, i: &Interface, f: &Function, indent: &st
         names::luau_quote(&key)
     );
     let _ = writeln!(out, "{indent}\tif raw ~= nil then");
+    if !wraps.is_empty() {
+        let entries: Vec<String> = wraps
+            .iter()
+            .map(|(pos, path, methods)| {
+                let m: Vec<String> = methods
+                    .iter()
+                    .map(|(name, wit)| {
+                        format!("[{}] = {}", names::luau_quote(name), names::luau_quote(wit))
+                    })
+                    .collect();
+                format!(
+                    "[{pos}] = prelude.resource(host, {}, {{ {} }})",
+                    names::luau_quote(path),
+                    m.join(", ")
+                )
+            })
+            .collect();
+        let _ = writeln!(out, "{indent}\t\tlocal wrap = {{ {} }}", entries.join(", "));
+    }
     let _ = writeln!(
         out,
         "{indent}\t\t{tbl}[{}] = function({})",
@@ -710,12 +816,7 @@ pub fn generate_with(api: &Api, grants: &Grants) -> Vec<(String, String)> {
     prelude.push_str(PRELUDE);
     files.push(("luau/prelude.luau".to_string(), prelude));
 
-    let fw_ifaces: Vec<&Interface> = api
-        .packages
-        .iter()
-        .filter(|p| p.framework)
-        .flat_map(|p| p.interfaces.iter())
-        .collect();
+    let fw_ifaces: Vec<&Interface> = super::model::framework_interfaces(api);
     let fw_types = type_closure(&index, &fw_ifaces);
     let fw_names = Names::new(fw_types.iter().copied());
     let m = LuauMapper {
@@ -864,7 +965,7 @@ fn side_glue(index: &Index<'_>, side: &SideModel<'_>) -> String {
         }
         let indent = if ns.name.is_empty() { "\t" } else { "\t\t" };
         for (i, f) in &ns.members {
-            glue_fn(&mut out, &tbl, i, f, indent);
+            glue_fn(&mut out, index, &tbl, i, f, indent);
         }
         if !ns.name.is_empty() {
             let _ = writeln!(out, "\t\tif next(ns) ~= nil then");

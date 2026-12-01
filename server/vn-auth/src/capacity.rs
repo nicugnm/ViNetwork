@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 use vn_types::{PlayerId, SessionId, UnixMillis};
 
-use crate::hook::JoinProgress;
+use crate::hook::{HookError, JoinProgress};
 use crate::identity::BoxFuture;
 
 /// Reservation lifetime (J4: ≤60 s `[INVENTED]`).
@@ -32,12 +32,14 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(300);
 
 /// The owner's wait-list hook (IDL `on-waitlist(player, since) -> s32`; lower rank is admitted first).
 pub trait WaitlistHook: Send + Sync {
-    /// Ranks a deferred join.
+    /// Ranks a deferred join. [`HookError::NotConfigured`]: no handler can exist in the world's current
+    /// configuration, so the full world answers `world_full` as without a hook (J4); any other error ranks the join
+    /// last.
     fn on_waitlist(
         &self,
         player: PlayerId,
         since: UnixMillis,
-    ) -> BoxFuture<'static, Result<i32, String>>;
+    ) -> BoxFuture<'static, Result<i32, HookError>>;
 }
 
 /// Capacity configuration.
@@ -362,19 +364,27 @@ fn publish_position(progress: &watch::Sender<JoinProgress>, position: u32) -> bo
     })
 }
 
-/// Asks the owner's wait-list hook for a rank, with the J3 decision timeout; a failing hook ranks last.
+/// Asks the owner's wait-list hook for a rank, with the J3 decision timeout; a failing hook ranks last. `None`: the
+/// hook answered [`HookError::NotConfigured`] (no handler can exist), so the caller answers as without a hook (J4).
 pub async fn rank_with_hook(
     hook: &dyn WaitlistHook,
     player: PlayerId,
     since: UnixMillis,
     timeout: Duration,
-) -> i32 {
+) -> Option<i32> {
     let task = tokio::spawn(hook.on_waitlist(player, since));
     match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(Ok(rank))) => rank,
+        Ok(Ok(Ok(rank))) => Some(rank),
+        Ok(Ok(Err(HookError::NotConfigured))) => {
+            tracing::debug!(
+                player = player.get(),
+                "no wait-list hook configured; a full world answers world_full (J4)"
+            );
+            None
+        }
         other => {
             tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "correct", rule = "J4", player = player.get(), ok = matches!(other, Ok(Ok(_))), "wait-list hook failed; ranking last");
-            i32::MAX
+            Some(i32::MAX)
         }
     }
 }
@@ -555,7 +565,7 @@ mod tests {
             &self,
             _: PlayerId,
             _: UnixMillis,
-        ) -> BoxFuture<'static, Result<i32, String>> {
+        ) -> BoxFuture<'static, Result<i32, HookError>> {
             let r = self.0;
             Box::pin(async move { Ok(r) })
         }
@@ -566,11 +576,22 @@ mod tests {
             &self,
             _: PlayerId,
             _: UnixMillis,
-        ) -> BoxFuture<'static, Result<i32, String>> {
+        ) -> BoxFuture<'static, Result<i32, HookError>> {
             Box::pin(async move {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 Ok(0)
             })
+        }
+    }
+    struct Answers(HookError);
+    impl WaitlistHook for Answers {
+        fn on_waitlist(
+            &self,
+            _: PlayerId,
+            _: UnixMillis,
+        ) -> BoxFuture<'static, Result<i32, HookError>> {
+            let e = self.0.clone();
+            Box::pin(async move { Err(e) })
         }
     }
 
@@ -578,11 +599,27 @@ mod tests {
     async fn hook_ranks_and_failures_rank_last() {
         assert_eq!(
             rank_with_hook(&Rank(-3), p(1), T0, Duration::from_secs(20)).await,
-            -3
+            Some(-3)
         );
         assert_eq!(
             rank_with_hook(&Hangs, p(1), T0, Duration::from_secs(20)).await,
-            i32::MAX
+            Some(i32::MAX)
+        );
+        // P1 (wave 5): a configured hook that fails ranks last; "not configured" is no hook at all.
+        let failed = HookError::Failed("no connection.waitlist handler answered".into());
+        assert_eq!(
+            rank_with_hook(&Answers(failed), p(1), T0, Duration::from_secs(20)).await,
+            Some(i32::MAX)
+        );
+        assert_eq!(
+            rank_with_hook(
+                &Answers(HookError::NotConfigured),
+                p(1),
+                T0,
+                Duration::from_secs(20)
+            )
+            .await,
+            None
         );
     }
 }

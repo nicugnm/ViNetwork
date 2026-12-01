@@ -673,7 +673,10 @@ impl<'a> Linter<'a> {
                                 self.err(
                                     "attest-audience",
                                     item,
-                                    format!("audience `{a}` is not `plugin:<p>/<svc>` or `https://<host>`"),
+                                    format!(
+                                        "audience `{a}` is not `plugin:<p>/<svc>`, `service:<resource>/<service>` \
+                                         or `https://<host>` (<= {MAX_AUDIENCE_BYTES} bytes)"
+                                    ),
                                 );
                             }
                         }
@@ -742,6 +745,15 @@ impl<'a> Linter<'a> {
     fn is_entity_id(&self, ty: &Ty) -> bool {
         let (_, aliases) = self.index.unalias(ty);
         aliases.iter().any(|a| a.tags.has("entity-id"))
+    }
+
+    /// The unaliased type behind a named type (an owned copy), or `None` if it does not resolve.
+    fn named_base(&self, r: &TypeRef) -> Option<Ty> {
+        let def = self.index.ty(r)?;
+        Some(match &def.kind {
+            TypeKind::Alias { target } => self.index.unalias(target).0.clone(),
+            _ => Ty::Named { r#ref: r.clone() },
+        })
     }
 
     fn is_player_id(&self, ty: &Ty) -> bool {
@@ -1235,7 +1247,11 @@ impl<'a> Linter<'a> {
                 None
             }
         };
-        // bindings
+        // bindings; `$key` (the service key, left) and `$player` (the attested PlayerId, right) are reserved paths
+        // (ADR-0006 rev 4.2): a `receipt=` method of a keyed service binds `$key`, so each receipt reaches exactly
+        // one activation and single use per audience holds per activation.
+        let keyed = i.tags.has("service") && i.tags.value("placement") == Some("keyed");
+        let mut binds_key = false;
         let mut bound: BTreeSet<String> = BTreeSet::new();
         if let Some(args) = t.args("receipt-bind") {
             for part in args.split(',') {
@@ -1248,40 +1264,86 @@ impl<'a> Linter<'a> {
                     continue;
                 };
                 let (lhs, rhs) = (lhs.trim(), rhs.trim());
-                let lhs_ty = self.arg_path_ty(f, lhs);
-                let rhs_ty = ev_fields
-                    .and_then(|fs| fs.iter().find(|x| x.name == rhs))
-                    .map(|x| &x.ty);
+                bound.insert(lhs.to_string());
+                let lhs_ty: Option<Ty> = match lhs {
+                    "$key" => {
+                        binds_key = true;
+                        if !keyed {
+                            self.err(
+                                "receipt-bind",
+                                item,
+                                "`$key` binds only in `placement=keyed` services".into(),
+                            );
+                            continue;
+                        }
+                        // An unresolvable `key=` is reported by the placement rule.
+                        let Some(k) = service_key_ref(i).and_then(|r| self.named_base(&r)) else {
+                            continue;
+                        };
+                        Some(k)
+                    }
+                    "$player" => {
+                        self.err(
+                            "receipt-bind",
+                            item,
+                            "`$player` is an attested value: it goes on the right of a binding"
+                                .into(),
+                        );
+                        continue;
+                    }
+                    _ => self
+                        .arg_path_ty(f, lhs)
+                        .map(|a| self.index.unalias(a).0.clone()),
+                };
+                let rhs_ty: Option<Ty> = match rhs {
+                    "$player" => self.named_base(&TypeRef {
+                        iface: CORE.to_string(),
+                        name: "player-id".to_string(),
+                    }),
+                    "$key" => {
+                        self.err(
+                            "receipt-bind",
+                            item,
+                            "`$key` is the call's key: it goes on the left of a binding".into(),
+                        );
+                        continue;
+                    }
+                    _ => ev_fields
+                        .and_then(|fs| fs.iter().find(|x| x.name == rhs))
+                        .map(|x| self.index.unalias(&x.ty).0.clone()),
+                };
                 match (lhs_ty, rhs_ty) {
                     (None, _) => self.err(
                         "receipt-bind",
                         item,
                         format!("`{lhs}` is not an argument path"),
                     ),
-                    (_, None) if ev_fields.is_some() => self.err(
+                    (_, None) if ev_fields.is_some() && rhs != "$player" => self.err(
                         "receipt-bind",
                         item,
                         format!("`{rhs}` is not a field of {event}"),
                     ),
-                    (Some(a), Some(b)) => {
-                        let (ua, _) = self.index.unalias(a);
-                        let (ub, _) = self.index.unalias(b);
-                        if ua != ub {
-                            self.err(
-                                "receipt-bind-type",
-                                item,
-                                format!(
-                                    "`{lhs}` ({}) and `{rhs}` ({}) differ in type",
-                                    ua.canonical(),
-                                    ub.canonical()
-                                ),
-                            );
-                        }
-                    }
+                    (Some(ua), Some(ub)) if ua != ub => self.err(
+                        "receipt-bind-type",
+                        item,
+                        format!(
+                            "`{lhs}` ({}) and `{rhs}` ({}) differ in type",
+                            ua.canonical(),
+                            ub.canonical()
+                        ),
+                    ),
                     _ => {}
                 }
-                bound.insert(lhs.to_string());
             }
+        }
+        if keyed && !binds_key {
+            self.err(
+                "receipt-bind-key",
+                item,
+                "a `receipt=` method of a `placement=keyed` service must bind `$key` \
+                 (`receipt-bind($key = $player|<field>)`, ADR-0006 rev 4.2)"
+                    .into(),
+            );
         }
         // every argument leaf is bound or `unbound`
         for p in &f.params {
@@ -1719,7 +1781,43 @@ fn valid_hook(s: &str) -> bool {
         })
 }
 
+/// The type a service's `key=<type>` names: a type of the interface or a `use`d one.
+fn service_key_ref(i: &Interface) -> Option<TypeRef> {
+    let k = i.tags.value("key")?;
+    if let Some(u) = i.uses.iter().find(|u| u.name == k) {
+        return Some(u.target.clone());
+    }
+    i.find_type(k).map(|_| TypeRef {
+        iface: i.path.clone(),
+        name: k.to_string(),
+    })
+}
+
+/// The receipt's `audience` is a `BoundedString<128>` on the wire (`vn_bus::msg::Receipt`): a longer one cannot be
+/// minted, so the lint refuses it.
+const MAX_AUDIENCE_BYTES: usize = 128;
+
+/// A resource or manifest service name (`vn_types::ResourceId`: `[a-z][a-z0-9_-]*`, at most 64 bytes).
+fn is_resource_name(s: &str) -> bool {
+    s.len() <= 64
+        && s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// `plugin:<plugin>/<service>` (P8), `service:<resource>/<service>` (a resource service, `[sides.service.<service>]`
+/// of the manifest of `<resource>`; H2's spelling, ADR-0006 ratification pending) or `https://<host>` (an owner
+/// backend), at most [`MAX_AUDIENCE_BYTES`].
 fn valid_audience(a: &str) -> bool {
+    if a.len() > MAX_AUDIENCE_BYTES {
+        return false;
+    }
+    if let Some(rest) = a.strip_prefix("service:") {
+        let Some((r, svc)) = rest.split_once('/') else {
+            return false;
+        };
+        return is_resource_name(r) && is_resource_name(svc);
+    }
     if let Some(rest) = a.strip_prefix("plugin:") {
         let Some((p, svc)) = rest.split_once('/') else {
             return false;
@@ -1750,6 +1848,20 @@ mod tests {
         assert!(valid_audience("https://api.example.org"));
         assert!(!valid_audience("http://x"));
         assert!(!valid_audience("plugin:acme"));
+        assert!(valid_audience("service:acme-shop/orders"));
+        assert!(valid_audience("service:my_res/orders_2"));
+        assert!(!valid_audience("service:acme-shop"));
+        assert!(!valid_audience("service:/orders"));
+        assert!(!valid_audience("service:Shop/orders"));
+        assert!(!valid_audience("service:1shop/orders"));
+        assert!(!valid_audience("service:shop/orders/x"));
+        assert!(!valid_audience(&format!("service:{}/s", "a".repeat(65))));
+        assert!(!valid_audience(&format!(
+            "service:{}/{}",
+            "a".repeat(60),
+            "b".repeat(60)
+        )));
+        assert!(!valid_audience(&format!("https://{}.org", "a".repeat(130))));
         assert!(valid_capability("instances.move.locked"));
         assert!(!valid_capability("Instances"));
     }

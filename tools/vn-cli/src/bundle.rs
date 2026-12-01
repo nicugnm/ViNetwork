@@ -12,6 +12,8 @@
 //!   client/ sim/ service/    one complete module tree per side: the Luau a VM of that side loads, with source maps;
 //!                            with a schema, each tree also holds gen/<resource>.luau (the `@gen/<resource>` glue)
 //!   events.json              with a schema: the declared net events (`vn_runtime_core::declared`, crate::schema)
+//!   schema.json              with a schema: the package's IR fragment and service declarations (`vn_idl::bundle`,
+//!                            ADR-0006 revision 4.2; retires the interim services.json)
 //!   resource/<path>          other declared files (the WIT schema, UI views) at their resource-relative paths
 //! ```
 //!
@@ -293,8 +295,13 @@ pub fn build(sdk: &Sdk, res: &Resource, work: &Path, diags: &mut Diags) -> Optio
         }
         tsc_ctx = Some((tsc, types));
     }
-    // The schema's bundle outputs: the `@gen/<resource>` glue of every side and the declared net events.
+    // The schema's bundle outputs: the `@gen/<resource>` glue of every side, the declared net events and the IR
+    // fragment with the service declarations, which must match the manifest's service sides.
     let schema_out = typings::compile_schema(sdk, res, diags)?;
+    let schema_at = m.schema.as_ref().map(|s| s.as_str().to_owned());
+    for e in crate::schema::check_services(m, schema_out.as_ref().map(|s| &s.schema)) {
+        diags.error(Some(schema_at.as_deref().unwrap_or(MANIFEST_FILE)), e);
+    }
     if diags.has_errors() {
         return None;
     }
@@ -503,6 +510,16 @@ pub fn build(sdk: &Sdk, res: &Resource, work: &Path, diags: &mut Diags) -> Optio
             }
         };
         let p = vn_runtime_core::declared::EVENTS_FILE;
+        extra.push(file_entry(p, &data));
+        files.insert(p.to_owned(), data);
+        let data = match so.schema.to_json() {
+            Ok(j) => j.into_bytes(),
+            Err(e) => {
+                diags.error(None, format!("schema.json: {e}"));
+                return None;
+            }
+        };
+        let p = vn_idl::bundle::SCHEMA_FILE;
         extra.push(file_entry(p, &data));
         files.insert(p.to_owned(), data);
     }

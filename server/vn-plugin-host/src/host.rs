@@ -22,8 +22,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, 
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use vn_idl::ir::Api;
-use vn_idl::validate::Value;
+use vn_idl_ir::ir::Api;
+use vn_idl_ir::validate::Value;
 use vn_plugin::abi::{
     ABI_MAJOR, ABI_VERSION, Status, VnCallCtx, VnCompletion, VnHostV1, VnSink, VnStr, abi_major,
 };

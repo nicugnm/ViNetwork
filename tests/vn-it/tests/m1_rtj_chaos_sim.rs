@@ -128,6 +128,7 @@ fn run_case(
         entities,
         speed,
         turn_every: 150,
+        tweak: None,
     });
     let c_ticks = sim.config().checkpoint_interval.get();
     let mut events: Vec<(u64, Chaos)> = plan

@@ -17,6 +17,7 @@ fn cluster(entities: usize) -> Sim {
         entities,
         speed: 8.0,
         turn_every: 300,
+        tweak: None,
     })
 }
 

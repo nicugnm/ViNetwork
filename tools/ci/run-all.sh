@@ -5,8 +5,10 @@
 #   the toolchain pin (rustc = rust-toolchain.toml = workspace rust-version), CI script
 #   hygiene (sh -n, Python compile, shellcheck when installed), lint self-tests (each lint
 #   must fail on its seeded fixtures), SPDX headers, the D3DX9 include rule, cargo fmt
-#   --check, clippy -D warnings, tests (nextest when installed, plus doctests), cargo-deny,
-#   the architecture lint, a release build and the release dynamic-dependency check.
+#   --check, clippy -D warnings, tests (all of them, no fail-fast; nextest when installed,
+#   then the doctests as their own step), cargo-deny,
+#   the architecture lint, the deployment validation (deploy/check.sh --strict with this
+#   build's vn and vn-server), a release build and the release dynamic-dependency check.
 #
 # Usage: sh tools/ci/run-all.sh [--quick] [--offline]
 #   --quick    skip the release build and the dynamic-dependency check
@@ -19,6 +21,11 @@
 # (only while the workspace skeleton is being created).
 # VN_CI_LOCKED=1 (set by .github/workflows/ci.yml) adds --locked to cargo so CI builds exactly
 # the committed Cargo.lock (ADR-0001 rev 4 §5 reproducible builds). Local runs leave it unset.
+# The deployment validation needs hadolint, docker (CLI + compose plugin), kustomize,
+# kubeconform (sh tools/ci/install-tools.sh deploy-validators), shellcheck and systemd-analyze;
+# without them it is skipped with a warning, and VN_CI_REQUIRE_DEPLOY=1 (CI) fails instead.
+# The Node receipt verifier tests (sdk/receipt, shared P6 vectors) need Node >= 22.18; without
+# it they are skipped with a warning, and VN_CI_REQUIRE_NODE=1 (CI) fails instead.
 
 # Functions below run through step(); shellcheck cannot see that.
 # (SC2317 is the shellcheck < 0.10 code for the same check.)
@@ -36,7 +43,7 @@ for arg in "$@"; do
     case $arg in
         --quick) quick=1 ;;
         --offline) offline=1 ;;
-        -h | --help) sed -n '3,21p' "$0"; exit 0 ;;
+        -h | --help) sed -n '3,28p' "$0"; exit 0 ;;
         *) echo "run-all: unknown argument: $arg" >&2; exit 2 ;;
     esac
 done
@@ -158,18 +165,22 @@ EOF
     return "$rc"
 }
 
+# Every test runs even after a failure (--no-fail-fast): one failing test must not hide the others.
 run_tests() {
     if cargo nextest --version >/dev/null 2>&1; then
         # shellcheck disable=SC2086  # $net is empty or one flag
-        cargo nextest run --workspace --no-tests=pass $net || return 1
-        # nextest does not run doctests.
-        # shellcheck disable=SC2086
-        cargo test --workspace --doc $net
+        cargo nextest run --workspace --no-tests=pass --no-fail-fast $net
     else
-        echo "cargo-nextest not installed; using cargo test"
+        echo "cargo-nextest not installed; using cargo test (doctests included)"
         # shellcheck disable=SC2086
-        cargo test --workspace $net
+        cargo test --workspace --no-fail-fast $net
     fi
+}
+
+# nextest does not run doctests: their own step, run whatever the tests step did.
+run_doctests() {
+    # shellcheck disable=SC2086  # $net is empty or a list of flags
+    cargo test --workspace --doc --no-fail-fast $net
 }
 
 # cargo-deny can log "[ERROR] failed to fetch crates" (e.g. a manifest cargo cannot build)
@@ -195,23 +206,90 @@ run_deny() {
     return "$deny_rc"
 }
 
+# The deployment validators deploy/check.sh --strict runs (it fails on any missing one).
+missing_deploy_validators() {
+    missing=""
+    for t in hadolint docker kustomize kubeconform shellcheck systemd-analyze; do
+        command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+    done
+    if command -v docker >/dev/null 2>&1 && ! docker compose version >/dev/null 2>&1; then
+        missing="$missing docker-compose"
+    fi
+    [ -d /usr/lib/systemd/system ] || missing="$missing /usr/lib/systemd/system"
+    printf '%s' "$missing"
+}
+
+# deploy/check.sh --strict over deploy/ and the overlays this build's vn renders (H5, contracts §4.1 deploy/).
+deploy_check() {
+    # shellcheck disable=SC2086  # $net is empty or a list of flags
+    cargo build -p vn-cli -p vn-server $net || return 1
+    bin=${CARGO_TARGET_DIR:-$root/target}/debug
+    sh "$root/deploy/check.sh" --strict --vn "$bin/vn" --server "$bin/vn-server"
+}
+
+deploy_validators_required() {
+    echo "deploy validators missing:$deploy_missing (install: sh tools/ci/install-tools.sh deploy-validators)" >&2
+    return 1
+}
+
+# Node >= 22.18 (runs TypeScript sources directly: sdk/receipt's engines field).
+node_for_receipt() {
+    command -v node >/dev/null 2>&1 &&
+        node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)'
+}
+
+# The TypeScript owner-backend receipt verifier (@vinetwork/receipt) on the vectors the Rust reference generates
+# (contracts §5.3 P6, ADR-0006 §10); `cargo test -p vn-receipt-vectors` keeps the vectors current.
+receipt_ts() {
+    (cd "$root/sdk/receipt" && node --test test/verify.test.ts)
+}
+
+node_required() {
+    echo "Node >= 22.18 not found (have: $(node --version 2>/dev/null || echo none)); sdk/receipt tests need it" >&2
+    return 1
+}
+
 step environment env_report
 step toolchain-pin check_toolchain_pin
 step ci-scripts check_ci_scripts
 step lint-selftests sh "$here/selftest.sh"
 step spdx "$PY" "$here/spdx-check.py"
 step d3dx9-include "$PY" "$here/d3dx9-include.py"
+if [ -f "$root/sdk/receipt/package.json" ]; then
+    if node_for_receipt; then
+        step receipt-ts receipt_ts
+    elif [ "${VN_CI_REQUIRE_NODE:-0}" = 1 ]; then
+        step receipt-ts node_required
+    else
+        skip receipt-ts "Node >= 22.18 not found ($(node --version 2>/dev/null || echo none))"
+        echo "WARNING: the sdk/receipt verifier tests did NOT run (Node >= 22.18 needed)" >&2
+        if in_actions; then echo "::warning title=tier-0::receipt-ts skipped (no Node >= 22.18)"; fi
+    fi
+fi
 
 if [ -f "$root/Cargo.toml" ]; then
     step fmt cargo fmt --all -- --check
     # shellcheck disable=SC2086
     step clippy cargo clippy --workspace --all-targets $net -- -D warnings
     step tests run_tests
+    if cargo nextest --version >/dev/null 2>&1; then
+        step doctests run_doctests
+    fi
     step cargo-deny run_deny
     if [ "$offline" -eq 1 ]; then
         step arch-lint "$PY" "$here/arch-lint.py" --offline
     else
         step arch-lint "$PY" "$here/arch-lint.py"
+    fi
+    deploy_missing=$(missing_deploy_validators)
+    if [ -z "$deploy_missing" ]; then
+        step deploy-validation deploy_check
+    elif [ "${VN_CI_REQUIRE_DEPLOY:-0}" = 1 ]; then
+        step deploy-validation deploy_validators_required
+    else
+        skip deploy-validation "validators not installed:$deploy_missing; sh tools/ci/install-tools.sh deploy-validators"
+        echo "WARNING: deploy/check.sh --strict did NOT run (missing:$deploy_missing)" >&2
+        if in_actions; then echo "::warning title=tier-0::deploy-validation skipped (missing:$deploy_missing)"; fi
     fi
     if [ "$quick" -eq 1 ]; then
         skip release-build "--quick"
@@ -227,7 +305,7 @@ if [ -f "$root/Cargo.toml" ]; then
         fi
     fi
 elif [ "${VN_CI_ALLOW_NO_WORKSPACE:-0}" = 1 ]; then
-    for s in fmt clippy tests cargo-deny arch-lint release-build dyn-deps; do
+    for s in fmt clippy tests doctests cargo-deny arch-lint deploy-validation release-build dyn-deps; do
         skip "$s" "no root Cargo.toml; VN_CI_ALLOW_NO_WORKSPACE=1"
     done
 else

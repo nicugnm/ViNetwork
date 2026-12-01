@@ -31,6 +31,8 @@ fn call(id: u8) -> ServiceCall {
         attested_record: None,
         fence: None,
         args: BoundedBytes::from_slice(b"{\"sku\":1}").unwrap(),
+        key: None,
+        attempt: 0,
     }
 }
 
@@ -177,9 +179,8 @@ async fn deadlines_pending_bounds_and_link_failure() {
                     "{left:?}"
                 );
                 // A wrong response type is refused locally.
-                let wrong = FenceCheckResult {
-                    admitted: true,
-                    current: None,
+                let wrong = LeaseHolderCheckResult {
+                    verdict: vn_bus::msg::HolderVerdict::Live,
                 };
                 assert!(matches!(
                     m.respond(&wrong, SendMeta::default()),
@@ -223,9 +224,8 @@ async fn deadlines_pending_bounds_and_link_failure() {
             RpcMeta::Request { corr, .. } => corr,
             other => panic!("{other:?}"),
         };
-        let wrong = FenceCheckResult {
-            admitted: true,
-            current: None,
+        let wrong = LeaseHolderCheckResult {
+            verdict: vn_bus::msg::HolderVerdict::Live,
         };
         held[0]
             .link

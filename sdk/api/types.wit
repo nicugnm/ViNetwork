@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // ViNetwork v0 API: shared types (ADR-0006 rev 4.1 §3a; contracts rev 3 §2.5, §5.3).
 /// Types every side shares. No money or item type exists in any vn:* package (contracts F2, D11).
-package vn:types@0.1.0;
+package vn:types@0.1.1;
 
 /// Ids, time, idempotency keys, leases and receipts. Client-safe: no Space, Cell or layer type (L10).
 @since(version = 0.1.0)
@@ -26,12 +26,13 @@ interface core {
   @since(version = 0.1.0)
   type epoch = u64;
 
-  /// Milliseconds: tick-derived for `time.now`, UTC for `time.wall` (SR9).
+  /// Milliseconds: world time (tick × 1000 / 30) for `time.now`, the UTC wall clock for `time.wall` (SR9, ADR-0012 D12).
   /// @vn safe-int
   @since(version = 0.1.0)
   type time-ms = s64;
 
-  /// Simulation tick, `floor((t - t0) * 30)` (C§2.5).
+  /// Simulation tick: monotonic, about 30 per second of running time, skipping ahead at a whole-world restart; not
+  /// `(wall - t0) * 30` and not a unique id (C§2.5, ADR-0012 D12).
   /// @vn safe-int
   @since(version = 0.1.0)
   type tick = u64;

@@ -33,7 +33,7 @@ wire_struct! {
         pub batch: CheckpointBatch,
     }
 }
-bus_message!(CheckpointWrite {
+bus_message!(CheckpointWrite v2 breaking {
     ty: 0x1301,
     max: CHECKPOINT_BATCH_MAX,
     plane: Data,
@@ -170,7 +170,7 @@ wire_struct! {
         pub batch: Option<CheckpointBatch>,
     }
 }
-bus_message!(CheckpointRecovered {
+bus_message!(CheckpointRecovered v2 breaking {
     ty: 0x1304,
     max: CHECKPOINT_BATCH_MAX + 16,
     plane: Data,
@@ -217,7 +217,7 @@ wire_struct! {
         pub batch: Option<CheckpointBatch>,
     }
 }
-bus_message!(CheckpointLatestResult {
+bus_message!(CheckpointLatestResult v2 breaking {
     ty: 0x1306,
     max: CHECKPOINT_BATCH_MAX + 32,
     plane: Control,

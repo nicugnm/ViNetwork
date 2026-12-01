@@ -25,6 +25,8 @@ pub struct MirrorCell {
     pub holder: NodeId,
     /// Lease epoch.
     pub lease_epoch: LeaseEpoch,
+    /// The lease epoch since which the Cell's state is continuous (ADR-0003 §D3 rev 4.2).
+    pub continuity_epoch: LeaseEpoch,
     /// Authority space.
     pub auth_space: AuthSpaceId,
     /// Interior, if any.
@@ -60,6 +62,9 @@ struct State {
     version: u64,
     cells: HashMap<CellId, MirrorCell>,
     partitions: HashMap<u16, LeaseHolder>,
+    /// Per Cell, the highest lease epoch a `CellFenced` named here: every signature under it is dead (H6-11) even
+    /// before the grant that follows the fence reaches this mirror.
+    fenced: HashMap<CellId, LeaseEpoch>,
 }
 
 /// The partition-map mirror. Shared behind an `Arc` by the bus (as its [`LeaseView`]) and the role.
@@ -123,10 +128,12 @@ impl MapMirror {
                     bounds,
                     holder,
                     lease_epoch,
+                    continuity_epoch,
                 } => {
                     let new = MirrorCell {
                         holder: *holder,
                         lease_epoch: *lease_epoch,
+                        continuity_epoch: (*continuity_epoch).min(*lease_epoch),
                         auth_space: *auth_space,
                         interior: *interior,
                         bounds: *bounds,
@@ -186,6 +193,7 @@ impl MapMirror {
             MirrorCell {
                 holder: g.holder,
                 lease_epoch: g.lease_epoch,
+                continuity_epoch: g.continuity_epoch.min(g.lease_epoch),
                 auth_space: g.auth_space,
                 interior: g.interior,
                 bounds: g.bounds,
@@ -193,7 +201,9 @@ impl MapMirror {
         );
     }
 
-    /// Forgets `cell`'s lease if it is still at `lease_epoch` (a local fence).
+    /// Forgets `cell`'s lease if it is still at `lease_epoch` (a local fence: `CellFenced`), and raises the Cell's
+    /// continuity above it at once (ADR-0003 rev 4.2 §D7, H6-11: "fencing kills the lease's signatures"; receivers do
+    /// not wait for the grant that follows).
     pub fn remove(&self, cell: CellId, lease_epoch: LeaseEpoch) {
         let mut st = self.state.write().unwrap_or_else(PoisonError::into_inner);
         if st
@@ -202,6 +212,25 @@ impl MapMirror {
             .is_some_and(|o| o.lease_epoch <= lease_epoch)
         {
             st.cells.remove(&cell);
+        }
+        if st.fenced.len() < MAX_MIRROR_CELLS || st.fenced.contains_key(&cell) {
+            let f = st.fenced.entry(cell).or_insert(lease_epoch);
+            *f = (*f).max(lease_epoch);
+        }
+    }
+
+    /// `cell`'s `continuity_epoch` as this mirror knows it: the current lease's, raised above every lease a
+    /// `CellFenced` named here. `None` if the mirror knows neither.
+    pub fn continuity(&self, cell: CellId) -> Option<LeaseEpoch> {
+        let st = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        let fenced = st
+            .fenced
+            .get(&cell)
+            .map(|f| LeaseEpoch::new(f.get().saturating_add(1)));
+        let mapped = st.cells.get(&cell).map(|c| c.continuity_epoch);
+        match (mapped, fenced) {
+            (Some(m), Some(f)) => Some(m.max(f)),
+            (m, f) => m.or(f),
         }
     }
 
@@ -270,6 +299,7 @@ mod tests {
             bounds: bounds(),
             holder: NodeId::new(holder),
             lease_epoch: LeaseEpoch::new(epoch),
+            continuity_epoch: LeaseEpoch::new(1),
         }
     }
     fn delta(version: u64, base: u64, changes: Vec<MapChange>) -> PartitionMapDelta {
@@ -324,5 +354,64 @@ mod tests {
             NodeId::new(12)
         );
         assert_eq!(m.version(), 11);
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+    use vn_types::{BoundedVec, Vec3};
+
+    fn lease(cell: u32, epoch: u32, continuity: u32) -> MapChange {
+        MapChange::CellLease {
+            cell: CellId::new(cell),
+            auth_space: AuthSpaceId::new(1),
+            interior: None,
+            bounds: Aabb::new(Vec3::ZERO, Vec3::new(64.0, 64.0, 100.0)).unwrap(),
+            holder: NodeId::new(9),
+            lease_epoch: LeaseEpoch::new(epoch),
+            continuity_epoch: LeaseEpoch::new(continuity),
+        }
+    }
+
+    /// ADR-0003 rev 4.2 (H6-11): the map carries each lease's continuity; a planned migration keeps it, and a
+    /// `CellFenced` raises it above the fenced lease at once (before the grant that follows), and a later delta never
+    /// lowers it again.
+    #[test]
+    fn continuity_follows_the_map_and_a_fence_raises_it_at_once() {
+        let m = MapMirror::new();
+        let d = |v: u64, c: Vec<MapChange>| PartitionMapDelta {
+            version: v,
+            base_version: 0,
+            changes: BoundedVec::new(c).unwrap(),
+        };
+        m.apply(&d(1, vec![lease(7, 2, 1)])).unwrap();
+        assert_eq!(m.continuity(CellId::new(7)), Some(LeaseEpoch::new(1)));
+        // Planned migration: lease 3, same continuity.
+        m.apply(&d(2, vec![lease(7, 3, 1)])).unwrap();
+        assert_eq!(m.continuity(CellId::new(7)), Some(LeaseEpoch::new(1)));
+        // A fence of lease 3: everything signed under ≤ 3 is dead now, also while the Cell is not in the map.
+        m.remove(CellId::new(7), LeaseEpoch::new(3));
+        assert!(m.cell(CellId::new(7)).is_none());
+        assert_eq!(m.continuity(CellId::new(7)), Some(LeaseEpoch::new(4)));
+        // The grant after the fence (continuity = the new lease) and a stale delta repeating the old continuity.
+        m.apply(&d(3, vec![lease(7, 4, 4)])).unwrap();
+        assert_eq!(m.continuity(CellId::new(7)), Some(LeaseEpoch::new(4)));
+        m.apply(&d(4, vec![lease(7, 4, 1)])).unwrap();
+        assert_eq!(
+            m.continuity(CellId::new(7)),
+            Some(LeaseEpoch::new(4)),
+            "a fence is never undone by a map entry"
+        );
+        assert_eq!(m.continuity(CellId::new(8)), None);
+    }
+
+    #[test]
+    fn a_continuity_above_its_lease_does_not_decode() {
+        use vn_types::{Decode, Encode, Reader, Writer};
+        let mut w = Writer::new(128);
+        lease(7, 2, 3).encode(&mut w).unwrap();
+        let mut r = Reader::new(w.as_slice());
+        assert!(MapChange::decode(&mut r).is_err());
     }
 }

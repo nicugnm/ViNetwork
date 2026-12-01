@@ -167,6 +167,7 @@ async fn rig(disk: bool, cells: u32) -> (Arc<Rig>, Guard) {
                 bounds: Aabb::new(min, max).unwrap(),
                 holder: PROBE,
                 lease_epoch: LeaseEpoch::new(1),
+                continuity_epoch: LeaseEpoch::new(1),
             }
         })
         .collect();

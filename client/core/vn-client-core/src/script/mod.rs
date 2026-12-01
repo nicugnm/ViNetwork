@@ -5,7 +5,7 @@
 //! | Concern | Where |
 //! |---|---|
 //! | The session: [`ClientScripts::pump`] runs after `ClientCore::pump` in the same frame callback; scripts live exactly as long as the session (`IN_SESSION`), the world's profile comes from `Welcome` | [`ClientScripts::pump`] |
-//! | Resources: the server's `ResourceList` → HTTPS download, signed manifest, per-file hashes, cache; production worlds only from public addresses (contracts §5.12 address rule), dev worlds also from private ones | [`crate::assets`] |
+//! | Resources: the server's `ResourceList` → HTTPS download, signed manifest, per-file hashes, cache; production worlds only from public addresses (contracts §5.12 address rule), dev worlds also from private ones, but only on a host that set its explicit dev flag (W3secu-2: never on the server's word) | [`crate::assets`]; [`ClientScripts::private_origins_allowed`] |
 //! | Bundles: sources only (Luau, and TypeScript compiled to Luau by `vn-tsc`: a `.ts` entry runs its `.luau` output); never bytecode, never `eval` | the runtime's ingestion; [`ClientScripts::load_verified`] |
 //! | Budgets (contracts §5.10): 2 ms per frame soft aggregate, 8 ms per entry hard, 0.1/0.25/1 ms and 8/32/96 MB per class, 3 kills in 60 s suspend; plus an escalation for an entry the interrupt cannot stop | the runtime's ledger; [`ClientScripts::frame`] |
 //! | Client ceiling and native safety classes (contracts §5.12, ADR-0006 §7): server-scope capabilities never bind; never-tier natives never resolve; grantable ones need the operator's approval; consent-gated ones need the player, at most [`consent::MAX_PROMPTS_PER_SESSION`] prompts a session | the runtime's `EffectiveCaps` / `NativeTable`; [`natives`], [`consent`] |
@@ -31,6 +31,7 @@ pub mod natives;
 use core::cell::{Cell, RefCell};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
@@ -54,7 +55,10 @@ use vn_types::{NodeId, ResourceId, WorldId};
 use crate::adapter::GameAdapter;
 use crate::assets::cache::{AssetCache, DEFAULT_MAX_BYTES};
 use crate::assets::verify::{TrustedKeys, VerifiedManifest, VerifyLimits};
-use crate::assets::{AssetConfig, AssetPipeline, Fetch, FetchJob, FetchOutcome, HttpsFetch};
+use crate::assets::{
+    AssetConfig, AssetPipeline, Fetch, FetchJob, FetchOutcome, HttpsFetch, PrivateOrigins,
+    private_origin_allowed,
+};
 use crate::scriptwire::{ResourceList, ScriptEvent};
 use crate::session::{ClientCore, ConnState, PumpInput, PumpOutput};
 
@@ -92,8 +96,15 @@ pub const LOG_POLLS_PER_S: u64 = 4;
 pub struct ScriptsConfig {
     /// Ed25519 keys trusted to sign asset manifests (the world's operator build key, contracts §5.7).
     pub trusted_manifest_keys: Vec<[u8; 32]>,
-    /// PEM trust anchors for the assets origin; `None` = the web PKI roots.
+    /// PEM trust anchors for the assets origin; `None` = the web PKI roots. They decide which certificates are
+    /// trusted, never which addresses may be dialled.
     pub tls_roots_pem: Option<Vec<u8>>,
+    /// The host's explicit dev flag (W3secu-2; `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS` in the C ABI): a world
+    /// whose `Welcome` announces the dev profile may serve its assets from a loopback, private or link-local origin.
+    /// Set it only in development hosts pointed at a dev world (`vn-mock-client --dev-server` / `--server`), never
+    /// from anything a server sends. `false` keeps every asset download on public addresses, whatever the server
+    /// claims and whatever `tls_roots_pem` pins.
+    pub allow_private_dev_origins: bool,
     /// Local cache directory; `None` = no cache.
     pub cache_dir: Option<PathBuf>,
     /// The world (consent records are per world).
@@ -110,6 +121,8 @@ impl core::fmt::Debug for ScriptsConfig {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ScriptsConfig")
             .field("keys", &self.trusted_manifest_keys.len())
+            .field("pinned_roots", &self.tls_roots_pem.is_some())
+            .field("allow_private_dev_origins", &self.allow_private_dev_origins)
             .field("cache_dir", &self.cache_dir)
             .field("world_id", &self.world_id)
             .finish_non_exhaustive()
@@ -384,6 +397,10 @@ pub struct ClientScripts {
     natives: Option<Rc<AdapterNatives>>,
     natives_dropped: u64,
     profile: Profile,
+    /// The host's explicit dev flag ([`ScriptsConfig::allow_private_dev_origins`]).
+    host_dev_origins: bool,
+    /// The game server's address as this client sees it, fixed at the start of the session (W3secu-2).
+    game_server: Option<IpAddr>,
     resources: BTreeMap<ResourceId, Res>,
     order: Vec<ResourceId>,
     consent: ConsentFlow,
@@ -432,11 +449,18 @@ impl ClientScripts {
         if trusted.is_empty() {
             return Err(ScriptError::Config("no trusted manifest keys".into()));
         }
+        // W3secu-2: the transport dials private origins only on the host's explicit flag, never because roots are
+        // pinned or a server says `dev`.
         let fetch: Box<dyn Fetch> = match cfg.fetch {
             Some(f) => f,
             None => Box::new(
                 HttpsFetch::new(cfg.tls_roots_pem.as_deref())
-                    .map_err(|e| ScriptError::Config(e.to_string()))?,
+                    .map_err(|e| ScriptError::Config(e.to_string()))?
+                    .with_private_origins(if cfg.allow_private_dev_origins {
+                        PrivateOrigins::DevJobs
+                    } else {
+                        PrivateOrigins::Never
+                    }),
             ),
         };
         let cache = match &cfg.cache_dir {
@@ -466,6 +490,8 @@ impl ClientScripts {
             natives: None,
             natives_dropped: 0,
             profile: Profile::Production,
+            host_dev_origins: cfg.allow_private_dev_origins,
+            game_server: None,
             resources: BTreeMap::new(),
             order: Vec::new(),
             consent: ConsentFlow::new(cfg.world_id, &cfg.world_name),
@@ -535,6 +561,8 @@ impl ClientScripts {
                 self.in_session = true;
                 let dev = core.profile() == Some(vn_proto::control::Profile::Dev);
                 self.set_profile(dev);
+                // The address this client talks to, never an address the server reports (W3secu-2).
+                self.game_server = core.server_addr().map(|a| a.ip());
             }
             if let Ok(mut w) = self.world_view.try_borrow_mut() {
                 w.player = core.session();
@@ -594,6 +622,7 @@ impl ClientScripts {
         self.exec = None;
         self.natives = None;
         self.profile = Profile::Production;
+        self.game_server = None;
         self.consent.new_session();
         if self.indicator != 0 {
             let _ = self.slot.with(|a| a.consent_indicator(0));
@@ -614,6 +643,18 @@ impl ClientScripts {
         }
         self.profile = p;
         true
+    }
+
+    /// Whether this session's asset downloads ask for private origins (W3secu-2, contracts §5.12 address rule):
+    /// [`crate::assets::private_origin_allowed`] of the world's profile (the server's word), the host's dev flag and
+    /// the game server's address as this client sees it. Production worlds never do; a dev claim alone never does.
+    /// The HTTPS transport honours the request only under the host flag ([`PrivateOrigins`]).
+    pub fn private_origins_allowed(&self) -> bool {
+        private_origin_allowed(
+            self.profile == Profile::Dev,
+            self.host_dev_origins,
+            self.game_server,
+        )
     }
 
     /// Queues a client command (`/say hello` → `run_command("say", ["hello"])`) for the next scripted frame: the
@@ -742,8 +783,7 @@ impl ClientScripts {
                 resource: e.name.clone(),
                 manifest: e.manifest,
                 origin: list.origin.clone(),
-                // Production worlds serve assets from public addresses only (contracts §5.12 address rule).
-                allow_private: self.profile == Profile::Dev,
+                allow_private: self.private_origins_allowed(),
             };
             let status = match self.assets.submit(job) {
                 Ok(()) => ResourceStatus::Fetching,

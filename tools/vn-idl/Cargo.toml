@@ -26,11 +26,12 @@ path = "src/main.rs"
 # Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT (crates.io 2026-11-29; ADR-0006 W10, D10);
 # deny.toml allows both arms, so no exception is needed.
 wit-parser = { workspace = true }
+# The IR, tags, case rules, validator and plugin schema hash (re-exported as vn_idl::{ir, tags, names, validate});
+# it also computes the `sha256:` digests of api.lock.json, digests.json and plugin schema hashes.
+vn-idl-ir = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 semver = { workspace = true }
-# api.lock.json schema hashes and digests.json (MIT OR Apache-2.0).
-sha2 = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
 

@@ -5,14 +5,20 @@
 //!   components and state records), the module `require("@gen/<resource>")` loads on every side;
 //! - `events.json` (`vn_runtime_core::declared`, format `vn-events/1` `[INVENTED]`): every `@vn net-event` record with
 //!   its direction, rate, burst, size and field validators, which the server's executors, the gateway and the client
-//!   core read so they all validate the same declarations.
+//!   core read so they all validate the same declarations;
+//! - `schema.json` (`vn_idl::bundle`, format `vn-schema/1` `[INVENTED]`; ADR-0006 revision 4.2): the package's IR
+//!   fragment with its service declarations (`callers`, `mutating`, `fenced`, `receipt=`, `receipt-bind`), argument
+//!   types and tags and record ordinals, from which the service runtime reads declarations and validators. It retires
+//!   the interim `services.json`. [`check_services`] holds it against the manifest's `[sides.service.<name>]` tables.
 //!
 //! Field types the runtime's validators cannot express yet (vectors, variants, tuples, flags, 64-bit integers outside
 //! the safe range without `range=`) are refused here with a build error naming the field, rather than shipped
 //! unvalidated.
 
+use vn_idl::bundle::{Placement as WitPlacement, SchemaFile};
 use vn_idl::codegen::model::{Constraints, Grants, effective};
 use vn_idl::ir::{Api, Index, Interface, Package, Ty, TypeDef, TypeKind};
+use vn_runtime_core::manifest::{Manifest, Placement};
 use vn_runtime_core::schema::{Direction, EventSchema, Field, FieldType, RecordSchema};
 
 /// Largest safe integer (2^53 − 1).
@@ -29,6 +35,8 @@ pub struct SchemaOut {
     pub glue: String,
     /// The declared net events, in WIT order.
     pub events: Vec<EventSchema>,
+    /// `schema.json`: the package's IR fragment and its service declarations.
+    pub schema: SchemaFile,
 }
 
 impl SchemaOut {
@@ -66,11 +74,86 @@ pub fn compile(api: &Api, grants: &Grants) -> Result<Option<SchemaOut>, String> 
             }
         }
     }
+    let schema = vn_idl::schema_file(api, &p.name).map_err(|e| format!("schema.json: {e}"))?;
     Ok(Some(SchemaOut {
         module,
         glue,
         events,
+        schema,
     }))
+}
+
+/// The manifest's service sides against the schema's `@vn service` interfaces (the declarations the service runtime
+/// reads from `schema.json`): the same names, and the same placement and key kind where the WIT states them. Every
+/// finding is a build error: a service side without declarations cannot be served.
+pub fn check_services(manifest: &Manifest, schema: Option<&SchemaFile>) -> Vec<String> {
+    let mut errors = Vec::new();
+    let decls = schema.map(SchemaFile::services).unwrap_or_default();
+    for (name, side) in &manifest.services {
+        let Some(d) = decls.iter().find(|d| d.name == *name) else {
+            errors.push(match schema {
+                Some(_) => format!(
+                    "[sides.service.{name}] has no `@vn service` interface `{name}` in the schema; its methods \
+                     (callers, mutating, fenced, receipt=) are declared there (ADR-0006 revision 4.2)"
+                ),
+                None => format!(
+                    "[sides.service.{name}] needs a schema: declare a `@vn service` interface `{name}` with its methods \
+                     (callers, mutating, fenced, receipt=) and name the file in the manifest's `schema`"
+                ),
+            });
+            continue;
+        };
+        match (&d.placement, &side.placement) {
+            (WitPlacement::Unspecified, _) | (WitPlacement::Singleton, Placement::Singleton) => {}
+            (WitPlacement::Keyed { key }, Placement::Keyed { key: kind }) => {
+                let base = key.as_ref().and_then(|r| {
+                    schema.and_then(|s| {
+                        let ix = Index::new(&s.api);
+                        let def = ix.ty(r)?;
+                        Some(match &def.kind {
+                            TypeKind::Alias { target } => ix.unalias(target).0.clone(),
+                            _ => Ty::Named { r#ref: r.clone() },
+                        })
+                    })
+                });
+                let wit_kind = match &base {
+                    Some(Ty::String) => Some("string"),
+                    Some(t) if t.is_int() => Some("safe-int"),
+                    Some(_) => None,
+                    // An unresolved `key=` is a lint error already reported.
+                    None => Some(kind.as_str()),
+                };
+                if wit_kind != Some(kind.as_str()) {
+                    errors.push(format!(
+                        "[sides.service.{name}] key = \"{kind}\" but `{}` is keyed by {}",
+                        d.interface,
+                        base.as_ref().map_or_else(|| "?".to_owned(), Ty::canonical)
+                    ));
+                }
+            }
+            (w, m) => errors.push(format!(
+                "[sides.service.{name}] placement is {} but `{}` declares {}",
+                match m {
+                    Placement::Singleton => "singleton",
+                    Placement::Keyed { .. } => "keyed",
+                },
+                d.interface,
+                match w {
+                    WitPlacement::Singleton => "placement=singleton",
+                    _ => "placement=keyed",
+                }
+            )),
+        }
+    }
+    for d in &decls {
+        if !manifest.services.contains_key(&d.name) {
+            errors.push(format!(
+                "`{}` is a `@vn service` but the manifest has no [sides.service.{}]",
+                d.interface, d.name
+            ));
+        }
+    }
+    errors
 }
 
 fn parse_rate(s: &str) -> Option<u32> {
@@ -261,7 +344,7 @@ mod tests {
     #[test]
     fn net_events_compile_to_runtime_declarations_and_glue() {
         let a = api(
-            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.1.0.{player-id};\n\
+            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.1.1.{player-id};\n\
              /// @vn net-event dir=client->sim rate=2/s burst=4 max-bytes=64\n  record say {\n    /// @vn max-len=40\n    text: string,\n\
                  /// @vn range=0..3\n    pick: u8,\n  }\n\
              /// @vn net-event dir=sim->client max-bytes=96\n  record line {\n    who: player-id,\n    loud: option<bool>,\n  }\n\
@@ -303,10 +386,103 @@ mod tests {
         );
     }
 
+    /// A manifest with the service sides `services` (`name`, `placement`, `key`).
+    fn manifest(services: &[(&str, &str, Option<&str>)]) -> Manifest {
+        let mut t = String::from(
+            "[resource]\nname = \"acme-app\"\nversion = \"0.1.0\"\napi = \"0.1\"\nschema = \"schema.wit\"\n\
+             [sides.sim]\nentry = \"src/sim/main.luau\"\n",
+        );
+        for (name, placement, key) in services {
+            t.push_str(&format!(
+                "[sides.service.{name}]\nentry = \"src/service/{name}.luau\"\nplacement = \"{placement}\"\n"
+            ));
+            if let Some(k) = key {
+                t.push_str(&format!("key = \"{k}\"\n"));
+            }
+        }
+        Manifest::parse(&t).unwrap()
+    }
+
+    const SERVICES: &str = "package acme:app@0.1.0;\n\
+         /// @vn service placement=keyed key=order-id\ninterface orders {\n  /// @vn max-len=32\n  type order-id = string;\n\
+           /// @vn mutating callers=self-sim,dependents\n  /// @vn param=n range=1..9\n  place: async func(id: order-id, n: u8);\n\
+           /// @vn callers=self\n  peek: async func(id: order-id) -> u8;\n}\n\
+         /// @vn service placement=singleton\ninterface clock {\n  /// @vn callers=any-resource\n  now: async func() -> u32;\n}\n";
+
+    #[test]
+    fn schema_json_carries_the_service_declarations() {
+        let a = api(SERVICES);
+        let out = compile(&a, &Grants::all()).unwrap().unwrap();
+        let file = &out.schema;
+        assert_eq!(file.package, "acme:app");
+        let decls = file.services();
+        let names: Vec<&str> = decls.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["orders", "clock"]);
+        let place = &decls[0].methods[0];
+        assert_eq!(place.path, "acme:app/orders#place");
+        assert_eq!(place.callers, vec!["self-sim", "dependents"]);
+        assert!(place.mutating && !place.fenced);
+        // The file the bundle carries reads back to the same declarations.
+        let back = SchemaFile::parse(file.to_json().unwrap().as_bytes()).unwrap();
+        assert_eq!(back.services(), decls);
+        let ok = manifest(&[
+            ("orders", "keyed", Some("string")),
+            ("clock", "singleton", None),
+        ]);
+        assert_eq!(check_services(&ok, Some(file)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn service_sides_must_match_their_declarations() {
+        let a = api(SERVICES);
+        let file = compile(&a, &Grants::all()).unwrap().unwrap().schema;
+        let one = |m: &Manifest, schema: Option<&SchemaFile>, want: &str| {
+            let e = check_services(m, schema);
+            assert!(e.iter().any(|x| x.contains(want)), "{want}: {e:?}");
+        };
+        // A WIT service the manifest lacks, and a manifest service the WIT lacks.
+        one(
+            &manifest(&[("orders", "keyed", Some("string"))]),
+            Some(&file),
+            "`acme:app/clock` is a `@vn service` but the manifest has no [sides.service.clock]",
+        );
+        one(
+            &manifest(&[
+                ("orders", "keyed", Some("string")),
+                ("clock", "singleton", None),
+                ("extra", "singleton", None),
+            ]),
+            Some(&file),
+            "[sides.service.extra] has no `@vn service` interface `extra`",
+        );
+        // Service sides without a schema have no declarations.
+        one(
+            &manifest(&[("clock", "singleton", None)]),
+            None,
+            "[sides.service.clock] needs a schema",
+        );
+        // Placement and key kind.
+        one(
+            &manifest(&[("orders", "singleton", None), ("clock", "singleton", None)]),
+            Some(&file),
+            "[sides.service.orders] placement is singleton but `acme:app/orders` declares placement=keyed",
+        );
+        one(
+            &manifest(&[
+                ("orders", "keyed", Some("safe-int")),
+                ("clock", "singleton", None),
+            ]),
+            Some(&file),
+            "[sides.service.orders] key = \"safe-int\" but `acme:app/orders` is keyed by string",
+        );
+        // No services anywhere: nothing to check.
+        assert!(check_services(&manifest(&[]), None).is_empty());
+    }
+
     #[test]
     fn unsupported_event_fields_are_build_errors() {
         let a = api(
-            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.1.0.{vec3};\n\
+            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.1.1.{vec3};\n\
              /// @vn net-event dir=sim->client max-bytes=96\n  record at {\n    pos: vec3,\n  }\n}\n",
         );
         let e = compile(&a, &Grants::all()).unwrap_err();

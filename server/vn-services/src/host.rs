@@ -254,10 +254,20 @@ impl ServiceHost {
             self.stats.dedupe_hits = self.stats.dedupe_hits.saturating_add(1);
             return Submitted::InFlight;
         }
+        if call.attempt >= 1 {
+            // A retry of a call this host does not know: its first attempt may have run before a restart (P3).
+            self.stats.refused = self.stats.refused.saturating_add(1);
+            return Submitted::Done(Err(ServiceError::UnknownRetry));
+        }
         if self.dedupe.behind(&call.call_id) {
             // Possibly ran and was evicted from the table: refused, never applied twice (P3).
             self.stats.refused = self.stats.refused.saturating_add(1);
             return Submitted::Done(Err(ServiceError::BehindDedupeWatermark));
+        }
+        if self.dedupe.full_with(self.inflight.len().saturating_add(1)) {
+            // A full table refuses new calls instead of evicting a remembered result (P3).
+            self.stats.refused = self.stats.refused.saturating_add(1);
+            return Submitted::Done(Err(ServiceError::Overloaded));
         }
         match self.check(&call, now) {
             Ok(partition) => self.enqueue(call, partition, now),

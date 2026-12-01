@@ -224,6 +224,11 @@ impl<'a> Gen<'a> {
                 Some(target) => self.enc(cur, target, x, payload, d),
                 None => format!("rt::ToVal::to_val({x})"),
             },
+            // A resource handle travels as its node-local representation; the glue turns it into the script's
+            // object (`prelude.resource`), e.g. the live `pending-join` of `vn:connect/hooks#on-request` (J3).
+            Ty::Own { .. } => format!("rt::ToVal::to_val({x})"),
+            // `x` references a `&Handle` parameter.
+            Ty::Borrow { .. } => format!("rt::ToVal::to_val(&**{x})"),
             _ => "rt::Val::Nil".into(),
         }
     }

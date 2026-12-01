@@ -49,6 +49,9 @@ seccompiler = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# m3_plugins: the pinned IR of the plugin-rust template (WIT front end) and the library's SHA-256 pin.
+vn-idl = { workspace = true }
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

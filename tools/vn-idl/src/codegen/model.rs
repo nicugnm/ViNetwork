@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{Api, Function, Index, Interface, Package, Ty, TypeDef, TypeKind, TypeRef, World};
 use crate::names;
-use crate::tags::{Range, Tags};
+// Moved to the runtime crate with the validator that uses them; re-exported under their old paths.
+pub use vn_idl_ir::constraints::{Constraints, effective};
 
 /// One script-facing namespace: functions from one or more interfaces (`@vn namespace=` merges).
 pub struct Namespace<'a> {
@@ -139,6 +140,27 @@ pub fn handler_target<'a>(index: &Index<'a>, i: &Interface, f: &Function) -> Opt
         format!("{pkg}/{iface}")
     };
     index.iface(&path)?.find_function(func)
+}
+
+/// The framework interfaces whose types the shared typings modules (`@vn/types`, the `.d.luau` type blocks) declare:
+/// every `vn:*` interface except unstable ones that no world imports or exports. Those have no script surface yet,
+/// and their type names would otherwise collide with the interfaces they are staged to replace (train 0.1.1 stages
+/// `vn:runtime/commands` beside the deprecated `vn:mgmt/commands`; both declare `command-name`), renaming public
+/// type names (`CommandName` -> `CommandsCommandName`) or declaring one twice.
+pub fn framework_interfaces(api: &Api) -> Vec<&Interface> {
+    let bound: BTreeSet<&str> = api
+        .packages
+        .iter()
+        .flat_map(|p| p.worlds.iter())
+        .flat_map(|w| w.imports.iter().chain(w.exports.iter()))
+        .map(|wi| wi.iface.as_str())
+        .collect();
+    api.packages
+        .iter()
+        .filter(|p| p.framework)
+        .flat_map(|p| p.interfaces.iter())
+        .filter(|i| i.gate.unstable_feature().is_none() || bound.contains(i.path.as_str()))
+        .collect()
 }
 
 /// The `vn:api` side worlds in [`crate::SIDES`] order.
@@ -347,56 +369,6 @@ pub fn schema_kind(t: &TypeDef) -> Option<&'static str> {
     ["net-event", "component", "state", "ui-message"]
         .into_iter()
         .find(|k| t.tags.has(k))
-}
-
-/// Value constraints at one position: the position's own tags plus every alias on the way.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Constraints {
-    pub ranges: Vec<Range>,
-    pub max_len: Option<u64>,
-    pub finite: bool,
-    pub allow_nonfinite: bool,
-}
-
-impl Constraints {
-    pub fn from_tags(tags: &[&Tags]) -> Constraints {
-        let mut c = Constraints::default();
-        for t in tags {
-            if let Some(Ok(r)) = t.range() {
-                c.ranges.push(r);
-            }
-            if let Some(Ok(n)) = t.max_len() {
-                c.max_len = Some(c.max_len.map_or(n, |m| m.min(n)));
-            }
-            c.finite |= t.has("finite");
-            c.allow_nonfinite |= t.has("allow-nonfinite");
-        }
-        c
-    }
-    pub fn is_empty(&self) -> bool {
-        self.ranges.is_empty() && self.max_len.is_none() && !self.finite && !self.allow_nonfinite
-    }
-    /// The intersection of all ranges.
-    pub fn range(&self) -> Option<Range> {
-        let mut it = self.ranges.iter();
-        let first = *it.next()?;
-        Some(it.fold(first, |a, b| Range {
-            min: a.min.max(b.min),
-            max: a.max.min(b.max),
-        }))
-    }
-}
-
-/// Unalias `ty` and gather constraints from `own` tags plus the aliases passed through.
-pub fn effective<'a>(
-    index: &Index<'a>,
-    ty: &'a Ty,
-    own: &'a Tags,
-) -> (&'a Ty, Constraints, Vec<&'a TypeDef>) {
-    let (base, aliases) = index.unalias(ty);
-    let mut tags: Vec<&Tags> = vec![own];
-    tags.extend(aliases.iter().map(|a| &a.tags));
-    (base, Constraints::from_tags(&tags), aliases)
 }
 
 /// Header comment lines shared by all generated files.

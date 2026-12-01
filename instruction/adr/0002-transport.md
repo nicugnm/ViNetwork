@@ -1,7 +1,9 @@
 # ADR-0002: Transport — client ↔ edge (relay, gateway, front) and intra-cluster
 
-- Status: **Proposed** (revision 4.1). Stays Proposed until the §D11 gate passes and security-engineer gives the round-4
+- Status: **Proposed** (revision 4.2). Stays Proposed until the §D11 gate passes and security-engineer gives the round-4
   T4 sign-off, which needs `spec/threat-model.md` v0 (contracts §5.19).
+- Revision 4.2 (2026-12-01): §D9 follows the authority ruling in ADR-0003 "Revision 4.2" (frame header, receiver
+  table, link definition, fetch claim); accepted by chief-architect with that ruling.
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
   `reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
 - Reviews: r1 `reviews/2026-11-28-review-0001-0006.md`, r2 `reviews/2026-11-28-review-r2.md`, r3
@@ -319,8 +321,12 @@ builds below the TUF-signed floor (ADR-0001 §5) with `DENIED{update_required}`.
 
 ### D9 Intra-cluster transport (contracts §3.3, §3.4)
 - **Bus data plane:** one connection per ordered (publisher, subscriber) pair, one message per (cell, subscriber, tick),
-  per-link FIFO: `| len u32 | type u16 | ver u8 | flags u8 | tick u64 | cell u32 | lease_epoch u32 | traceparent 25 B
-  | body |` inside TLS. Cross-host TCP + TLS 1.3 mTLS (rustls), `TCP_NODELAY`, 4 MB buffers; same host UDS with the
+  per-link FIFO: `| len u32 | type u16 | ver u8 | flags u8 | tick u64 | cell u32 | lease_epoch u32 | to_cell u32 |
+  to_lease_epoch u32 | traceparent 25 B | body |` inside TLS (57-byte header). ⟨rev 4.2, H6-6⟩ `to_*` is the
+  **receiver's** (cell, lease_epoch) on every Cell-to-Cell frame and zero elsewhere; a node that does not hold exactly
+  that lease drops the frame (counted, no security event), so a replacement never receives its predecessor's frames.
+  A sender takes the lease epoch from its map for an Offer, from the Offer for its follow-ups, and from the frame it
+  answers for a reply. Cross-host TCP + TLS 1.3 mTLS (rustls), `TCP_NODELAY`, 4 MB buffers; same host UDS with the
   same mTLS over supervisor-passed descriptors (ADR-0001 I5); a shared-memory ring only within one world after a
   verified handshake (B6, B10). Certificates come from the `ca` child (≤24 h; children per spawn) with (world, node,
   roles, domain); receivers check role and domain and drop deny-listed certificates (B11).
@@ -331,10 +337,10 @@ builds below the TUF-signed floor (ADR-0001 §5) with `DENIED{update_required}`.
 | Message | Sender | Receiver checks |
 |---|---|---|
 | ClientBatch (owner updates, claims, events, receipts) | gateway | session bound to it (T12); owner updates only for entities the session owns |
-| Offer, Accept, Have, Refused, Query | cell-worker | lease current; **pair continuity**: Offer carries k and the source's signature over its digest, the target issues exactly k + 1, the source accepts only Accept/Have(k + 1) |
+| Offer, Accept, Have, Refused, Defer, Query, Commit, Cancelled ⟨rev 4.2⟩ | cell-worker | sender lease current; frame addressed to the receiver's lease; **pair continuity**: the Offer carries k, the target (cell, lease_epoch), an `attempt` and the source's signature over its digest, plus the source's proof for k (valid, not dead); the target issues exactly k + 1; every answer names (e, k, attempt) and counts only for the receiver's own outstanding or recorded attempt; a Commit verifies as the source's signature over the Offer digest; Cancelled counts only against an arrival without Commit |
 | DamageIntent, AreaDamageIntent, ClaimQuery, Ghost (seen entity) | cell-worker | lease current; sender = the (source) entity's current authority in the receiver's verified view; area receivers apply the source's visibility (V5) |
-| AuthorityChanged{entity, epoch, holder, previous, link}, RESYNC keyframes | cell-worker | accept only if epoch = last_known + 1, `previous` = last known holder, dilated bounds + reachability pass **and** `link` verifies (previous holder's signed Offer digest naming the sender, or a cm decision id); else the gap rule |
-| AuthorityRecord (fetch answer), AuthorityQuery | cell-manager only, signed | record answers this receiver's fetch; holder lease_epoch current; Cells answer AuthorityQuery only from `cm` |
+| AuthorityChanged{entity, epoch, holder, previous, link}, RESYNC keyframes | cell-worker | accept only if epoch = last_known + 1, `previous` = last known holder, dilated bounds + reachability pass **and** `link` verifies: ⟨rev 4.2⟩ a **committed link** (Offer header + the previous holder's Commit signature) for epoch last_known, signed under the lease the receiver knows, naming the sender's (cell, lease_epoch), not dead, and, if it carries a decision id, bound by the cm's decision record; else the gap rule |
+| AuthorityRecord (fetch answer), AuthorityQuery | cell-manager only, signed | record answers this receiver's fetch; holder lease_epoch current; Cells answer AuthorityQuery only from `cm`, ⟨rev 4.2⟩ with the proof of the epoch they state |
 | Spawn or Ghost of an unseen entity | cell-worker | id from a block granted to the sender's node within its issue window + 2 s (§2.5); position inside the sender's bounds |
 | Resolve | cell-manager, signed | entity matches; winner = sender; winner lease_epoch = sender's current; epoch > last_known; decision id unseen |
 | Leases, heartbeat acks, partition map, layer table, PlaceDecision, fence, fenced-lease records, certificate deny-list | cell-manager | role certificate; monotonic version |
@@ -345,17 +351,24 @@ builds below the TUF-signed floor (ADR-0001 §5) with `DENIED{update_required}`.
 - **+1 checks and gap rule (A3).** *Dilated bounds:* the sender's lease bounds, dilated by the entity's hysteresis H
   and, in approach strips, by the 300 m deferral allowance (ADR-0003 §D5-§D6). *Reachability:* ≤ v_max × elapsed ×
   1.1 + H from the last verified position; discontinuous moves (Space change, teleport, interior or Instance) need the
-  cm decision id instead. *Link:* the previous holder's Ed25519 signature (child certificate key, from the signed
-  membership) over the Offer digest naming the sender, or a decision id from the cm's signed decision stream. A gap
-  is anything the +1 path does not accept: a larger epoch, an unseen entity, an unknown `previous`, a failed check or
-  >2 s without an update [INVENTED]. The receiver keeps its last verified record, treats the entity as unknown and
-  sends `AuthorityFetch{e, anchor}` to the cell manager, which answers with a signed `AuthorityRecord` (ADR-0003 §D7);
+  cm decision instead. *Link* ⟨rev 4.2, H6-2, H6-3, H6-11, H6-12⟩: the previous holder's **Commit** — its Ed25519
+  signature (child certificate key, from the signed membership) under the commit domain over the Offer digest
+  (entity, k, source cell and lease_epoch, target cell and lease_epoch, decision id, attempt) — which the source
+  signs only when it gives the entity up. The link must name the sender's own lease, come from a lease that is not
+  below the source Cell's `continuity_epoch` (else it is dead) and, for a discontinuous move, carry a decision id
+  whose record binds (entity, k, source lease, target cell). A bare Offer signature or a bare decision id is not a
+  link. A gap is anything the +1 path does not accept: a larger epoch, an unseen entity, an unknown `previous`, a
+  failed check, a dead link or >2 s without an update [INVENTED]. The receiver keeps its last verified record,
+  treats the entity as unknown and sends `AuthorityFetch{e, anchor, claim}` — the claim being the (holder, epoch,
+  link) that caused the gap — to the cell manager, which answers with a signed `AuthorityRecord` (ADR-0003 §D7);
   fetches are coalesced per entity and rate-limited per receiver, and a (cell, lease_epoch) newer than the receiver's
-  map waits ≤1 s for the map delta. **Gaps and fetches never raise security events**; only pair-rule violations,
-  invalid links, claims a record refutes, failed Resolves and deny-listed certificates do. A single Byzantine holder
-  cannot capture an entity it never held; colluding holders stay inside their dilated bounds (RES-18). Cost: ≈675
-  signed Offers/s world-wide at 50k and one verification per subscriber per AuthorityChanged [ASSUMED small; N2
-  measures].
+  map waits ≤1 s for the map delta. **Gaps and fetches never raise security events**, nor do stale answers or frames
+  for another lease; only pair-rule violations, invalid links, claims a record refutes, failed Resolves, equivocation
+  proofs and deny-listed certificates do. A single Byzantine holder cannot capture an entity it never held;
+  colluding holders stay inside their dilated bounds (RES-18). Cost ⟨rev 4.2⟩: ≈1,040 transfers/s world-wide at 50k
+  (handoffs and Space changes), each with two source signatures (Offer, Commit) and two target verifications; still
+  one verification per subscriber per AuthorityChanged, because the Commit covers the header; +8 bytes per bus frame
+  [computed; N2 measures].
 - **Control plane** (gRPC over the same mTLS; B11): cell and fenced leases only to `cell-worker`, partitions only to
   `services`, `Resolve`, `AuthorityRecord` and `AuthorityQuery` only from `cell-manager`, signing only via `ca`;
   relays have none. One heartbeat per node per second renews all its leases (≈200 nodes at 50k, ADR-0003 §D3);
@@ -453,3 +466,15 @@ Paragraph fixes from `reviews/2026-11-29-review-r4.md` (no new design round).
 | RED4-3 / SEC4-5 (major) F-2 | §D3 proof-of-possession resume (`rk` under the identity proof, signed nonce, rotating key), nonce- and audience-bound proofs, runbook rotation; TMR-6; M2 gate |
 | SEC4-1 / RED4-15 receipts | §D3 per-gateway keys, signed audience, UTC `exp`, pinned attestation root, bound-gateway and bound-argument checks; `client->service` receipts (F-5) |
 | SEC4-14 DNS-01 credential | §D3 key table: never in `front` (where it lives is still open, M3) |
+
+## Revision 4.2 — 2026-12-01
+Edits by chief-architect with the ruling on the TLA+ findings (ADR-0003 "Revision 4.2"); only §D9 changed.
+
+| Finding | Resolution in §D9 |
+|---|---|
+| H6-6, H6-12 frames routed by CellId; a replacement replays its predecessor's link | bus header 49 → 57 bytes with the receiver's (cell, lease_epoch) on Cell-to-Cell frames; the Offer digest names the target lease |
+| H6-1 answers do not name the attempt | receiver-table row 2: `attempt` in the digest and in every answer; new Defer, Commit, Cancelled in the row |
+| H6-2, H6-3 bare Offer or bare decision id as link | link = committed link; decision id only on it, bound by the cm record |
+| H6-4, H6-5 bare or stale `Holder` certified | `AuthorityQuery` answers carry proofs; `AuthorityFetch` carries the claim |
+| H6-11 signatures of a fenced lease | dead-link rule in the link definition and the gap list |
+| Version | changed bus types at schema version 2 without a version-1 reader (clean break before the first release); VNP `protocol_id` unchanged |

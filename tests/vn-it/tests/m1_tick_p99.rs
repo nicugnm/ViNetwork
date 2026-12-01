@@ -177,7 +177,11 @@ async fn bots_run(mode: Mode, bots: usize, workers: usize, secs: u64, rss_every:
         lost.is_empty() && dup.is_empty(),
         "lost {lost:?} dup {dup:?}"
     );
-    assert_eq!(c.routes.misrouted, 0, "misrouted owner updates");
+    assert_eq!(
+        c.routes.misrouted, 0,
+        "misrouted owner updates: {:#?}",
+        c.misroutes
+    );
     assert!(
         c.routes.in_flight <= c.transfers * vn_it::cluster::IN_FLIGHT_TICKS,
         "updates routed to an old holder: {} for {} transfers",

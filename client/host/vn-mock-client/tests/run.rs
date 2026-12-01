@@ -152,6 +152,11 @@ fn a_client_resource_runs_in_the_mock_client_and_receives_the_server_event() {
         stderr.contains("serving resource hello-client (2 files)"),
         "{stderr}"
     );
+    // The double's assets origin is on loopback: the dev-server mode sets the host's dev flag (W3secu-2).
+    assert!(
+        stderr.contains("private assets origins of dev worlds: allowed (dev/loopback mode)"),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("script hello-client: hello from vn-mock-client echo=42 entities>=true"),
         "{stderr}"

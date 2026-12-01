@@ -32,9 +32,11 @@ const TEMPLATES: &[(&str, &str, bool)] = &[
 /// (ADR-0001 §2, ADR-0006 §5 M3) build a shared library with cargo or CMake, not a resource bundle, so
 /// `vn build`/`check`/`verify` do not apply; their own gates are `cargo test -p acme-garage-plugin` (Rust), the
 /// template's ctest smoke and fuzz replays (C++), and vn-idl's `plugin_templates_are_fresh` (generated files match the
-/// WIT). `vn new` currently embeds every template directory, so it also offers these as plain copies (no placeholders,
-/// and the Rust template's path dependencies resolve only inside this repository); their round trip here is
-/// `plugin_templates_copy_through_vn_new`. Making `vn new` plugin-aware (or leaving plugins out of it) is vn-cli work.
+/// WIT). `vn new` writes them as standalone projects built against the located SDK (`template::adapt_plugin`): every
+/// file as is except the in-repository relative SDK paths, which point at the SDK by absolute path, plus a
+/// `[workspace]` table and the SDK's `Cargo.lock` for the Rust crate (`plugin_templates_become_standalone_projects_
+/// through_vn_new`); `plugin_projects_from_vn_new_build_and_test_outside_the_repository` (ignored: cargo and CMake
+/// builds, `tests/ci/exit-suites.sh plugins`) builds and tests both copies outside the repository.
 const NOT_VN_NEW: &[(&str, &str)] = &[
     (
         "plugin-cpp",
@@ -684,35 +686,160 @@ fn every_template_and_example_has_a_round_trip() {
     }
 }
 
-/// The plugin templates' round trip through `vn new` (see NOT_VN_NEW): when `vn new` offers them, it must write every
-/// file of the template byte for byte (the shipped generated bindings, harnesses and seed corpus included), so a new
-/// plugin starts from exactly what the template's own tests build.
+/// Files `vn new` rewrites in each plugin template (their in-repository SDK paths), and the files it adds.
+const PLUGIN_REWRITES: &[(&str, &[&str], &[&str])] = &[
+    ("plugin-cpp", &["CMakeLists.txt"], &[]),
+    (
+        "plugin-rust",
+        &["Cargo.toml", "build.rs", "fuzz/Cargo.toml"],
+        &["Cargo.lock"],
+    ),
+];
+
+/// The repository root as the plugin build files spell it (forward slashes, no verbatim prefix).
+fn repo_in_build_files() -> String {
+    let r = repo();
+    let s = r.to_str().unwrap();
+    s.strip_prefix(r"\\?\").unwrap_or(s).replace('\\', "/")
+}
+
+/// `vn new plugin-*` into `parent` against this checkout as the SDK.
+fn vn_new_plugin(tpl: &str, parent: &Path) -> PathBuf {
+    let r = vn([
+        "new".as_ref(),
+        tpl.as_ref(),
+        "acme-garage".as_ref(),
+        "--dir".as_ref(),
+        p(parent),
+        "--sdk".as_ref(),
+        p(&repo()),
+    ])
+    .ok(&format!("vn new {tpl}"));
+    assert!(r.stdout.contains("next: "), "{}", r.stdout);
+    parent.join("acme-garage")
+}
+
+/// The plugin templates through `vn new` (see NOT_VN_NEW): every file of the template is written byte for byte (the
+/// shipped generated bindings, harnesses and seed corpus included), except the build files whose in-repository
+/// relative SDK paths now point at the SDK by absolute path; the Rust crate also gets the SDK's Cargo.lock. Without
+/// an SDK, `vn new` refuses instead of writing a project that only builds inside this repository.
 #[test]
-fn plugin_templates_copy_through_vn_new() {
+fn plugin_templates_become_standalone_projects_through_vn_new() {
     let listed = vn(["new", "--list"]).ok("vn new --list");
     let sdk_templates = repo().join("sdk").join("templates");
+    let abs = repo_in_build_files();
     for (tpl, why) in NOT_VN_NEW {
-        if !listed.stdout.lines().any(|l| l == *tpl) {
-            continue; // not offered by `vn new`: nothing to round-trip
-        }
+        assert!(
+            listed.stdout.lines().any(|l| l == *tpl),
+            "vn new --list must offer {tpl} ({why})"
+        );
+        let (_, rewritten, added) = PLUGIN_REWRITES
+            .iter()
+            .find(|(t, _, _)| t == tpl)
+            .unwrap_or_else(|| panic!("{tpl}: list its rewrites in PLUGIN_REWRITES"));
         let tmp = tempfile::tempdir().unwrap();
+        let out = vn_new_plugin(tpl, tmp.path());
+        let want = files_under(&sdk_templates.join(tpl));
+        let got = files_under(&out);
+        assert!(want.len() > 5, "{tpl}: {} files", want.len());
+        for (rel, bytes) in &want {
+            let g = got
+                .get(rel)
+                .unwrap_or_else(|| panic!("{tpl}: vn new did not write {rel}"));
+            if rewritten.contains(&rel.as_str()) {
+                let text = String::from_utf8(g.clone()).unwrap();
+                assert_ne!(g, bytes, "{tpl}/{rel} must point at the SDK");
+                assert!(text.contains(&abs), "{tpl}/{rel}:\n{text}");
+                assert!(
+                    !text.contains("../../../"),
+                    "{tpl}/{rel} still points into the repository:\n{text}"
+                );
+            } else {
+                assert_eq!(g, bytes, "{tpl}/{rel} must be copied byte for byte");
+            }
+        }
+        let extra: Vec<&str> = got
+            .keys()
+            .filter(|k| !want.contains_key(*k))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(extra, *added, "{tpl}: files vn new adds");
+        // No SDK: refused, nothing written.
+        let tmp2 = tempfile::tempdir().unwrap();
         vn([
             "new".as_ref(),
             tpl.as_ref(),
             "acme-garage".as_ref(),
             "--dir".as_ref(),
-            p(tmp.path()),
+            p(tmp2.path()),
+            "--sdk".as_ref(),
+            p(&tmp2.path().join("no-sdk")),
         ])
-        .ok(&format!("vn new {tpl} ({why})"));
-        let out = tmp.path().join("acme-garage");
-        let want = files_under(&sdk_templates.join(tpl));
-        assert!(want.len() > 5, "{tpl}: {} files", want.len());
-        assert_eq!(
-            files_under(&out),
-            want,
-            "{tpl}: vn new must copy the template exactly"
+        .fails(&format!("vn new {tpl} without an SDK"), "--sdk");
+        assert!(!tmp2.path().join("acme-garage").exists());
+    }
+}
+
+/// The `vn new` plugin projects build and pass their own tests outside this repository: `cargo test` for the Rust
+/// crate (offline, from the SDK's Cargo.lock) and CMake + ctest (smoke test and fuzz replays) for the C++ one.
+#[test]
+#[ignore = "builds both plugin projects with cargo and CMake outside the repository (minutes): \
+            `sh tests/ci/exit-suites.sh plugins`"]
+fn plugin_projects_from_vn_new_build_and_test_outside_the_repository() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        !tmp.path().starts_with(repo()),
+        "the projects must lie outside the repository"
+    );
+    let run = |cmd: &mut Command, what: &str| {
+        let o = cmd.output().unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(
+            o.status.success(),
+            "{what} failed\n--- stdout\n{}\n--- stderr\n{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    // Rust: its own workspace and target directory.
+    let rust = vn_new_plugin("plugin-rust", &tmp.path().join("rust"));
+    let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("vn-new-plugin-rust");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    for sub in ["build", "test"] {
+        run(
+            Command::new(&cargo)
+                .args([sub, "--offline"])
+                .current_dir(&rust)
+                .env("CARGO_TARGET_DIR", &target)
+                .env_remove("RUSTFLAGS"),
+            &format!("cargo {sub} (vn new plugin-rust)"),
         );
     }
+    if cfg!(target_os = "linux") {
+        assert!(target.join("debug/libacme_garage_plugin.so").is_file());
+    }
+    // C++: g++-14 when installed (std::expected), else $CXX, else CMake's default.
+    let cpp = vn_new_plugin("plugin-cpp", &tmp.path().join("cpp"));
+    let build = cpp.join("build");
+    let mut configure = Command::new("cmake");
+    configure.arg("-S").arg(&cpp).arg("-B").arg(&build);
+    let gxx14 = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("g++-14"))
+        .find(|p| p.is_file());
+    if let Some(cxx) = gxx14.or_else(|| std::env::var_os("CXX").map(PathBuf::from)) {
+        configure.arg(format!("-DCMAKE_CXX_COMPILER={}", cxx.display()));
+    }
+    run(&mut configure, "cmake configure (vn new plugin-cpp)");
+    run(
+        Command::new("cmake").arg("--build").arg(&build),
+        "cmake --build (vn new plugin-cpp)",
+    );
+    run(
+        Command::new("ctest")
+            .arg("--test-dir")
+            .arg(&build)
+            .arg("--output-on-failure"),
+        "ctest (vn new plugin-cpp)",
+    );
 }
 
 /// Every file under `dir`: relative path (with `/`) and bytes.

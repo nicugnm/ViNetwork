@@ -30,6 +30,8 @@ pub struct OutEntry {
     pub started: Tick,
     /// When Accept/Have arrived.
     pub accepted: Option<Tick>,
+    /// The Commit the source signed for this attempt (H6-2), re-sent on a repeated Accept.
+    pub commit: Option<vn_repl::Signature64>,
     /// When the target reported its checkpoint containing the entity.
     pub target_checkpointed: Option<Tick>,
 }
@@ -91,6 +93,7 @@ impl Rtj {
                 lineage,
                 started: now,
                 accepted: None,
+                commit: None,
                 target_checkpointed: None,
             },
         );
@@ -108,7 +111,7 @@ impl Rtj {
                     e,
                     Forward {
                         epoch: next,
-                        target: o.offer.header.target,
+                        target: o.offer.header.target.cell,
                         offer: o.offer,
                         until: now.saturating_add(forwarding_ttl),
                     },
@@ -128,7 +131,7 @@ impl Rtj {
             // `epoch ≥ k + 1`: a target restored by Resolve after a crash holds the entity at a later epoch.
             Some(o)
                 if o.accepted.is_some()
-                    && o.offer.header.target == target
+                    && o.offer.header.target.cell == target
                     && epoch > o.offer.header.epoch =>
             {
                 o.target_checkpointed.get_or_insert(now);
@@ -136,6 +139,27 @@ impl Rtj {
             }
             _ => false,
         }
+    }
+    /// Records the Commit signed for the outgoing Offer of `e` (H6-2).
+    pub fn committed(&mut self, e: EntityId, commit: vn_repl::Signature64) {
+        if let Some(o) = self.out.get_mut(&e) {
+            o.commit = Some(commit);
+        }
+    }
+    /// The Commit of the outgoing Offer of `e` for `attempt`, if the source signed it.
+    pub fn commit_of(
+        &self,
+        e: EntityId,
+        attempt: u32,
+    ) -> Option<(SignedOffer, vn_repl::Signature64)> {
+        self.out
+            .get(&e)
+            .filter(|o| o.offer.header.attempt == attempt)
+            .and_then(|o| o.commit.map(|c| (o.offer, c)))
+    }
+    /// Forgets an incoming entry (a cancelled or discarded arrival).
+    pub fn forget_incoming(&mut self, e: EntityId) {
+        self.inn.remove(&e);
     }
     /// Drops an outgoing entry (refused, or the sweep decided).
     pub fn cancel(&mut self, e: EntityId) -> Option<OutEntry> {
@@ -192,6 +216,7 @@ impl Rtj {
                 record: o.copy.clone(),
                 inbound: o.inbound,
                 lineage: o.lineage.clone(),
+                commit: o.commit,
             })
             .collect()
     }
@@ -199,7 +224,7 @@ impl Rtj {
     pub fn out_naming(&self, cell: CellId) -> impl Iterator<Item = &OutEntry> {
         self.out
             .values()
-            .filter(move |o| o.offer.header.target == cell)
+            .filter(move |o| o.offer.header.target.cell == cell)
     }
     /// All outgoing entries.
     pub fn outgoing_all(&self) -> impl Iterator<Item = &OutEntry> {
@@ -240,8 +265,12 @@ mod tests {
                 cell: CellId::new(1),
                 lease_epoch: LeaseEpoch::new(1),
             },
-            target: CellId::new(2),
+            target: CellLeaseToken {
+                cell: CellId::new(2),
+                lease_epoch: LeaseEpoch::new(1),
+            },
             decision: None,
+            attempt: 1,
         }
         .sign(&S)
     }

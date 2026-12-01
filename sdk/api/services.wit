@@ -3,13 +3,13 @@
 /// Cross-resource calls. Generated modules (`@gen/<resource>`, `@plugin/<id>`) wrap these raw
 /// calls with the callee's typed signatures; scripts normally never call them directly.
 /// Every call carries a `caller-context` the callee cannot forge (P6).
-package vn:services@0.1.0;
+package vn:services@0.1.1;
 
 /// Options of an at-least-once call (`CallOpts` in TS and Luau).
 @since(version = 0.1.0)
 interface call {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{idem-key, lease, receipt};
+  use vn:types/core@0.1.1.{idem-key, lease, receipt};
 
   /// @vn options
   @since(version = 0.1.0)
@@ -41,7 +41,7 @@ interface call {
 @since(version = 0.1.0)
 interface exports {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{resource-name, handler, subscription};
+  use vn:types/core@0.1.1.{resource-name, handler, subscription};
   @since(version = 0.1.0)
   use call.{call-error};
 
@@ -65,7 +65,7 @@ interface exports {
 @since(version = 0.1.0)
 interface exports-dispatch {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{resource-name};
+  use vn:types/core@0.1.1.{resource-name};
   @since(version = 0.1.0)
   use call.{call-error};
 
@@ -79,7 +79,7 @@ interface exports-dispatch {
 @since(version = 0.1.0)
 interface services {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{resource-name};
+  use vn:types/core@0.1.1.{resource-name};
   @since(version = 0.1.0)
   use call.{call-opts, call-error};
 
@@ -111,7 +111,7 @@ interface services {
 @since(version = 0.1.0)
 interface serving {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{handler, subscription};
+  use vn:types/core@0.1.1.{handler, subscription};
   @since(version = 0.1.0)
   use services.{service-name};
 
@@ -126,7 +126,7 @@ interface serving {
 @since(version = 0.1.0)
 interface services-dispatch {
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{caller-context};
+  use vn:types/server@0.1.1.{caller-context};
   @since(version = 0.1.0)
   use call.{call-error};
   @since(version = 0.1.0)

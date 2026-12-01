@@ -317,6 +317,46 @@ pub enum ChainError {
     },
 }
 
+/// The last record of a **complete** log (its lines, oldest first), after verifying the whole chain from the genesis
+/// record (seq 0, prev = zeros). `Ok(None)` for an empty log. A log whose first record is not the genesis record (a
+/// missing predecessor) or whose chain does not verify is refused, so a restarted `ca` never continues a chain it
+/// cannot prove ([`IssuanceLog::resume`] then continues it; W3code-9).
+pub fn last_verified<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<LogRecord>, ChainError> {
+    let mut last: Option<&'a str> = None;
+    let mut first = true;
+    let mut all = Vec::new();
+    for (i, line) in lines.into_iter().enumerate() {
+        if first {
+            let rec: LogRecord =
+                serde_json::from_str(line).map_err(|_| ChainError::Malformed { line: i })?;
+            if rec.seq != 0 || parse_hash(&rec.prev) != Some([0; 32]) {
+                return Err(ChainError::Chain { line: i });
+            }
+            first = false;
+        }
+        all.push(line);
+        last = Some(line);
+    }
+    verify_chain(all.iter().copied())?;
+    match last {
+        None => Ok(None),
+        Some(l) => serde_json::from_str(l)
+            .map(Some)
+            .map_err(|_| ChainError::Malformed { line: 0 }),
+    }
+}
+
+/// Splits a log file's text into its records, dropping a torn final line (one without its newline: a write that was
+/// interrupted before `fsync` returned, so no certificate was handed out for it). Returns the lines and the byte
+/// length of the complete part (truncate the file to it before appending again).
+pub fn complete_lines(text: &str) -> (Vec<&str>, usize) {
+    let complete = text.rfind('\n').map_or(0, |i| i.saturating_add(1));
+    let lines = text.get(..complete).unwrap_or_default().lines().collect();
+    (lines, complete)
+}
+
 /// Verifies a sequence of JSON lines from the first record (prev = zeros) or from a known starting point.
 pub fn verify_chain<'a>(lines: impl IntoIterator<Item = &'a str>) -> Result<u64, ChainError> {
     let mut prev = [0u8; 32];

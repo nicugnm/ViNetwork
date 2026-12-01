@@ -11,10 +11,17 @@
 //! | `front` | edge | front | `secrets/front/` (TLS) | `run/front/` (dev CA, origin) |
 //! | `edge` | edge | gateway (+ in-process relay) | `secrets/edge/` | `run/dev/` (dev key) |
 //! | `sim-N` | script | cell-worker | — | — |
+//! | `services` | script | services | — | — |
+//! | `plugins` | script | plugin-host | — | — (reads `plugins/` only) |
+//! | `plugin-N` | script | (plugin worker, not on the bus) | `secrets/plugins/<id>/` (ro) | `data/plugins/<id>/` |
 //!
 //! `front` runs only when `[front] bind` is set; it is not on the bus: it reaches `auth` over an auth lane
-//! (`crate::lane`, a descriptor pair the supervisor passes to both). `services`, `egress` and plugin hosts are not
-//! started yet (`TODO(M2)`).
+//! (`crate::lane`, a descriptor pair the supervisor passes to both). `services` (script domain, sandboxed like a sim
+//! child) runs the resources' service sides (`crate::roles::services`). `plugins` (only with `[[plugins.plugin]]`,
+//! Linux) is the plugin host (`crate::plugins`): it validates calls and grants and asks the supervisor to start one
+//! sandboxed `plugin-N` worker child per plugin group, which loads the native plugins (ADR-0001 §2 "isolated by
+//! default"); the plugin host restarts its workers, the supervisor never does. `egress` is not started yet
+//! (`TODO(M2)`).
 //!
 //! **Restarts.** NodeIds are never reused (B11). The cell worker and cell manager libraries take their peers'
 //! NodeIds at start (`vn_cell_worker::BindingConfig`, `vn_cell_manager::CmBusConfig::store`), so a dead `cm` or
@@ -47,6 +54,12 @@ pub enum ChildKind {
     Edge,
     /// A cell worker.
     Sim,
+    /// The services node: the resources' service sides (contracts §5.1 `service`).
+    Services,
+    /// The plugin host (`[[plugins.plugin]]`, Linux): grants, validators and the workers' lifecycle.
+    Plugins,
+    /// A plugin worker (`plugin-N`): one plugin group's native code, started for `plugins` by the supervisor.
+    PluginWorker,
 }
 
 /// What happens when a child dies (ADR-0001 rev 4 §4 I5 death table; RTOs `[INVENTED]` there, measured here).
@@ -60,7 +73,7 @@ pub struct DeathPolicy {
 
 impl ChildKind {
     /// Every kind, in start order (supervisor → ca → cm → store → auth → mgmt → front → edge → script children).
-    pub const START_ORDER: [ChildKind; 8] = [
+    pub const START_ORDER: [ChildKind; 11] = [
         ChildKind::Ca,
         ChildKind::Cm,
         ChildKind::Store,
@@ -69,6 +82,9 @@ impl ChildKind {
         ChildKind::Front,
         ChildKind::Edge,
         ChildKind::Sim,
+        ChildKind::Services,
+        ChildKind::Plugins,
+        ChildKind::PluginWorker,
     ];
 
     /// Wire code.
@@ -82,6 +98,9 @@ impl ChildKind {
             ChildKind::Edge => 6,
             ChildKind::Sim => 7,
             ChildKind::Front => 8,
+            ChildKind::Services => 9,
+            ChildKind::Plugins => 10,
+            ChildKind::PluginWorker => 11,
         }
     }
     /// From a wire code.
@@ -95,6 +114,9 @@ impl ChildKind {
             6 => ChildKind::Edge,
             7 => ChildKind::Sim,
             8 => ChildKind::Front,
+            9 => ChildKind::Services,
+            10 => ChildKind::Plugins,
+            11 => ChildKind::PluginWorker,
             _ => return None,
         })
     }
@@ -109,6 +131,9 @@ impl ChildKind {
             ChildKind::Edge => "edge",
             ChildKind::Sim => "sim",
             ChildKind::Front => "front",
+            ChildKind::Services => "services",
+            ChildKind::Plugins => "plugins",
+            ChildKind::PluginWorker => "plugin-worker",
         }
     }
     /// From a name.
@@ -126,6 +151,8 @@ impl ChildKind {
             ChildKind::Edge => RoleSet::single(Role::Gateway),
             ChildKind::Sim => RoleSet::single(Role::CellWorker),
             ChildKind::Front => RoleSet::single(Role::Front),
+            ChildKind::Services => RoleSet::single(Role::Services),
+            ChildKind::Plugins | ChildKind::PluginWorker => RoleSet::single(Role::PluginHost),
         }
     }
     /// Trust domain.
@@ -137,13 +164,18 @@ impl ChildKind {
             | ChildKind::Auth
             | ChildKind::Mgmt => TrustDomain::Core,
             ChildKind::Edge | ChildKind::Front => TrustDomain::Edge,
-            ChildKind::Sim => TrustDomain::Script,
+            ChildKind::Sim | ChildKind::Services | ChildKind::Plugins | ChildKind::PluginWorker => {
+                TrustDomain::Script
+            }
         }
     }
     /// True if the child joins the bus (the `ca` and `mgmt` children answer only their control channel in M1;
     /// `front` talks to `auth` over its auth lane only).
     pub const fn on_bus(self) -> bool {
-        !matches!(self, ChildKind::Ca | ChildKind::Mgmt | ChildKind::Front)
+        !matches!(
+            self,
+            ChildKind::Ca | ChildKind::Mgmt | ChildKind::Front | ChildKind::PluginWorker
+        )
     }
     /// True if the child has an auth lane to `auth` (`crate::lane`): the gateway and the front.
     pub const fn has_auth_lane(self) -> bool {
@@ -169,6 +201,12 @@ impl ChildKind {
             ChildKind::Front => &[ChildKind::Front],
             ChildKind::Edge => &[ChildKind::Edge],
             ChildKind::Sim => &[ChildKind::Sim],
+            // It follows the cell manager by role and takes re-grants at higher epochs: it restarts alone.
+            ChildKind::Services => &[ChildKind::Services],
+            // Its workers end with it (end of their IPC stream) and the new host starts new ones.
+            ChildKind::Plugins => &[ChildKind::Plugins],
+            // Never restarted by the supervisor: the plugin host restarts its workers (with its own backoff).
+            ChildKind::PluginWorker => &[ChildKind::PluginWorker],
         }
     }
     /// Its `secrets/<dir>/`, if any.
@@ -181,7 +219,10 @@ impl ChildKind {
             ChildKind::Mgmt => Some("mgmt"),
             ChildKind::Front => Some("front"),
             ChildKind::Edge => Some("edge"),
-            ChildKind::Sim => None,
+            // A worker's `secrets/plugins/<id>/` is per plugin (`crate::plugins`), not per kind.
+            ChildKind::Sim | ChildKind::Services | ChildKind::Plugins | ChildKind::PluginWorker => {
+                None
+            }
         }
     }
     /// Its directories under `data/` (or the world directory for `run/…`), read-write.
@@ -194,13 +235,30 @@ impl ChildKind {
             ChildKind::Edge => &["run/dev", "assets"],
             // The dev certificate's CA and the origin (`crate::front`).
             ChildKind::Front => &["run/front"],
-            ChildKind::Ca | ChildKind::Auth | ChildKind::Sim => &[],
+            ChildKind::Ca
+            | ChildKind::Auth
+            | ChildKind::Sim
+            | ChildKind::Services
+            | ChildKind::Plugins
+            | ChildKind::PluginWorker => &[],
         }
     }
     /// The death table row (RTOs as ADR-0001 rev 4 §4 I5 states them, `[INVENTED]` there; measured by
     /// `tests/children.rs`).
     pub const fn death(self) -> DeathPolicy {
         match self {
+            ChildKind::Services => DeathPolicy {
+                effect: "service calls wait: callers retry under the same CallId until their 20 s deadline; the restarted node gets the partitions again",
+                rto: Duration::from_secs(5),
+            },
+            ChildKind::Plugins => DeathPolicy {
+                effect: "plugin calls wait: callers retry under the same CallId until their 20 s deadline; its workers end with it and the new host starts new ones",
+                rto: Duration::from_secs(5),
+            },
+            ChildKind::PluginWorker => DeathPolicy {
+                effect: "the plugin host restarts it with backoff; calls in flight are retried once under their CallId (at least once)",
+                rto: Duration::from_secs(2),
+            },
             ChildKind::Sim => DeathPolicy {
                 effect: "its Cells are fenced at once (supervisor report) and swept; leases reassigned",
                 rto: Duration::from_secs(8),
@@ -230,6 +288,42 @@ impl ChildKind {
                 rto: Duration::from_secs(20),
             },
         }
+    }
+}
+
+/// The children the supervisor starts for `cfg`, as `(kind, index)` (the process tree of the module docs): the core
+/// and edge children, `front` with `[front] bind`, one `sim-N` per worker, `services`, and `plugins` with approved
+/// plugins on Linux. Plugin workers (`plugin-N`) are not listed: the plugin host asks for them later.
+pub fn children(cfg: &crate::config::RunConfig) -> Vec<(ChildKind, u32)> {
+    let mut v = vec![
+        (ChildKind::Ca, 0),
+        (ChildKind::Cm, 0),
+        (ChildKind::Store, 0),
+        (ChildKind::Auth, 0),
+        (ChildKind::Mgmt, 0),
+        (ChildKind::Edge, 0),
+    ];
+    if cfg.front_bind.is_some() {
+        v.push((ChildKind::Front, 0));
+    }
+    for i in 0..cfg.worker_count() {
+        v.push((ChildKind::Sim, i));
+    }
+    // The services node (resources' service sides): after the workers, so sim callers find it soon after.
+    v.push((ChildKind::Services, 0));
+    // The plugin host (Linux; only with approved plugins): its workers are started on its request.
+    if cfg!(target_os = "linux") && !cfg.plugins.is_empty() {
+        v.push((ChildKind::Plugins, 0));
+    }
+    v
+}
+
+/// A child's name in logs, the census and `vn admin status` (`sim-0`, `plugin-1`, `auth`, ...).
+pub fn child_name(kind: ChildKind, index: u32) -> String {
+    match kind {
+        ChildKind::Sim => format!("sim-{index}"),
+        ChildKind::PluginWorker => format!("plugin-{index}"),
+        _ => kind.name().to_owned(),
     }
 }
 
@@ -300,5 +394,38 @@ mod tests {
         assert!(ChildKind::Edge.has_auth_lane() && ChildKind::Front.has_auth_lane());
         assert!(!ChildKind::Front.on_bus());
         assert_eq!(ChildKind::Front.domain(), TrustDomain::Edge);
+    }
+
+    /// P3 (wave 5): the plan the supervisor starts (and the tests count from): services always, front with
+    /// `[front] bind`, one sim per worker.
+    #[test]
+    fn the_plan_has_services_one_sim_per_worker_and_front_only_when_bound() {
+        let names = |toml: &str| {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("world.toml"), toml).unwrap();
+            let o = crate::config::Overrides {
+                profile: Some(crate::config::Profile::Dev),
+                workers: Some(2),
+                single_process: Some(false),
+                ..crate::config::Overrides::default()
+            };
+            let cfg = crate::config::resolve(d.path(), &o).unwrap();
+            children(&cfg)
+                .into_iter()
+                .map(|(k, i)| child_name(k, i))
+                .collect::<Vec<_>>()
+        };
+        let world = "format = 1\n[world]\nid = \"00000000000a11ce\"\nname = \"p\"\nprofile = \"dev\"\n\
+                     created_unix_ms = 0\n";
+        assert_eq!(
+            names(world),
+            [
+                "ca", "cm", "store", "auth", "mgmt", "edge", "sim-0", "sim-1", "services"
+            ]
+        );
+        let fronted = names(&format!("{world}[front]\nbind = \"127.0.0.1:0\"\n"));
+        assert_eq!(fronted.len(), 10);
+        assert!(fronted.contains(&"front".to_owned()), "{fronted:?}");
+        assert_eq!(child_name(ChildKind::PluginWorker, 3), "plugin-3");
     }
 }

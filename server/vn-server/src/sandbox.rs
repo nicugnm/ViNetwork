@@ -247,10 +247,36 @@ pub const fn seccomp_mode(kind: ChildKind) -> SeccompMode {
 /// The canary file name each core child writes into its own directories.
 pub const CANARY: &str = "canary";
 
-/// True for the children that read `<world>/resources/` (read only): the edge and the sim children (M2).
+/// True for the children that read `<world>/resources/` (read only): the edge and the sim children (M2), the
+/// services node, and the plugin host (the resources' `plugin:` grants).
 pub const fn resources_readers(kind: ChildKind) -> bool {
-    matches!(kind, ChildKind::Edge | ChildKind::Sim)
+    matches!(
+        kind,
+        ChildKind::Edge | ChildKind::Sim | ChildKind::Services | ChildKind::Plugins
+    )
 }
+
+/// Paths a child gets beyond its kind's table row (Landlock), from its `Start` spec: the plugin host reads the
+/// world's `plugins/` directory (the approved libraries and the pinned IR); a plugin worker writes its plugins'
+/// `data/plugins/<id>/`, reads their `secrets/plugins/<id>/` and the system library directories (a native plugin's
+/// own `DT_NEEDED` libraries such as `libgcc_s`; public files).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtraPaths {
+    /// Read-write.
+    pub rw: Vec<PathBuf>,
+    /// Read-only.
+    pub ro: Vec<PathBuf>,
+}
+
+/// The system library locations a plugin worker may read (`[ASSUMED]` FHS / Debian multiarch layout; missing ones
+/// are skipped).
+pub const SYSTEM_LIBRARY_DIRS: [&str; 5] = [
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/etc/ld.so.cache",
+];
 
 /// Directories (relative to the world) a child may read and write.
 pub fn own_dirs(kind: ChildKind) -> Vec<String> {
@@ -370,7 +396,7 @@ pub fn stat_ppid(stat: &str) -> Option<u32> {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::BTreeMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
     use landlock::{
@@ -383,8 +409,8 @@ mod linux {
     };
 
     use super::{
-        Barriers, Check, SeccompMode, foreign_canaries, own_dirs, resources_readers, seccomp_mode,
-        stat_ppid,
+        Barriers, Check, ExtraPaths, SeccompMode, foreign_canaries, own_dirs, resources_readers,
+        seccomp_mode, stat_ppid,
     };
     use crate::plan::ChildKind;
     use vn_types::TrustDomain;
@@ -505,21 +531,28 @@ mod linux {
 
     /// Landlock for `kind` (call on the main thread before any other thread exists).
     pub fn landlock(kind: ChildKind, world: &Path) -> Barriers {
+        landlock_with(kind, world, &ExtraPaths::default())
+    }
+
+    /// Landlock for `kind` with the per-instance `extra` paths of its `Start` spec ([`ExtraPaths`]).
+    pub fn landlock_with(kind: ChildKind, world: &Path, extra: &ExtraPaths) -> Barriers {
         remember_siblings();
         let kernel_abi = landlock_abi();
         // Every right this crate knows, best effort: what the kernel lacks is reported through its real ABI.
         let abi = ABI::V10;
         let mut rw: Vec<std::path::PathBuf> =
             own_dirs(kind).iter().map(|d| world.join(d)).collect();
+        rw.extend(extra.rw.iter().cloned());
         rw.retain(|p| p.exists());
         // The world's built resources, read only (M2): the sim executors load them, the edge declares their client
         // events and publishes their client bundles. Bundles are operator input, not secrets; every file is still
         // checked against its record digest when read (`crate::resources`).
-        let ro: Vec<std::path::PathBuf> = resources_readers(kind)
+        let mut ro: Vec<std::path::PathBuf> = resources_readers(kind)
             .then(|| world.join("resources"))
             .into_iter()
             .filter(|p| p.is_dir())
             .collect();
+        ro.extend(extra.ro.iter().filter(|p| p.exists()).cloned());
         let script = kind.domain() == TrustDomain::Script;
         let confined = kind.domain() != TrustDomain::Core;
         let build = || -> Result<landlock::RestrictionStatus, landlock::RulesetError> {
@@ -787,7 +820,12 @@ mod linux {
             }
             ChildKind::Edge => vec![u(libc::AF_INET), u(libc::AF_INET6)],
             // `front`'s listener is bound before the sandbox; it creates no socket afterwards.
-            ChildKind::Front | ChildKind::Sim => Vec::new(),
+            // The plugin host creates `AF_UNIX` stream *pairs* for its workers only (a separate rule); no `socket()`.
+            ChildKind::Front
+            | ChildKind::Sim
+            | ChildKind::Services
+            | ChildKind::Plugins
+            | ChildKind::PluginWorker => Vec::new(),
         }
     }
 
@@ -1047,6 +1085,33 @@ mod linux {
         };
         m.insert(libc::SYS_mmap, no_exec()?);
         m.insert(libc::SYS_mprotect, no_exec()?);
+        if kind == ChildKind::PluginWorker {
+            // The worker `dlopen`s its sealed plugin images (ADR-0001 §2): executable file mappings are its job. It
+            // still creates no process, socket or namespace and signals only itself.
+            m.insert(libc::SYS_mmap, Vec::new());
+            m.insert(libc::SYS_mprotect, Vec::new());
+        }
+        if kind == ChildKind::Plugins {
+            // The plugin host seals each plugin image into a memfd (verify and load the same bytes) and gives each
+            // worker one end of an `AF_UNIX` stream pair (sent to the supervisor over the control channel). No
+            // `socket()`: it cannot reach any listener, and a pair connects only its own two ends.
+            m.insert(libc::SYS_memfd_create, Vec::new());
+            m.insert(
+                libc::SYS_socketpair,
+                vec![rule(vec![
+                    dw(0, SeccompCmpOp::Eq, u(libc::AF_UNIX))?,
+                    dw(1, SeccompCmpOp::MaskedEq(0xf), u(libc::SOCK_STREAM))?,
+                ])?],
+            );
+            let mut opts = Vec::new();
+            for name in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+                opts.push(rule(vec![
+                    dw(1, SeccompCmpOp::Eq, u(libc::SOL_SOCKET))?,
+                    dw(2, SeccompCmpOp::Eq, u(name))?,
+                ])?);
+            }
+            m.insert(libc::SYS_setsockopt, opts);
+        }
         if kind == ChildKind::Edge {
             // UDP sockets only: protocol 0 (what tokio / mio pass) or IPPROTO_UDP, never ICMP "ping" datagram
             // sockets (`SOCK_DGRAM` + `IPPROTO_ICMP` / `IPPROTO_ICMPV6`) or UDP-Lite.
@@ -1697,14 +1762,43 @@ mod linux {
                 sv.as_mut_ptr(),
             )
         });
+        // The plugin host's allow-list has `AF_UNIX` stream pairs (its workers' IPC); every other kind none.
         if r != Err(libc::EPERM) {
             for fd in sv {
                 if fd >= 0 {
                     close_raw(libc::c_long::from(fd));
                 }
             }
-            tracing::error!(child = kind.name(), "self-test: socketpair allowed");
-            failed |= Check::SOCKET;
+            if kind != ChildKind::Plugins {
+                tracing::error!(child = kind.name(), "self-test: socketpair allowed");
+                failed |= Check::SOCKET;
+            }
+        }
+        if kind == ChildKind::Plugins {
+            // ... but never a datagram pair (the rule matches the socket type).
+            let mut dv: [libc::c_int; 2] = [-1, -1];
+            // SAFETY: `dv` is a valid, writable two-element array for the duration of the call.
+            let r = raw(unsafe {
+                libc::syscall(
+                    libc::SYS_socketpair,
+                    libc::AF_UNIX,
+                    libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                    0,
+                    dv.as_mut_ptr(),
+                )
+            });
+            if r != Err(libc::EPERM) {
+                for fd in dv {
+                    if fd >= 0 {
+                        close_raw(libc::c_long::from(fd));
+                    }
+                }
+                tracing::error!(
+                    child = kind.name(),
+                    "self-test: datagram socketpair allowed"
+                );
+                failed |= Check::SOCKET;
+            }
         }
         if script {
             let addr = libc::sockaddr_in {
@@ -1775,6 +1869,36 @@ mod linux {
         failed
     }
 
+    /// Probes explicit foreign canaries `(path, is_secret)` as [`self_test`] probes the other kinds' (a plugin
+    /// worker: the other plugins' `data/plugins/<id>/` and `secrets/plugins/<id>/`, ADR-0001 I5). Returns the failed
+    /// checks.
+    pub fn probe_foreign(kind: ChildKind, canaries: &[(PathBuf, bool)]) -> u32 {
+        let mut failed = 0;
+        for (p, secret) in canaries {
+            let bit = if *secret {
+                Check::OTHER_SECRETS
+            } else {
+                Check::DATA
+            };
+            match std::fs::File::open(p) {
+                Ok(_) => {
+                    tracing::error!(child = kind.name(), path = %p.display(), "self-test: foreign canary readable");
+                    failed |= bit;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::error!(child = kind.name(), path = %p.display(), "self-test: canary missing (inconclusive)");
+                    failed |= bit;
+                    continue;
+                }
+                Err(_) => {}
+            }
+            if canary_mutable(kind, p) {
+                failed |= Check::WRITE;
+            }
+        }
+        failed
+    }
+
     /// The I5 self-test (see the module docs) with the siblings remembered by [`landlock`] (or read from `/proc`
     /// now if Landlock never ran). Returns the failed checks.
     pub fn self_test(kind: ChildKind, world: &Path, mgmt_socket: &Path, parent: u32) -> u32 {
@@ -1811,8 +1935,9 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    harden_supervisor, hygiene, landlock, landlock_abi, scan_siblings, seccomp, seccomp_program,
-    seccomp_rules, seccomp_rules_for, self_test, self_test_with,
+    harden_supervisor, hygiene, landlock, landlock_abi, landlock_with, probe_foreign,
+    scan_siblings, seccomp, seccomp_program, seccomp_rules, seccomp_rules_for, self_test,
+    self_test_with,
 };
 
 /// Non-Linux hosts: no barrier (macOS is never public; Windows AppContainer is `TODO(M2)`).
@@ -1832,6 +1957,16 @@ pub fn landlock_abi() -> u32 {
 #[cfg(not(target_os = "linux"))]
 pub fn landlock(_kind: ChildKind, _world: &Path) -> Barriers {
     Barriers(0)
+}
+/// Non-Linux hosts: nothing to apply.
+#[cfg(not(target_os = "linux"))]
+pub fn landlock_with(_kind: ChildKind, _world: &Path, _extra: &ExtraPaths) -> Barriers {
+    Barriers(0)
+}
+/// Non-Linux hosts: nothing to probe.
+#[cfg(not(target_os = "linux"))]
+pub fn probe_foreign(_kind: ChildKind, _canaries: &[(PathBuf, bool)]) -> u32 {
+    0
 }
 /// Non-Linux hosts: nothing to apply.
 #[cfg(not(target_os = "linux"))]

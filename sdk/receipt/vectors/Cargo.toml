@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# vn-receipt-vectors: shared P6 receipt test vectors (ADR-0006 §10 "receipt verifiers in Rust and TS on shared test
+# vectors"). Mints receipts and key sets with `vn_receipt`, records the reference `vn_receipt::Verifier`'s verdict for
+# every case, and checks `sdk/receipt/test/vectors.json` (read by the Node verifier's tests) is fresh. Test-only.
+[package]
+name = "vn-receipt-vectors"
+description = "ViNetwork P6 receipt test vectors shared by the Rust reference verifier and the TypeScript owner-backend verifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vn_receipt_vectors"
+path = "src/lib.rs"
+
+[dependencies]
+vn-receipt = { workspace = true }
+vn-bus = { workspace = true }
+vn-types = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

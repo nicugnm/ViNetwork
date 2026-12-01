@@ -65,11 +65,9 @@ wire_struct! {
         pub speed: f32,
         /// The authority change, if the receiver has not seen it.
         pub changed: Option<AuthorityChanged>,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
     }
 }
-bus_message!(Ghost {
+bus_message!(Ghost v2 breaking {
     ty: 0x1102,
     max: 1024,
     plane: Data,
@@ -81,6 +79,7 @@ bus_message!(Ghost {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "ADR-0002 §D9 rows 3, 6",
+    addressed: required,
 });
 
 wire_struct! {
@@ -88,11 +87,9 @@ wire_struct! {
     pub struct GhostDrop {
         /// The entity.
         pub entity: EntityId,
-        /// The receiving Cell (the frame header names only the sender's Cell).
-        pub to: CellId,
     }
 }
-bus_message!(GhostDrop {
+bus_message!(GhostDrop v2 breaking {
     ty: 0x110D,
     max: 16,
     plane: Data,
@@ -104,6 +101,7 @@ bus_message!(GhostDrop {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "ADR-0003 §D4 ghosts",
+    addressed: required,
 });
 
 wire_enum_u8! {

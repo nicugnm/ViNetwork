@@ -22,7 +22,6 @@ use std::fmt;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::IdlError;
 use crate::codegen::model::schema_kind;
@@ -246,23 +245,9 @@ fn package_items(p: &Package) -> (BTreeMap<String, LockItem>, Vec<String>) {
     (items, schemas)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
-    for b in bytes {
-        s.push(char::from(
-            HEX.get(usize::from(b >> 4)).copied().unwrap_or(b'0'),
-        ));
-        s.push(char::from(
-            HEX.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0'),
-        ));
-    }
-    s
-}
-
 /// `sha256:<hex>` of `bytes`.
 pub fn sha256_tag(bytes: &[u8]) -> String {
-    format!("sha256:{}", hex(&Sha256::digest(bytes)))
+    vn_idl_ir::sha256_tag(bytes)
 }
 
 impl Lock {

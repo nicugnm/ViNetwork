@@ -32,7 +32,8 @@ vn-plugin = { workspace = true }
 # build the portable config and call-result types only (see the crate docs).
 [target.'cfg(target_os = "linux")'.dependencies]
 vn-plugin = { workspace = true, features = ["schema"] }
-vn-idl = { workspace = true }
+# The pinned IR and the validator's value model: the runtime crate, not the vn-idl toolchain (contracts §3.3 B2).
+vn-idl-ir = { workspace = true }
 tracing = { workspace = true }
 sha2 = { workspace = true }
 libc = { workspace = true }
@@ -40,6 +41,7 @@ libc = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 tempfile = { workspace = true }
+# Tests, benches and examples only: the WIT front end loads their schemas (`vn_idl::load_dirs`).
 vn-idl = { workspace = true }
 # The fault-injection plugin the integration tests load (a cdylib; built as a dependency of the tests).
 vn-plugin-host-fixture = { path = "tests/fixture-plugin" }

@@ -38,8 +38,8 @@ use tracing::Instrument as _;
 use vn_types::{BoundedString, CellId, CellLeaseToken, MessageType, NodeId, Tick};
 
 use crate::authz::{
-    AuthzViews, Denial, LeaseRule, LeaseStatus, Plane, Rule, StreamClass, check_kind, check_lease,
-    check_receiver, check_sender,
+    AuthzViews, Denial, LeaseRule, LeaseStatus, Plane, Rule, StreamClass, check_addressed,
+    check_kind, check_lease, check_receiver, check_sender,
 };
 use crate::frame::{
     DEFAULT_MAX_FRAME_LEN, FrameHeader, MAX_DEADLINE_MS, RpcMeta, SendMeta, decode_frame,
@@ -1004,6 +1004,7 @@ impl Link {
     ) -> Result<(Bytes, Plane, StreamTag), SendError> {
         let rule: &Rule = &M::RULE;
         check_kind(rule, &rpc, meta.lease.is_some()).map_err(SendError::WouldBeDenied)?;
+        check_addressed(rule, meta.to.is_some()).map_err(SendError::WouldBeDenied)?;
         if let Some(bus) = self.inner.bus.upgrade() {
             check_sender(rule, &bus.local).map_err(SendError::WouldBeDenied)?;
         }
@@ -1426,6 +1427,10 @@ async fn process(
         );
     };
     if let Err(d) = check_kind(rule, &header.rpc, header.lease.is_some()) {
+        deny(link, bus, Some(header.ty), &d);
+        return Step::Done;
+    }
+    if let Err(d) = check_addressed(rule, header.to.is_some()) {
         deny(link, bus, Some(header.ty), &d);
         return Step::Done;
     }

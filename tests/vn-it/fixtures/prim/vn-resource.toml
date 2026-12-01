@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Test fixture (tests/vn-it/tests/m2_primitives.rs): the P4 and P6 primitives through the live server. Not an example.
+
+[resource]
+name = "test-prim"
+version = "0.1.0"
+api = "0.1"
+publisher = "test"
+schema = "schema.wit"
+
+[sides.sim]
+entry = "src/sim/main.luau"
+
+[sides.client]
+entry = "src/client/main.luau"
+
+[sides.service.vault]
+entry = "src/service/vault.luau"
+placement = "singleton"
+
+[sides.service.other]
+entry = "src/service/other.luau"
+placement = "singleton"
+
+[capabilities]
+request = ["leases"]

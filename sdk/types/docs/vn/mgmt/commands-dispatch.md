@@ -3,9 +3,10 @@
 
 # `vn:mgmt/commands-dispatch`
 
-> since 0.1.0 · capability baseline · sides: client, service, sim · role: export
+> since 0.1.0, deprecated since 0.1.1 · capability baseline · sides: client, service, sim · role: export
 
 Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).
+Deprecated: moves to `vn:runtime/commands-dispatch` at train 0.2.0 (ADR-0006 revision 4.2 §11).
 
 A dispatch interface: the host calls these into the VM; scripts register handlers through the matching import.
 
@@ -22,13 +23,13 @@ A dispatch interface: the host calls these into the VM; scripts register handler
 **TypeScript**
 
 ```ts
-onCommand(inv: Invocation): void
+onCommand(inv: CommandsDispatchInvocation): void
 ```
 
 **Luau**
 
 ```luau
-onCommand: (inv: Invocation) -> ()
+onCommand: (inv: CommandsDispatchInvocation) -> ()
 ```
 
 ## Types
@@ -45,7 +46,7 @@ since 0.1.0
 **TypeScript**
 
 ```ts
-export interface Invocation {
+export interface CommandsDispatchInvocation {
     readonly player?: PlayerId;
     readonly args: readonly string[];
 }
@@ -54,7 +55,7 @@ export interface Invocation {
 **Luau**
 
 ```luau
-export type Invocation = {
+export type CommandsDispatchInvocation = {
 	player: PlayerId?,
 	args: { string },
 }

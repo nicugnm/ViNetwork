@@ -300,8 +300,9 @@ pub mod bus_ids {
     pub const CHECKPOINT_WRITE: u16 = 0x1301;
 }
 
-/// Offer digest domain (shared by `vn-repl` and `vn-bus`, byte-identical).
-pub const OFFER_DIGEST_DOMAIN: &[u8] = b"vn-bus/offer-digest/v1\0";
+/// Offer digest domain (shared by `vn-repl` and `vn-bus`, byte-identical). Version 2 since ADR-0003 revision 4.2: the
+/// header names the target's lease and carries the attempt id (clean break, no v1 verifier).
+pub const OFFER_DIGEST_DOMAIN: &[u8] = b"vn-bus/offer-digest/v2\0";
 /// Resolve digest domain (`vn_repl::authority::ResolveBody::digest`).
 pub const RESOLVE_DIGEST_DOMAIN: &[u8] = b"vinetwork/a4/resolve/v1\0";
 /// AuthorityRecord digest domain (`vn_repl::authority::AuthorityRecordBody::digest`).

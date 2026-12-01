@@ -23,7 +23,7 @@
 //! already checked role, domain and (where the rule requires it) the sender's current lease against
 //! [`CmLeaseView`], the committed lease table.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -31,9 +31,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use vn_bus::msg::{
     Aabb, AnswerKind, AuthorityEscalate, AuthorityQuery, BusErrorCode, CELL_FENCED_NAMED_MAX,
-    CellFenced, CellLeaseGrant, CellLeaseRelease, CellLeaseRevoke, CheckpointBatch,
-    CheckpointLatest, EntityIdBlockGrant, EntityIdBlockNotice, GrantMode, HeartbeatAck, MapChange,
-    PartitionMapDelta, ReleaseReason, RevokeReason, SWEEP_RESULT_MAX_ACTIONS, SweepResult,
+    CallId, CellFenced, CellLeaseGrant, CellLeaseRelease, CellLeaseRevoke, CheckpointBatch,
+    CheckpointLatest, EntityIdBlockGrant, EntityIdBlockNotice, FenceCheckResult, FenceVerdict,
+    GrantMode, HeartbeatAck, HolderVerdict, LeaseAnswer, LeaseHolderCheckResult,
+    LeaseLookupOutcome, LeaseLookupResult, LeaseMutate, LeaseOutcome, MapChange, PartitionMapDelta,
+    ReleaseReason, RevokeReason, SWEEP_RESULT_MAX_ACTIONS, SweepResult,
 };
 use vn_bus::{
     AssignmentView, Bus, BusMessage, Inbound, Inbox, LeaseHolder, LeaseView, Link, LinkId,
@@ -50,10 +52,11 @@ use vn_types::{
     NodeId, ResourceId, Role, Tick,
 };
 
+use crate::fence::{FenceAuthority, FenceNow, FenceWrite};
 use crate::manager::{CellManager, CmConfig, CmError};
 use crate::partition_map::PartitionMap;
 use crate::security;
-use crate::state::{ConsensusState, LeaseState};
+use crate::state::{ConsensusState, LeaseState, MAX_FENCE_TRIM};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Views
@@ -173,6 +176,11 @@ pub struct CmBusConfig {
     pub rebalance_every: Duration,
     /// A holder that has not surrendered a migrating Cell after this long keeps it. `[INVENTED]` 10 s.
     pub migration_timeout: Duration,
+    /// Period of the fenced-lease authority's upkeep: `tick`, partition (re-)grants. `[INVENTED]` 1 s (H2: "about once
+    /// per second").
+    pub fence_upkeep: Duration,
+    /// Period of fenced-lease journal compaction. `[INVENTED]` 10 s.
+    pub fence_compact_every: Duration,
 }
 
 impl Default for CmBusConfig {
@@ -191,6 +199,8 @@ impl Default for CmBusConfig {
             rebalance: true,
             rebalance_every: Duration::from_secs(2),
             migration_timeout: Duration::from_secs(10),
+            fence_upkeep: Duration::from_secs(1),
+            fence_compact_every: Duration::from_secs(10),
         }
     }
 }
@@ -234,6 +244,24 @@ pub struct CmBusStats {
     pub sweep_retries: AtomicU64,
     /// Planned migrations started (rebalancing, T4code-12).
     pub migrations: AtomicU64,
+    /// Planned migrations completed at the same continuity (settled drain, `GrantMode::Migrate`, no sweep).
+    pub migrations_continuous: AtomicU64,
+    /// Fenced-operation admission checks answered (P4).
+    pub fence_checks: AtomicU64,
+    /// … of which admitted.
+    pub fence_admitted: AtomicU64,
+    /// Lease mutations received (acquire, renew, release; retries included).
+    pub lease_mutations: AtomicU64,
+    /// Lease mutations answered `Busy` because too many wait for the journal (the sender retries).
+    pub lease_parked_full: AtomicU64,
+    /// Fenced-lease journal appends committed.
+    pub fence_appends: AtomicU64,
+    /// Fenced-lease journal appends refused (the partition moved on, the journal is full, the log failed).
+    pub fence_appends_refused: AtomicU64,
+    /// Authority partitions granted (start) or re-granted (after a refused append).
+    pub fence_grants: AtomicU64,
+    /// Journal compactions committed.
+    pub fence_compactions: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -246,6 +274,9 @@ fn bump(c: &AtomicU64) {
 
 /// Lease epochs remembered per Cell to verify Offers signed under earlier leases (lineage, RTJ copies).
 const LEASE_HISTORY: usize = 16;
+/// Most entities whose newest Resolve the walk index keeps `[INVENTED]` (one per recently recovered entity; a
+/// dropped hint only costs a walk from the anchor or the creator, never safety).
+const MAX_RESOLVED: usize = 65_536;
 /// Most pending sweeps `[INVENTED]` (fences are rare; a burst merges into fewer sweeps).
 const MAX_SWEEPS: usize = 256;
 /// Most reports one sweep keeps `[INVENTED]` (≥ the entities of the fenced Cells).
@@ -267,6 +298,55 @@ const MAX_ID_GRANTS_ON_LINK: usize = 4096;
 const MARK_WARN_EVERY: Duration = Duration::from_secs(5);
 /// Delay before a sweep whose batches the store did not return is retried `[INVENTED]`.
 const SWEEP_RETRY_AFTER: Duration = Duration::from_millis(500);
+/// Most lease mutations waiting for their journal write `[INVENTED]`; over it the call is answered `Busy` and the
+/// sender retries under the same CallId (the authority dedupes it, P3).
+const MAX_PARKED_LEASE_CALLS: usize = 4096;
+/// A partition's journal is compacted once it holds more records than this `[INVENTED]`…
+const FENCE_COMPACT_RECORDS: usize = 256;
+/// … or more bytes than this `[INVENTED]`.
+const FENCE_COMPACT_BYTES: usize = 64 << 10;
+/// Partitions compacted per pass `[INVENTED]`.
+const FENCE_COMPACTIONS_PER_PASS: usize = 16;
+/// Partitions re-granted per upkeep pass `[INVENTED]` (a start grants all P in one log entry).
+const FENCE_REGRANTS_PER_PASS: usize = 64;
+
+/// The hosted fenced-lease authority and the requests waiting for its journal.
+struct FenceSlot {
+    auth: Box<dyn FenceAuthority>,
+    /// Lease mutations waiting for their journal write, by CallId (a retry waits beside the first attempt).
+    parked: HashMap<[u8; 16], (CallId, Vec<Inbound>)>,
+    parked_len: usize,
+    last_upkeep: Option<Instant>,
+    last_compact: Option<Instant>,
+}
+
+impl FenceSlot {
+    /// Removes the waiting requests whose answers came, returning them with their outcome.
+    fn answered(&mut self) -> Vec<(CallId, LeaseOutcome, Vec<Inbound>)> {
+        let mut out = Vec::new();
+        for (call, outcome) in self.auth.take_answers() {
+            if let Some((id, waiting)) = self.parked.remove(&call) {
+                self.parked_len = self.parked_len.saturating_sub(waiting.len());
+                out.push((id, outcome, waiting));
+            }
+        }
+        out
+    }
+    /// Forgets waiting requests whose deadline passed (nobody waits for their answer any more).
+    fn expire_parked(&mut self, now: Instant) {
+        let mut dropped = 0usize;
+        self.parked.retain(|_, (_, waiting)| {
+            let before = waiting.len();
+            waiting.retain(|ib| {
+                ib.deadline()
+                    .is_some_and(|d| d > tokio::time::Instant::from_std(now))
+            });
+            dropped = dropped.saturating_add(before.saturating_sub(waiting.len()));
+            !waiting.is_empty()
+        });
+        self.parked_len = self.parked_len.saturating_sub(dropped);
+    }
+}
 
 #[derive(Debug)]
 struct PendingSweep {
@@ -304,9 +384,15 @@ struct State {
     owed: BTreeMap<CellId, OwedCell>,
     /// Fenced Cells to re-grant (Recover mode).
     to_recover: BTreeSet<CellId>,
+    /// Cells released by a settled planned drain, to re-grant at the same continuity (`GrantMode::Migrate`, no
+    /// sweep; ADR-0003 §D3 rev 4.2).
+    to_migrate: BTreeSet<CellId>,
     /// Cells being swept (not fenced again by the session sweep).
     sweeping: BTreeSet<(CellId, LeaseEpoch)>,
     max_seen: BTreeMap<EntityId, AuthorityEpoch>,
+    /// Per entity, the newest Resolve this cell manager recorded: `(epoch, winner Cell)` (ADR-0003 §D7 rev 4.2, H6-4:
+    /// the chain walk starts there when it is newer than the fetch's anchor). Bounded by [`MAX_RESOLVED`].
+    resolved: BTreeMap<EntityId, (AuthorityEpoch, CellId)>,
     /// Sweeps waiting for the store (T4code-5): retried at the instant given.
     sweep_retry: Vec<(BTreeMap<CellId, LeaseEpoch>, Instant)>,
     /// Workers seen live, and when the last new one joined (placement settles after it).
@@ -354,6 +440,8 @@ pub struct CmBus {
     record_ids: AtomicU64,
     deny_versions: AtomicU64,
     stats: CmBusStats,
+    /// The hosted fenced-lease authority (P4), once installed.
+    fence: Mutex<Option<FenceSlot>>,
 }
 
 impl core::fmt::Debug for CmBus {
@@ -404,6 +492,7 @@ impl CmBus {
             // CertDenyList versions are monotonic per sender (B11); seeded like the record ids across restarts.
             deny_versions: AtomicU64::new(monotonic_ms),
             stats: CmBusStats::default(),
+            fence: Mutex::new(None),
         });
         me.learn_map(&me.cm.partition_map());
         me
@@ -434,16 +523,358 @@ impl CmBus {
         self.st().owed.keys().copied().collect()
     }
 
+    // ---- P4 fenced-lease authority ----------------------------------------------------------------------------
+
+    /// Hosts the fenced-lease authority (contracts §5.4 "the single authority"; [`crate::fence`]). Call before
+    /// [`CmBus::run`]: the first upkeep pass grants it every partition. Until then (or without one) every lease
+    /// request is answered `Unavailable` (fail closed). Installing again replaces the authority (its partitions are
+    /// re-granted at higher epochs, so the old one can never commit).
+    pub fn install_fence(&self, authority: Box<dyn FenceAuthority>) {
+        let old = self.fence_slot().replace(FenceSlot {
+            auth: authority,
+            parked: HashMap::new(),
+            parked_len: 0,
+            last_upkeep: None,
+            last_compact: None,
+        });
+        if old.is_some() {
+            tracing::warn!("fenced-lease authority replaced; its partitions are re-granted");
+        }
+    }
+
+    /// True once an authority is installed and serves every one of its partitions.
+    pub fn fence_ready(&self) -> bool {
+        self.fence_slot()
+            .as_ref()
+            .is_some_and(|s| usize::from(s.auth.partition_count()) == s.auth.served().len())
+    }
+
+    /// The placer moved `entities` (a whole holder component, contracts P4) to `to`: every live lease whose whole
+    /// holder is among them takes `to` as its active Space once the move is journaled. The M4 placer calls this in
+    /// the same step as it moves the component; no placer exists before M4, so no Space moves yet.
+    pub fn placer_moved(self: &Arc<Self>, entities: &[EntityId], to: vn_types::SpaceRef) {
+        let now = self.fence_now();
+        if let Some(slot) = self.fence_slot().as_mut() {
+            slot.auth.placer_moved(entities, to, now);
+        }
+        self.pump_fence();
+    }
+
+    fn fence_slot(&self) -> MutexGuard<'_, Option<FenceSlot>> {
+        self.fence.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The authority's "now": this cell manager's monotonic clock and the cluster timeline's tick-derived world
+    /// time (never the wall clock).
+    fn fence_now(&self) -> FenceNow {
+        FenceNow {
+            mono: self.cm.mono_now(),
+            world_ms: u64::try_from(self.cm.now_tick().start_offset().as_millis())
+                .unwrap_or(u64::MAX),
+        }
+    }
+
+    fn on_lease_mutate(self: &Arc<Self>, inbound: Inbound, m: LeaseMutate) {
+        bump(&self.stats.lease_mutations);
+        let now = self.fence_now();
+        let mut inbound = Some(inbound);
+        let immediate = {
+            let mut g = self.fence_slot();
+            match g.as_mut() {
+                None => Some(LeaseOutcome::Unavailable),
+                Some(slot) => match slot.auth.submit(&m, now) {
+                    Some(outcome) => Some(outcome),
+                    None if slot.parked_len < MAX_PARKED_LEASE_CALLS => {
+                        if let Some(ib) = inbound.take() {
+                            slot.parked
+                                .entry(*m.call.as_bytes())
+                                .or_insert_with(|| (m.call, Vec::new()))
+                                .1
+                                .push(ib);
+                            slot.parked_len = slot.parked_len.saturating_add(1);
+                        }
+                        None
+                    }
+                    // Submitted, but nobody may wait here: the sender retries the same CallId and gets the
+                    // remembered answer.
+                    None => {
+                        bump(&self.stats.lease_parked_full);
+                        if let Some(mut ib) = inbound.take() {
+                            let _ = ib.respond_error(BusErrorCode::Busy, "lease authority busy");
+                        }
+                        None
+                    }
+                },
+            }
+        };
+        if let (Some(outcome), Some(mut ib)) = (immediate, inbound) {
+            let _ = ib.respond(
+                &LeaseAnswer {
+                    call: m.call,
+                    outcome,
+                },
+                vn_bus::SendMeta::at(self.cm.now_tick()),
+            );
+        }
+        self.pump_fence();
+    }
+
+    /// Answers mutations whose journal writes completed and starts the writes the authority queued.
+    fn pump_fence(self: &Arc<Self>) {
+        let (writes, answered) = {
+            let mut g = self.fence_slot();
+            let Some(slot) = g.as_mut() else {
+                return;
+            };
+            let answered = slot.answered();
+            (slot.auth.take_journal(), answered)
+        };
+        if !answered.is_empty() {
+            let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+            for (call, outcome, waiting) in answered {
+                for mut ib in waiting {
+                    let _ = ib.respond(
+                        &LeaseAnswer {
+                            call,
+                            outcome: outcome.clone(),
+                        },
+                        meta,
+                    );
+                }
+            }
+        }
+        for w in writes {
+            tokio::spawn(Arc::clone(self).journal_write(w));
+        }
+    }
+
+    /// The authority's `JournalSink` over the ConsensusLog: a conditional append on (partition, partition lease
+    /// epoch), durable before the authority learns it committed.
+    async fn journal_write(self: Arc<Self>, w: FenceWrite) {
+        let (ticket, partition) = (w.ticket, w.partition);
+        let committed = match self
+            .cm
+            .fence_append(w.partition, w.partition_epoch, w.record)
+            .await
+        {
+            Ok(_) => {
+                bump(&self.stats.fence_appends);
+                true
+            }
+            Err(e) => {
+                bump(&self.stats.fence_appends_refused);
+                tracing::warn!(
+                    partition,
+                    error = %e,
+                    "fenced-lease journal append not committed; the authority drops the partition until it is re-granted"
+                );
+                false
+            }
+        };
+        let now = self.fence_now();
+        if let Some(slot) = self.fence_slot().as_mut() {
+            slot.auth.journaled(ticket, committed, now);
+        }
+        self.pump_fence();
+    }
+
+    /// Authority upkeep (once per [`CmBusConfig::fence_upkeep`]): grants every partition at the first pass, re-grants the
+    /// ones it stopped serving, calls `tick`, forgets requests nobody waits for and compacts large journals.
+    async fn maintain_fence(self: &Arc<Self>) {
+        let real = Instant::now();
+        let (parts, served, compact) = {
+            let mut g = self.fence_slot();
+            let Some(slot) = g.as_mut() else {
+                return;
+            };
+            if slot
+                .last_upkeep
+                .is_some_and(|t| real.saturating_duration_since(t) < self.cfg.fence_upkeep)
+            {
+                return;
+            }
+            slot.last_upkeep = Some(real);
+            slot.expire_parked(Instant::now());
+            let compact = slot
+                .last_compact
+                .is_none_or(|t| real.saturating_duration_since(t) >= self.cfg.fence_compact_every);
+            if compact {
+                slot.last_compact = Some(real);
+            }
+            (
+                slot.auth.partition_count(),
+                slot.auth
+                    .served()
+                    .into_iter()
+                    .collect::<BTreeMap<u16, LeaseEpoch>>(),
+                compact,
+            )
+        };
+        let missing: Vec<u16> = (0..parts).filter(|p| !served.contains_key(p)).collect();
+        if !missing.is_empty() {
+            if missing.len() == usize::from(parts) {
+                match self.cm.fence_grant_all(parts).await {
+                    Ok(epochs) => {
+                        for (p, e) in (0u16..).zip(epochs) {
+                            self.fence_serve(p, e);
+                        }
+                        tracing::info!(
+                            partitions = parts,
+                            "fenced-lease authority serves every partition"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, partitions = parts, "fenced-lease authority partitions not granted")
+                    }
+                }
+            } else {
+                for p in missing.into_iter().take(FENCE_REGRANTS_PER_PASS) {
+                    match self.cm.fence_grant(parts, p).await {
+                        Ok(e) => {
+                            tracing::info!(
+                                partition = p,
+                                lease_epoch = e.get(),
+                                "fenced-lease partition re-granted"
+                            );
+                            self.fence_serve(p, e);
+                        }
+                        Err(e) => {
+                            tracing::error!(partition = p, error = %e, "fenced-lease partition not re-granted");
+                        }
+                    }
+                }
+            }
+        }
+        let now = self.fence_now();
+        if let Some(slot) = self.fence_slot().as_mut() {
+            slot.auth.tick(now);
+        }
+        if compact {
+            self.compact_fence(&served).await;
+        }
+        self.pump_fence();
+    }
+
+    /// Hands partition `p`, granted at `epoch`, with its journal to the authority.
+    fn fence_serve(&self, p: u16, epoch: LeaseEpoch) {
+        bump(&self.stats.fence_grants);
+        let records: Vec<Vec<u8>> = self
+            .cm
+            .fence_journal(p)
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, r)| r.into_iter().map(|(_, b)| b).collect())
+            .unwrap_or_default();
+        let now = self.fence_now();
+        let ok = self
+            .fence_slot()
+            .as_mut()
+            .is_some_and(|slot| slot.auth.on_partition_grant(p, epoch, &records, now));
+        if !ok {
+            tracing::error!(
+                partition = p,
+                lease_epoch = epoch.get(),
+                "fenced-lease authority refused a partition grant; re-granted at the next pass"
+            );
+        }
+    }
+
+    /// Compacts the journals of served partitions past the soft size: the authority names the obsolete records, the
+    /// log drops them under the partition's current epoch.
+    async fn compact_fence(&self, served: &BTreeMap<u16, LeaseEpoch>) {
+        let big: Vec<(u16, LeaseEpoch)> = self.cm.read(|s| {
+            served
+                .iter()
+                .filter(|(p, e)| {
+                    s.fence_partition(**p).is_some_and(|fp| {
+                        fp.lease_epoch == **e
+                            && (fp.len() > FENCE_COMPACT_RECORDS
+                                || fp.bytes() > FENCE_COMPACT_BYTES)
+                    })
+                })
+                .take(FENCE_COMPACTIONS_PER_PASS)
+                .map(|(p, e)| (*p, *e))
+                .collect()
+        });
+        for (p, epoch) in big {
+            let Some((cur, records)) = self.cm.fence_journal(p) else {
+                continue;
+            };
+            if cur != epoch {
+                continue;
+            }
+            let bytes: Vec<Vec<u8>> = records.iter().map(|(_, r)| r.clone()).collect();
+            let world_ms = self.fence_now().world_ms;
+            let keep = match self.fence_slot().as_ref() {
+                Some(slot) => slot.auth.compact(&bytes, world_ms),
+                None => return,
+            };
+            if keep.len() != records.len() {
+                tracing::error!(
+                    partition = p,
+                    "fenced-lease compaction answered a wrong-sized mask; skipped"
+                );
+                continue;
+            }
+            let drop: Vec<u64> = records
+                .iter()
+                .zip(keep)
+                .filter(|(_, k)| !*k)
+                .map(|((seq, _), _)| *seq)
+                .collect();
+            if drop.is_empty() {
+                continue;
+            }
+            let mut ok = true;
+            for chunk in drop.chunks(MAX_FENCE_TRIM) {
+                if let Err(e) = self.cm.fence_trim(p, epoch, chunk.to_vec()).await {
+                    tracing::debug!(partition = p, error = %e, "fenced-lease compaction not committed");
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                bump(&self.stats.fence_compactions);
+                tracing::debug!(
+                    partition = p,
+                    dropped = drop.len(),
+                    "fenced-lease journal compacted"
+                );
+            }
+        }
+    }
+
     /// Serves `inbox` until `stop` turns true: inbound messages, map publication and the periodic work.
     pub async fn run(self: Arc<Self>, mut inbox: Inbox, mut stop: watch::Receiver<bool>) {
         // A cold start or restart: every Cell that is neither vacant nor held is fenced and needs a sweep (A4,
         // ADR-0008 §D4 cold start; live workers report, batches decide).
         let leftover: BTreeMap<CellId, LeaseEpoch> = self.cm.read(|s| {
             s.cells()
-                .filter(|(_, l)| matches!(l.state, LeaseState::Expired | LeaseState::Released))
+                .filter(|(_, l)| {
+                    matches!(
+                        l.state,
+                        LeaseState::Expired | LeaseState::Released | LeaseState::Migrated
+                    )
+                })
                 .map(|(c, l)| (*c, l.lease_epoch))
                 .collect()
         });
+        // The walk index (H6-4) from the logged decision stream: a restarted cell manager still starts walks at the
+        // newest Resolve of each entity.
+        let resolves: Vec<(EntityId, AuthorityEpoch, CellId)> = self.cm.read(|s| {
+            s.decisions()
+                .map(|d| match d.kind {
+                    crate::state::DecisionKind::Resolve {
+                        entity,
+                        epoch,
+                        winner,
+                        ..
+                    } => (entity, epoch, winner),
+                })
+                .collect()
+        });
+        for (e, k, c) in resolves {
+            self.note_resolved(e, k, c);
+        }
         if !leftover.is_empty() {
             tracing::info!(
                 cells = leftover.len(),
@@ -451,6 +882,8 @@ impl CmBus {
             );
             Arc::clone(&self).start_sweep(leftover);
         }
+        // P4: the hosted authority serves every partition before the first request is read.
+        self.maintain_fence().await;
         let mut map_rx = self.cm.subscribe_map();
         let mut poll = tokio::time::interval(self.cfg.poll_interval);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -505,6 +938,7 @@ impl CmBus {
                 bounds,
                 holder,
                 lease_epoch: t.lease_epoch,
+                continuity_epoch: c.continuity_epoch.min(t.lease_epoch),
             });
         }
         for (p, e) in map.partitions.iter().enumerate() {
@@ -737,6 +1171,17 @@ impl CmBus {
                 };
                 tokio::spawn(async move {
                     let _permit = permit;
+                    if reason == ReleaseReason::Migrated {
+                        // ADR-0003 §D3 rev 4.2: a settled planned drain is no fence. Its final checkpoint is complete
+                        // and continuous, so the Cell is granted on at the same continuity (`GrantMode::Migrate`):
+                        // no `CellFenced`, no sweep, and every link and addressed frame naming this lease stays valid
+                        // for its successor.
+                        tracing::info!(cell = %token.cell, node = node.get(), lease = %token.lease_epoch, "cell lease released (drained, settled): migrating at the same continuity");
+                        if self.cm.release_cell_migrated(token).await.is_ok() {
+                            self.st().to_migrate.insert(token.cell);
+                        }
+                        return;
+                    }
                     if reason == ReleaseReason::Released {
                         tracing::info!(cell = %token.cell, node = node.get(), "cell lease released (drained)");
                     } else {
@@ -752,8 +1197,45 @@ impl CmBus {
                 bump(&self.stats.escalations);
                 tracing::warn!(
                     entity = %offer.header.entity,
-                    target = %offer.header.target,
+                    target = %offer.header.target.cell,
                     "offer escalated (A4): settled by the sweep if the target is fenced"
+                );
+            }
+            // ---- P4 lease authority (the bus checked the sender's role, and for lease calls its resource) -------
+            BusMessage::FenceCheck(c) => {
+                let fnow = self.fence_now();
+                let verdict = match self.fence_slot().as_mut() {
+                    Some(slot) => slot.auth.admit(c, fnow),
+                    None => FenceVerdict::Unavailable,
+                };
+                bump(&self.stats.fence_checks);
+                if verdict == FenceVerdict::Admitted {
+                    bump(&self.stats.fence_admitted);
+                }
+                let _ = inbound.respond(&FenceCheckResult { verdict }, vn_bus::SendMeta::at(now));
+            }
+            BusMessage::LeaseMutate(m) => {
+                let m = m.clone();
+                self.on_lease_mutate(inbound, m);
+            }
+            BusMessage::LeaseLookup(l) => {
+                let fnow = self.fence_now();
+                let outcome = match self.fence_slot().as_ref() {
+                    Some(slot) => slot.auth.lookup(&l.key, fnow),
+                    None => LeaseLookupOutcome::Unavailable,
+                };
+                let _ = inbound.respond(&LeaseLookupResult { outcome }, vn_bus::SendMeta::at(now));
+            }
+            BusMessage::LeaseHolderCheck(c) => {
+                let fnow = self.fence_now();
+                let (entity, space) = (c.entity, c.space);
+                let verdict = match self.fence_slot().as_mut() {
+                    Some(slot) => slot.auth.holder_check(entity, space, fnow),
+                    None => HolderVerdict::Unavailable,
+                };
+                let _ = inbound.respond(
+                    &LeaseHolderCheckResult { verdict },
+                    vn_bus::SendMeta::at(now),
                 );
             }
             other => {
@@ -814,7 +1296,7 @@ impl CmBus {
             }
             LiveState::Passed { offer, .. } => {
                 offer.header.entity == r.entity
-                    && offer.header.target == r.cell
+                    && offer.header.target.cell == r.cell
                     && fenced.contains_key(&offer.header.source.cell)
             }
         };
@@ -1137,6 +1619,7 @@ impl CmBus {
                     } => match self.cm.record_resolve(record.id, cell, epoch).await {
                         Ok(r) => {
                             bump(&self.stats.resolves);
+                            self.note_resolved(record.id, epoch, cell);
                             actions.push(SweepAction::Activate {
                                 record,
                                 resolve: r.to_repl(),
@@ -1282,6 +1765,7 @@ impl CmBus {
         self.place().await;
         self.rebalance().await;
         self.deliver_owed().await;
+        self.maintain_fence().await;
     }
 
     /// Planned migration to even out live workers' Cell counts (T4code-12: Cells are redistributed when workers
@@ -1310,6 +1794,7 @@ impl CmBus {
                 || !st.sweeps.is_empty()
                 || !st.sweeping.is_empty()
                 || !st.to_recover.is_empty()
+                || !st.to_migrate.is_empty()
                 || st
                     .last_migration
                     .is_some_and(|t| now.saturating_duration_since(t) < self.cfg.rebalance_every);
@@ -1454,6 +1939,8 @@ impl CmBus {
                         if self.cfg.auto_place && settled {
                             todo.push((*c, GrantMode::Fresh));
                         }
+                    } else if l.state == LeaseState::Migrated && st.to_migrate.contains(c) {
+                        todo.push((*c, GrantMode::Migrate));
                     } else if st.to_recover.contains(c) && !st.sweeping.iter().any(|(x, _)| x == c)
                     {
                         todo.push((*c, GrantMode::Recover));
@@ -1464,10 +1951,9 @@ impl CmBus {
         };
         for (cell, mode) in todo {
             // A migrated Cell goes to its target if that worker is still live; anything else to the least loaded.
-            let target = targets
-                .get(&cell)
-                .copied()
-                .filter(|t| mode == GrantMode::Recover && load.contains_key(t));
+            let target = targets.get(&cell).copied().filter(|t| {
+                matches!(mode, GrantMode::Recover | GrantMode::Migrate) && load.contains_key(t)
+            });
             let Some(node) =
                 target.or_else(|| load.iter().min_by_key(|(n, l)| (**l, **n)).map(|(n, _)| *n))
             else {
@@ -1478,7 +1964,7 @@ impl CmBus {
                     if let Some(l) = load.get_mut(&node) {
                         *l = l.saturating_add(1);
                     }
-                    if mode == GrantMode::Recover {
+                    if matches!(mode, GrantMode::Recover | GrantMode::Migrate) {
                         self.st().migrations.remove(&cell);
                     }
                 }
@@ -1497,13 +1983,24 @@ impl CmBus {
         node: NodeId,
         mode: GrantMode,
     ) -> Result<CellLeaseToken, CmError> {
-        let token = self.cm.grant_cell(cell, node).await?;
+        let token = if mode == GrantMode::Migrate {
+            self.cm.grant_cell_migrated(cell, node).await?
+        } else {
+            self.cm.grant_cell(cell, node).await?
+        };
         let (lease, version) = self.cm.read(|s| (s.cell(cell).copied(), s.map_version()));
         {
             let mut st = self.st();
             st.remember(cell, token.lease_epoch, node);
-            if mode == GrantMode::Recover {
-                st.to_recover.remove(&cell);
+            match mode {
+                GrantMode::Recover => {
+                    st.to_recover.remove(&cell);
+                }
+                GrantMode::Migrate => {
+                    st.to_migrate.remove(&cell);
+                    bump(&self.stats.migrations_continuous);
+                }
+                _ => {}
             }
         }
         let Some(lease) = lease else { return Ok(token) };
@@ -1517,6 +2014,7 @@ impl CmBus {
             bounds,
             holder: node,
             lease_epoch: token.lease_epoch,
+            continuity_epoch: lease.continuity_epoch.min(token.lease_epoch),
             map_version: version,
             mode,
         };
@@ -1627,6 +2125,42 @@ impl CmBus {
         Ok((ans.answer, lease.ok_or(FetchError::BadLink)?))
     }
 
+    /// Records the newest Resolve of `entity` for the walk (H6-4). Bounded: beyond [`MAX_RESOLVED`] the smallest
+    /// entity id is forgotten (a lost hint only means a walk from the anchor or the creator).
+    fn note_resolved(&self, entity: EntityId, epoch: AuthorityEpoch, winner: CellId) {
+        let mut st = self.st();
+        if st.resolved.get(&entity).is_some_and(|(k, _)| *k >= epoch) {
+            return;
+        }
+        st.resolved.insert(entity, (epoch, winner));
+        while st.resolved.len() > MAX_RESOLVED {
+            st.resolved.pop_first();
+        }
+    }
+
+    /// The walk's start (ADR-0003 §D7 rev 4.2, H6-4): the winner of this cell manager's own newest Resolve of the
+    /// entity when that epoch is above the receiver's anchor (or the receiver has none), else the anchor, else the
+    /// entity's creator. Before, an unanchored fetch always started at the creator: once the creator node had died and
+    /// the entity lived on by a Resolve, nobody could certify it (the corroboration accepts only Offer-proven
+    /// holders), and every receiver that had never seen it refused it for ever.
+    fn walk_start(
+        &self,
+        f: &AuthorityFetch,
+        creator: Option<NodeId>,
+    ) -> Result<(NodeId, Option<AuthorityEpoch>, bool), FetchError> {
+        let resolved = self.st().resolved.get(&f.entity).copied();
+        if let Some((k, cell)) = resolved
+            && f.anchor.is_none_or(|(ka, _)| k > ka)
+            && let Some(node) = self.held_by(cell)
+        {
+            return Ok((node, Some(k), false));
+        }
+        match f.anchor {
+            Some((k, c)) => Ok((self.held_by(c).ok_or(FetchError::NoStart)?, Some(k), false)),
+            None => Ok((creator.ok_or(FetchError::NoStart)?, None, true)),
+        }
+    }
+
     fn held_by(&self, cell: CellId) -> Option<NodeId> {
         self.cm.read(|s| {
             s.cell(cell)
@@ -1645,17 +2179,15 @@ impl CmBus {
     pub async fn walk(&self, f: &AuthorityFetch) -> Result<AuthorityRecordBody, FetchError> {
         let e = f.entity;
         let creator = self.cm.read(|s| s.id_block_of(e)).map(|b| b.node);
-        let (mut node, mut need) = match f.anchor {
-            Some((k, c)) => (self.held_by(c).ok_or(FetchError::NoStart)?, Some(k)),
-            None => (creator.ok_or(FetchError::NoStart)?, None),
-        };
+        let (mut node, mut need, from_creator) = self.walk_start(f, creator)?;
         // The OFFERING source this hop follows, if any: the record falls back to it.
         let mut offering: Option<(AuthorityEpoch, CellLeaseToken)> = None;
         // Where a broken chain is corroborated from: the Cell the last verified `Moved` link named, or (before any
         // hop) the creator node when the walk started there.
-        let mut moved_to: Option<ChainFrom> = match f.anchor {
-            None => creator.map(ChainFrom::Node),
-            Some(_) => None,
+        let mut moved_to: Option<ChainFrom> = if from_creator {
+            creator.map(ChainFrom::Node)
+        } else {
+            None
         };
         for _ in 0..self.cfg.max_hops.max(1) {
             let answer = match self.query(node, e).await {
@@ -1682,7 +2214,7 @@ impl CmBus {
                     let h = link.header;
                     let linked = h.entity == e
                         && h.source.cell == token.cell
-                        && h.target == to
+                        && h.target.cell == to
                         && h.epoch.pair_successor().ok() == Some(epoch)
                         && need.is_none_or(|k| h.epoch >= k)
                         && self.offer_verifies(&link);
@@ -1707,7 +2239,7 @@ impl CmBus {
                     let h = link.header;
                     let linked = h.entity == e
                         && h.source.cell == token.cell
-                        && h.target == to
+                        && h.target.cell == to
                         && h.epoch == epoch
                         && need.is_none_or(|k| epoch >= k)
                         && self.offer_verifies(&link);
@@ -1783,7 +2315,7 @@ impl CmBus {
             };
             let chained = h.entity == e
                 && from_ok
-                && h.target == token.cell
+                && h.target.cell == token.cell
                 && h.epoch.pair_successor().ok() == Some(epoch)
                 && need.is_none_or(|k| h.epoch >= k)
                 && self.offer_verifies(&link);
@@ -1984,8 +2516,12 @@ mod tests {
                 entity: e,
                 epoch: AuthorityEpoch::new(k),
                 source: f.b_token,
-                target: A,
+                target: CellLeaseToken {
+                    cell: A,
+                    lease_epoch: LeaseEpoch::new(1),
+                },
                 decision: None,
+                attempt: 1,
             }
             .sign(key)
         }
@@ -2016,8 +2552,9 @@ mod tests {
                 entity: e,
                 epoch: AuthorityEpoch::new(3),
                 source: f.token,
-                target: B,
+                target: f.b_token,
                 decision: None,
+                attempt: 1,
             }
             .sign(&f.signer);
             assert!(!f.cmb.report_ok(f.node, &st, &fenced, &passed(A, own)));

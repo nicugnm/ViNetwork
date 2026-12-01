@@ -44,6 +44,9 @@ enum Command {
     /// Internal: a supervised child (started by the supervisor only).
     #[command(hide = true)]
     Child(crate::child::ChildArgs),
+    /// Internal: a plugin worker of the one-process dev layout (started by its plugin host only).
+    #[command(hide = true)]
+    PluginWorker,
     /// Restore a `vn admin backup` archive into a stopped world with fresh data directories (ADR-0008 §D6).
     Restore {
         /// World directory (default: $VN_DATA_DIR, else ./vn-data).
@@ -96,14 +99,23 @@ pub struct RunArgs {
 }
 
 fn init_tracing(filter: Option<&str>) {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
     let f = filter
         .map(str::to_owned)
         .or_else(|| std::env::var("VN_LOG").ok())
         .unwrap_or_else(|| "info".to_owned());
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(f))
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+    // The fmt layer has the `--log` filter; the security layer has its own target filter (crate::seclog), so a quiet
+    // log never hides a security event.
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+                .with_filter(tracing_subscriber::EnvFilter::new(f)),
+        )
+        .with(crate::seclog::layer())
         .try_init();
 }
 
@@ -112,6 +124,7 @@ pub fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Child(a) => crate::child::main(a, cli.log.as_deref()),
+        Command::PluginWorker => crate::plugins::worker_main(),
         Command::SelfTest { json } => {
             init_tracing(cli.log.as_deref());
             crate::supervisor::self_test_command(json)
@@ -307,6 +320,19 @@ fn run_single(
     stats_out: Option<&std::path::Path>,
 ) -> Result<(), RunError> {
     let rt = runtime()?;
+    // The one process writes its own security log (threat model §9) and applies the world cap to it.
+    let _seclog = crate::seclog::install(
+        cfg.world.get(),
+        None,
+        "dev",
+        "all",
+        vn_seclog::Sink::Dir(crate::seclog::dir(&cfg.world_dir)),
+        None,
+    )
+    .map_err(|e| RunError::Failed(anyhow::anyhow!("{e}")))?;
+    let prune_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::seclog::spawn_pruner(cfg.world_dir.clone(), prune_stop.clone());
+    let _stop_pruner = StopOnDrop(prune_stop);
     rt.block_on(async {
         let c = crate::dev::start(cfg).await?;
         eprintln!(
@@ -348,4 +374,13 @@ fn run_single(
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+/// Sets the flag when dropped (stops a helper thread at the end of a run).
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }

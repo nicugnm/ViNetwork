@@ -35,7 +35,7 @@ fn single_worker_crash_recovers_every_committed_entity() {
         ..SimConfig::default()
     });
     sim.run(30 * 20);
-    let before = sim.active_entities().len();
+    let before = sim.present_entities().len();
     let victim = sim.random_worker().unwrap();
     sim.crash(victim);
     sim.run(30 * 15);
@@ -45,8 +45,10 @@ fn single_worker_crash_recovers_every_committed_entity() {
         sim.cm.stats.resolves >= 1,
         "entities of the dead worker were restored by Resolve"
     );
+    // Counted as present in any state: with the Commit hop (rev 4.2) an entity may be ARRIVING (its source already
+    // removed it) at the instant of the census; `check_no_loss` above already proved each exists exactly once.
     assert_eq!(
-        sim.active_entities().len(),
+        sim.present_entities().len(),
         before,
         "all entities back (all were checkpointed)"
     );

@@ -6,6 +6,7 @@
 pub mod auth;
 pub mod cm;
 pub mod mgmt;
+pub mod services;
 pub mod store;
 pub mod worker;
 

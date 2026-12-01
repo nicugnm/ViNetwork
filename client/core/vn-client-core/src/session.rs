@@ -587,6 +587,13 @@ impl ClientCore {
         self.link.as_ref().and_then(|l| l.io.local_addr())
     }
 
+    /// The game server address of the current attempt (the connect token's address the handshake is talking to, the
+    /// one datagrams are exchanged with once in session), while connecting or in session. The client's own view:
+    /// nothing the server sends changes it (W3secu-2: [`crate::assets::private_origin_allowed`]).
+    pub fn server_addr(&self) -> Option<std::net::SocketAddr> {
+        self.link.as_ref().and_then(|l| l.net.server_addr())
+    }
+
     /// Start a session with a 2,048-byte connect token (from `auth`'s `/join`; contracts §5.7) over `io`.
     /// `session_id` is the SessionId `/join` returned with the token (the token's client id is sealed inside its
     /// private part, so the client cannot read it); 0 if unknown. The handshake starts on the next pump. The token

@@ -47,7 +47,7 @@ macro_rules! bus_message {
             stream: $stream:ident,
             monotonic: $mono:literal,
             delivery: $deliv:ident,
-            clause: $clause:literal $(,)?
+            clause: $clause:literal $(, addressed: $addr:ident)? $(,)?
         }
     ) => {
         impl vn_types::Versioned for $name {
@@ -82,6 +82,7 @@ macro_rules! bus_message {
                 monotonic: $mono,
                 delivery: $crate::authz::Delivery::$deliv,
                 clause: $clause,
+                addressed: bus_message!(@addr $($addr)?),
             };
         }
 
@@ -101,7 +102,7 @@ macro_rules! bus_message {
             stream: $stream:ident,
             monotonic: $mono:literal,
             delivery: $deliv:ident,
-            clause: $clause:literal $(,)?
+            clause: $clause:literal $(, addressed: $addr:ident)? $(,)?
         }
     ) => {
         impl vn_types::Versioned for $name {
@@ -137,6 +138,63 @@ macro_rules! bus_message {
                 monotonic: $mono,
                 delivery: $crate::authz::Delivery::$deliv,
                 clause: $clause,
+                addressed: bus_message!(@addr $($addr)?),
+            };
+        }
+
+        bus_message!(@request $name $kind $($resp)?);
+    };
+    // A type at schema version 2 with **no** version-1 reader: the authority clean break of ADR-0003 revision 4.2
+    // (a stated exception to B1's N−1 rule, valid until the first release; brief §0). Version 1 is refused with
+    // `UnsupportedVersion`, never misread.
+    (
+        $name:ident v2 breaking {
+            ty: $ty:literal,
+            max: $max:expr,
+            plane: $plane:ident,
+            kind: $kind:ident $(($resp:ty))?,
+            from: $from:expr,
+            to: $to:expr,
+            lease: $lease:ident,
+            stream: $stream:ident,
+            monotonic: $mono:literal,
+            delivery: $deliv:ident,
+            clause: $clause:literal $(, addressed: $addr:ident)? $(,)?
+        }
+    ) => {
+        impl vn_types::Versioned for $name {
+            const TYPE: vn_types::MessageType = vn_types::MessageType::new($ty);
+            const VERSION: vn_types::SchemaVersion = vn_types::SchemaVersion::new(2);
+            const MAX_ENCODED_LEN: usize = $max;
+            fn decode_body(
+                version: vn_types::SchemaVersion,
+                r: &mut vn_types::Reader<'_>,
+            ) -> Result<Self, vn_types::DecodeError> {
+                if version != <Self as vn_types::Versioned>::VERSION {
+                    return Err(vn_types::DecodeError::UnsupportedVersion {
+                        ty: $ty,
+                        got: version.get(),
+                        current: 2,
+                    });
+                }
+                <Self as vn_types::Decode<'_>>::decode(r)
+            }
+        }
+
+        impl $crate::authz::Routed for $name {
+            const RULE: $crate::authz::Rule = $crate::authz::Rule {
+                ty: vn_types::MessageType::new($ty),
+                name: stringify!($name),
+                plane: $crate::authz::Plane::$plane,
+                kind: bus_message!(@kind $kind $($resp)?),
+                senders: $from,
+                receivers: $to,
+                lease: bus_message!(@lease $lease),
+                stream: $crate::authz::StreamClass::$stream,
+                monotonic: $mono,
+                delivery: $crate::authz::Delivery::$deliv,
+                clause: $clause,
+                addressed: bus_message!(@addr $($addr)?),
             };
         }
 
@@ -155,7 +213,7 @@ macro_rules! bus_message {
             stream: $stream:ident,
             monotonic: $mono:literal,
             delivery: $deliv:ident,
-            clause: $clause:literal $(,)?
+            clause: $clause:literal $(, addressed: $addr:ident)? $(,)?
         }
     ) => {
         const _: () = assert!(
@@ -176,6 +234,7 @@ macro_rules! bus_message {
                 monotonic: $mono,
                 delivery: $crate::authz::Delivery::$deliv,
                 clause: $clause,
+                addressed: bus_message!(@addr $($addr)?),
             };
         }
 
@@ -187,6 +246,9 @@ macro_rules! bus_message {
         $crate::authz::Kind::Request { response: <$resp as vn_types::Versioned>::TYPE }
     };
     (@lease none) => { $crate::authz::LeaseRule::None };
+    (@addr) => { false };
+    (@addr none) => { false };
+    (@addr required) => { true };
     (@lease required) => { $crate::authz::LeaseRule::Required };
     (@request $name:ident oneway) => {};
     (@request $name:ident response) => {};

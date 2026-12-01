@@ -139,3 +139,161 @@ the review/CI follow-ups take their tasks from here. Status: open unless marked.
 - qa-engineer: unexplained one-off crashes in one full run — vn-cell-worker `sim_basic` SIGSEGV and `sim_chaos`
   SIGILL 3.5 s apart (kernel: corrupt stack pointer), not reproduced in 5 reruns; stress-repeat both under
   `--test-threads` variations and on a non-WSL host if possible. vn-bus `parity` flakes 1/7 on a timing race.
+
+## Added from runtime-architect rulings (wave 5, RA-rulings.md)
+
+- Routed: service audience grammar + `$key` binding lint, `schema.json`, SDK time text, vn:mgmt → vn:runtime move and
+  API 0.2 bump → R1; J3 deferral semantics, schema.json reader, P3 durable idempotency keys (≥24 h, refuse-when-full)
+  and service-argument validation (both now M2 exit) → I1.
+- chief-architect: apply RA contract deltas (P6 `service:` form, RES-3 wording, P3 M2/M3 split, J3, §5.18/§4.1
+  `sdk/mgmt`, §6 M2 exit additions); rule whether a plugin served by > 1 plugin-host process (M3) needs a shared
+  replay cache; route the 10 voice WIT fixes (ADR-0006 rev 4.2) to the ADR-0011 owner before slice V0.
+- security-engineer: review RES-3 wording for `service:` audiences; J3 deferral releasing the capacity reservation.
+
+## Added from C1-client (wave 5)
+
+- DONE: W3secu-2 (client ABI 1.3: `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS` = bit 0 of the existing `flags`).
+- chief-architect: record client core ABI 1.3 in ADR-0001 rev 4 §3 / contracts §4.2 (bit instead of a new field);
+  write the client asset address rule into contracts (§5.12): private assets origin only for a dev world AND the
+  host's explicit flag; pinned roots, the server's claim or a local game server never imply it.
+- security-engineer: review the W3secu-2 fix (LAN/loopback server alone does not open private origins; the host flag
+  also applies with public web roots).
+- qa-engineer (gate): run vn-it m2_demo/m2_examples against ABI 1.3.
+
+## Added from the T4 ruling on H6-1…H6-12 (ADR-0003 rev 4.2)
+
+- In progress: A1-authority implements `handoff/wave4/authority-amendments.md` steps 1–5 (required before M1 exit),
+  incl. gateway on `vn_repl::AuthorityView`; N1-tla2 merges the model patch, finishes probes, writes spec/net.md.
+- security-engineer: threat model T-31/T-44 rows for H6-2/3/4/9–12 and equivocation (brief §8).
+- qa-engineer: chaos cases in brief §7; M1 exit now includes the H6 trace-replay tests.
+- README: the TLA+ gate stays "partial" until the code passes the trace replays.
+
+## Added from R1-idl-sdk (wave 5)
+
+- DONE: AL003 (new runtime crate `vn-idl-ir`), `service:` audience lint + `$key` rule + 128 B cap, `vn build` →
+  `schema.json` (`vn-schema/1`), Node receipt verifier `sdk/receipt` (rejects Ed25519 weak keys: Node 22/OpenSSL
+  3.5.4 accepts a known forgery for weak keys), time docs, API train 0.1.1 with `vn:runtime/commands` (unstable).
+- Routed: `parse_binds` `$key`/`$player` + `callers=dependents/granted` checks → I1; arch-lint canonical list +
+  receipt-verifier CI step → T1.
+- After I1 finishes (orchestrator, mechanical): API 0.2.0 bump — `client/core/vn-client-core/src/script/mod.rs:683`
+  `vn_api::mgmt::commands_dispatch` → `vn_api::runtime::commands_dispatch`; `runtime/vn-runtime-luau/tests/embedding.rs`
+  lines 198 (same) and 260 (`vn:mgmt/commands#register` → `vn:runtime/commands#register`); `api = "0.1"` → `"0.2"` in
+  `runtime/vn-runtime-core/src/manifest.rs:1039`, `client/core/vn-client-core/tests/fixtures/ts-client/vn-resource.toml:7`,
+  `client/host/vn-mock-client/tests/fixtures/hello-client/vn-resource.toml:6`,
+  `server/vn-services/tests/p4_recovered_copy.rs:36`, `server/vn-services/tests/script_services.rs:50`; then R1's
+  step 2 (train 0.2.0, examples `api = "0.2"`).
+- chief-architect: contracts §4.1 rows for `vn-idl-ir`, `sdk/receipt/` (+ `vn-receipt-vectors`), `sdk/guides/`.
+- security-engineer: review `sdk/receipt/src/ed25519.ts` + backend guidance; check other Node/OpenSSL Ed25519 verifiers.
+
+## Added from T1-tooling (wave 5)
+
+- DONE: gwsim virtual-clock tokens; `vn restore` → `vn-server restore`; plugin-aware `vn new` (standalone projects);
+  `vn doctor` config/argv secret checks; CI deploy-validation + receipt-ts + m2 mirrors + pinned validators/Node;
+  vn-cli Windows warning-free; arch-lint 0/0 (pending_contracts list); `vn backup --out` now 0600 (was 0644).
+- chief-architect: contracts §4.1 rows for vn-idl-ir, vn-receipt, vn-seclog → then move them from
+  `pending_contracts` to `packages` in tools/ci/arch-lint.toml.
+- server-engineer: `vn-server restore --from-live <old data dir>` (feeds `RestorePlan.live`) for `vn restore --from-live`.
+- security-engineer: review `tools/vn-cli/src/doctor/secrets.rs` heuristics/severity and the 0600 backup change.
+- scripting-engineer: sdk/templates README + plugin template READMEs describe `vn new plugin-rust|plugin-cpp`.
+- CI not yet run on GitHub (ci.yml changed): verify after the next push.
+
+## Added from A1-authority (wave 5)
+
+- DONE: P4 lease authority hosted in the cm (journal, epoch-conditional commits, self-grant, tick, backup); FenceCheck
+  v2 + lease messages 0x2011–0x2016; W3code-8 fixed; spec/net.md created (HeartbeatAck v2); H6-1 done.
+- PARTIAL: H6-6 (no 57-byte frame header yet), H6-2 (Cell-internal only; third parties still accept the Offer link;
+  gateway not on `vn_repl::AuthorityView`). NOT DONE: H6-3, H6-4, H6-5, H6-7…H6-12, brief steps 3–6 → re-dispatch.
+- I1: copy `server/vn-cell-manager/tests/common/fence_bridge.rs` into vn-server, `install_fence` before `CmBus::run`,
+  fill the cm `Assignments`, `LeasesHost`/`AuthorityRecheck` clients, `admit_fenced` checks, link store/egress/
+  plugin-host to the cm; `testing.rs` sample for 0x2106.
+- chief-architect: move `vn_services::fence` into a core crate (B2) so the cm links it directly.
+- security-engineer: fz07/fz27 to the new Offer header + corpora; review lease-call actor binding.
+- **Open defect:** sim_basic/sim_chaos SIGSEGV in 37/60 runs on the pre-Part-2 build (null data pointer in
+  `Vec::dedup` = memory corruption); not reproduced on the current tree, ASan clean; cause unknown → must be found
+  before any M1 claim (qa-engineer: nightly stress with `--features testkit`).
+
+## Added from R1 follow-up (wave 5)
+
+- DONE: J3 deferral in runtime + codegen (`vn_runtime_core::join::PendingJoinHost`, `Executor::deliver_join_request`);
+  TS async-reply false "function values cannot cross a VM boundary" bug fixed. Wiring → I2 (item 4).
+- API 0.2.0 bump (after I2 finishes vn-server): R1 is ready; besides the 9 listed lines it needs
+  `client/core/vn-client-core/tests/common/mod.rs:50`, `tests/c_abi.rs:410,577`, `server/vn-server/src/hooks.rs:272`,
+  `src/resources.rs:510`, `server/vn-services/tests/schema_declarations.rs:27`, `tests/vn-it/fixtures/prim/vn-resource.toml:7`,
+  `tools/vn-cli/src/verify.rs:540`, `src/resource.rs:231`, `tools/vn-cli/tests/roundtrip.rs:885` ("0.2" refused → "0.3"),
+  doc line `client/core/vn-client-core/src/script/mod.rs:72` → authorise R1 for all of them in one pass.
+
+## Added from Q1-simcrash (wave 5)
+
+- Not a code bug: host CPU mis-executes under light load (handoff/wave5/Q1-simcrash.md). Re-run safe-Rust tests killed
+  by a signal before treating them as code bugs; build release artifacts on CI.
+- tooling-engineer: add the `simstress` nightly step to tests/ci/exit-suites.sh (exact lines in Q1's report; script
+  tests/ci/sim-stress.sh exists) and widen the `-h` range.
+- orchestrator: after the hardware mitigation (or in a quiet window), run `sh tests/ci/sim-stress.sh 30` on the current
+  tree with nothing else running — the acceptance test.
+
+## Added from I2-integration (wave 5)
+
+- DONE: plugin-host child (+ `[plugins]` world.toml, two seccomp exceptions, m3_plugins e2e), J3/J4 auth↔services lane +
+  deferral, durable idem claims (vn-store `idem`).
+- OPEN: item 2 kv/egress hosting (needs bus KV + HTTP request types → network-architect), item 3 peer updates (touches
+  A2's crates), item 6 W3secu-5 (`landlock_with` ready), plugin `receipt-bind` check, `[plugins]` reload, batched fsync
+  for idem claims, `ServiceCall.idem` owner key field, plugin LoadConfig dirs delivery (vn-plugin-host), script-side
+  plugin codec (runtime-architect).
+- chief-architect: ADR for the plugin layout + the durable idempotency table; contracts §4.1 rows for vn-server deps.
+- security-engineer: plugin sandbox exceptions + plugin gate; event types `svc.idem_full`, `svc.idem_replay`,
+  `val.fence_refused`; J3 reservation release.
+- tooling-engineer: mirror exit-suites `plugins-build`/`plugins-live` in CI.
+- REGRESSION being debugged by Q2: m2_primitives 0/4 since I1's 4/4.
+
+## Added from A2-authority (wave 5)
+
+- DONE: two-kill "loss" root-caused (stuck handoff, not a loss): cm fetch walk now starts at the newest Resolve's winner
+  (H6-4 walk-start rule), announcement memory keyed by (Cell, lease); `continuity_epoch` (planned migration without
+  sweep when transfers settle in 2 s; fence invalidates the lease's signatures); committed links for third parties
+  (H6-2 third-party half) + edge Commit verification; regression tests in cluster_seam.rs / authority_a3.rs.
+- NEXT authority engineer (after the rev 4.3 ruling): gateway onto `vn_repl::AuthorityView`; H6-3; H6-4 proofs in walk
+  answers; H6-5 (b3–b5 trace replays); brief step 5; per-entity Commit in checkpoints so a migrated Cell's keyframes
+  carry committed links; b1/b2 as testkit trace replays; rev 4.3 additions (h1/k1/k4).
+- qa-engineer: `World::census_back(need_loss = true)` misses restores faster than one census line — mark the loss from
+  the supervisor's exit event or sample faster; count OFFERING entities so a stuck handoff is visible; crash ring once
+  blamed a SIGKILL on session 12 and the cm quarantined it.
+- security-engineer: build/replay fz07/fz27 with the new Offer header and refresh seeds (needs ≥ 5 GB free on C:).
+- network-architect: ratify net.md N-A10; decide whether planned migration may stay store-based.
+
+## Added from Q2-regress (wave 5)
+
+- DONE: Luau per-entry deadline on thread CPU time (Linux; wall elsewhere), kills logged; prim fixture waits for its ped.
+- security-engineer: review `runtime/vn-runtime-luau/src/vm.rs` `Budget` (time blocked in host calls no longer counts).
+- runtime-architect: ratify ADR-0004 §h / contracts §5.10: deadline = thread CPU time where available; Windows client
+  `QueryThreadCycleTime` vs `GetThreadTimes`.
+- network-architect: gateway drops `client->sim` events before the avatar is placed (`route_to_player_cell`,
+  `inputs_rejected`), which real players hit 1.5–3.5 s after joining → buffer ≤ 2 s or tell the client.
+- Orchestrator rule: record the load average next to every vn-it result on this host.
+
+## Added from the rev 4.3 ruling (wave 5)
+
+- Next authority engineer (A3, after the QA5 checkpoint commit): brief §9 — remove `source_fenced` promotion together
+  with step 5; `Drop` forgets the incoming RTJ entry; build `Passed` only with a Commit; Resolve index as a cache (Q-044);
+  settled-before-closed sweeps; store skips dead-proof records and names skipped ids; cold start reads kept batches;
+  deferred tombstones (Q-045); drain whose final batch skipped an entity must not release as `Migrated`; trace replays
+  h1/k1/k4 + new ones; plus the A2 leftovers (gateway AuthorityView, H6-3, H6-4 proofs, H6-5, step 5, per-entity Commit
+  in checkpoints, b1/b2 testkit replays, fz07/fz27).
+- qa-engineer: chaos items brief §9.8; report rollbacks separately from losses. security-engineer: T-31/T-44 §9.9.
+- README/plan at next checkpoint: ADR-0003 is rev 4.3; M1 exit also depends on brief §9.
+
+## Added from QA5-exit (wave 5)
+
+- P2 → A3 (authority): `uds_chaos_ttl_crash` / `inproc_chaos_target_kill_at_half_c`: healthy Cells flag
+  `repl.resolve_fail` / `A3.resolve` on Resolve announcements after a worker dies (recovery correct); also add an
+  OFFERING count to `TickStats` and the census line.
+- scripting-engineer: freeroam examples' client sides wait for `vn.entities.localPed()` before emitting (or the gateway
+  buffers early events — network-architect).
+- Orchestrator: quiet-host `sh tests/ci/sim-stress.sh 30` acceptance run still open (needs no TLC/other load).
+
+## Added from N2-tla3 (wave 5)
+
+- A3 (authority): regression test of the sc1 shape (stale arrival, committed branch outside C4 scope → Discard); net.md
+  N-A1/N-A4 rows: CheckpointWriteResult schema 2, SweepResult/SweepAck `seq` field.
+- chief-architect: sweep + cold-start ranking rule for tombstones (vs records, copies, arrivals, kept batches,
+  Resolves) so despawn/deferred tombstones can be modelled; note mutant m17 survives.
+- security-engineer: sc1 trace as the concrete attack for "missing evidence counted for an arrival" (T-31/T-44).

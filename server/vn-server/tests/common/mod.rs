@@ -363,6 +363,26 @@ impl Server {
             .expect("world id in the banner")
     }
 
+    /// The names of the children the supervisor's plan starts for this world (`vn_server::plan::children` over the
+    /// config the server resolved from its world directory and the arguments [`Server::start_layout`] passes:
+    /// `--profile dev --workers 2 --children`). Call after [`Server::wait_ready`] (a dev world's id file exists).
+    pub fn planned_children(&self) -> Vec<String> {
+        let cfg = vn_server::config::resolve(
+            &self.dir,
+            &vn_server::config::Overrides {
+                profile: Some(vn_server::config::Profile::Dev),
+                workers: Some(2),
+                single_process: Some(false),
+                ..vn_server::config::Overrides::default()
+            },
+        )
+        .unwrap();
+        vn_server::plan::children(&cfg)
+            .into_iter()
+            .map(|(k, i)| vn_server::plan::child_name(k, i))
+            .collect()
+    }
+
     /// The current dev token key (a restarted edge writes a new one).
     pub fn key(&self) -> [u8; 32] {
         read_key(&self.dir.join("run/dev/token.key"))
@@ -524,41 +544,31 @@ pub fn bots_in_background(
     std::thread::spawn(move || fleet(addr, key, world, first_session, bots, Scenario::Walk, secs))
 }
 
-/// The `ca` issuance logs of a world (contracts §3.1: append-only, hash-chained): every record, in file order.
+/// The `ca` issuance log of a world (contracts §3.1: append-only, hash-chained): every record, in file order. One
+/// chain across every `ca` start (W3code-9): it must verify from its genesis record (`vn_ca::log::last_verified`),
+/// with every hash recomputed.
 pub fn issuance_records(dir: &Path) -> Vec<serde_json::Value> {
-    let ca = dir.join("secrets").join("ca");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&ca)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with("issuance-"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    files.sort();
+    let f = dir.join("secrets").join("ca").join("issuance.jsonl");
+    let text = std::fs::read_to_string(&f).unwrap_or_default();
+    if let Err(e) = vn_ca::log::last_verified(text.lines()) {
+        panic!(
+            "{}: the hash chain does not verify from genesis: {e}",
+            f.display()
+        );
+    }
     let mut v = Vec::new();
-    for f in files {
-        let text = std::fs::read_to_string(&f).unwrap();
-        // W3code-9: every record's hash is recomputed (an edited record breaks the chain), not only linked.
-        if let Err(e) = vn_ca::log::verify_chain(text.lines()) {
-            panic!("{}: the hash chain does not verify: {e}", f.display());
-        }
-        let mut prev = "0".repeat(64);
-        for line in text.lines() {
-            let r: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|e| panic!("{}: not JSON ({e}): {line}", f.display()));
-            assert_eq!(
-                r["prev"].as_str(),
-                Some(prev.as_str()),
-                "{}: chain broken at {line}",
-                f.display()
-            );
-            prev = r["hash"].as_str().unwrap_or_default().to_owned();
-            v.push(r);
-        }
+    let mut prev = "0".repeat(64);
+    for line in text.lines() {
+        let r: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("{}: not JSON ({e}): {line}", f.display()));
+        assert_eq!(
+            r["prev"].as_str(),
+            Some(prev.as_str()),
+            "{}: chain broken at {line}",
+            f.display()
+        );
+        prev = r["hash"].as_str().unwrap_or_default().to_owned();
+        v.push(r);
     }
     v
 }

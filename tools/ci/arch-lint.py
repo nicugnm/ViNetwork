@@ -13,7 +13,9 @@ Rules (data in tools/ci/arch-lint.toml):
     AL003  B2: a role crate depends (directly, inside the workspace) only on core/*,
            runtime/* or a crate of its own role; only vn-server combines roles
     AL004  retired or reserved-not-built names (package, target or directory name)
-    W-AL005 (warning) workspace `vn-*` package not in the contracts §4.1 table
+    W-AL005 (warning) workspace `vn-*` package not in the contracts §4.1 table (nor accepted as
+           pending a contracts entry or as test-only), or a shipping crate that links a
+           test-only crate through a normal or build edge
 
 Only normal and build dependency edges count by default (they are what ships);
 --include-dev adds dev-dependencies.
@@ -225,19 +227,35 @@ def lint(crates: dict[str, Crate], rules: dict, include_dev: bool = False) -> li
                 continue
             found.append(Finding("AL004", crate.name, f"'{n}': {why}"))
 
-    # W-AL005: unknown vn-* package names (warning only).
-    canonical = set(rules.get("canonical", {}).get("packages", []))
+    # W-AL005: unknown vn-* package names (warning only). Accepted: the §4.1 packages, the shipping crates listed as
+    # pending a contracts update (report() names them), and test-only crates, which must stay test-only: a shipping
+    # crate that links one through a normal or build edge is a W-AL005 too.
+    canon = rules.get("canonical", {})
+    test_only = set(canon.get("test_packages", []))
+    accepted = set(canon.get("packages", [])) | set(canon.get("pending_contracts", [])) | test_only
     for crate in crates.values():
-        if crate.name.startswith("vn-") and crate.name not in canonical and \
+        if crate.name.startswith("vn-") and crate.name not in accepted and \
                 not any(f.code == "AL004" and f.crate == crate.name for f in found):
             found.append(Finding("W-AL005", crate.name, "not in the contracts §4.1 crate table"))
+    for crate in crates.values():
+        if crate.name in test_only:
+            continue
+        for dep in edges(crate, include_dev=False):
+            if dep in crates and crates[dep].name in test_only:
+                found.append(Finding("W-AL005", crate.name,
+                                     f"links the test-only crate {crates[dep].name} (normal or build dependency)"))
 
     return sorted(set(found), key=lambda f: (f.code, f.crate, f.message))
 
 
-def report(findings: list[Finding], crates: dict[str, Crate]) -> int:
+def report(findings: list[Finding], crates: dict[str, Crate], rules: dict | None = None) -> int:
     for f in findings:
         print(f"{f.code} {f.crate}: {f.message}")
+    # Shipping crates accepted ahead of the contracts sheet stay visible until §4.1 lists them.
+    names = {c.name for c in crates.values()}
+    pending = sorted(n for n in (rules or {}).get("canonical", {}).get("pending_contracts", []) if n in names)
+    if pending:
+        print(f"arch-lint: pending a contracts §4.1 entry (accepted, owner chief-architect): {', '.join(pending)}")
     errors = sum(1 for f in findings if f.is_error())
     warnings = len(findings) - errors
     print(f"arch-lint: {len(crates)} workspace crates, {errors} violation(s), {warnings} warning(s)")
@@ -315,7 +333,7 @@ def main() -> int:
             return 2
         meta = cargo_metadata(args.manifest_path, cwd=Path(os.getcwd()), offline=args.offline)
     crates = build_graph(meta, rules)
-    return report(lint(crates, rules, args.include_dev), crates)
+    return report(lint(crates, rules, args.include_dev), crates, rules)
 
 
 if __name__ == "__main__":

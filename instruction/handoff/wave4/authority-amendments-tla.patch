@@ -1,0 +1,315 @@
+diff -ruN a/spec/tla/Authority.tla b/spec/tla/Authority.tla
+--- a/spec/tla/Authority.tla	2026-12-01 10:05:18.592894979 +0200
++++ b/spec/tla/Authority.tla	2026-12-01 10:05:18.594429718 +0200
+@@ -71,6 +71,10 @@
+                     \*       against the source's own record or ACTIVE state at the same epoch
+     FixSweepCAS,    \* hardening (no design counterexample needed it so far): a winner activates only after
+                     \*       every loser dropped e, and only if it is still in the state it reported
++    BindTargetLease, \* RULING: the Offer digest names the target's lease epoch too
++    FixDeadLease,    \* RULING: a link signed under a lease that is no longer current proves nothing (the
++                    \*         sweep's Resolve carries the entity forward); Offers carry the source's proof
++    FixSweepPending, \* RULING: an unproven claim counts only if one end of its pair is fenced
+     FixSweepEvidence \* H6-9: a sweep / cold-start candidate counts only if its evidence verifies against the
+                     \*       rest of the sweep: a claim resting on an Offer needs the source's Commit or the
+                     \*       source's own evidence showing that exact Offer outstanding; a live Offer copy needs
+@@ -91,7 +95,7 @@
+ (* Offer digest (A3): entity, k, source cell + lease, target, decision id;   *)
+ (* n is the attempt nonce (0 unless FixAttempt).                             *)
+ (* ------------------------------------------------------------------------ *)
+-NoOffer == [k |-> 0, src |-> NoCell, sl |-> 0, tgt |-> NoCell, dec |-> 0, n |-> 0]
++NoOffer == [k |-> 0, src |-> NoCell, sl |-> 0, tgt |-> NoCell, tl |-> 0, dec |-> 0, n |-> 0]
+ NoRes   == [ep |-> 0, w |-> NoCell, wl |-> 0, id |-> 0]
+ 
+ \* Inbound links / AuthorityChanged links. t in {"fresh","offer","dec","resolve"}.
+@@ -159,10 +163,14 @@
+ HonestCell(c) == ~IsByz(c)
+ ByzUp         == Byz # NoCell /\ IsByz(Byz) /\ Up(Byz)
+ LeaseOK(c, l) == lease[c] = l                          \* receivers' lease check on a frame (B4, B7)
++TL(b) == IF BindTargetLease THEN lease[b] ELSE 0       \* the target lease epoch an Offer names
++LiveLink(l) == \/ ~FixDeadLease \/ l.t \in {"fresh", "resolve"}
++               \/ (l.t \in {"offer", "dec"} /\ lease[l.o.src] = l.o.sl)
+ 
+ \* Offers the Byzantine node can sign at will (its key, any k, any target).
+ ByzOwn == IF Byz = NoCell THEN {}
+-          ELSE [k : Epochs, src : {Byz}, sl : {ByzLease}, tgt : Cells \ {Byz}, dec : {0}, n : {0}]
++          ELSE [k : Epochs, src : {Byz}, sl : {ByzLease}, tgt : Cells \ {Byz},
++                tl : IF BindTargetLease THEN 1..(MaxLease + 1) ELSE {0}, dec : {0}, n : {0}]
+ ByzSignedOffer(o) == Byz # NoCell /\ o.src = Byz /\ o.sl = ByzLease
+ 
+ Signed(o)    == o \in offers \/ o \in ByzOwn            \* a valid source signature exists
+@@ -205,6 +213,7 @@
+     IF FixDecision
+     THEN /\ PairProof(o) /\ DecBinds(o)
+          /\ o.tgt = m.from /\ o.src = view[r].h /\ o.sl = view[r].hl /\ o.k = view[r].ep
++         /\ (BindTargetLease => o.tl = m.fl)
+     ELSE \E d \in decs : d.id = o.dec /\ d.tgt = m.from
+ 
+ ApplyAC(r, m) ==
+@@ -222,12 +231,12 @@
+     ELSE IF m.prev # v.h THEN Gap(r)
+     ELSE IF m.link.t = "offer" THEN
+         LET o == m.link.o IN
+-        IF ~PairProof(o) THEN Gap(r)                                        \* invalid link: event + gap
+-        ELSE IF o.tgt # m.from \/ o.src # v.h \/ o.k # v.ep THEN Gap(r)     \* A3.link: event + gap
++        IF ~PairProof(o) \/ ~LiveLink(m.link) THEN Gap(r)                   \* invalid or dead link: gap
++        ELSE IF o.tgt # m.from \/ o.src # v.h \/ o.k # v.ep \/ (BindTargetLease /\ o.tl # m.fl) THEN Gap(r)
+         ELSE IF o.sl # v.hl THEN Gap(r)                                     \* previous holder re-granted
+         ELSE Acc(m, 0)
+     ELSE IF m.link.t = "dec" THEN
+-        IF DecOK(r, m) THEN Acc(m, 0) ELSE Gap(r)                           \* bounds only, no reachability
++        IF DecOK(r, m) /\ LiveLink(m.link) THEN Acc(m, 0) ELSE Gap(r)       \* bounds only, no reachability
+     ELSE Gap(r)
+ 
+ SetView(r, res) ==
+@@ -293,13 +302,14 @@
+ 
+ CanOffer(a, b) ==
+     /\ Up(a) /\ phase[a] = "normal" /\ st[a] = "active" /\ a # b
++    /\ ((FixSweepPending /\ FixCommit /\ inb[a].t \in {"offer", "dec"}) => Committed(inb[a].o))
+     /\ ep[a] < MaxEpoch /\ natt[a] < MaxAttempt
+     /\ Len(chan[<<a, b>>]) < MaxChan
+ 
+ \* A (ACTIVE @k) crosses past H: OFFERING, RTJ_out(copy), Offer{e, k, sig_A} -> B.
+ StartOffer(a, b) ==
+     /\ CanOffer(a, b)
+-    /\ OfferOut(a, b, [k |-> ep[a], src |-> a, sl |-> lease[a], tgt |-> b, dec |-> 0,
++    /\ OfferOut(a, b, [k |-> ep[a], src |-> a, sl |-> lease[a], tgt |-> b, tl |-> TL(b), dec |-> 0,
+                        n |-> IF FixAttempt THEN natt[a] + 1 ELSE 0])
+     /\ UNCHANGED <<ep, inb, lin, fwd, rin, obsVars, ann, walk, recs, ckpt, cmVars, commits, legit, gone, cancelled,
+                    flags>>
+@@ -311,7 +321,7 @@
+     /\ CanOffer(a, b) /\ nextId <= MaxIds
+     /\ decs' = decs \cup {[id |-> nextId, tgt |-> b, src |-> a, sl |-> lease[a], k |-> ep[a]]}
+     /\ nextId' = nextId + 1
+-    /\ OfferOut(a, b, [k |-> ep[a], src |-> a, sl |-> lease[a], tgt |-> b, dec |-> nextId,
++    /\ OfferOut(a, b, [k |-> ep[a], src |-> a, sl |-> lease[a], tgt |-> b, tl |-> TL(b), dec |-> nextId,
+                        n |-> IF FixAttempt THEN natt[a] + 1 ELSE 0])
+     /\ UNCHANGED <<ep, inb, lin, fwd, rin, obsVars, ann, walk, recs, ckpt, alive, lease, phase, sweep, sres,
+                    resolves, crashes, worlds, commits, legit, gone, cancelled, flags>>
+@@ -322,7 +332,7 @@
+     LET o == m.o IN
+     /\ LeaseOK(a, m.fl)
+     /\ st[b] = "none" /\ phase[b] = "normal"
+-    /\ o.src = a /\ o.tgt = b
++    /\ o.src = a /\ o.tgt = b /\ o.tl = TL(b)
+     /\ view[b].known /\ view[b].h = a /\ view[b].hl = o.sl /\ view[b].ep = o.k
+     /\ o.k < MaxEpoch
+ 
+@@ -350,7 +360,7 @@
+     /\ LET m == Head(chan[<<a, b>>])
+            rest == Tail(chan[<<a, b>>]) IN
+        \/ \* admissible: ACTIVE @k+1, Accept, AuthorityChanged (FixCommit: after the source's Commit)
+-          /\ OfferAdmissible(a, b, m)
++          /\ OfferAdmissible(a, b, m) /\ LiveLink(inb[a])
+           /\ AcceptOffer(b, m)
+           /\ chan' = [chan EXCEPT ![<<a, b>>] = rest,
+                                   ![<<b, a>>] = Append(@, Msg("accept", AnsId(m.o), m.o.k + 1, lease[b], {}, m.fl))]
+@@ -500,9 +510,9 @@
+ 
+ \* Proof that Cell x holds e at epoch k by link l (FixHolderProof; also the store's C6 check).
+ Proves(x, k, l) ==
+-    \/ (l.t = "fresh" /\ k = 0 /\ x = C0)
++    \/ (l.t = "fresh" /\ k = 0 /\ x = C0 /\ (BindTargetLease => lease[C0] = 1))
+     \/ (l.t \in {"offer", "dec"} /\ PairProof(l.o) /\ (l.t = "dec" => DecBinds(l.o))
+-        /\ l.o.tgt = x /\ k = l.o.k + 1)
++        /\ l.o.tgt = x /\ k = l.o.k + 1 /\ (BindTargetLease => l.o.tl = lease[x]))
+     \/ (l.t = "resolve" /\ l.r \in resolves /\ l.r.w = x /\ l.r.wl = lease[x] /\ l.r.ep = k)
+ 
+ \* Links that could prove the Byzantine node's epoch (anything else fails Proves anyway).
+@@ -516,10 +526,10 @@
+     \E y \in Cells :
+         /\ y # x /\ HonestCell(y) /\ Up(y) /\ st[y] # "none"
+         /\ \E o \in lin[y] \cup (IF inb[y].t \in {"offer", "dec"} THEN {inb[y].o} ELSE {}) :
+-              o.src = x /\ o.k >= k /\ Signed(o)
++              o.src = x /\ o.k >= k /\ Signed(o) /\ (BindTargetLease => o.sl = lease[x])
+ 
+ \* FixHolderProof: a Holder or Offering answer must prove the epoch it claims.
+-HolderOK(x, k, l) == FixHolderProof => Proves(x, k, l)
++HolderOK(x, k, l) == FixHolderProof => (Proves(x, k, l) /\ LiveLink(l))
+ 
+ \* What Cell x answers to AuthorityQuery{e}: kind, epoch, the Offer it names, and its proof link.
+ HonestAnswers(x) ==
+@@ -702,14 +712,16 @@
+ ByzReports(F) ==
+     {{}}
+     \cup {{Cand(Byz, TRUE, "active", o.k + 1, OfferL(o), NoOffer, l \cup {o}, TRUE)} :
+-             o \in {o2 \in offers : o2.tgt = Byz /\ o2.k < MaxEpoch}, l \in ByzLin}
++             o \in {o2 \in offers : o2.tgt = Byz /\ o2.k < MaxEpoch /\ (BindTargetLease => o2.tl = ByzLease)},
++             l \in ByzLin}
+     \cup {{Cand(Byz, TRUE, "active", R.ep, ResL(R), NoOffer, l, TRUE)} :
+              R \in {R2 \in resolves : R2.w = Byz}, l \in ByzLin}
+     \cup (IF FixSweepEvidence
+           \* H6-9: a live copy carries its source's proof of holding e at that epoch (an Offer to it at k - 1 or
+           \* a Resolve naming it), like C6 already demands of batch copies
+           THEN {{Cand(Byz, TRUE, "copy", p[1].k, OfferL(p[2]), p[1], l, TRUE)} :
+-                   p \in {q \in {o3 \in ByzOwn : o3.tgt \in F} \X {o4 \in offers : o4.tgt = Byz} :
++                   p \in {q \in {o3 \in ByzOwn : o3.tgt \in F} \X
++                              {o4 \in offers : o4.tgt = Byz /\ (BindTargetLease => o4.tl = ByzLease)} :
+                             q[2].k + 1 = q[1].k},
+                    l \in ByzLin}
+                \cup {{Cand(Byz, TRUE, "copy", p[1].k, ResL(p[2]), p[1], l, TRUE)} :
+@@ -781,11 +793,14 @@
+ 
+ \* Only an uncontested live ACTIVE holder, or a live source OFFERING to a live target, keeps e without one.
+ NeedsResolve(best, H, F) ==
+-    ~( (best.kind = "active" /\ best.live /\ Cardinality(H) = 1)
++    \/ (FixDeadLease /\ best.inb.t \in {"offer", "dec"} /\ best.inb.o.src \in F)
++    \/ ~( (best.kind = "active" /\ best.live /\ Cardinality(H) = 1)
+      \/ (best.kind = "offering" /\ best.live /\ ~TargetsFenced(best, F) /\ Cardinality(H) = 1))
+ 
+ \* Holders that must drop e (or whose replacement must not restore it) when they do not win.
+-IsLoser(c, F) == c.kind # "passed" /\ (c.kind \in {"active", "offering"} \/ c.holder \in F)
++PendingClaim(c, F) == /\ FixSweepPending /\ c.live /\ c.kind = "active" /\ c.inb.t \in {"offer", "dec"}
++                      /\ ~Committed(c.inb.o) /\ c.inb.o.src \notin F
++IsLoser(c, F) == c.kind # "passed" /\ (c.kind \in {"active", "offering"} \/ c.holder \in F) /\ ~PendingClaim(c, F)
+ 
+ NoBest == Cand(NoCell, FALSE, "none", 0, FreshL, NoOffer, {}, FALSE)
+ 
+@@ -828,7 +843,8 @@
+     \/ c.inb.t \notin {"offer", "dec"}
+     \/ c.kind = "passed"
+     \/ Committed(c.inb.o)
+-    \/ \E s \in all : s.holder = c.inb.o.src /\ s.kind \in {"copy", "offering"} /\ s.offer = c.inb.o
++    \/ \E s \in all : /\ s.holder = c.inb.o.src /\ s.kind \in {"copy", "offering"} /\ s.offer = c.inb.o
++                       /\ (FixSweepPending => (~s.live \/ ~c.live))
+ 
+ \* All live workers reported: decide, sign the Resolve, send results. max_seen: the cm's own Resolves.
+ \* Candidates that fail ValidCand are dropped (a pair-rule security event in the design's terms).
+@@ -979,9 +995,10 @@
+     /\ ByzUp /\ b # Byz /\ Up(b) /\ HonestCell(b)
+     /\ Len(chan[<<b, Byz>>]) < MaxChan
+     /\ \E k \in Epochs, l \in ByzLin :
+-        LET o == [k |-> k, src |-> Byz, sl |-> ByzLease, tgt |-> b, dec |-> 0, n |-> 0]
++        LET o == [k |-> k, src |-> Byz, sl |-> ByzLease, tgt |-> b, tl |-> TL(b), dec |-> 0, n |-> 0]
+             m == Msg("offer", o, k, ByzLease, l, lease[b]) IN
+         /\ OfferAdmissible(Byz, b, m)
++        /\ (FixDeadLease => \E pl \in ByzProofLinks : Proves(Byz, k, pl) /\ LiveLink(pl))
+         /\ AcceptOffer(b, m)
+         /\ Announce(b, k + 1, Byz, OfferL(o))
+         /\ chan' = [chan EXCEPT ![<<b, Byz>>] = Append(@, Msg("accept", AnsId(o), k + 1, lease[b], {}, ByzLease))]
+@@ -1013,7 +1030,8 @@
+ ByzRecs ==
+     {NoRec}
+     \cup {[has |-> TRUE, ep |-> o.k + 1, inb |-> OfferL(o), lin |-> {o}] :
+-            o \in {o2 \in offers : o2.tgt = Byz /\ o2.k < MaxEpoch /\ (FixDecision /\ o2.dec # 0 => DecBinds(o2))}}
++            o \in {o2 \in offers : o2.tgt = Byz /\ o2.k < MaxEpoch /\ (FixDecision /\ o2.dec # 0 => DecBinds(o2))
++                                    /\ (BindTargetLease => o2.tl = ByzLease)}}
+     \cup {[has |-> TRUE, ep |-> R.ep, inb |-> ResL(R), lin |-> {}] : R \in {R2 \in resolves : R2.w = Byz}}
+     \cup (IF FixDecision THEN {}
+           ELSE {[has |-> TRUE, ep |-> k, inb |-> DecL(d.id), lin |-> {}] :
+@@ -1024,7 +1042,7 @@
+     {{}} \cup {{o} : o \in {o2 \in ByzOwn : \E r \in ByzRecs \ {NoRec} : r.ep = o2.k}}
+ 
+ ByzCheckpoint ==
+-    /\ WithCkpt /\ ByzUp
++    /\ WithCkpt /\ ByzUp /\ (FixDeadLease => phase[Byz] = "normal")
+     /\ \E rec \in ByzRecs, cp \in ByzCopies :
+         LET b == [le |-> ByzLease, rec |-> rec, copies |-> cp] IN
+         /\ b # ckpt[Byz]
+@@ -1063,6 +1081,10 @@
+ \* C5 scoped to what pair links can promise against a Byzantine source: a duplicate between honest Cells
+ \* exists only if the Byzantine node provably signed two accepted Offers for the same (e, k, lease).
+ NoDuplicateUnlessEquivocation == NoDuplicateAuthority \/ flags.equiv
++\* RULING: an arrival without the source's Commit is provisional (ARRIVING), not a holder of record.
++ProvenInb(c) == inb[c].t \notin {"offer", "dec"} \/ Committed(inb[c].o)
++NoDuplicateProven ==
++    Cardinality({c \in Cells : HonestCell(c) /\ Up(c) /\ st[c] = "active" /\ ProvenInb(c)}) <= 1 \/ flags.equiv
+ 
+ \* An honest live source is still OFFERING e to t[2] at epoch t[1] - 1, addressed to t[2]'s lease t[3]. The
+ \* target may still accept; an observer that already follows it is early, not wrong (ADR-0003 D7: B announces in
+diff -ruN a/spec/tla/models/x1_byz_sweep_3cells_fixed.cfg b/spec/tla/models/x1_byz_sweep_3cells_fixed.cfg
+--- a/spec/tla/models/x1_byz_sweep_3cells_fixed.cfg	1970-01-01 02:00:00.000000000 +0200
++++ b/spec/tla/models/x1_byz_sweep_3cells_fixed.cfg	2026-12-01 10:05:18.595954428 +0200
+@@ -0,0 +1,44 @@
++\* SPDX-License-Identifier: MIT OR Apache-2.0
++\* EXPECT: pass
++\* Ruling probe (ADR-0003 rev 4.2): s4 (three Cells, live sweep, Byzantine reporter) with every amendment on,
++\* including BindTargetLease, FixDeadLease and FixSweepPending. On the delivered model with FixSweepEvidence = TRUE
++\* alone NoByzantineWin fails in 9 states (H6-10: a report goes stale); with FixSweepPending alone
++\* NoDuplicateUnlessEquivocation fails in 13 states (H6-11: an omitted report, then laundering).
++CONSTANTS
++    NoCell = NoCell
++    Cells = {A, B, Z}
++    Obs = {}
++    Byz = Z
++    ByzLease = 1
++    C0 = A
++    MaxEpoch = 2
++    MaxLease = 1
++    MaxCrash = 1
++    MaxWorld = 0
++    MaxChan = 1
++    MaxHops = 2
++    MaxIds = 2
++    MaxAttempt = 2
++    MaxAnn = 1
++    WithTeleport = FALSE
++    WithCkpt = TRUE
++    WithFetch = FALSE
++    Lineage = TRUE
++    LeaseAddressed = TRUE
++    FixAttempt = TRUE
++    FixCommit = TRUE
++    FixDecision = TRUE
++    FixHolderProof = TRUE
++    FixClaim = TRUE
++    FixEvidence = TRUE
++    FixSweepCAS = TRUE
++    FixSweepEvidence = TRUE
++    BindTargetLease = TRUE
++    FixSweepPending = TRUE
++    FixDeadLease = TRUE
++INIT Init
++NEXT Next
++CONSTRAINT StateBound
++ALIAS TraceAlias
++INVARIANTS TypeOK NoDuplicateUnlessEquivocation NoByzantineWin NoLostEntity NoDuplicateProven
++CHECK_DEADLOCK FALSE
+diff -ruN a/spec/tla/models/x2_byz_replacement_fixed.cfg b/spec/tla/models/x2_byz_replacement_fixed.cfg
+--- a/spec/tla/models/x2_byz_replacement_fixed.cfg	1970-01-01 02:00:00.000000000 +0200
++++ b/spec/tla/models/x2_byz_replacement_fixed.cfg	2026-12-01 10:05:18.597482165 +0200
+@@ -0,0 +1,44 @@
++\* SPDX-License-Identifier: MIT OR Apache-2.0
++\* EXPECT: pass
++\* Ruling probe (ADR-0003 rev 4.2): the Byzantine node is the REPLACEMENT of an honest holder (ByzLease = 2), every
++\* amendment on. On the delivered model NoCaptureOfUnheldEntity fails in 7 states (H6-12a: the replacement replays
++\* its predecessor's link); with BindTargetLease alone NoLostEntity fails in 13 states (H6-12b: it overwrites the
++\* predecessor's last batch before the sweep reads it).
++CONSTANTS
++    NoCell = NoCell
++    Cells = {A, C, Z}
++    Obs = {G}
++    Byz = Z
++    ByzLease = 2
++    C0 = A
++    MaxEpoch = 2
++    MaxLease = 1
++    MaxCrash = 1
++    MaxWorld = 0
++    MaxChan = 1
++    MaxHops = 2
++    MaxIds = 2
++    MaxAttempt = 1
++    MaxAnn = 1
++    WithTeleport = FALSE
++    WithCkpt = TRUE
++    WithFetch = TRUE
++    Lineage = TRUE
++    LeaseAddressed = TRUE
++    FixAttempt = TRUE
++    FixCommit = TRUE
++    FixDecision = TRUE
++    FixHolderProof = TRUE
++    FixClaim = TRUE
++    FixEvidence = TRUE
++    FixSweepCAS = TRUE
++    FixSweepEvidence = TRUE
++    BindTargetLease = TRUE
++    FixSweepPending = TRUE
++    FixDeadLease = TRUE
++INIT Init
++NEXT Next
++CONSTRAINT StateBound
++ALIAS TraceAlias
++INVARIANTS TypeOK NoDuplicateUnlessEquivocation NoCaptureOfUnheldEntity ObserversAcceptOnlyLegitimate NoEpochInflation NoByzantineWin NoLostEntity NoDuplicateProven
++CHECK_DEADLOCK FALSE

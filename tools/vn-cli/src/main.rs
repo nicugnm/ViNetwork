@@ -3,15 +3,15 @@
 //!
 //! | Subcommand | State |
 //! |---|---|
-//! | `vn new <template> <name>` | a resource from `sdk/templates` (`luau-basic`, `ts-basic`, `mixed`; [`template`]) |
+//! | `vn new <template> <name>` | a resource from `sdk/templates` (`luau-basic`, `ts-basic`, `mixed`), or a standalone native plugin project built against the located SDK (`plugin-rust`, `plugin-cpp`) ([`template`]) |
 //! | `vn build [dir]` | a deterministic source-only bundle: vn-tsc per TS side, Luau compile check, toolchain digests, operator signature when a key is configured ([`bundle`]) |
 //! | `vn check [dir]` | manifest, capabilities, API version, schema lint, TS types and lints, Luau check, without writing ([`bundle`]) |
 //! | `vn verify [dir]` | rebuilds from source, requires the shipped bundle byte for byte, attests it in `resources.lock` ([`verify`]) |
 //! | `vn world init` | creates a world: WorldId, offline root CA, secrets and data directories, default config ([`world`]) |
 //! | `vn dev` | starts `vn-server run --profile dev`; reports clearly when that profile does not exist yet |
-//! | `vn doctor` | local checks: permissions, root key placement, bind exposure, env secrets, Landlock ABI, `vn-server self-test`; `--hosting` (uid, groups, tenants, filesystem, secret modes, Yama, seccomp, cgroup) and `--exposure` (front, listeners, relays, egress, DNS, CAA) ([`doctor`]) |
+//! | `vn doctor` | local checks: permissions, root key placement, bind exposure, inline secrets in config, environment and argv, Landlock ABI, `vn-server self-test`; `--hosting` (uid, groups, tenants, filesystem, secret modes, Yama, seccomp, cgroup) and `--exposure` (front, listeners, relays, egress, DNS, CAA) ([`doctor`]) |
 //! | `vn deploy render`, `vn deploy lint` | a world's overlay for the generic manifests in `deploy/`, and a lint of deployment files; bare `vn deploy` (the resource rollout) is TODO(M3) ([`deploy`]) |
-//! | `vn backup`, `vn restore` | client side and preconditions; TODO(M2) while vn-mgmt/vn-store lack the backup API ([`backup`]) |
+//! | `vn backup`, `vn restore` | `backup` over the world's vn-mgmt (archive digest checked, `--out`); `restore` checks a stopped world with fresh data directories, then runs `vn-server restore` ([`backup`]) |
 //! | `vn admin status`, `top`, `sessions [list\|kick]`, `leases`, `partitions` | `vn_mgmt::MgmtClient` over the local socket ([`admin`]) |
 //! | `vn admin logs`, `vn admin stop` | client side done; reported as TODO(M2) while the world's vn-mgmt does not serve them |
 //! | everything else | explicit `TODO(Mx)` message naming the milestone and the spec section ([`todo`]) |
@@ -110,9 +110,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ClusterCmd,
     },
-    /// Online consistent snapshot of the framework store (needs the world's vn-mgmt `backup`, TODO(M2)).
+    /// Online consistent snapshot of the framework store (the world's vn-mgmt `backup`: a signed vnbak/1 archive).
     Backup(BackupArgs),
-    /// Restore a stopped world from a backup (checks preconditions; the restore itself is TODO(M2) in vn-store).
+    /// Restore a stopped world with fresh data directories from a backup (runs `vn-server restore`).
     Restore(RestoreArgs),
     /// Management commands over the local socket.
     Admin(AdminArgs),
@@ -121,7 +121,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: PluginCmd,
     },
-    /// Local checks: permissions, root key placement, bind exposure, secrets in the environment, sandbox self-test.
+    /// Local checks: permissions, root key placement, bind exposure, inline secrets (config, environment, argv),
+    /// sandbox self-test.
     Doctor(DoctorArgs),
 }
 
@@ -172,7 +173,7 @@ struct DeployRenderArgs {
 
 #[derive(Debug, Args)]
 struct NewArgs {
-    /// Template: luau-basic, ts-basic or mixed.
+    /// Template: luau-basic, ts-basic, mixed (resources); plugin-rust, plugin-cpp (native plugins, need the SDK).
     template: Option<String>,
     /// Resource name, <namespace>-<name> (e.g. acme-hello).
     name: Option<String>,
@@ -264,6 +265,12 @@ struct RestoreArgs {
     /// Management socket that must not answer (default: <data dir>/run/mgmt/mgmt.sock).
     #[arg(long)]
     socket: Option<PathBuf>,
+    /// Profile of the world, passed to `vn-server restore` (default: the world's).
+    #[arg(long)]
+    profile: Option<String>,
+    /// vn-server binary (default: $VN_SERVER_BIN, next to `vn`, then $PATH).
+    #[arg(long)]
+    server_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -885,7 +892,12 @@ fn cmd_new(a: &NewArgs) -> Result<(), Failure> {
             "vn new: usage: vn new <template> <name>  (templates: {names}; names are <namespace>-<name>)"
         )));
     };
-    let api = match sdk::Sdk::locate(a.sdk.as_deref()).and_then(|s| s.api_version()) {
+    let sdk = sdk::Sdk::locate(a.sdk.as_deref());
+    let api = match sdk
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|s| s.api_version())
+    {
         Ok(v) => v.to_string(),
         Err(_) => template::embedded_api(),
     };
@@ -896,14 +908,41 @@ fn cmd_new(a: &NewArgs) -> Result<(), Failure> {
         .clone()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(name);
-    let written = template::create(t, a.templates.as_deref(), &vars, &target)
-        .map_err(|e| Failure::Error(format!("vn new: {e}")))?;
+    let sdk_root = sdk.as_ref().ok().map(|s| s.root.as_path());
+    let (kind, written) = template::create(t, a.templates.as_deref(), &vars, &target, sdk_root)
+        .map_err(|e| match &sdk {
+            Err(why) if sdk_root.is_none() && e.contains("--sdk") => {
+                Failure::Error(format!("vn new: {e} ({why})"))
+            }
+            _ => Failure::Error(format!("vn new: {e}")),
+        })?;
     outln!(
         "created {} from template {t} ({} files)",
         target.display(),
         written.len()
     );
-    outln!("next: vn check {0} && vn build {0}", target.display());
+    match kind {
+        template::Kind::Resource => {
+            outln!("next: vn check {0} && vn build {0}", target.display());
+        }
+        template::Kind::PluginRust | template::Kind::PluginCpp => {
+            if let Some(root) = sdk_root {
+                outln!("built against the SDK at {}", root.display());
+            }
+            outln!(
+                "this is the acme-garage example (WIT package acme:garage, which names the generated bindings): \
+                 to rename the plugin, rename the package in wit/ and regenerate as its README.md describes"
+            );
+            if kind == template::Kind::PluginRust {
+                outln!("next: cd {} && cargo test", target.display());
+            } else {
+                outln!(
+                    "next: cmake -S {0} -B {0}/build && cmake --build {0}/build && ctest --test-dir {0}/build",
+                    target.display()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1044,6 +1083,8 @@ fn cmd_restore(cli_data_dir: Option<&PathBuf>, a: &RestoreArgs) -> Result<(), Fa
         world: world_dir(cli_data_dir, None),
         socket: mgmt_socket(cli_data_dir, a.socket.as_ref()),
         from_live: a.from_live.clone(),
+        profile: a.profile.clone(),
+        server_bin: a.server_bin.clone(),
     };
     let msg = backup::restore(&o).map_err(backup_fail)?;
     outln!("{msg}");
@@ -1209,6 +1250,14 @@ mod tests {
             &["cluster", "voters", "remove", "n2"],
             &["backup", "--out", "-", "--secrets"],
             &["restore", "b.vnbak"],
+            &[
+                "restore",
+                "b.vnbak",
+                "--profile",
+                "dev",
+                "--server-bin",
+                "/s",
+            ],
             &["admin", "status"],
             &["admin", "top", "--iterations", "1"],
             &["admin", "sessions"],

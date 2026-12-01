@@ -55,13 +55,21 @@ async fn wrong_role_sending_offer_is_denied() {
             let (l, _) = link(mode, &hostile, &target).await;
             // The sender-side sanity check refuses it ...
             assert!(matches!(
-                l.try_send(&offer, lease_meta()),
+                l.try_send(&offer, lease_meta().with_to(sample_token(2, 1))),
                 Err(SendError::WouldBeDenied(Denial::Role { .. }))
             ));
             // ... and the receiver refuses the raw frame by the certificate's role, before decoding the body.
             let before = target.sink.count(SecurityEventKind::RoleDenied);
-            l.send_raw_frame(encode_message(&offer, &lease_meta(), RpcMeta::None, MAX).unwrap())
-                .unwrap();
+            l.send_raw_frame(
+                encode_message(
+                    &offer,
+                    &lease_meta().with_to(sample_token(2, 1)),
+                    RpcMeta::None,
+                    MAX,
+                )
+                .unwrap(),
+            )
+            .unwrap();
             eventually("role denial", || {
                 target.sink.count(SecurityEventKind::RoleDenied) == before + 1
             })
@@ -72,7 +80,9 @@ async fn wrong_role_sending_offer_is_denied() {
         views.set_lease(CellId::new(1), NodeId::new(10), LeaseEpoch::new(2));
         let cw = Node::new(&pki, 10, &[Role::CellWorker], views.clone());
         let (l, _) = link(mode, &cw, &target).await;
-        l.send(&offer, lease_meta()).await.unwrap();
+        l.send(&offer, lease_meta().with_to(sample_token(2, 1)))
+            .await
+            .unwrap();
         assert_eq!(
             recv(&mut target.inbox).await.message,
             BusMessage::Offer(offer.clone())
@@ -125,8 +135,8 @@ async fn relay_sending_control_plane_rpc_is_denied() {
                 key: vn_types::LeaseKey::new("k").unwrap(),
                 epoch: vn_types::FenceEpoch::new(1),
             },
-            actor: Actor::Entity(EntityId::new(1).unwrap()),
-            space: vn_types::SpaceId::BASE,
+            actor: EntityId::new(1).unwrap(),
+            space: vn_types::SpaceRef::BASE,
         };
         to_cm
             .send_raw_frame(encode_message(&hb, &SendMeta::default(), req(1), MAX).unwrap())
@@ -181,24 +191,42 @@ async fn lease_checks_stale_foreign_and_body_mismatch() {
         let acc = Accept {
             entity: EntityId::new(1).unwrap(),
             epoch: AuthorityEpoch::new(1),
-            to: CellId::new(9),
+            attempt: 1,
         };
         // Missing token on an authority-bearing type: refused before the lease check.
         l.send_raw_frame(encode_message(&acc, &SendMeta::default(), RpcMeta::None, MAX).unwrap())
             .unwrap();
         // Stale epoch and a lease held by another node.
-        l.send(&acc, SendMeta::default().with_lease(sample_token(1, 1)))
-            .await
-            .unwrap();
-        l.send(&acc, SendMeta::default().with_lease(sample_token(2, 3)))
-            .await
-            .unwrap();
+        l.send(
+            &acc,
+            SendMeta::default()
+                .with_lease(sample_token(1, 1))
+                .with_to(sample_token(9, 1)),
+        )
+        .await
+        .unwrap();
+        l.send(
+            &acc,
+            SendMeta::default()
+                .with_lease(sample_token(2, 3))
+                .with_to(sample_token(9, 1)),
+        )
+        .await
+        .unwrap();
         // An Offer whose body names a different source than the header token.
         let offer = sample_offer(42, sample_token(1, 2), CellId::new(2));
         let mut lying = offer.clone();
         lying.offer.header.source = sample_token(2, 3);
-        l.send_raw_frame(encode_message(&lying, &lease_meta(), RpcMeta::None, MAX).unwrap())
-            .unwrap();
+        l.send_raw_frame(
+            encode_message(
+                &lying,
+                &lease_meta().with_to(sample_token(2, 1)),
+                RpcMeta::None,
+                MAX,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         // An AuthorityChanged claiming another holder.
         let ac = vn_bus::testing::sample_authority_changed(42, sample_token(2, 2), CellId::new(1));
         l.send_raw_frame(encode_message(&ac, &lease_meta(), RpcMeta::None, MAX).unwrap())
@@ -226,21 +254,31 @@ async fn lease_newer_than_map_waits_for_delta_and_keeps_fifo() {
         let acc = |e: u64| Accept {
             entity: EntityId::new(e).unwrap(),
             epoch: AuthorityEpoch::new(1),
-            to: CellId::new(9),
+            attempt: 1,
         };
         // Epoch 3 is newer than the receiver's map (epoch 2): it waits.
-        l.send(&acc(1), SendMeta::default().with_lease(sample_token(1, 3)))
-            .await
-            .unwrap();
+        l.send(
+            &acc(1),
+            SendMeta::default()
+                .with_lease(sample_token(1, 3))
+                .with_to(sample_token(9, 1)),
+        )
+        .await
+        .unwrap();
         // Later frames on the same link (one needs no lease at all) must not overtake it.
         let sub = CellSubscribe {
             cells: BoundedVec::new(vec![CellId::new(1)]).unwrap(),
             from_tick: Tick::new(1),
         };
         l.send(&sub, SendMeta::default()).await.unwrap();
-        l.send(&acc(2), SendMeta::default().with_lease(sample_token(1, 3)))
-            .await
-            .unwrap();
+        l.send(
+            &acc(2),
+            SendMeta::default()
+                .with_lease(sample_token(1, 3))
+                .with_to(sample_token(9, 1)),
+        )
+        .await
+        .unwrap();
         expect_nothing(&mut b.inbox, Duration::from_millis(80)).await;
         assert_eq!(b.bus.stats().lease_deferred, 1);
         // The map delta arrives.
@@ -257,15 +295,25 @@ async fn lease_newer_than_map_waits_for_delta_and_keeps_fifo() {
         expect_nothing(&mut b.inbox, Duration::from_millis(30)).await;
 
         // A lease that never appears is dropped after the wait, without a security event (gaps never emit).
-        l.send(&acc(3), SendMeta::default().with_lease(sample_token(7, 1)))
-            .await
-            .unwrap();
+        l.send(
+            &acc(3),
+            SendMeta::default()
+                .with_lease(sample_token(7, 1))
+                .with_to(sample_token(9, 1)),
+        )
+        .await
+        .unwrap();
         eventually("lease wait expired", || b.bus.stats().lease_expired == 1).await;
         assert!(b.sink.events().is_empty(), "{:?}", b.sink.events());
         // The link still works afterwards.
-        l.send(&acc(4), SendMeta::default().with_lease(sample_token(1, 3)))
-            .await
-            .unwrap();
+        l.send(
+            &acc(4),
+            SendMeta::default()
+                .with_lease(sample_token(1, 3))
+                .with_to(sample_token(9, 1)),
+        )
+        .await
+        .unwrap();
         assert!(
             matches!(recv(&mut b.inbox).await.message, BusMessage::Accept(ref x) if x.entity.get() == 4)
         );
@@ -397,6 +445,8 @@ async fn caller_context_is_bound_to_assignment_td5() {
             attested_record: None,
             fence: None,
             args: BoundedBytes::empty(),
+            key: None,
+            attempt: 0,
         };
         let script = |actor| CallerContext {
             resource: Some(ResourceId::new("shop-ui").unwrap()),

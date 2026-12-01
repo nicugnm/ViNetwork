@@ -80,7 +80,7 @@ pub use bus_binding::{
     BindingConfig, BindingStats, CertKeyRing, ClientScriptEvent, MAX_CLIENT_EVENTS,
     PlayerDirectory, SessionTable, WorkerBinding,
 };
-pub use cell::{Cell, CellPhase, EntityState, Ghost, Hosted};
+pub use cell::{Arriving, Cell, CellPhase, EntityState, Ghost, Hosted, Offering, TransferCounters};
 pub use config::WorkerConfig;
 pub use ctx::{ClusterView, KeyRing};
 pub use events::SecurityEvent;

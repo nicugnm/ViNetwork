@@ -236,6 +236,18 @@ async fn device_join_with(
     device: &SigningKey,
     resume: &SigningKey,
 ) -> (u16, serde_json::Value) {
+    device_join_build(addr, ca, world, device, resume, "0").await
+}
+
+/// [`device_join_with`] announcing `build`.
+async fn device_join_build(
+    addr: std::net::SocketAddr,
+    ca: &str,
+    world: vn_types::WorldId,
+    device: &SigningKey,
+    resume: &SigningKey,
+    build: &str,
+) -> (u16, serde_json::Value) {
     let (st, n) = post(addr, ca, "/v1/join/nonce", None).await;
     assert_eq!(st, 200, "{n}");
     let nonce: [u8; 32] = URL_SAFE_NO_PAD
@@ -252,9 +264,128 @@ async fn device_join_with(
         "proof": b64(&proof),
         "nonce": b64(&nonce),
         "resume_key": b64(&rk),
-        "build": "0",
+        "build": build,
     });
     post(addr, ca, "/v1/join", Some(&body)).await
+}
+
+/// A built `gate` resource (the layout `vn build` writes) whose service side runs `script`, requesting
+/// `connection.hook` (the dev profile approves what a manifest requests), in `<world>/resources/gate/`.
+fn write_hook_resource(world: &std::path::Path, script: &str) {
+    use sha2::Digest as _;
+    let sha = |b: &[u8]| {
+        let d = sha2::Sha256::digest(b);
+        let mut s = String::from("sha256:");
+        for x in d {
+            s.push_str(&format!("{x:02x}"));
+        }
+        s
+    };
+    let manifest = "[resource]\nname = \"gate\"\nversion = \"0.1.0\"\napi = \"0.1\"\n[capabilities]\n\
+                    request = [\"connection.hook\"]\n[sides.service.gate]\nentry = \"gate.luau\"\n\
+                    placement = \"singleton\"\n";
+    let dir = world.join("resources").join("gate");
+    std::fs::create_dir_all(dir.join("service")).unwrap();
+    std::fs::write(dir.join("vn-resource.toml"), manifest).unwrap();
+    std::fs::write(dir.join("service/gate.luau"), script).unwrap();
+    let rec = serde_json::json!({
+        "format": "vn-bundle/1",
+        "resource": "gate",
+        "manifest": {"path": "vn-resource.toml", "sha256": sha(manifest.as_bytes())},
+        "sides": {"service": {"entry": "gate.luau", "files": [
+            {"path": "service/gate.luau", "sha256": sha(script.as_bytes())}
+        ]}},
+        "files": [],
+    });
+    std::fs::write(dir.join("bundle.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+}
+
+/// The owner's gate: accepts build "0", denies build "77" with a message, throws on build "boom".
+const GATE: &str = r#"
+local vn = require("@vn/service")
+vn.connection.onRequest(function(player, claims, build, join)
+    if build == "77" then
+        return { tag = "deny", val = { tag = "text", val = "update your client" } }
+    end
+    if build == "boom" then
+        error("owner bug")
+    end
+    return { tag = "accept" }
+end)
+"#;
+
+/// P1 (wave 5, QA5-exit; J3, ADR-0004 rev 4.2 §d.4.1): with a `connection.hook` resource in the world the owner's
+/// handler decides every join through `front` (accept, deny with its message), and a handler that throws fails closed
+/// (`retry`, the default policy). The tests above cover the other half: a world without such a resource has no hook,
+/// and its joins are admitted (before the fix they were all denied with `retry` or left `pending`).
+#[test]
+fn a_configured_hook_decides_joins_through_front_and_a_failing_one_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("world.toml"),
+        "format = 1\n[world]\nid = \"00000000000d11ce\"\nname = \"front-hook\"\nprofile = \"dev\"\n\
+         created_unix_ms = 0\n[front]\nbind = \"127.0.0.1:0\"\n",
+    )
+    .unwrap();
+    write_hook_resource(dir.path(), GATE);
+    let addr = common::free_udp();
+    let cfg = vn_server::config::resolve(
+        dir.path(),
+        &Overrides {
+            profile: Some(Profile::Dev),
+            bind: Some(addr),
+            workers: Some(1),
+            ..Overrides::default()
+        },
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(4)
+        .build()
+        .unwrap();
+    let c = rt.block_on(vn_server::dev::start(&cfg)).unwrap();
+    let front = c.front.as_ref().expect("[front] bind starts the front");
+    let ca = front.dev_ca_pem.clone().unwrap();
+    let world = c.world;
+    let key = || SigningKey::from_bytes(&rand::random());
+    let join = |build: &str| {
+        rt.block_on(device_join_build(
+            front.addr,
+            &ca,
+            world,
+            &key(),
+            &key(),
+            build,
+        ))
+    };
+    let ok = join("0");
+    assert_eq!(
+        (ok.0, ok.1["status"].as_str()),
+        (200, Some("admitted")),
+        "the hook accepts: {}",
+        ok.1
+    );
+    let no = join("77");
+    assert_eq!(
+        (
+            no.1["status"].as_str(),
+            no.1["reason"].as_str(),
+            no.1["message"].as_str()
+        ),
+        (Some("denied"), Some("denied"), Some("update your client")),
+        "the owner's denial and message: {} {}",
+        no.0,
+        no.1
+    );
+    let boom = join("boom");
+    assert_eq!(
+        (boom.0, boom.1["status"].as_str(), boom.1["reason"].as_str()),
+        (503, Some("denied"), Some("retry")),
+        "a throwing handler of a configured hook fails closed: {}",
+        boom.1
+    );
+    c.shutdown();
 }
 
 /// A proof-of-possession `/v1/resume` of `admission` signed by `resume`, rotating to `next` (T5).

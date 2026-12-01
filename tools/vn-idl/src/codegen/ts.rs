@@ -479,12 +479,7 @@ fn fn_member(
 }
 
 fn framework_types<'a>(index: &Index<'a>, api: &'a Api) -> Vec<(&'a Interface, &'a TypeDef)> {
-    let ifaces: Vec<&Interface> = api
-        .packages
-        .iter()
-        .filter(|p| p.framework)
-        .flat_map(|p| p.interfaces.iter())
-        .collect();
+    let ifaces: Vec<&Interface> = super::model::framework_interfaces(api);
     type_closure(index, &ifaces)
 }
 

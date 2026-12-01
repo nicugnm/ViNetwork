@@ -161,7 +161,7 @@ impl WaitlistHook for RankZero {
         &self,
         _player: PlayerId,
         _since: UnixMillis,
-    ) -> BoxFuture<'static, Result<i32, String>> {
+    ) -> BoxFuture<'static, Result<i32, HookError>> {
         Box::pin(async { Ok(0) })
     }
 }

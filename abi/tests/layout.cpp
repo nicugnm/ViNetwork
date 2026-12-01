@@ -18,6 +18,8 @@ static_assert(sizeof(vn_consent_request) == 48 && sizeof(vn_consent_result) == 1
 static_assert(std::is_standard_layout_v<vn_consent_request> && std::is_trivially_copyable_v<vn_consent_result>);
 static_assert(sizeof(vn_core_stats) == 128 && sizeof(vn_core_entity) == 24);
 static_assert(sizeof(vn_core_scripts_config) == 80 && sizeof(vn_core_script_stats) == 208);
+static_assert(offsetof(vn_core_scripts_config, flags) == 4 && VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS == 1);
+static_assert(VN_CORE_ABI_VERSION == 0x10003);
 static_assert(std::is_standard_layout_v<vn_core_scripts_config> && std::is_trivially_copyable_v<vn_core_script_stats>);
 
 // Every function-pointer type in the table is noexcept.
@@ -43,8 +45,9 @@ static_assert(is_noexcept_fnptr<decltype(vn_adapter_api::consent_indicator)>);
 static_assert(is_noexcept_fnptr<vn_adapter_frame_fn> && is_noexcept_fnptr<vn_adapter_log_fn>);
 static_assert(is_noexcept_fnptr<vn_adapter_query_fn>);
 
-// A potentially-throwing function does not convert to the table's noexcept pointer type.
-static vn_status may_throw(vn_adapter_info*) { return VN_OK; }
+// A potentially-throwing function does not convert to the table's noexcept pointer type. Only named in decltype, so
+// [[maybe_unused]] (clang's -Wunneeded-internal-declaration under -Werror).
+[[maybe_unused]] static vn_status may_throw(vn_adapter_info*) { return VN_OK; }
 static_assert(!std::is_convertible_v<decltype(&may_throw), decltype(vn_adapter_api::get_info)>);
 
 // The core's exports are declared noexcept in C++ (they never unwind: ffi_guard + Rust's abort-on-escape).

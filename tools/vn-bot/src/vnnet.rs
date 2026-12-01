@@ -729,8 +729,9 @@ fn run_gateway(cfg: &VnNetConfig, npcs: u32) -> Result<VnNetReport, VnNetError> 
     for i in 0..n {
         let mut b = Bot::new(i, cfg.fleet.seed);
         let session = first_session.saturating_add(i as u64);
+        // Every bot connects at virtual time 0 (the first frame), so its token is minted then.
         let token = host
-            .mint_token(session, &mut rng)
+            .mint_token(session, 0, &mut rng)
             .map_err(VnNetError::Config)?;
         let io = net.endpoint(SocketAddr::new(loopback_source(i), 50_000));
         b.core

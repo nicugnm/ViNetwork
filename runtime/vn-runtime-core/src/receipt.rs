@@ -65,7 +65,28 @@ fn path(s: &str) -> Result<Vec<String>, BindError> {
     Ok(segs)
 }
 
-/// Parses the inside of `receipt-bind(...)`: `p.item = item, p.count = count`.
+/// The reserved left side `$key`: the keyed service's activation key (ADR-0006 rev 4.2: keyed `receipt=` methods
+/// must bind it, so single use per audience holds per activation).
+pub const KEY: &str = "$key";
+/// The reserved right side `$player`: the verified receipt's PlayerId.
+pub const PLAYER: &str = "$player";
+
+/// One side of a bind: a reserved name, or a path.
+fn side(s: &str, reserved: &str) -> Result<Vec<String>, BindError> {
+    let t = s.trim();
+    if t == reserved {
+        return Ok(vec![reserved.to_owned()]);
+    }
+    if t.starts_with('$') {
+        return Err(BindError::Syntax(format!(
+            "{t:?}: only {KEY} (left) and {PLAYER} (right) are reserved"
+        )));
+    }
+    path(t)
+}
+
+/// Parses the inside of `receipt-bind(...)`: `p.item = item, p.count = count`, with the reserved `$key` on the left
+/// and `$player` on the right (`$key = $player`, `$key = item`, `p.owner = $player`).
 pub fn parse_binds(spec: &str) -> Result<Vec<Bind>, BindError> {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -80,8 +101,8 @@ pub fn parse_binds(spec: &str) -> Result<Vec<Bind>, BindError> {
             .split_once('=')
             .ok_or_else(|| BindError::Syntax(format!("no '=' in {:?}", pair.trim())))?;
         out.push(Bind {
-            arg: path(a)?,
-            field: path(f)?,
+            arg: side(a, KEY)?,
+            field: side(f, PLAYER)?,
         });
     }
     Ok(out)
@@ -118,16 +139,67 @@ fn get<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// Checks every bind: the argument at `arg` equals the record's `field` (missing compares as `nil`).
+/// What the reserved bind names stand for in one call: the activation key (canonical bytes, `services.call`
+/// `target.key`) and the verified receipt's PlayerId. A bind naming one that is absent fails (fail closed).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BindSubjects<'a> {
+    /// The keyed activation's key bytes (`None` for a singleton).
+    pub key: Option<&'a [u8]>,
+    /// The verified PlayerId.
+    pub player: Option<u64>,
+}
+
+/// The canonical key bytes of a key value (`[INVENTED]` until the IDL fixes key encodings: the script-wire encoding
+/// of the value, as `services.call` callers encode `target.key`). `None` if it cannot be encoded within 256 bytes.
+pub fn key_bytes(v: &Value) -> Option<Vec<u8>> {
+    wire::encode_value(v, 256).ok()
+}
+
+/// A PlayerId as a script value (a safe integer, ADR-0006 §2).
+#[allow(clippy::cast_precision_loss)]
+fn player_value(p: u64) -> Value {
+    Value::Number(p as f64)
+}
+
+/// Checks every bind: the argument at `arg` equals the record's `field` (missing compares as `nil`). Binds that name
+/// `$key` or `$player` fail here (no subjects): use [`check_binds_with`].
 pub fn check_binds(binds: &[Bind], args: &Value, record: &Value) -> Result<(), BindError> {
+    check_binds_with(binds, args, record, &BindSubjects::default())
+}
+
+/// [`check_binds`] with the reserved names: `$key = $player` compares the key bytes with the canonical bytes of the
+/// verified PlayerId, `$key = <field>` with those of the attested field, and `<arg> = $player` the argument with the
+/// verified PlayerId.
+pub fn check_binds_with(
+    binds: &[Bind],
+    args: &Value,
+    record: &Value,
+    subjects: &BindSubjects<'_>,
+) -> Result<(), BindError> {
     for b in binds {
+        let mismatch = || BindError::Mismatch {
+            arg: b.arg.join("."),
+            field: b.field.join("."),
+        };
+        let right: Option<Value> = if b.field.first().is_some_and(|s| s == PLAYER) {
+            Some(player_value(subjects.player.ok_or_else(mismatch)?))
+        } else {
+            None
+        };
+        let f = match &right {
+            Some(v) => v,
+            None => get(record, &b.field).unwrap_or(&Value::Nil),
+        };
+        if b.arg.first().is_some_and(|s| s == KEY) {
+            let key = subjects.key.ok_or_else(mismatch)?;
+            if key_bytes(f).as_deref() != Some(key) {
+                return Err(mismatch());
+            }
+            continue;
+        }
         let a = get(args, &b.arg).unwrap_or(&Value::Nil);
-        let f = get(record, &b.field).unwrap_or(&Value::Nil);
         if a != f {
-            return Err(BindError::Mismatch {
-                arg: b.arg.join("."),
-                field: b.field.join("."),
-            });
+            return Err(mismatch());
         }
     }
     Ok(())
@@ -135,12 +207,22 @@ pub fn check_binds(binds: &[Bind], args: &Value, record: &Value) -> Result<(), B
 
 /// [`check_binds`] on script-wire bytes (the service call's arguments and the attested record).
 pub fn check_binds_wire(binds: &[Bind], args: &[u8], record: &[u8]) -> Result<(), BindError> {
+    check_binds_wire_with(binds, args, record, &BindSubjects::default())
+}
+
+/// [`check_binds_with`] on script-wire bytes.
+pub fn check_binds_wire_with(
+    binds: &[Bind],
+    args: &[u8],
+    record: &[u8],
+    subjects: &BindSubjects<'_>,
+) -> Result<(), BindError> {
     if binds.is_empty() {
         return Ok(());
     }
     let a = wire::decode_value(args).map_err(|_| BindError::Undecodable("arguments"))?;
     let r = wire::decode_value(record).map_err(|_| BindError::Undecodable("attested record"))?;
-    check_binds(binds, &a, &r)
+    check_binds_with(binds, &a, &r, subjects)
 }
 
 #[cfg(test)]
@@ -204,5 +286,62 @@ mod tests {
             .join(",");
         assert!(parse_binds(&many).is_err());
         assert_eq!(parse_binds("  ").unwrap(), Vec::new());
+    }
+
+    /// R1 / ADR-0006 rev 4.2: keyed `receipt=` methods bind `$key`; before the fix `parse_binds` refused every `$`
+    /// (so vn-services refused every keyed service following the rule).
+    #[test]
+    fn reserved_key_and_player_binds_parse_and_compare_with_the_call() {
+        let b = parse_binds("$key = $player, x.item = item").unwrap();
+        assert_eq!(b[0].arg, vec![KEY.to_owned()]);
+        assert_eq!(b[0].field, vec![PLAYER.to_owned()]);
+        // Reserved names only on their side; no other `$` name.
+        assert!(parse_binds("$player = item").is_err());
+        assert!(parse_binds("x.item = $key").is_err());
+        assert!(parse_binds("$who = item").is_err());
+        assert!(parse_binds("x.$key = item").is_err());
+
+        let record = rec(&[("item", Value::str("apple"))]);
+        let args = rec(&[("x", rec(&[("item", Value::str("apple"))]))]);
+        let me = key_bytes(&Value::Number(42.0)).unwrap();
+        let subjects = BindSubjects {
+            key: Some(&me),
+            player: Some(42),
+        };
+        assert_eq!(check_binds_with(&b, &args, &record, &subjects), Ok(()));
+        // Another player's activation (key of player 43) with player 42's receipt: refused.
+        let other = key_bytes(&Value::Number(43.0)).unwrap();
+        let wrong = BindSubjects {
+            key: Some(&other),
+            player: Some(42),
+        };
+        assert!(check_binds_with(&b, &args, &record, &wrong).is_err());
+        // No key or no verified player: fail closed; the plain check (no subjects) refuses reserved binds too.
+        assert!(check_binds_with(&b, &args, &record, &BindSubjects::default()).is_err());
+        assert!(check_binds(&b, &args, &record).is_err());
+        // `$key = <field>`: the key is the attested field's canonical bytes.
+        let by_item = parse_binds("$key = item").unwrap();
+        let apple = key_bytes(&Value::str("apple")).unwrap();
+        let s = BindSubjects {
+            key: Some(&apple),
+            player: None,
+        };
+        assert_eq!(check_binds_with(&by_item, &args, &record, &s), Ok(()));
+        let pear = key_bytes(&Value::str("pear")).unwrap();
+        let s = BindSubjects {
+            key: Some(&pear),
+            player: None,
+        };
+        assert!(check_binds_with(&by_item, &args, &record, &s).is_err());
+        // `<arg> = $player`: the argument must be the verified player.
+        let owner = parse_binds("x.owner = $player").unwrap();
+        let mine = rec(&[("x", rec(&[("owner", Value::Number(42.0))]))]);
+        let theirs = rec(&[("x", rec(&[("owner", Value::Number(7.0))]))]);
+        let s = BindSubjects {
+            key: None,
+            player: Some(42),
+        };
+        assert_eq!(check_binds_with(&owner, &mine, &record, &s), Ok(()));
+        assert!(check_binds_with(&owner, &theirs, &record, &s).is_err());
     }
 }

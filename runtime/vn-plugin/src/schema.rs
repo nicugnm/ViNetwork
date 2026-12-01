@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The host side of a plugin call (feature `schema`; ADR-0006 §8, contracts §5.13): decode canonical bytes
-//! ([`crate::wire`]) into [`Value`]s directed by the operator's pinned IR, run the vn-idl validators on them, and
+//! ([`crate::wire`]) into [`Value`]s directed by the operator's pinned IR, run the vn-idl-ir validators on them, and
 //! encode values back.
 //!
 //! Every argument list the host sends and every result a plugin returns passes [`Schema::check_args`] or
@@ -9,10 +9,10 @@
 //! input can encode) and panic-free.
 //!
 //! Function paths are `<interface>#<function>` for service functions and `<interface>#<resource>.<method>` for
-//! host-resource methods, the same strings the vn-idl validator and the plugin host's host calls use.
+//! host-resource methods, the same strings the vn-idl-ir validator and the plugin host's host calls use.
 
-use vn_idl::ir::{Api, Function, Index, Ty, TypeDef, TypeKind};
-use vn_idl::validate::{Rejection, Validator, Value};
+use vn_idl_ir::ir::{Api, Function, Index, Ty, TypeDef, TypeKind};
+use vn_idl_ir::validate::{Rejection, Validator, Value};
 
 use crate::wire::{MAX_ELEMS, MAX_MESSAGE, Reader, WireError, Writer};
 
@@ -36,7 +36,7 @@ pub enum SchemaError {
     Unsupported(String),
     /// A value does not have the shape of its type (encoding only).
     Shape(String),
-    /// The vn-idl validator refused the decoded value (range, max-len, finite, ...).
+    /// The vn-idl-ir validator refused the decoded value (range, max-len, finite, ...).
     Rejected(Rejection),
 }
 
@@ -101,7 +101,7 @@ impl Schema {
 
     /// The schema hash of `iface` (`sha256:<hex>`, the value a plugin reports in `vn_service_v1.schema_hash`).
     pub fn interface_hash(&self, iface: &str) -> Result<String, SchemaError> {
-        vn_idl::codegen::plugin::interface_hash(&self.api, iface)
+        vn_idl_ir::plugin::interface_hash(&self.api, iface)
             .map_err(|e| SchemaError::Unsupported(e.to_string()))
     }
 
@@ -110,7 +110,7 @@ impl Schema {
         let ix = Index::new(&self.api);
         let i = ix.iface(iface)?;
         Some(
-            vn_idl::codegen::plugin::Unit::functions(i)
+            vn_idl_ir::plugin::service_functions(i)
                 .into_iter()
                 .map(|f| f.name.clone())
                 .collect(),
@@ -553,7 +553,7 @@ impl<'a> Enc<'_, 'a> {
                 for f in fields {
                     let found = given
                         .iter()
-                        .find(|(k, _)| *k == f.name || *k == vn_idl::names::camel(&f.name));
+                        .find(|(k, _)| *k == f.name || *k == vn_idl_ir::names::camel(&f.name));
                     match found {
                         Some((_, x)) => self.ty(w, &f.ty, x, next)?,
                         None if matches!(self.ix.unalias(&f.ty).0, Ty::Option { .. }) => {

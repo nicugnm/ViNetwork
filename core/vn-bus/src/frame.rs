@@ -2,13 +2,15 @@
 //! Bus frames (ADR-0002 §D9 data-plane layout, contracts §3.3 B1/B7).
 //!
 //! ```text
-//! | len u32 | type u16 | ver u8 | flags u8 | tick u64 | cell u32 | lease_epoch u32 | traceparent 25 B | [rpc] | body |
+//! | len u32 | type u16 | ver u8 | flags u8 | tick u64 | cell u32 | lease_epoch u32 | to_cell u32 | to_lease_epoch u32 |
+//! | traceparent 25 B | [rpc] | body |
 //! ```
 //!
 //! - Little-endian. `len` counts every byte **after** the `len` field, so a frame is `4 + len` bytes and the fixed
-//!   header is [`HEADER_LEN`] = 49 bytes.
+//!   header is [`HEADER_LEN`] = 57 bytes (49 before ADR-0003 revision 4.2 added the receiver token).
 //! - `flags`: [`FrameFlags::AUTHORITY`] says `(cell, lease_epoch)` is the sender's fencing token (B7); without it both
-//!   fields MUST be zero. [`FrameFlags::REQUEST`] / [`FrameFlags::RESPONSE`] add the `[rpc]` prefix. Unknown bits and
+//!   fields MUST be zero. [`FrameFlags::ADDRESSED`] says `(to_cell, to_lease_epoch)` is the receiving Cell's token
+//!   (Cell-addressed types, H6-6); without it both fields MUST be zero. [`FrameFlags::REQUEST`] / [`FrameFlags::RESPONSE`] add the `[rpc]` prefix. Unknown bits and
 //!   `REQUEST | RESPONSE` are refused, so every header has exactly one encoding.
 //! - `traceparent` is the binary W3C trace context: trace-id 16 B, parent span-id 8 B, trace-flags 1 B (version 00
 //!   implied). All zero means "no trace".
@@ -30,8 +32,8 @@ use vn_types::{
 
 /// Bytes of the `len` prefix.
 pub const LEN_PREFIX_LEN: usize = 4;
-/// Bytes of the fixed header, `len` prefix included (ADR-0002 §D9: 4 + 2 + 1 + 1 + 8 + 4 + 4 + 25).
-pub const HEADER_LEN: usize = 49;
+/// Bytes of the fixed header, `len` prefix included (ADR-0002 §D9 + ADR-0003 rev 4.2: 4 + 2 + 1 + 1 + 8 + 4 + 4 + 4 + 4 + 25).
+pub const HEADER_LEN: usize = 57;
 /// Fixed header bytes after the `len` prefix: the minimum value of `len`.
 pub const HEADER_AFTER_LEN: usize = HEADER_LEN - LEN_PREFIX_LEN;
 /// Bytes of the binary traceparent.
@@ -57,7 +59,9 @@ impl FrameFlags {
     pub const REQUEST: u8 = 0x02;
     /// The frame is a response; the `[rpc]` prefix is `corr u64`.
     pub const RESPONSE: u8 = 0x04;
-    const KNOWN: u8 = Self::AUTHORITY | Self::REQUEST | Self::RESPONSE;
+    /// `(to_cell, to_lease_epoch)` carries the receiving Cell's token (ADR-0003 rev 4.2, H6-6).
+    pub const ADDRESSED: u8 = 0x08;
+    const KNOWN: u8 = Self::AUTHORITY | Self::REQUEST | Self::RESPONSE | Self::ADDRESSED;
 
     /// Validates raw flag bits: no unknown bits, never both REQUEST and RESPONSE.
     pub const fn from_bits(bits: u8) -> Option<Self> {
@@ -76,6 +80,10 @@ impl FrameFlags {
     /// True if the AUTHORITY bit is set.
     pub const fn authority(self) -> bool {
         self.0 & Self::AUTHORITY != 0
+    }
+    /// True if the ADDRESSED bit is set.
+    pub const fn addressed(self) -> bool {
+        self.0 & Self::ADDRESSED != 0
     }
     /// True if the REQUEST bit is set.
     pub const fn request(self) -> bool {
@@ -166,6 +174,8 @@ pub struct FrameHeader {
     pub tick: Tick,
     /// The sender's `(cell, lease_epoch)` fencing token for authority-bearing messages (B7, A3).
     pub lease: Option<CellLeaseToken>,
+    /// The receiving Cell's `(cell, lease_epoch)` on Cell-addressed types (ADR-0003 rev 4.2, H6-6).
+    pub to: Option<CellLeaseToken>,
     /// Trace context (B7).
     pub trace: TraceContext,
     /// Request/response prefix.
@@ -178,6 +188,9 @@ impl FrameHeader {
         let mut bits = 0u8;
         if self.lease.is_some() {
             bits |= FrameFlags::AUTHORITY;
+        }
+        if self.to.is_some() {
+            bits |= FrameFlags::ADDRESSED;
         }
         match self.rpc {
             RpcMeta::None => {}
@@ -245,6 +258,9 @@ pub enum FrameError {
     /// `cell`/`lease_epoch` are non-zero without the AUTHORITY flag.
     #[error("lease fields set without the AUTHORITY flag")]
     LeaseFieldsWithoutFlag,
+    /// `to_cell`/`to_lease_epoch` are non-zero without the ADDRESSED flag.
+    #[error("receiver fields set without the ADDRESSED flag")]
+    AddressFieldsWithoutFlag,
     /// The `[rpc]` prefix is cut short.
     #[error("rpc prefix truncated")]
     RpcPrefixTruncated,
@@ -315,6 +331,8 @@ pub fn decode_frame(buf: &[u8], max_frame_len: usize) -> Result<Frame<'_>, Frame
     let tick = Tick::new(r.read_u64().map_err(truncated)?);
     let cell = r.read_u32().map_err(truncated)?;
     let lease_epoch = r.read_u32().map_err(truncated)?;
+    let to_cell = r.read_u32().map_err(truncated)?;
+    let to_lease_epoch = r.read_u32().map_err(truncated)?;
     let trace_id = r.read_array::<16>().map_err(truncated)?;
     let span_id = r.read_array::<8>().map_err(truncated)?;
     let trace_flags = r.read_u8().map_err(truncated)?;
@@ -326,6 +344,17 @@ pub fn decode_frame(buf: &[u8], max_frame_len: usize) -> Result<Frame<'_>, Frame
     } else {
         if cell != 0 || lease_epoch != 0 {
             return Err(FrameError::LeaseFieldsWithoutFlag);
+        }
+        None
+    };
+    let to = if flags.addressed() {
+        Some(CellLeaseToken {
+            cell: CellId::new(to_cell),
+            lease_epoch: LeaseEpoch::new(to_lease_epoch),
+        })
+    } else {
+        if to_cell != 0 || to_lease_epoch != 0 {
+            return Err(FrameError::AddressFieldsWithoutFlag);
         }
         None
     };
@@ -355,6 +384,7 @@ pub fn decode_frame(buf: &[u8], max_frame_len: usize) -> Result<Frame<'_>, Frame
             ver,
             tick,
             lease,
+            to,
             trace: TraceContext {
                 trace_id,
                 span_id,
@@ -405,6 +435,12 @@ pub fn encode_frame(
     };
     out.put_u32_le(cell);
     out.put_u32_le(lease_epoch);
+    let (to_cell, to_lease_epoch) = match header.to {
+        Some(t) => (t.cell.get(), t.lease_epoch.get()),
+        None => (0, 0),
+    };
+    out.put_u32_le(to_cell);
+    out.put_u32_le(to_lease_epoch);
     out.put_slice(&header.trace.trace_id);
     out.put_slice(&header.trace.span_id);
     out.put_u8(header.trace.flags);
@@ -427,6 +463,8 @@ pub struct SendMeta {
     pub tick: Tick,
     /// The sender's `(cell, lease_epoch)` for authority-bearing messages.
     pub lease: Option<CellLeaseToken>,
+    /// The receiving Cell's `(cell, lease_epoch)` for Cell-addressed messages (ADR-0003 rev 4.2, H6-6).
+    pub to: Option<CellLeaseToken>,
     /// Trace context to propagate.
     pub trace: TraceContext,
 }
@@ -437,12 +475,18 @@ impl SendMeta {
         Self {
             tick,
             lease: None,
+            to: None,
             trace: TraceContext::NONE,
         }
     }
     /// Adds the sender's fencing token.
     pub const fn with_lease(mut self, lease: CellLeaseToken) -> Self {
         self.lease = Some(lease);
+        self
+    }
+    /// Addresses the receiving Cell's lease (Cell-addressed types).
+    pub const fn with_to(mut self, to: CellLeaseToken) -> Self {
+        self.to = Some(to);
         self
     }
     /// Adds a trace context.
@@ -465,6 +509,7 @@ pub fn encode_message<M: Versioned>(
         ver: M::VERSION,
         tick: meta.tick,
         lease: meta.lease,
+        to: meta.to,
         trace: meta.trace,
         rpc,
     };
@@ -481,6 +526,7 @@ mod tests {
             ver: SchemaVersion::new(1),
             tick: Tick::new(77),
             lease,
+            to: None,
             trace: TraceContext {
                 trace_id: [7; 16],
                 span_id: [9; 8],
@@ -491,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn header_is_49_bytes_and_round_trips() {
+    fn header_is_57_bytes_and_round_trips() {
         let lease = Some(CellLeaseToken {
             cell: CellId::new(5),
             lease_epoch: LeaseEpoch::new(6),
@@ -504,8 +550,21 @@ mod tests {
             },
             RpcMeta::Response { corr: 3 },
         ] {
-            for l in [None, lease] {
-                let h = header(rpc, l);
+            for (l, to) in [
+                (None, None),
+                (lease, None),
+                (
+                    lease,
+                    Some(CellLeaseToken {
+                        cell: CellId::new(8),
+                        lease_epoch: LeaseEpoch::new(9),
+                    }),
+                ),
+            ] {
+                let h = FrameHeader {
+                    to,
+                    ..header(rpc, l)
+                };
                 let f = encode_frame(&h, b"body", DEFAULT_MAX_FRAME_LEN).unwrap();
                 assert_eq!(f.len(), h.encoded_len() + 4);
                 let d = decode_frame(&f, DEFAULT_MAX_FRAME_LEN).unwrap();
@@ -523,10 +582,10 @@ mod tests {
         let good = encode_frame(&h, b"x", 1024).unwrap().to_vec();
         // Unknown flag bit.
         let mut bad = good.clone();
-        bad[7] = 0x08;
+        bad[7] = 0x10;
         assert_eq!(
             decode_frame(&bad, 1024),
-            Err(FrameError::InvalidFlags(0x08))
+            Err(FrameError::InvalidFlags(0x10))
         );
         // REQUEST | RESPONSE.
         bad[7] = 0x06;
@@ -540,6 +599,13 @@ mod tests {
         assert_eq!(
             decode_frame(&bad, 1024),
             Err(FrameError::LeaseFieldsWithoutFlag)
+        );
+        // Receiver fields without the ADDRESSED flag (H6-6).
+        let mut bad = good.clone();
+        bad[24] = 1;
+        assert_eq!(
+            decode_frame(&bad, 1024),
+            Err(FrameError::AddressFieldsWithoutFlag)
         );
         // Length mismatch, too small, too large.
         let mut bad = good.clone();
@@ -583,8 +649,8 @@ mod tests {
             )
             .unwrap()
             .to_vec();
-            raw[49..57].copy_from_slice(&corr.to_le_bytes());
-            raw[57..61].copy_from_slice(&dl.to_le_bytes());
+            raw[57..65].copy_from_slice(&corr.to_le_bytes());
+            raw[65..69].copy_from_slice(&dl.to_le_bytes());
             assert_eq!(decode_frame(&raw, 1024), Err(err));
         }
         assert!(FrameError::TooLarge { len: 1, max: 0 }.is_fatal());

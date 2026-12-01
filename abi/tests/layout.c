@@ -67,7 +67,8 @@ _Static_assert(sizeof(vn_core_stats) == 128, "vn_core_stats");
 _Static_assert(offsetof(vn_core_stats, assumed_caps_used) == 120, "stats.assumed_caps_used");
 _Static_assert(sizeof(vn_core_event) == 24, "vn_core_event");
 _Static_assert(sizeof(vn_core_entity) == 24, "vn_core_entity");
-_Static_assert(sizeof(vn_core_scripts_config) == 80, "vn_core_scripts_config (ABI 1.2)");
+_Static_assert(sizeof(vn_core_scripts_config) == 80, "vn_core_scripts_config (ABI 1.2; unchanged in 1.3)");
+_Static_assert(offsetof(vn_core_scripts_config, flags) == 4, "scripts_config.flags (VN_CORE_SCRIPTS_FLAG_*, ABI 1.3)");
 _Static_assert(offsetof(vn_core_scripts_config, world_id) == 8, "scripts_config.world_id");
 _Static_assert(offsetof(vn_core_scripts_config, world_name) == 16, "scripts_config.world_name");
 _Static_assert(offsetof(vn_core_scripts_config, trusted_keys) == 32, "scripts_config.trusted_keys");
@@ -82,7 +83,8 @@ _Static_assert(offsetof(vn_core_script_stats, events_send_failed) == 200, "scrip
 
 _Static_assert(VN_ADAPTER_ABI_VERSION == 0x10001u, "adapter ABI v1.1");
 _Static_assert(VN_CONSENT_KIND_BIT(VN_CONSENT_SCREEN_CAPTURE) == 0x10u, "consent kind bits");
-_Static_assert(VN_CORE_ABI_VERSION == 0x10002, "core ABI v1.2 (vn_core_scripts_enable, vn_core_get_script_stats)");
+_Static_assert(VN_CORE_ABI_VERSION == 0x10003, "core ABI v1.3 (1.2: vn_core_scripts_enable, vn_core_get_script_stats; 1.3: scripts flags)");
+_Static_assert(VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS == 1, "host dev flag for private dev-world asset origins (ABI 1.3, W3secu-2)");
 _Static_assert(VN_CORE_SCRIPTS_MAX_KEYS == 16, "trusted manifest keys per core");
 _Static_assert(VN_CORE_CONNECT_TOKEN_BYTES == 2048, "netcode 1.03 connect token");
 _Static_assert(VN_CORE_DISCONNECT_SERVER_CLOSED == 9, "disconnect reasons 7-9 (ABI 1.1)");

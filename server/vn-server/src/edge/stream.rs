@@ -26,7 +26,7 @@ use vn_gateway::authority::{
     ResolveClaim,
 };
 use vn_gateway::mirror::{CellDeltaIn, EntityFlags, SpawnIn, UpdateIn};
-use vn_repl::authority::{AuthorityChanged, AuthorityLink, Resolve, SignedOffer};
+use vn_repl::authority::{AuthorityChanged, AuthorityLink, CommittedLink, Resolve};
 use vn_repl::stream::MirrorError;
 use vn_repl::{CellDelta, Keyframe, KinematicQuant, Kinematics, StreamMirror};
 use vn_types::{CellId, CellLeaseToken, EntityId, LeaseEpoch, NodeId};
@@ -142,11 +142,14 @@ enum OfferCheck {
 }
 
 impl LinkKeys<'_> {
-    fn offer_check(&self, o: &SignedOffer, ch: &AuthorityChanged) -> OfferCheck {
+    /// ADR-0003 rev 4.2 §3.2 items 6-7: the edge verifies the **Commit** (the source's second signature, over
+    /// `OfferHeader::commit_digest`), never a bare Offer signature, so a target that refused can present nothing.
+    fn offer_check(&self, o: &CommittedLink, ch: &AuthorityChanged) -> OfferCheck {
         let h = &o.header;
         let shaped = h.entity == ch.entity
             && h.epoch.get().checked_add(1) == Some(ch.epoch.get())
-            && h.target == ch.holder.cell
+            && h.target.cell == ch.holder.cell
+            && h.target.lease_epoch <= ch.holder.lease_epoch
             && ch.previous == Some(h.source.cell);
         if !shaped {
             return OfferCheck::Invalid;
@@ -156,7 +159,7 @@ impl LinkKeys<'_> {
             Some(holder) if holder != o.signer => OfferCheck::Invalid,
             Some(_) => {
                 let ok = self.peers.get(o.signer).is_some_and(|k| {
-                    vn_repl::authority::ed25519::verify(&k, &h.digest(), &o.signature)
+                    vn_repl::authority::ed25519::verify(&k, &h.commit_digest(), &o.commit)
                 });
                 if ok {
                     OfferCheck::Valid
@@ -212,7 +215,7 @@ impl StreamDecoder {
         keys: &LinkKeys<'_>,
         accepted: &mut Accepted,
     ) -> Option<GwChanged> {
-        if let AuthorityLink::Offer(o) = &ch.link
+        if let AuthorityLink::Committed(o) = &ch.link
             && keys.offer_check(o, ch) == OfferCheck::UnknownLease
         {
             // Not verifiable here (the source lease predates what this edge saw): dropped silently, so the gateway
@@ -221,12 +224,13 @@ impl StreamDecoder {
             return None;
         }
         let link = match &ch.link {
-            AuthorityLink::Offer(o) if keys.offer_check(o, ch) == OfferCheck::Valid => {
-                accepted.offer(ch.entity, ch.epoch, o.signature.0);
+            AuthorityLink::Committed(o) if keys.offer_check(o, ch) == OfferCheck::Valid => {
+                // The gateway shim's Offer link carries the verified Commit signature (one signing scheme).
+                accepted.offer(ch.entity, ch.epoch, o.commit.0);
                 GwLink::Offer(OfferLink {
                     source_lease_epoch: o.header.source.lease_epoch,
                     decision: o.header.decision.map(|d| GwDecision(d.get())),
-                    sig: o.signature.0,
+                    sig: o.commit.0,
                 })
             }
             AuthorityLink::Resolve(r) if keys.resolve_ok(r, ch.entity, ch.holder) => {
@@ -489,16 +493,25 @@ mod tests {
         }
     }
 
-    /// Y's keyframe carrying `e` at epoch 2 with an Offer link `{source X@1, target Y}` signed by `signer`.
+    /// Y's keyframe carrying `e` at epoch 2 with a committed link `{source X@1, target Y}` committed by `signer`.
     fn keyframe(quant: &KinematicQuant, e: EntityId, signer: &Ed25519Signer) -> Keyframe {
-        let offer = OfferHeader {
+        keyframe_with(quant, e, |h| h.commit(signer))
+    }
+
+    fn keyframe_with(
+        quant: &KinematicQuant,
+        e: EntityId,
+        link: impl Fn(OfferHeader) -> vn_repl::CommittedLink,
+    ) -> Keyframe {
+        let header = OfferHeader {
             entity: e,
             epoch: AuthorityEpoch::new(1),
             source: lease(X),
-            target: Y,
+            target: lease(Y),
             decision: None,
-        }
-        .sign(signer);
+            attempt: 1,
+        };
+        let offer = link(header);
         let kin = Kinematics {
             pos: Vec3::new(10.0, 10.0, 0.0),
             vel: Vec3::ZERO,
@@ -513,7 +526,7 @@ mod tests {
                 entity: e,
                 epoch: AuthorityEpoch::new(2),
                 previous: Some(X),
-                link: Some(AuthorityLink::Offer(offer)),
+                link: Some(AuthorityLink::Committed(offer)),
                 kin: quant.quantize(&kin).unwrap(),
                 components: BoundedVec::default(),
             }])
@@ -577,6 +590,59 @@ mod tests {
             .unwrap();
         assert!(out.authority.is_empty());
         assert_eq!((dec.stats().bad_links, dec.stats().unknown_leases), (0, 1));
+    }
+
+    /// ADR-0003 rev 4.2 §3.2 items 6-7 (trace b1 at the edge): a target that refused X's Offer holds only the Offer
+    /// signature. Put in the Commit slot, or replaced by a random signature, it never verifies as a Commit (other
+    /// domain), so the edge hands nothing to the gateway and counts a bad link; only X's real Commit passes.
+    #[test]
+    fn an_offer_signature_in_the_commit_slot_is_refused_at_the_edge() {
+        let quant = KinematicQuant::standard(0.0, 0.0).unwrap();
+        let peers = PeerKeys::new();
+        let x = Ed25519Signer::from_secret(NODE_X, [1; 32]);
+        assert!(peers.insert(NODE_X, x.public()));
+        let mut leases = LeaseHistory::new();
+        leases.note(X, LeaseEpoch::new(1), NODE_X);
+        leases.note(Y, LeaseEpoch::new(1), NODE_Y);
+        let keys = LinkKeys {
+            peers: &peers,
+            cm: NodeId::new(1),
+            leases: &leases,
+        };
+        let e = EntityId::new(42).unwrap();
+        let forged: [&dyn Fn(OfferHeader) -> vn_repl::CommittedLink; 2] = [
+            &|h: OfferHeader| {
+                let o = h.sign(&x);
+                vn_repl::CommittedLink {
+                    header: h,
+                    signer: o.signer,
+                    commit: o.signature,
+                }
+            },
+            &|h: OfferHeader| vn_repl::CommittedLink {
+                header: h,
+                signer: NODE_X,
+                commit: vn_repl::Signature64([7; 64]),
+            },
+        ];
+        for f in forged {
+            let mut dec = StreamDecoder::new(quant);
+            let mut acc = Accepted::default();
+            let out = dec
+                .on_keyframe(&keyframe_with(&quant, e, f), NODE_Y, &keys, &mut acc)
+                .unwrap();
+            assert!(
+                out.authority.is_empty(),
+                "an uncommitted link reached the gateway"
+            );
+            assert_eq!(dec.stats().bad_links, 1);
+        }
+        let mut dec = StreamDecoder::new(quant);
+        let mut acc = Accepted::default();
+        let out = dec
+            .on_keyframe(&keyframe(&quant, e, &x), NODE_Y, &keys, &mut acc)
+            .unwrap();
+        assert_eq!(out.authority.len(), 1, "the real Commit is handed on");
     }
 
     #[test]

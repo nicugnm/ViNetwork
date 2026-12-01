@@ -103,11 +103,16 @@ async fn chaos_run(mode: Mode, seed: u64, forced: Option<Failure>) -> Outcome {
             while target.is_none() && Instant::now() < deadline {
                 c.run_for(TICK, true).await;
                 for (i, cl) in c.clients.iter().enumerate() {
-                    let now = c.cell_of(cl.entity);
-                    if now.is_some() && now != last[i] && last[i].is_some() {
-                        target = now;
+                    // An arrival is a new ACTIVE Cell after the last one seen. A committed handoff passes through a
+                    // step with no ACTIVE holder (the source let go at the Accept, the target is ARRIVING until the
+                    // Commit, ADR-0003 rev 4.2 H6-2), so the last ACTIVE Cell is kept across such steps.
+                    let Some(now) = c.cell_of(cl.entity) else {
+                        continue;
+                    };
+                    if last[i].is_some_and(|l| l != now) {
+                        target = Some(now);
                     }
-                    last[i] = now;
+                    last[i] = Some(now);
                 }
             }
             let cell = target.expect("no arrival within 15 s");

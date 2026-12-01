@@ -15,6 +15,17 @@
 //! Resource names are `<ns>-<name>`: lower-case words of letters and digits joined by `-`, each word starting with a
 //! letter, so the name maps to a valid WIT package `<ns>:<name>` (the `@gen/<resource>` rule, see `typings`).
 //! The target directory must not exist or must be empty; nothing is overwritten.
+//!
+//! **Native plugin templates** (`plugin-rust`, `plugin-cpp`: no `vn-resource.toml`; ADR-0001 rev 4 §2, ADR-0006 §5)
+//! are not resources and carry no placeholders: their generated bindings, fuzz harnesses and seed corpus must stay
+//! byte-equal to their WIT (vn-idl's `plugin_templates_are_fresh`). Inside this repository they build against the SDK
+//! through relative paths (`../../../runtime/vn-plugin-sdk`, `../../../abi`, ...). `vn new` turns a copy into a
+//! standalone project ([`adapt_plugin`]): every such path is pointed at the located SDK (`--sdk`, `$VN_SDK_DIR`, the
+//! checkout `vn` was built from) by absolute path, the Rust crate becomes its own workspace and starts from the SDK's
+//! `Cargo.lock` (the dependency versions the SDK is tested with). Each rewrite must match exactly once, so a template
+//! that drifts makes `vn new` fail instead of writing a project that only builds in-repo. The copy is the
+//! `acme-garage` example: its WIT package (`acme:garage`) names the generated files, so renaming the plugin means
+//! renaming the package in `wit/` and regenerating (the template's README).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -178,14 +189,197 @@ fn read_dir_text(
     Ok(())
 }
 
-/// Creates `target` from `template`. Returns the files written (relative to `target`).
+/// What kind of project a template makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A resource (`vn-resource.toml`): `vn check`, `vn build`, `vn verify`.
+    Resource,
+    /// A native plugin crate (`Cargo.toml`): `cargo test`.
+    PluginRust,
+    /// A native plugin in C++ (`CMakeLists.txt`): CMake and ctest.
+    PluginCpp,
+}
+
+/// The kind of project the template files make.
+pub fn kind(files: &BTreeMap<String, String>) -> Result<Kind, String> {
+    if files.contains_key("vn-resource.toml") {
+        Ok(Kind::Resource)
+    } else if files.contains_key("Cargo.toml") {
+        Ok(Kind::PluginRust)
+    } else if files.contains_key("CMakeLists.txt") {
+        Ok(Kind::PluginCpp)
+    } else {
+        Err("the template is neither a resource (vn-resource.toml) nor a plugin (Cargo.toml, CMakeLists.txt)".into())
+    }
+}
+
+/// The SDK files a plugin project of `kind` builds against (relative to the SDK root).
+pub fn plugin_sdk_needs(kind: Kind) -> &'static [&'static str] {
+    match kind {
+        Kind::Resource => &[],
+        Kind::PluginRust => &[
+            "runtime/vn-plugin-sdk/Cargo.toml",
+            "tools/vn-idl/Cargo.toml",
+            "sdk/api",
+        ],
+        Kind::PluginCpp => &["abi/vn_plugin.h", "abi/vn_plugin.hpp"],
+    }
+}
+
+/// An absolute, plain (no `\\?\` prefix) UTF-8 spelling of `p` with forward slashes, for build files.
+fn build_file_path(p: &Path) -> Result<String, String> {
+    let abs = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let s = abs
+        .to_str()
+        .ok_or_else(|| format!("{}: the SDK path is not UTF-8", abs.display()))?;
+    // Windows: canonicalize returns a verbatim path (`\\?\C:\...`, `\\?\UNC\server\share\...`), which neither cargo
+    // nor CMake take.
+    let s = match s.strip_prefix(r"\\?\UNC\") {
+        Some(unc) => format!(r"\\{unc}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(s).to_owned(),
+    }
+    .replace('\\', "/");
+    if s.chars()
+        .any(|c| c.is_control() || matches!(c, '\'' | '"' | '$' | ';'))
+    {
+        return Err(format!(
+            "the SDK path {s:?} holds a quote, '$', ';' or a control character, which the plugin's build files \
+             cannot spell: move the SDK"
+        ));
+    }
+    Ok(s)
+}
+
+/// Replaces the one occurrence of `from` in `file`; any other count means the template drifted.
+fn rewrite_once(
+    files: &mut BTreeMap<String, String>,
+    template: &str,
+    file: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), String> {
+    let text = files.get_mut(file).ok_or_else(|| {
+        format!("template {template}: {file} is missing; vn new cannot point it at the SDK")
+    })?;
+    let n = text.matches(from).count();
+    if n != 1 {
+        return Err(format!(
+            "template {template}: {file} holds {from:?} {n} times (expected once); vn new cannot point it at the SDK \
+             (tools/vn-cli/src/template.rs follows the template)"
+        ));
+    }
+    *text = text.replacen(from, to, 1);
+    Ok(())
+}
+
+/// Turns the files of a plugin template into a standalone project built against the SDK at `sdk_root` (module docs).
+/// Returns the kind; resources are left as they are.
+pub fn adapt_plugin(
+    template: &str,
+    files: &mut BTreeMap<String, String>,
+    sdk_root: &Path,
+) -> Result<Kind, String> {
+    let k = kind(files)?;
+    if k == Kind::Resource {
+        return Ok(k);
+    }
+    for need in plugin_sdk_needs(k) {
+        if !sdk_root.join(need).exists() {
+            return Err(format!(
+                "the SDK at {} has no {need}: a {template} project builds against the SDK sources (pass --sdk <a \
+                 ViNetwork checkout> or set VN_SDK_DIR)",
+                sdk_root.display()
+            ));
+        }
+    }
+    let at = |rel: &str| build_file_path(&sdk_root.join(rel));
+    match k {
+        Kind::Resource => {}
+        Kind::PluginRust => {
+            let plugin_sdk = at("runtime/vn-plugin-sdk")?;
+            let idl = at("tools/vn-idl")?;
+            let api = at("sdk/api")?;
+            rewrite_once(
+                files,
+                template,
+                "Cargo.toml",
+                "path = \"../../../runtime/vn-plugin-sdk\"",
+                &format!("path = '{plugin_sdk}'"),
+            )?;
+            rewrite_once(
+                files,
+                template,
+                "Cargo.toml",
+                "path = \"../../../tools/vn-idl\"",
+                &format!("path = '{idl}'"),
+            )?;
+            rewrite_once(
+                files,
+                template,
+                "build.rs",
+                "here.join(\"../../api\")",
+                &format!("PathBuf::from({api:?})"),
+            )?;
+            if files.contains_key("fuzz/Cargo.toml") {
+                rewrite_once(
+                    files,
+                    template,
+                    "fuzz/Cargo.toml",
+                    "path = \"../../../../runtime/vn-plugin-sdk\"",
+                    &format!("path = '{plugin_sdk}'"),
+                )?;
+            }
+            let manifest = files.get_mut("Cargo.toml").ok_or("Cargo.toml")?;
+            if manifest.lines().any(|l| l.trim() == "[workspace]") {
+                return Err(format!(
+                    "template {template}: Cargo.toml already has a [workspace] table"
+                ));
+            }
+            manifest.push_str(
+                "\n# A standalone project (`vn new`): its own workspace, built against the SDK named in the paths above.\n\
+                 [workspace]\n",
+            );
+            // The dependency versions the SDK is tested with; cargo drops the entries this crate does not use.
+            if let Ok(lock) = std::fs::read_to_string(sdk_root.join("Cargo.lock")) {
+                files.insert("Cargo.lock".to_owned(), lock);
+            }
+        }
+        Kind::PluginCpp => {
+            let abi = at("abi")?;
+            rewrite_once(
+                files,
+                template,
+                "CMakeLists.txt",
+                "\"${CMAKE_CURRENT_SOURCE_DIR}/../../../abi\"",
+                &format!("\"{abi}\""),
+            )?;
+        }
+    }
+    Ok(k)
+}
+
+/// Creates `target` from `template`. Plugin templates need `sdk_root` ([`adapt_plugin`]). Returns the project kind
+/// and the files written (relative to `target`).
 pub fn create(
     template: &str,
     templates_dir: Option<&Path>,
     vars: &Vars,
     target: &Path,
-) -> Result<Vec<String>, String> {
-    let files = files(template, templates_dir)?;
+    sdk_root: Option<&Path>,
+) -> Result<(Kind, Vec<String>), String> {
+    let mut files = files(template, templates_dir)?;
+    let k = match kind(&files)? {
+        Kind::Resource => Kind::Resource,
+        _ => {
+            let root = sdk_root.ok_or_else(|| {
+                format!(
+                    "template {template} is a native plugin, which builds against the SDK sources: no SDK was found \
+                     (pass --sdk <a ViNetwork checkout> or set VN_SDK_DIR)"
+                )
+            })?;
+            adapt_plugin(template, &mut files, root)?
+        }
+    };
     match std::fs::symlink_metadata(target) {
         Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
             return Err(format!(
@@ -209,9 +403,17 @@ pub fn create(
             std::fs::create_dir_all(target).map_err(|e| format!("{}: {e}", target.display()))?;
         }
     }
+    // Plugin templates have no placeholders: their generated files must stay byte-equal to the WIT.
+    let apply = |s: &str| {
+        if k == Kind::Resource {
+            vars.apply(s)
+        } else {
+            s.to_owned()
+        }
+    };
     let mut written = Vec::new();
     for (rel, text) in &files {
-        let rel = vars.apply(rel);
+        let rel = apply(rel);
         if rel
             .split('/')
             .any(|s| s.is_empty() || s == "." || s == "..")
@@ -228,11 +430,11 @@ pub fn create(
             .create_new(true)
             .open(&p)
             .map_err(|e| format!("{}: {e}", p.display()))?;
-        std::io::Write::write_all(&mut f, vars.apply(text).as_bytes())
+        std::io::Write::write_all(&mut f, apply(text).as_bytes())
             .map_err(|e| format!("{}: {e}", p.display()))?;
         written.push(rel);
     }
-    Ok(written)
+    Ok((k, written))
 }
 
 #[cfg(test)]
@@ -276,15 +478,98 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let v = Vars::new("acme-hello", None, "0.1").unwrap();
         let t = tmp.path().join("acme-hello");
-        let written = create("luau-basic", None, &v, &t).unwrap();
+        let (k, written) = create("luau-basic", None, &v, &t, None).unwrap();
+        assert_eq!(k, Kind::Resource);
         assert!(written.contains(&"vn-resource.toml".to_owned()));
         let manifest = std::fs::read_to_string(t.join("vn-resource.toml")).unwrap();
         assert!(manifest.contains("name = \"acme-hello\""));
         assert!(!manifest.contains("{{"));
         assert!(
-            create("luau-basic", None, &v, &t)
+            create("luau-basic", None, &v, &t, None)
                 .unwrap_err()
                 .contains("not empty")
         );
+    }
+
+    fn sdk_root() -> PathBuf {
+        crate::sdk::Sdk::locate(None).unwrap().root
+    }
+
+    /// The in-repository relative SDK paths of the plugin templates point at the SDK by absolute path in a `vn new`
+    /// copy; nothing else changes (the Rust crate also becomes its own workspace and gets the SDK's Cargo.lock).
+    #[test]
+    fn plugin_templates_point_at_the_sdk_by_absolute_path() {
+        let root = sdk_root();
+        let abs = build_file_path(&root).unwrap();
+        for (t, k, changed) in [
+            (
+                "plugin-rust",
+                Kind::PluginRust,
+                &["Cargo.toml", "build.rs", "fuzz/Cargo.toml"][..],
+            ),
+            ("plugin-cpp", Kind::PluginCpp, &["CMakeLists.txt"][..]),
+        ] {
+            let before = files(t, None).unwrap();
+            let mut after = before.clone();
+            assert_eq!(adapt_plugin(t, &mut after, &root).unwrap(), k);
+            for (rel, text) in &before {
+                if changed.contains(&rel.as_str()) {
+                    assert_ne!(after[rel], *text, "{t}/{rel} must be rewritten");
+                    assert!(after[rel].contains(&abs), "{t}/{rel}: {}", after[rel]);
+                    assert!(
+                        !after[rel].contains("../../../"),
+                        "{t}/{rel} still points into the repository"
+                    );
+                } else {
+                    assert_eq!(after[rel], *text, "{t}/{rel} must be copied as is");
+                }
+            }
+            if k == Kind::PluginRust {
+                assert!(after["Cargo.toml"].trim_end().ends_with("[workspace]"));
+                assert!(
+                    after["Cargo.toml"].contains(&format!("path = '{abs}/runtime/vn-plugin-sdk'"))
+                );
+                assert!(after["build.rs"].contains(&format!("PathBuf::from(\"{abs}/sdk/api\")")));
+                assert!(
+                    after
+                        .get("Cargo.lock")
+                        .is_some_and(|l| l.contains("name = \"vn-plugin-sdk\""))
+                );
+                assert_eq!(after.len(), before.len() + 1);
+            } else {
+                assert!(after["CMakeLists.txt"].contains(&format!("\"{abs}/abi\" CACHE PATH")));
+                assert_eq!(after.len(), before.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_drifted_plugin_template_is_refused_instead_of_copied_half_adapted() {
+        let root = sdk_root();
+        let mut f = files("plugin-rust", None).unwrap();
+        let m = f.get_mut("Cargo.toml").unwrap();
+        *m = m.replace("../../../tools/vn-idl", "../../vn-idl");
+        let e = adapt_plugin("plugin-rust", &mut f, &root).unwrap_err();
+        assert!(e.contains("0 times") && e.contains("Cargo.toml"), "{e}");
+        let mut f = files("plugin-cpp", None).unwrap();
+        f.get_mut("CMakeLists.txt")
+            .unwrap()
+            .push_str("\n# \"${CMAKE_CURRENT_SOURCE_DIR}/../../../abi\"\n");
+        let e = adapt_plugin("plugin-cpp", &mut f, &root).unwrap_err();
+        assert!(e.contains("2 times"), "{e}");
+    }
+
+    #[test]
+    fn plugin_templates_need_the_sdk_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v = Vars::new("acme-garage", None, "0.1").unwrap();
+        let t = tmp.path().join("acme-garage");
+        let e = create("plugin-rust", None, &v, &t, None).unwrap_err();
+        assert!(e.contains("--sdk"), "{e}");
+        let empty = tmp.path().join("not-an-sdk");
+        std::fs::create_dir_all(&empty).unwrap();
+        let e = create("plugin-cpp", None, &v, &t, Some(&empty)).unwrap_err();
+        assert!(e.contains("abi/vn_plugin.h"), "{e}");
+        assert!(!t.exists(), "nothing is written when the SDK is missing");
     }
 }

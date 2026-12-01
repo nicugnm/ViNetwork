@@ -157,7 +157,7 @@ catalogue! {
     // authority
     Offer, Accept, Have, Refused, Query, Defer, AuthorityChanged, Resolve, AuthorityFetch, AuthorityRecord,
     AuthorityQuery, AuthorityAnswer, CellFenced, RtjReturn, AuthorityEscalate, SweepResult, ForwardedOwner,
-    ArrivalCheckpointed,
+    ArrivalCheckpointed, Commit, Cancelled,
     // entity streams
     Spawn, Ghost, GhostDrop, Despawn, CellDelta, Resync, CellSubscribe, CellUnsubscribe, DamageIntent,
     AreaDamageIntent, ClaimQuery, ClaimAnswer, EntityMessage,
@@ -174,8 +174,10 @@ catalogue! {
     NodeHeartbeat, HeartbeatAck, CellLeaseGrant, CellLeaseRevoke, CellLeaseRelease, PartitionLeaseGrant,
     PartitionMapDelta, LayerTableDelta, PlaceDecision, FenceCheck, FenceCheckResult, FencedLeaseRecord,
     EntityIdBlockRequest, EntityIdBlockGrant, EntityIdBlockNotice, CertDenyList,
+    // P4 lease authority (wave 5)
+    LeaseMutate, LeaseAnswer, LeaseLookup, LeaseLookupResult, LeaseHolderCheck, LeaseHolderCheckResult,
     // auth
-    SessionBind, SessionBindResult, Evict, SessionRecord, ReceiptKeySet,
+    SessionBind, SessionBindResult, Evict, SessionRecord, ReceiptKeySet, ReceiptKeyAnnounce,
     // ca
     CertRenewRequest, CertIssued,
 }
@@ -222,8 +224,12 @@ impl BusMessage {
                 if header.lease != Some(h.source) {
                     return Err(mismatch("Offer.source"));
                 }
-                if h.target == h.source.cell {
+                if h.target.cell == h.source.cell {
                     return Err(mismatch("Offer.target"));
+                }
+                // H6-6: the frame is addressed to exactly the lease the signed header names.
+                if header.to != Some(h.target) {
+                    return Err(mismatch("Offer.target lease"));
                 }
                 if m.offer.signer != ctx.sender.node() {
                     return Err(mismatch("Offer.signer"));
@@ -264,21 +270,26 @@ impl BusMessage {
                 }
             }
             BusMessage::Ghost(m) => match &m.changed {
-                _ if not_to_self(header, m.to) => Err(mismatch("Ghost.to")),
+                _ if header.to.is_some_and(|t| not_to_self(header, t.cell)) => {
+                    Err(mismatch("Ghost.to"))
+                }
                 Some(c) if header.lease != Some(c.holder) || c.entity != m.entity => {
                     Err(mismatch("Ghost.changed"))
                 }
                 _ => Ok(()),
             },
-            BusMessage::Accept(Accept { to, .. })
-            | BusMessage::Have(Have { to, .. })
-            | BusMessage::Refused(Refused { to, .. })
-            | BusMessage::Query(Query { to, .. })
-            | BusMessage::Defer(Defer { to, .. })
-            | BusMessage::ForwardedOwner(ForwardedOwner { to, .. })
-            | BusMessage::ArrivalCheckpointed(ArrivalCheckpointed { to, .. })
-            | BusMessage::GhostDrop(GhostDrop { to, .. }) => {
-                if not_to_self(header, *to) {
+            // Cell-addressed types (H6-6): a Cell never addresses itself (the header token is the receiver).
+            BusMessage::Accept(_)
+            | BusMessage::Have(_)
+            | BusMessage::Refused(_)
+            | BusMessage::Query(_)
+            | BusMessage::Defer(_)
+            | BusMessage::Commit(_)
+            | BusMessage::Cancelled(_)
+            | BusMessage::ForwardedOwner(_)
+            | BusMessage::ArrivalCheckpointed(_)
+            | BusMessage::GhostDrop(_) => {
+                if header.to.is_some_and(|t| not_to_self(header, t.cell)) {
                     Err(mismatch("to"))
                 } else {
                     Ok(())
@@ -338,6 +349,21 @@ impl BusMessage {
             }
             BusMessage::ClientBatch(m) => check_client_batch(ctx, m),
             BusMessage::ServiceCall(m) => check_caller(ctx, &m.ctx, m.receipt.as_ref()),
+            // P4 / TD5: a lease call names a key in a resource's namespace; only a host of that resource may use it.
+            BusMessage::LeaseMutate(LeaseMutate { key, .. })
+            | BusMessage::LeaseLookup(LeaseLookup { key }) => {
+                if ctx
+                    .views
+                    .assignment
+                    .hosts_resource(ctx.sender.node(), &key.resource)
+                {
+                    Ok(())
+                } else {
+                    Err(Denial::Assignment {
+                        what: "lease of a resource not hosted by the sender",
+                    })
+                }
+            }
             BusMessage::EntityMessage(m) => {
                 if ctx
                     .views

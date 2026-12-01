@@ -260,6 +260,24 @@ enum Done {
     Fetch(FetchRequest, Option<AuthorityRecord>),
 }
 
+/// How long one horizon probe waits for the cell manager's answer `[INVENTED]` (the store's value).
+const HORIZON_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Raises the learned horizon (never lowers it; zero and `Tick::MAX` mean "none" and are ignored).
+fn observe_horizon(h: &AtomicU64, horizon: Tick) {
+    if horizon != Tick::ZERO && horizon != Tick::MAX {
+        h.fetch_max(horizon.get().saturating_add(1), Ordering::Relaxed);
+    }
+}
+
+/// `tick`, clamped below the horizon (`horizon_plus_one` 0: none known).
+fn clamp_below_horizon(tick: Tick, horizon_plus_one: u64) -> Tick {
+    match horizon_plus_one.checked_sub(1) {
+        Some(h) if h > 0 && tick.get() >= h => Tick::new(h - 1),
+        _ => tick,
+    }
+}
+
 /// The running edge.
 pub struct EdgeNode {
     spec: EdgeSpec,
@@ -283,6 +301,14 @@ pub struct EdgeNode {
     /// Connect-token MAC recovery (`spec.recover_token_mac`).
     macs: TokenMacs,
     token_keys: Vec<Key>,
+    /// The cluster horizon learned from the cell manager (ADR-0012 D5), plus one (0: none known). The edge stamps
+    /// no tick at or beyond it.
+    horizon_plus_one: Arc<AtomicU64>,
+    /// Horizon probe sequence.
+    horizon_seq: u64,
+    /// The gateway's receipt key (P6) and when it is next announced to `auth`.
+    signer: crate::receipts::GatewaySigner,
+    next_announce: Instant,
     /// The transport's accepted keys (raw), to compare with `auth`'s updates.
     accepted_keys: Vec<[u8; 32]>,
     /// The lane to the current `auth` ([`crate::lane`]).
@@ -400,13 +426,16 @@ pub async fn run(
     gcfg.up_hz = spec.up_hz;
     let gateway_quant = gcfg.kin_quant;
     let wire_key: [u8; 32] = rand::random();
-    let gw = Gateway::new(
+    let mut gw = Gateway::new(
         gcfg,
         EventRegistry::new(),
         Box::new(BusVerifier::new(accepted.clone())),
         wire_key,
         t0,
     );
+    // P6: this process's receipt key (fresh, in memory only); `auth` learns the public half by announcement.
+    let (signer, minter) = crate::receipts::GatewaySigner::new(spec.world, spec.node, 0);
+    gw.set_receipt_minter(minter);
     let token_keys: Vec<Key> = spec
         .token_keys
         .iter()
@@ -463,6 +492,10 @@ pub async fn run(
         scripts_generation: 0,
         macs: TokenMacs::default(),
         token_keys,
+        horizon_plus_one: Arc::new(AtomicU64::new(0)),
+        horizon_seq: 0,
+        signer,
+        next_announce: t0,
     };
     tracing::info!(addr = %local, node = %node.spec.node, "edge: gateway listening (UDP, vn-net)");
     let mut buf = vec![0u8; 2048];
@@ -549,6 +582,8 @@ impl EdgeNode {
             self.next_housekeeping = now + Duration::from_secs(1);
             self.expire_presubscriptions(now);
             self.refresh_peers();
+            self.probe_horizon();
+            self.receipt_key(now);
             *self
                 .counters
                 .transport
@@ -579,8 +614,63 @@ impl EdgeNode {
         );
     }
 
+    /// The edge's tick: the newest Cell-stream tick, never at or beyond the cluster horizon (ADR-0012 D5).
     fn tick(&self) -> Tick {
-        self.edge.gateway().latest_tick()
+        clamp_below_horizon(
+            self.edge.gateway().latest_tick(),
+            self.horizon_plus_one.load(Ordering::Relaxed),
+        )
+    }
+
+    /// P6: rotates the receipt key when due and announces the current one to `auth` every
+    /// [`crate::receipts::ANNOUNCE_EVERY`] (an `auth` restart re-learns it within that time).
+    fn receipt_key(&mut self, now: Instant) {
+        if self.signer.due() {
+            let (world, node) = self.signer.ids();
+            let last = self.edge.gateway().attest_seq();
+            let (signer, minter) = crate::receipts::GatewaySigner::new(world, node, last);
+            self.edge.gateway_mut().set_receipt_minter(minter);
+            self.signer = signer;
+            self.next_announce = now;
+            tracing::info!(%node, "edge: receipt key rotated");
+        }
+        if now < self.next_announce {
+            return;
+        }
+        self.next_announce = now + crate::receipts::ANNOUNCE_EVERY;
+        let Some(link) = self.bus.link_to(self.auth) else {
+            return;
+        };
+        if let Err(e) = link.try_send(&self.signer.announce(), SendMeta::at(self.tick())) {
+            tracing::debug!(error = %e, "edge: receipt key announcement not sent");
+        }
+    }
+
+    /// One horizon probe (ADR-0012 D5, like the store's until `TimeProbe` exists in M3): a `NodeHeartbeat` to the
+    /// cell manager, whose answer carries the committed clock mark. The edge holds no lease; refusals (horizon near,
+    /// a restarting cell manager) are normal and logged at debug level.
+    fn probe_horizon(&mut self) {
+        let Some(link) = self.bus.link_to(self.cm) else {
+            return;
+        };
+        self.horizon_seq = self.horizon_seq.saturating_add(1);
+        let now = self.tick();
+        let hb = vn_bus::msg::NodeHeartbeat {
+            seq: self.horizon_seq,
+            tick: now,
+            wall: vn_types::UnixMillis::now(),
+            tick_offset_us: 0,
+        };
+        let horizon = self.horizon_plus_one.clone();
+        tokio::spawn(async move {
+            match link
+                .request(&hb, SendMeta::at(now), HORIZON_PROBE_TIMEOUT)
+                .await
+            {
+                Ok(ack) => observe_horizon(&horizon, ack.horizon),
+                Err(e) => tracing::debug!(error = %e, "edge: horizon probe not answered"),
+            }
+        });
     }
 
     /// Follows `auth` and the cell manager to their current nodes (an `auth` or cm restart keeps the edge up).
@@ -956,6 +1046,7 @@ impl EdgeNode {
                     resource,
                     event,
                     payload,
+                    receipt,
                 } => match (BoundedString::new(event), BoundedBytes::new(payload)) {
                     (Ok(event), Ok(payload)) => {
                         bump(&self.counters.script_events);
@@ -963,7 +1054,7 @@ impl EdgeNode {
                             resource,
                             event,
                             payload,
-                            receipt: None,
+                            receipt,
                         }
                     }
                     _ => {
@@ -1321,6 +1412,43 @@ mod token_mac_tests {
         assert_eq!(
             m.mac(last, SessionId::new(3).unwrap(), &[Key::from_bytes(key)]),
             Some(mac)
+        );
+    }
+}
+
+#[cfg(test)]
+mod horizon_tests {
+    use super::*;
+
+    /// ADR-0012 D5 (H1a follow-up): the edge learns the horizon by heartbeat and never stamps a tick at or beyond it;
+    /// a lower or "none" answer never lowers what it learned.
+    #[test]
+    fn the_edge_never_stamps_a_tick_at_or_beyond_the_learned_horizon() {
+        let h = AtomicU64::new(0);
+        assert_eq!(
+            clamp_below_horizon(Tick::new(500), h.load(Ordering::Relaxed)),
+            Tick::new(500)
+        );
+        observe_horizon(&h, Tick::new(300));
+        assert_eq!(
+            clamp_below_horizon(Tick::new(500), h.load(Ordering::Relaxed)),
+            Tick::new(299)
+        );
+        assert_eq!(
+            clamp_below_horizon(Tick::new(298), h.load(Ordering::Relaxed)),
+            Tick::new(298)
+        );
+        observe_horizon(&h, Tick::new(200));
+        observe_horizon(&h, Tick::MAX);
+        observe_horizon(&h, Tick::ZERO);
+        assert_eq!(
+            clamp_below_horizon(Tick::new(500), h.load(Ordering::Relaxed)),
+            Tick::new(299)
+        );
+        observe_horizon(&h, Tick::new(1000));
+        assert_eq!(
+            clamp_below_horizon(Tick::new(500), h.load(Ordering::Relaxed)),
+            Tick::new(500)
         );
     }
 }

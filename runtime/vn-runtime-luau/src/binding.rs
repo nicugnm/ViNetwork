@@ -32,6 +32,7 @@ use vn_runtime_core::events::HookName;
 use vn_runtime_core::executor::{EntryContext, LogLevel, default_export};
 use vn_runtime_core::host::CallerContext;
 use vn_runtime_core::idl::{self, CallError, FUNCTIONS, FnRow, Reply, Val, value_to_val};
+use vn_runtime_core::join::{JoinMethod, Message as JoinMessage};
 use vn_runtime_core::limits::{LOG_LINE_MAX_BYTES, SERVICE_DEADLINE, TICK_TIMER_MAX_HZ};
 use vn_runtime_core::scheduler::{TimerId, WaitFor};
 use vn_runtime_core::side::Side;
@@ -204,6 +205,15 @@ pub(crate) fn install(lua: &Lua, sh: &Rc<Shared>) -> mlua::Result<()> {
     }
     raws.raw_set("@sleep", sleep_fn(lua, sh)?)?;
     raws.raw_set("@call", typed_call_fn(lua, sh)?)?;
+    // J3: the methods of the live `pending-join` handle `vn:connect/hooks#on-request` hands to the world's connection
+    // hook (runtime-provided, like `subscription.cancel`; ADR-0004 rev 4.2 §d.4.1). Only service VMs of a resource
+    // granted `connection.hook` get them; the generated glue builds the handle object over them.
+    if sh.side == Side::Service && idl::granted(&sh.caps, "connection.hook") {
+        for method in [JoinMethod::Defer, JoinMethod::Update] {
+            let key = format!("vn:connect/hooks#pending-join.{}", method.as_str());
+            raws.raw_set(key, pending_join_fn(lua, sh, method)?)?;
+        }
+    }
     if sh.side == Side::Client && sh.hosts.natives.is_some() {
         raws.raw_set("@natives#has", natives_has_fn(lua, sh)?)?;
         raws.raw_set("@natives#invoke", natives_invoke_fn(lua, sh)?)?;
@@ -382,6 +392,47 @@ fn sleep_fn(lua: &Lua, sh: &Rc<Shared>) -> mlua::Result<Function> {
         match start_wait(lua, &sh2, Some(d)) {
             Ok(pending) => Ok((ST_PENDING, num(pending), mlua::Value::Nil)),
             Err(e) => fail_vn(lua, &e),
+        }
+    })
+}
+
+/// `host["vn:connect/hooks#pending-join.<method>"](rep, m)`: `join:defer(m)` / `join:update(m)` (J3,
+/// `vn_runtime_core::join`). Never raises and returns nothing: a `m` that is not a `message` reaches the host as
+/// `None` (default text), a call on a handle that is no longer live is ignored and reported by the executor.
+fn pending_join_fn(lua: &Lua, sh: &Rc<Shared>, method: JoinMethod) -> mlua::Result<Function> {
+    let sh2 = sh.clone();
+    lua.create_function(move |_lua, args: MultiValue| {
+        count(&sh2);
+        let mut it = args.iter();
+        let rep = match it.next() {
+            Some(mlua::Value::Integer(i)) => u32::try_from(*i).ok(),
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(mlua::Value::Number(n))
+                if n.fract() == 0.0 && *n >= 0.0 && *n <= f64::from(u32::MAX) =>
+            {
+                Some(*n as u32)
+            }
+            _ => None,
+        };
+        let message = it.next().and_then(|m| {
+            let mut budget = MarshalBudget::default();
+            let v = val::from_lua(m, &mut budget).ok()?;
+            let mut cx = vn_runtime_core::vn_api::support::Cx::new("m", false);
+            <JoinMessage as vn_runtime_core::vn_api::support::FromVal>::from_val(&v, &mut cx).ok()
+        });
+        let Some(rep) = rep else {
+            // Not a handle at all (the glue always passes one): nothing to reach.
+            return Ok((ST_PLAIN, mlua::Value::Nil, mlua::Value::Nil));
+        };
+        let svc = match sh2.svc() {
+            Ok(s) => s,
+            Err(_) => return Ok((ST_PLAIN, mlua::Value::Nil, mlua::Value::Nil)),
+        };
+        match catch_unwind(AssertUnwindSafe(|| {
+            svc.pending_join(sh2.resource(), rep, method, message);
+        })) {
+            Ok(()) => Ok((ST_PLAIN, mlua::Value::Nil, mlua::Value::Nil)),
+            Err(_) => Err(panicked(&sh2)),
         }
     })
 }

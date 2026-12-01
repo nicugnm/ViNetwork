@@ -19,7 +19,8 @@
 //! - `edge` binds a loopback listener *before* it reports ready and reports `Listening`; a public bind waits for
 //!   `GoPublic` and reports its outcome; a failed bind exits non-zero (T4code-18, T4secu-3).
 //! - `ca` persists a dev world's CA in `secrets/ca/` (restarts keep the root every child trusts), writes the
-//!   append-only issuance log to `secrets/ca/issuance-<start ms>.jsonl` (fsync per record, enrollment fails closed
+//!   append-only issuance log to `secrets/ca/issuance.jsonl` (one hash chain across restarts, verified from genesis at
+//!   start; fsync per record, enrollment fails closed
 //!   when it cannot append) and prunes on a timer (T4secu-14).
 //! - every bus child merges `Deny` NodeIds into its CA peer verifier's deny-list and its bus (B11).
 
@@ -39,7 +40,7 @@ use vn_bus::{
     PeerIdentity, TlsError, TlsSide, TracingSecuritySink,
 };
 use vn_ca::{CaPeerVerifier, PeerPolicy, RevocationReason, SharedDenyList, TrustBundle};
-use vn_cell_manager::{Assignments, CmBus};
+use vn_cell_manager::CmBus;
 use vn_cell_worker::SessionTable;
 use vn_repl::authority::ed25519::Ed25519Signer;
 use vn_types::{NodeId, UnixMillis, WorldId};
@@ -110,6 +111,18 @@ pub struct ChildSpec {
     /// This supervisor run (a world boot): `auth` keeps its connect-token key for the boot only.
     #[serde(default)]
     pub boot: u64,
+    /// The audit-chain head of this child's security log (verified by the supervisor; `None`: a new chain).
+    #[serde(default)]
+    pub seclog_head: Option<String>,
+    /// The world's attestation root public key (hex; P6 receipt key sets verify against it).
+    #[serde(default)]
+    pub attestation_root: String,
+    /// `[plugins]` (the plugin host and its workers, `crate::plugins`).
+    #[serde(default)]
+    pub plugins: crate::plugins::PluginsSection,
+    /// A plugin worker's group (its index in [`crate::plugins::PluginsSection::groups`]).
+    #[serde(default)]
+    pub plugin_group: Option<u16>,
 }
 
 /// Per-spawn credentials (the private key was generated here).
@@ -131,14 +144,22 @@ impl CredentialSource for ChildCredentials {
 }
 
 fn init_tracing(kind: &str, index: u32, log: Option<&str>) {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
     let f = log
         .map(str::to_owned)
         .or_else(|| std::env::var("VN_LOG").ok())
         .unwrap_or_else(|| "info".to_owned());
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(f))
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
+    // The security layer is bound to the inherited security-log descriptor once `Start` arrives (crate::seclog).
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::EnvFilter::new(f)),
+        )
+        .with(crate::seclog::layer())
         .try_init();
     tracing::debug!(kind, index, "child starting");
 }
@@ -159,10 +180,21 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
     // it, so taking ownership once is sound.
     let ctl = Arc::new(unsafe { OwnedFd::from_raw_fd(a.control_fd) });
     let _ = rustix::io::fcntl_setfd(ctl.as_fd(), rustix::io::FdFlags::CLOEXEC);
-    let (spec, ring) = match control::recv(ctl.as_fd()) {
+    let (spec, ring, seclog_fd, worker_sock) = match control::recv(ctl.as_fd()) {
         Ok((Msg::Start(json), fds)) => match serde_json::from_slice::<ChildSpec>(&json) {
-            // The crash ring (script children) rides on Start.
-            Ok(s) => (s, fds.into_iter().next().filter(|_| kind.has_ring())),
+            // Start carries the security-log descriptor, then the crash ring (script children) or a plugin
+            // worker's IPC socket.
+            Ok(s) => {
+                let mut fds = fds.into_iter();
+                let seclog = fds.next();
+                let second = fds.next();
+                let (ring, sock) = match kind {
+                    k if k.has_ring() => (second, None),
+                    ChildKind::PluginWorker => (None, second),
+                    _ => (None, None),
+                };
+                (s, ring, seclog, sock)
+            }
             Err(e) => {
                 tracing::error!(error = %e, "bad child spec");
                 return ExitCode::from(2);
@@ -173,10 +205,46 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // The security-event log (threat model §9): the supervisor opened our file append-only; we only write to it.
+    let child_name = match kind {
+        ChildKind::Sim => format!("sim-{}", a.index),
+        ChildKind::PluginWorker => format!("plugin-{}", a.index),
+        _ => kind.name().to_owned(),
+    };
+    let _seclog = match seclog_fd {
+        Some(fd) => match crate::seclog::install(
+            spec.world,
+            (spec.node != 0).then_some(spec.node),
+            &child_name,
+            &kind
+                .roles()
+                .iter()
+                .map(vn_types::Role::as_str)
+                .collect::<Vec<_>>()
+                .join("+"),
+            vn_seclog::Sink::File(std::fs::File::from(fd)),
+            spec.seclog_head.clone(),
+        ) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                // Mandatory in production (threat model §9): no security log, no child.
+                tracing::error!(error = %e, "security log not opened");
+                return ExitCode::from(1);
+            }
+        },
+        None => {
+            tracing::error!("Start carried no security-log descriptor");
+            return ExitCode::from(2);
+        }
+    };
     if let Err(e) = sandbox::prepare_dirs(kind, &a.world_dir) {
         tracing::error!(error = %e, "child directories");
         return ExitCode::from(1);
     }
+    if kind == ChildKind::PluginWorker {
+        return plugin_worker(&a, &spec, worker_sock, barriers, ctl);
+    }
+    drop(worker_sock);
     // The edge's dev assets origin (client bundles over HTTPS, M2) listens on TCP, which the edge's Landlock ruleset
     // refuses to bind: bind it first. Only the dev profile has an origin of its own (`crate::assets`), and only on a
     // loopback edge: a listener bound here opens before the self-test, which TD4 allows for no public listener.
@@ -207,7 +275,15 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
         _ => None,
     };
     // Landlock on the main thread before any other thread exists (rulesets are per thread until TSYNC).
-    barriers.0 |= sandbox::landlock(kind, &a.world_dir).0;
+    // The plugin host reads the approved libraries and the pinned IR (`<world>/plugins/`, operator input).
+    let extra = match kind {
+        ChildKind::Plugins => sandbox::ExtraPaths {
+            rw: Vec::new(),
+            ro: vec![a.world_dir.join(crate::plugins::PLUGINS_DIR)],
+        },
+        _ => sandbox::ExtraPaths::default(),
+    };
+    barriers.0 |= sandbox::landlock_with(kind, &a.world_dir, &extra).0;
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(if kind == ChildKind::Sim { 2 } else { 4 })
         .enable_all()
@@ -279,6 +355,79 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
     });
     rt.shutdown_timeout(Duration::from_secs(2));
     ExitCode::from(code)
+}
+
+/// A plugin worker (`plugin-N`, ADR-0001 I5): its plugins' directories and canaries, Landlock with them and the
+/// system library directories, seccomp (the script allow-list with executable mappings for `dlopen`), the self-test
+/// (also the other plugins' canaries), `Ready`, then the worker loop on the IPC socket until the plugin host goes
+/// away. The supervisor's `Stop` (or a closed control channel) ends it.
+fn plugin_worker(
+    a: &ChildArgs,
+    spec: &ChildSpec,
+    sock: Option<OwnedFd>,
+    mut barriers: Barriers,
+    ctl: Arc<OwnedFd>,
+) -> ExitCode {
+    let Some(sock) = sock else {
+        tracing::error!("plugin worker: Start carried no IPC socket");
+        return ExitCode::from(2);
+    };
+    let groups = spec.plugins.groups();
+    let Some((group, ids)) = spec
+        .plugin_group
+        .and_then(|g| groups.get(usize::from(g)))
+        .cloned()
+    else {
+        tracing::error!(group = ?spec.plugin_group, "plugin worker: unknown plugin group");
+        return ExitCode::from(2);
+    };
+    if let Err(e) = crate::plugins::prepare_plugin_dirs(&a.world_dir, &ids) {
+        tracing::error!(error = %e, "plugin worker: plugin directories");
+        return ExitCode::from(1);
+    }
+    let kind = ChildKind::PluginWorker;
+    let (extra, foreign) = crate::plugins::worker_sandbox(&a.world_dir, &spec.plugins, &ids);
+    barriers.0 |= sandbox::landlock_with(kind, &a.world_dir, &extra).0;
+    barriers.0 |= sandbox::seccomp(kind).0;
+    let mgmt_sock = vn_mgmt::server::default_socket_path(&a.world_dir);
+    let failed = sandbox::self_test(kind, &a.world_dir, &mgmt_sock, a.parent_pid)
+        | sandbox::probe_foreign(kind, &foreign);
+    tracing::info!(group = %group, plugins = ?ids, barriers = ?barriers.names(), selftest_failed = ?sandbox::Check::names(failed), "plugin worker sandbox applied");
+    let sender = Sender::new(ctl.clone());
+    if let Err(e) = sender.send(
+        &Msg::Ready {
+            node: 0,
+            t0_ms: 0,
+            selftest_failed: failed,
+            barriers: barriers.0,
+        },
+        &[],
+    ) {
+        tracing::error!(error = %e, "plugin worker: Ready not sent");
+        return ExitCode::from(1);
+    }
+    // The control channel: `Stop` or its end stops the worker (the plugin host's end of the IPC socket does too).
+    let _ = std::thread::Builder::new()
+        .name("control".to_owned())
+        .spawn(move || {
+            loop {
+                match control::recv(ctl.as_fd()) {
+                    Ok((Msg::Stop, _)) | Err(control::CtlError::Closed) => std::process::exit(0),
+                    Ok(_) | Err(control::CtlError::Malformed(_)) => {}
+                    Err(_) => std::process::exit(0),
+                }
+            }
+        });
+    #[cfg(target_os = "linux")]
+    {
+        let code = vn_plugin_host::worker::run(sock);
+        ExitCode::from(u8::try_from(code).unwrap_or(1))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop(sock);
+        ExitCode::from(2)
+    }
 }
 
 struct Ctx {
@@ -611,7 +760,39 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             .await?;
             ctx.ready(node.get(), 0);
             let (world_dir, world, sender) = (ctx.world_dir.clone(), ctx.world(), ctx.ctl.clone());
-            control_loop(&ctx, Some(&b), &mut rx, backlog, |m| {
+            // P3 across services-node restarts: the durable idempotency keys (`crate::idem_lane`), in the store's
+            // own directory; served to the services child over its lane.
+            let idem = match vn_store::idem::IdemTable::open(
+                &ctx.world_dir.join("data").join("store").join("idem"),
+                vn_types::UnixMillis::now().get(),
+            ) {
+                Ok(t) => Some(Arc::new(std::sync::Mutex::new(t))),
+                Err(e) => {
+                    tracing::error!(error = %e, "store: idempotency-key table not opened: new service calls are refused");
+                    None
+                }
+            };
+            while let Some((m, fds)) = next(&mut rx, &mut backlog).await {
+                let m = match common(Some(&b), m, fds) {
+                    None => break,
+                    Some(None) => continue,
+                    Some(Some((Msg::Lane { peer_kind, .. }, fds)))
+                        if ChildKind::from_code(peer_kind) == Some(ChildKind::Services) =>
+                    {
+                        if let (Some(t), Some(fd)) = (idem.clone(), fds.into_iter().next()) {
+                            match crate::lane::from_fd(fd, "store-idem") {
+                                Ok(lane) => {
+                                    tokio::spawn(crate::idem_lane::serve(lane, t));
+                                }
+                                Err(e) => {
+                                    tracing::error!(error = %e, "store: idem lane reader not started")
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Some(Some((m, _))) => m,
+                };
                 // `vn admin backup` (child layout): cut and write with the cell manager's part, off the loop.
                 if let Msg::Backup {
                     req,
@@ -632,9 +813,7 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                         }
                     });
                 }
-                None
-            })
-            .await;
+            }
         }
         ChildKind::Auth => {
             let node = NodeId::new(ctx.spec.node);
@@ -655,9 +834,24 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                     .join(crate::roles::auth::SNAPSHOT_FILE),
                 &denied,
             ));
-            if let Some(api) = crate::front::child_api(&ctx.world_dir, &ctx.spec)? {
+            // J3/J4: the owner's login hooks run in the services child, reached over a hook lane.
+            let lane_hooks = crate::hook_lane::LaneHooks::new();
+            if let Some(api) =
+                crate::front::child_api(&ctx.world_dir, &ctx.spec, lane_hooks.owner_hooks())?
+            {
                 state.set_front_api(api);
             }
+            // P6: the receipt key set, signed under the world's attestation root (`secrets/auth/`).
+            let (root, _) = crate::receipts::attestation_root(&ctx.world_dir)?;
+            state.set_receipts(crate::receipts::KeySetAuthority::new(
+                root,
+                Some(
+                    ctx.world_dir
+                        .join("secrets")
+                        .join("auth")
+                        .join(crate::receipts::VERSION_FILE),
+                ),
+            ));
             let (lanes_tx, lanes_rx) = mpsc::channel(16);
             tokio::spawn(crate::roles::auth::run(
                 crate::roles::auth::AuthSpec {
@@ -693,6 +887,20 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                                 crate::roles::auth::LanePeer::Gateway(NodeId::new(peer))
                             }
                             Some(ChildKind::Front) => crate::roles::auth::LanePeer::Front,
+                            Some(ChildKind::Services) => {
+                                match fds
+                                    .into_iter()
+                                    .next()
+                                    .map(|fd| crate::lane::from_fd(fd, "auth-hooks"))
+                                {
+                                    Some(Ok(lane)) => lane_hooks.attach(lane),
+                                    Some(Err(e)) => {
+                                        tracing::error!(error = %e, "auth: hook lane reader not started")
+                                    }
+                                    None => {}
+                                }
+                                continue;
+                            }
                             _ => continue,
                         };
                         let Some(fd) = fds.into_iter().next() else {
@@ -843,10 +1051,234 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             }
             let _ = tokio::task::spawn_blocking(move || worker.join()).await;
         }
+        ChildKind::Services => {
+            let node = NodeId::new(ctx.spec.node);
+            let key = vn_ca::NodeKey::generate().map_err(|e| anyhow::anyhow!("key: {e}"))?;
+            // TD5: the sim children (linked cell workers) host every world resource; the view follows the links.
+            let assign = Arc::new(crate::roles::services::ScriptAssignment::new());
+            let views = AuthzViews {
+                leases: Arc::new(MapMirror::new()),
+                sessions: Arc::new(DenyAll),
+                assignment: assign.clone(),
+            };
+            let (b, _seed) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
+            let hub = open_resources(&ctx);
+            let root = crate::roles::parse_hex32(&ctx.spec.attestation_root)
+                .ok_or_else(|| anyhow::anyhow!("services: no attestation root in the spec"))?;
+            let stats = Arc::new(crate::roles::services::ServicesStats::default());
+            // The owner's J3/J4 hooks: `auth`'s calls over the hook lane, served from this node's executor. Configured
+            // while the hub's resources include a `connection.hook` resource; a world without resources has none; a
+            // world whose resources could not be read counts as configured (fail closed, `crate::hooks`).
+            let presence = match (&hub, ctx.world_dir.join("resources").is_dir()) {
+                (Some(h), _) => crate::hooks::presence(h.clone()),
+                (None, false) => crate::hooks::never(),
+                (None, true) => crate::hooks::always(),
+            };
+            let (script_hooks, hook_host) = crate::hooks::channel_with(presence);
+            let mut hook_host = Some(hook_host);
+            // P3: new calls claim their key in the store's durable table first (the lane arrives as `Lane`).
+            let idem = crate::idem_lane::IdemClient::remote();
+            let worker = match hub.clone() {
+                Some(hub) => {
+                    assign.set_resources(hub.current().1.names());
+                    assign.add_node(node, false);
+                    let spec = crate::roles::services::ServicesSpec {
+                        node,
+                        world: ctx.world(),
+                        cm: NodeId::new(ctx.spec.cm),
+                        attestation_root: root,
+                        hub,
+                        clock,
+                        authority: Some(crate::fence::bus_client(
+                            b.bus.clone(),
+                            NodeId::new(ctx.spec.cm),
+                        )),
+                        partitions: crate::roles::cm::SERVICE_PARTITIONS,
+                        name: "services".to_owned(),
+                        idem: Some(idem.clone()),
+                    };
+                    let h = tokio::runtime::Handle::current();
+                    let (wbus, wstop, wstats) = (b.bus.clone(), stop.clone(), stats.clone());
+                    let wassign = assign.clone();
+                    let host = hook_host.take();
+                    Some(
+                        std::thread::Builder::new()
+                            .name("services".into())
+                            .spawn(move || {
+                                let _g = h.enter();
+                                // Linked cell workers may assert world resources and entity actors (TD5 interim).
+                                let links = wbus.clone();
+                                let _keep = h.spawn(async move {
+                                    loop {
+                                        for l in links.links() {
+                                            if l.peer().has_role(vn_types::Role::CellWorker) {
+                                                wassign.add_node(l.peer().node(), true);
+                                            }
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                    }
+                                });
+                                crate::roles::services::run_blocking(
+                                    spec, wbus, wstop, wstats, host,
+                                );
+                            })?,
+                    )
+                }
+                None => {
+                    tracing::info!("services: the world has no resources; the node serves nothing");
+                    None
+                }
+            };
+            ctx.ready(node.get(), 0);
+            // The control loop with descriptors: `auth`'s hook lane arrives as `Lane` (J3/J4, `crate::hook_lane`).
+            while let Some((m, fds)) = next(&mut rx, &mut backlog).await {
+                match common(Some(&b), m, fds) {
+                    None => break,
+                    Some(None) => {}
+                    Some(Some((Msg::Reload { req, only }, _))) => {
+                        spawn_reload(&ctx, hub.as_ref(), req, &only);
+                    }
+                    Some(Some((Msg::Lane { peer_kind, .. }, fds)))
+                        if ChildKind::from_code(peer_kind) == Some(ChildKind::Store) =>
+                    {
+                        match fds
+                            .into_iter()
+                            .next()
+                            .map(|fd| crate::lane::from_fd(fd, "services-idem"))
+                        {
+                            Some(Ok(lane)) => idem.attach(lane),
+                            Some(Err(e)) => {
+                                tracing::error!(error = %e, "services: idem lane reader not started")
+                            }
+                            None => {}
+                        }
+                    }
+                    Some(Some((Msg::Lane { peer_kind, .. }, fds)))
+                        if ChildKind::from_code(peer_kind) == Some(ChildKind::Auth) =>
+                    {
+                        match fds
+                            .into_iter()
+                            .next()
+                            .map(|fd| crate::lane::from_fd(fd, "services-hooks"))
+                        {
+                            Some(Ok(lane)) => {
+                                tokio::spawn(crate::hook_lane::serve(lane, script_hooks.clone()));
+                            }
+                            Some(Err(e)) => {
+                                tracing::error!(error = %e, "services: hook lane reader not started");
+                            }
+                            None => {}
+                        }
+                    }
+                    Some(Some(_)) => {}
+                }
+            }
+            let _ = stop_tx.send(true);
+            if let Some(w) = worker {
+                let _ = tokio::task::spawn_blocking(move || w.join()).await;
+            }
+        }
+        ChildKind::Plugins => run_plugins(&ctx, &mut rx, backlog, stop.clone()).await?,
+        ChildKind::PluginWorker => anyhow::bail!("plugin workers do not run the child loop"),
     }
     let _ = stop_tx.send(true);
     tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())
+}
+
+/// `plugins`: the plugin host (`crate::plugins`). Its workers are `plugin-N` children the supervisor starts on its
+/// request ([`crate::plugins::SupervisorSpawner`]); the answers arrive on this child's control channel.
+#[cfg(target_os = "linux")]
+async fn run_plugins(
+    ctx: &Ctx,
+    rx: &mut CtlRx,
+    mut backlog: Backlog,
+    stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let node = NodeId::new(ctx.spec.node);
+    let key = vn_ca::NodeKey::generate().map_err(|e| anyhow::anyhow!("key: {e}"))?;
+    // TD5: linked cell workers and services nodes may assert the world's resources (as the services node's view).
+    let assign = Arc::new(crate::roles::services::ScriptAssignment::new());
+    let views = AuthzViews {
+        leases: Arc::new(MapMirror::new()),
+        sessions: Arc::new(DenyAll),
+        assignment: assign.clone(),
+    };
+    let (b, _seed) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
+    let hub = open_resources(ctx);
+    let root = crate::roles::parse_hex32(&ctx.spec.attestation_root)
+        .ok_or_else(|| anyhow::anyhow!("plugins: no attestation root in the spec"))?;
+    let groups = ctx
+        .spec
+        .plugins
+        .groups()
+        .into_iter()
+        .map(|(g, _)| g)
+        .collect();
+    let spawner = Arc::new(crate::plugins::SupervisorSpawner::new(
+        ctx.ctl.clone(),
+        groups,
+    ));
+    let spec = crate::plugins::NodeSpec {
+        node,
+        world: ctx.world(),
+        world_dir: ctx.world_dir.clone(),
+        section: ctx.spec.plugins.clone(),
+        attestation_root: root,
+        hub: hub.clone(),
+        spawner: spawner.clone(),
+        authority: Some(crate::fence::bus_client(
+            b.bus.clone(),
+            NodeId::new(ctx.spec.cm),
+        )),
+    };
+    tokio::spawn(crate::plugins::follow_script_nodes(
+        b.bus.clone(),
+        assign,
+        hub,
+        stop.clone(),
+    ));
+    let stats = Arc::new(crate::plugins::PluginsStats::default());
+    // Its own stop: set when the control loop ends (the caller's stop is set only after this returns).
+    let (stop_tx, nstop) = watch::channel(false);
+    let bus = b.bus.clone();
+    let serve = tokio::spawn(async move {
+        let r = crate::plugins::serve(spec, bus, nstop, stats).await;
+        if let Err(e) = &r {
+            tracing::error!(error = %e, "plugins node failed: plugin calls are not served");
+        }
+        r
+    });
+    ctx.ready(node.get(), 0);
+    control_loop(ctx, Some(&b), rx, backlog, |m| {
+        match m {
+            Msg::PluginSpawned { req, pid } => spawner.answer(req, Ok(pid)),
+            Msg::Failed { req, message, .. } => {
+                spawner.answer(req, Err(String::from_utf8_lossy(&message).into_owned()));
+            }
+            Msg::PluginExited { pid } => spawner.exited(pid),
+            _ => {}
+        }
+        None
+    })
+    .await;
+    let _ = stop_tx.send(true);
+    // The host stops its workers (they also end with this process: end of their IPC stream).
+    match tokio::time::timeout(Duration::from_secs(5), serve).await {
+        Ok(_) => {}
+        Err(_) => tracing::warn!("plugins node did not stop in 5 s"),
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn run_plugins(
+    _ctx: &Ctx,
+    _rx: &mut CtlRx,
+    _backlog: Backlog,
+    _stop: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    anyhow::bail!("native plugins run on Linux only")
 }
 
 fn script_stats(k: &crate::scripts::ScriptCounters) -> Msg {
@@ -1130,10 +1562,14 @@ async fn run_cm(
         .enroll_node(ChildKind::Cm.roles())
         .await
         .map_err(|e| anyhow::anyhow!("enroll: {e}"))?;
+    // TD5 for the P4 lease calls (`LeaseMutate`/`LeaseLookup` name a resource the sender must host): every script
+    // child this cell manager enrolls hosts every world resource (each loads all of them).
+    let script_nodes = Arc::new(crate::roles::services::ScriptAssignment::new());
+    script_nodes.set_any_resource(true);
     let views = AuthzViews {
         leases: Arc::new(cmgr.lease_view()),
         sessions: Arc::new(DenyAll),
-        assignment: Arc::new(Assignments::new()),
+        assignment: script_nodes.clone(),
     };
     let (b, _) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
     ctx.ready(node.get(), epoch);
@@ -1152,7 +1588,12 @@ async fn run_cm(
             Some(Some((Msg::AllocNode { req, kind }, _))) => {
                 let reply = match ChildKind::from_code(kind) {
                     Some(k) => match cmgr.enroll_node(k.roles()).await {
-                        Ok(n) => Msg::NodeAllocated { req, node: n.get() },
+                        Ok(n) => {
+                            if matches!(k, ChildKind::Sim | ChildKind::Services) {
+                                script_nodes.add_node(n, k == ChildKind::Sim);
+                            }
+                            Msg::NodeAllocated { req, node: n.get() }
+                        }
                         Err(e) => Msg::Failed {
                             req,
                             code: 1,
@@ -1310,13 +1751,35 @@ async fn on_cm_cmd(
     }
 }
 
-/// The issuance log of one `ca` start (`[INVENTED]` name; one hash chain per file because `vn_ca::Ca` starts its
-/// chain at sequence 0; NEEDS: a resume constructor to continue one chain across restarts).
+/// The issuance log of the world's `ca` (`[INVENTED]` name): one hash chain across `ca` restarts (W3code-9). Logs of
+/// earlier versions (`issuance-<start ms>.jsonl`, one chain per start) are left as they are.
 fn issuance_log_path(ctx: &Ctx) -> PathBuf {
     ctx.world_dir
         .join("secrets")
         .join("ca")
-        .join(format!("issuance-{}.jsonl", wall().get()))
+        .join("issuance.jsonl")
+}
+
+/// Reads the durable issuance log, drops a torn final line (a write `fsync` never acknowledged, so nothing was
+/// issued for it) and verifies the whole chain from its genesis record. Fails closed: a log that does not verify
+/// stops the `ca`, so enrollment stops instead of continuing an unprovable chain.
+fn issuance_resume_point(path: &std::path::Path) -> anyhow::Result<Option<vn_ca::log::LogRecord>> {
+    let text = match std::fs::read(path) {
+        Ok(b) => String::from_utf8(b)
+            .map_err(|_| anyhow::anyhow!("issuance log {} is not UTF-8", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow::anyhow!("issuance log {}: {e}", path.display())),
+    };
+    let (lines, complete) = vn_ca::log::complete_lines(&text);
+    let last = vn_ca::log::last_verified(lines.iter().copied())
+        .map_err(|e| anyhow::anyhow!("issuance log {} does not verify: {e}", path.display()))?;
+    if complete < text.len() {
+        tracing::warn!(log = %path.display(), dropped = text.len() - complete, "issuance log: torn final line dropped");
+        let f = std::fs::OpenOptions::new().write(true).open(path)?;
+        f.set_len(u64::try_from(complete).unwrap_or(u64::MAX))?;
+        f.sync_all()?;
+    }
+    Ok(last)
 }
 
 async fn run_ca(ctx: &Ctx, rx: &mut CtlRx) -> anyhow::Result<()> {
@@ -1336,11 +1799,18 @@ async fn run_ca(ctx: &Ctx, rx: &mut CtlRx) -> anyhow::Result<()> {
         );
     }
     let log = issuance_log_path(ctx);
+    let last = issuance_resume_point(&log)?;
     let sink = vn_ca::log::FileSink::open(&log)
         .map_err(|e| anyhow::anyhow!("issuance log {}: {e}", log.display()))?;
-    let mut ca = vn_ca::Ca::load(world, &secrets, vn_ca::CaPolicy::default(), Box::new(sink))
-        .map_err(|e| anyhow::anyhow!("ca: {e}"))?;
-    tracing::info!(log = %log.display(), "ca: issuance log (append-only, fsync per record)");
+    let mut ca = vn_ca::Ca::load_resuming(
+        world,
+        &secrets,
+        vn_ca::CaPolicy::default(),
+        Box::new(sink),
+        last.as_ref(),
+    )
+    .map_err(|e| anyhow::anyhow!("ca: {e}"))?;
+    tracing::info!(log = %log.display(), next_seq = ca.log().next_seq(), "ca: issuance log (append-only, fsync per record, one chain across restarts)");
     ctx.ready(0, 0);
     let mut prune = tokio::time::interval(Duration::from_secs(60));
     prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -8,7 +8,7 @@ mod common;
 /// A resource package `t:t` (`sdk/api` as dependency) with `body` inside `interface i { ... }`.
 fn res(body: &str) -> String {
     format!(
-        "package t:t@1.0.0;\ninterface i {{\n  use vn:types/core@0.1.0.{{entity-id, player-id, lease}};\n{body}\n}}\n"
+        "package t:t@1.0.0;\ninterface i {{\n  use vn:types/core@0.1.1.{{entity-id, player-id, lease}};\n{body}\n}}\n"
     )
 }
 
@@ -226,6 +226,33 @@ fn attest_and_reach() {
         ),
         "attest-audience",
     );
+    // Resource services are receipt audiences too: `service:<resource>/<service>` (H2, ADR-0006 P6).
+    for good in ["service:shop/orders", "service:acme_shop/orders-2"] {
+        clean(
+            good,
+            &res(&format!(
+                "  /// @vn net-event dir=client->service rate=1/s burst=1 max-bytes=8 attest audience={good}\n  record e {{\n    /// @vn range=1..2\n    a: u8,\n  }}"
+            )),
+        );
+    }
+    let long_name = "s".repeat(65);
+    let long_host = format!("https://{}.org", "a".repeat(130));
+    for bad in [
+        "service:shop",
+        "service:Shop/orders",
+        "service:shop/orders/x",
+        &format!("service:{long_name}/orders"),
+        // above the receipt's 128-byte audience field: it could never be minted
+        &long_host,
+    ] {
+        expect(
+            bad,
+            &res(&format!(
+                "  /// @vn net-event dir=client->service rate=1/s burst=1 max-bytes=8 attest audience={bad}\n  record e {{\n    /// @vn range=1..2\n    a: u8,\n  }}"
+            )),
+            "attest-audience",
+        );
+    }
     expect(
         "attest > 768 B",
         &res(
@@ -251,7 +278,7 @@ fn attest_and_reach() {
 
 fn plugin(body: &str) -> String {
     format!(
-        "package t:p@1.0.0;\ninterface types {{\n  use vn:types/core@0.1.0.{{player-id}};\n  record p {{ item: u16, count: u8 }}\n  record q {{ item: u16, who: player-id }}\n}}\n/// @vn plugin-service\ninterface s {{\n  use types.{{p, q}};\n{body}\n}}\n"
+        "package t:p@1.0.0;\ninterface types {{\n  use vn:types/core@0.1.1.{{player-id}};\n  record p {{ item: u16, count: u8 }}\n  record q {{ item: u16, who: player-id }}\n}}\n/// @vn plugin-service\ninterface s {{\n  use types.{{p, q}};\n{body}\n}}\n"
     )
 }
 
@@ -334,6 +361,87 @@ fn receipt_bind() {
         "receipt= outside services",
         &res("  /// @vn receipt=t:t/i.e\n  f: func();"),
         "receipt-event",
+    );
+}
+
+/// A resource service `t:s/shops` with `placement` tags `place` (ADR-0006 rev 4.2: `$key` / `$player`).
+fn service(place: &str, body: &str) -> String {
+    format!(
+        "package t:s@1.0.0;\n/// @vn service {place}\ninterface shops {{\n  use vn:types/core@0.1.1.{{player-id}};\n  /// @vn max-len=32\n  type shop-id = string;\n  type item-key = u16;\n  record p {{ item: u16, count: u8 }}\n{body}\n}}\n"
+    )
+}
+
+#[test]
+fn keyed_service_receipts_bind_the_key() {
+    let m = |bind: &str| {
+        format!(
+            "  /// @vn mutating callers=self-sim receipt=t:ev/types.buy receipt-bind({bind})\n  buy: async func(x: p);"
+        )
+    };
+    clean2(
+        "keyed by player: $key = $player",
+        &service(
+            "placement=keyed key=player-id",
+            &m("$key = $player, x.item = item, x.count = count"),
+        ),
+    );
+    clean2(
+        "keyed by an event field",
+        &service(
+            "placement=keyed key=item-key",
+            &m("$key = item, x.item = item, x.count = count"),
+        ),
+    );
+    clean2(
+        "singletons need no key binding",
+        &service("placement=singleton", &m("x.item = item, x.count = count")),
+    );
+    expect2(
+        "keyed without $key",
+        &service(
+            "placement=keyed key=player-id",
+            &m("x.item = item, x.count = count"),
+        ),
+        "receipt-bind-key",
+    );
+    expect2(
+        "$key in a singleton",
+        &service(
+            "placement=singleton",
+            &m("$key = $player, x.item = item, x.count = count"),
+        ),
+        "receipt-bind",
+    );
+    expect2(
+        "$key type differs from $player",
+        &service(
+            "placement=keyed key=shop-id",
+            &m("$key = $player, x.item = item, x.count = count"),
+        ),
+        "receipt-bind-type",
+    );
+    expect2(
+        "$player on the left",
+        &service(
+            "placement=keyed key=player-id",
+            &m("$key = $player, $player = item, x.item = item, x.count = count"),
+        ),
+        "receipt-bind",
+    );
+    expect2(
+        "$key on the right",
+        &service(
+            "placement=keyed key=player-id",
+            &m("$key = $player, x.item = $key, x.count = count"),
+        ),
+        "receipt-bind",
+    );
+    expect2(
+        "$key in a plugin service",
+        &plugin(
+            "  /// @vn mutating receipt=t:ev/types.buy receipt-bind($key = $player, x.item = item, x.count = count)\n  buy: async func(x: p);",
+        ),
+        "receipt-bind",
     );
 }
 
@@ -433,7 +541,7 @@ fn records_and_open_types() {
 /// A `vn:*` package (gated) with interfaces and a client world.
 fn fw(iface_tags: &str, extra: &str) -> String {
     format!(
-        "package vn:t@0.1.0;\n{iface_tags}\n@since(version = 0.1.0)\ninterface a {{\n  @since(version = 0.1.0)\n  f: func();\n}}\n{extra}\n@since(version = 0.1.0)\nworld client {{\n  @since(version = 0.1.0)\n  import a;\n}}\n"
+        "package vn:t@0.1.1;\n{iface_tags}\n@since(version = 0.1.0)\ninterface a {{\n  @since(version = 0.1.0)\n  f: func();\n}}\n{extra}\n@since(version = 0.1.0)\nworld client {{\n  @since(version = 0.1.0)\n  import a;\n}}\n"
     )
 }
 
@@ -523,7 +631,7 @@ fn one_version_train() {
 
 #[test]
 fn gates_and_deprecation() {
-    let ungated = "package vn:t@0.1.0;\ninterface a {\n  f: func();\n}\n";
+    let ungated = "package vn:t@0.1.1;\ninterface a {\n  f: func();\n}\n";
     expect_alone("vn:* item without a gate", ungated, "gate-missing");
     let dep = "package vn:t@0.2.0;\n@since(version = 0.1.0)\ninterface a {\n  @since(version = 0.1.0)\n  @deprecated(version = 0.2.0)\n  f: func();\n}\n";
     expect_alone(

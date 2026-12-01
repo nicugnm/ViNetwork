@@ -2392,6 +2392,7 @@ dependencies = [
  "vn-ca",
  "vn-cell-worker",
  "vn-repl",
+ "vn-services",
  "vn-spatial",
  "vn-storage",
  "vn-store",
@@ -2528,8 +2529,10 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "vn-bus",
  "vn-net",
  "vn-proto",
+ "vn-receipt",
  "vn-relay",
  "vn-repl",
  "vn-runtime-core",
@@ -2546,9 +2549,19 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "thiserror",
+ "vn-idl-ir",
+ "wit-parser",
+]
+
+[[package]]
+name = "vn-idl-ir"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "thiserror",
- "wit-parser",
 ]
 
 [[package]]
@@ -2558,6 +2571,7 @@ dependencies = [
  "proptest",
  "seccompiler",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "tracing",
@@ -2568,6 +2582,7 @@ dependencies = [
  "vn-cell-manager",
  "vn-cell-worker",
  "vn-client-core",
+ "vn-idl",
  "vn-mgmt",
  "vn-mockworld",
  "vn-repl",
@@ -2667,6 +2682,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "vn-idl",
+ "vn-idl-ir",
 ]
 
 [[package]]
@@ -2679,6 +2695,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "vn-idl",
+ "vn-idl-ir",
  "vn-plugin",
  "vn-plugin-host-fixture",
 ]
@@ -2720,6 +2737,17 @@ dependencies = [
  "sha2 0.11.3",
  "thiserror",
  "vn-bus",
+ "vn-types",
+]
+
+[[package]]
+name = "vn-receipt-vectors"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde_json",
+ "vn-bus",
+ "vn-receipt",
  "vn-types",
 ]
 
@@ -2779,6 +2807,7 @@ version = "0.0.0"
 dependencies = [
  "mlua",
  "proptest",
+ "rustix",
  "vn-api",
  "vn-runtime-core",
  "vn-types",
@@ -2834,13 +2863,19 @@ dependencies = [
  "vn-cell-worker",
  "vn-front",
  "vn-gateway",
+ "vn-idl-ir",
  "vn-mgmt",
  "vn-mockworld",
  "vn-net",
+ "vn-plugin",
+ "vn-plugin-host",
  "vn-proto",
+ "vn-receipt",
  "vn-repl",
  "vn-runtime-core",
  "vn-runtime-luau",
+ "vn-seclog",
+ "vn-services",
  "vn-spatial",
  "vn-storage",
  "vn-store",
@@ -2856,9 +2891,12 @@ dependencies = [
  "ed25519-dalek",
  "proptest",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tracing",
  "vn-bus",
+ "vn-idl",
+ "vn-idl-ir",
  "vn-receipt",
  "vn-runtime-core",
  "vn-runtime-luau",

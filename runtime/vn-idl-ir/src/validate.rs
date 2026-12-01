@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! IR-driven validators (ADR-0006 §8, contracts §5.13) for schemas known only at run time: resource
-//! and plugin packages loaded by gateways, hosts and `vn check`. The generated Rust validators
-//! (`codegen::rust`) apply the same rules to compiled-in types.
+//! and plugin packages loaded by gateways, hosts and `vn check`. The generated Rust validators (`vn-idl`
+//! `codegen::rust`) apply the same rules to compiled-in types.
 //!
 //! Checks: shape (every declared field present unless optional, no unknown fields, no duplicates),
 //! known variant, enum and flag cases, integer type bounds, `range`, `safe-int` (|v| <= 2^53 - 1) and
@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::codegen::model::{Constraints, effective};
+use crate::constraints::{Constraints, effective};
 use crate::ir::{Api, Function, Index, Ty, TypeDef, TypeKind};
 use crate::names;
 use crate::tags::{EMPTY_TAGS, Tags};

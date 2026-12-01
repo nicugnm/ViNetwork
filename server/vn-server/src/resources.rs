@@ -90,6 +90,10 @@ pub struct BuiltResource {
     pub events: Vec<EventSchema>,
     /// True if `bundle.dsse.json` verified under the operator key.
     pub signed: bool,
+    /// `schema.json` (the resource's IR fragment, `vn_idl_ir::bundle`): service declarations and argument types.
+    pub schema_json: Option<Vec<u8>>,
+    /// The interim `services.json` (`vn_services::script::parse_declarations`), read only without a `schema.json`.
+    pub services_json: Option<Vec<u8>>,
 }
 
 impl BuiltResource {
@@ -333,6 +337,11 @@ pub fn read_bundle(
         events_json,
         events,
         signed,
+        schema_json: files.get("schema.json").cloned(),
+        services_json: files
+            .get("services.json")
+            .or_else(|| files.get("service/services.json"))
+            .cloned(),
     })
 }
 

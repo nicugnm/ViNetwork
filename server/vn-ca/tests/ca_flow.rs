@@ -481,3 +481,76 @@ fn world_init_then_load_from_secrets() {
     assert!(ca.verify(&cert.der, NOW, &PeerPolicy::default()).is_ok());
     let _ = std::fs::remove_dir_all(&root_dir);
 }
+
+/// W3code-9: a restarted `ca` continues one issuance chain. Before `Ca::resuming`, every start began a new chain at
+/// sequence 0 (vn-server wrote one file per start), so a removed file between two starts could not be detected.
+#[test]
+fn a_restarted_ca_continues_one_issuance_chain_and_refuses_a_log_with_a_missing_predecessor() {
+    let root = RootCa::generate(WORLD, NOW, vn_ca::authority::DEFAULT_ROOT_LIFETIME).unwrap();
+    let inter = || {
+        root.issue_intermediate(NOW, vn_ca::authority::DEFAULT_INTERMEDIATE_LIFETIME)
+            .unwrap()
+    };
+    let sink = MemSink::default();
+    // First start: a new chain.
+    let mut ca = Ca::resuming(inter(), CaPolicy::default(), Box::new(sink.clone()), None).unwrap();
+    let _ = enroll(&mut ca, edge_grant(70, CertKind::Child), NOW);
+    drop(ca);
+    let first: Vec<String> = sink.0.lock().unwrap().clone();
+    assert!(first.len() >= 2, "token + enrollment records");
+    // Restart: continue after the last durable record.
+    let last = vn_ca::log::last_verified(first.iter().map(String::as_str))
+        .unwrap()
+        .unwrap();
+    let mut ca = Ca::resuming(
+        inter(),
+        CaPolicy::default(),
+        Box::new(sink.clone()),
+        Some(&last),
+    )
+    .unwrap();
+    let _ = enroll(&mut ca, edge_grant(71, CertKind::Child), NOW);
+    let all: Vec<String> = sink.0.lock().unwrap().clone();
+    assert!(all.len() > first.len());
+    // One chain from genesis across the restart (verify_chain checks every link and the sequence).
+    assert_eq!(
+        verify_chain(all.iter().map(String::as_str)).unwrap(),
+        u64::try_from(all.len()).unwrap()
+    );
+    assert_eq!(
+        vn_ca::log::last_verified(all.iter().map(String::as_str))
+            .unwrap()
+            .unwrap()
+            .seq,
+        u64::try_from(all.len() - 1).unwrap()
+    );
+    // A log whose first records were removed has no genesis predecessor: refused (fail closed).
+    let cut: Vec<&str> = all.iter().skip(1).map(String::as_str).collect();
+    assert!(vn_ca::log::last_verified(cut).is_err());
+    // A record removed in the middle breaks the chain: refused.
+    let mut holed: Vec<&str> = all.iter().map(String::as_str).collect();
+    holed.remove(1);
+    assert!(vn_ca::log::last_verified(holed).is_err());
+    // A record of another world is refused as a resume point.
+    let mut foreign = last.clone();
+    foreign.world = "00000000deadbeef".into();
+    assert!(matches!(
+        Ca::resuming(
+            inter(),
+            CaPolicy::default(),
+            Box::new(vn_ca::log::NullSink),
+            Some(&foreign)
+        ),
+        Err(CaError::Chain(_))
+    ));
+}
+
+#[test]
+fn a_torn_final_line_is_not_part_of_the_log() {
+    let (lines, n) = vn_ca::log::complete_lines("{\"a\":1}\n{\"b\":2}\n{\"c\"");
+    assert_eq!(lines, vec!["{\"a\":1}", "{\"b\":2}"]);
+    assert_eq!(n, 16);
+    let (lines, n) = vn_ca::log::complete_lines("");
+    assert!(lines.is_empty());
+    assert_eq!(n, 0);
+}

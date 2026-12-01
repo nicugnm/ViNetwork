@@ -3,14 +3,14 @@
 /// Outbound HTTP through `egress` only (TD3): per-resource destination allow-list, HTTPS by
 /// default, private, loopback, link-local, multicast, cluster and store addresses refused
 /// (contracts §5.12). At-most-once unless `idempotent` (then retried with `Idempotency-Key`).
-package vn:http@0.1.0;
+package vn:http@0.1.1;
 
 /// Exclusive with `script.eval`, also across declared dependencies and callers (ADR-0004 §h).
 /// @vn capability=http exclusive-with=script.eval server-only
 @since(version = 0.1.0)
 interface http {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{idem-key, lease, receipt};
+  use vn:types/core@0.1.1.{idem-key, lease, receipt};
 
   @since(version = 0.1.0)
   enum method {

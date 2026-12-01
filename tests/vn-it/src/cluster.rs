@@ -399,12 +399,40 @@ pub struct RouteStats {
     /// learns a transfer from the target's stream, so an owner update sent in that window reaches the old holder
     /// and is dropped there (owner updates are unreliable, the next one routes correctly); it is not a misroute.
     pub in_flight: u64,
+    /// Routed by the gateway to the previous holder of a committed handoff while that Cell still publishes the entity
+    /// (`WorkerConfig::departure_grace` after the Commit, plus [`IN_FLIGHT_TICKS`]; ADR-0003 rev 4.2 H6-2: the new
+    /// holder announces the entity first, then the source publishes its removal), and only if that Cell holds a
+    /// forwarding entry to a live holder: it forwards the update there (`Forwarded`), so the update reaches a holder.
+    /// Anything routed to a node without a copy outside these windows, or with no such forwarding entry, is a
+    /// misroute.
+    pub forwarded: u64,
     /// Buffered by the gateway (gap).
     pub buffered: u64,
     /// Not routable by the gateway.
     pub unroutable: u64,
     /// Corrections applied to clients (emulated from the worker's `val.move_reject` events).
     pub corrections: u64,
+}
+
+/// Misroutes kept for failure messages (the counter counts all of them) [INVENTED].
+pub const MAX_MISROUTES: usize = 32;
+
+/// One owner update the gateway routed to a node that hosts no copy of its entity, outside every window in which that
+/// is expected ([`RouteStats::misrouted`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Misroute {
+    /// The entity.
+    pub entity: EntityId,
+    /// The cluster step ([`Cluster::ticks`]) of the routing.
+    pub step: u64,
+    /// Steps since the entity's last observed transfer, if any.
+    pub since_transfer: Option<u64>,
+    /// Where the gateway sent it.
+    pub routed_to: NodeId,
+    /// Where the entity is held on live workers then: `(node, cell, active)`.
+    pub holders: Vec<(NodeId, CellId, bool)>,
+    /// Cells on `routed_to` with a forwarding entry for the entity, and its target: `(cell, target)`.
+    pub forwards: Vec<(CellId, CellId)>,
 }
 
 /// A duplicate seen during the run.
@@ -452,6 +480,8 @@ pub struct Cluster {
     pub gateway: Option<TestGateway>,
     /// Owner-update counters.
     pub routes: RouteStats,
+    /// The first [`MAX_MISROUTES`] misroutes counted in [`RouteStats::misrouted`], for failure messages.
+    pub misroutes: Vec<Misroute>,
     /// Record tick times only while true.
     pub timing: bool,
     /// Worker configuration (quantization, bounds).
@@ -708,6 +738,7 @@ impl Cluster {
             sessions: Arc::new(Sessions::default()),
             gateway,
             routes: RouteStats::default(),
+            misroutes: Vec::new(),
             timing: false,
             cfg,
             ticks: 0,
@@ -1184,9 +1215,22 @@ impl Cluster {
                                 w.alive && w.w.cells().any(|c| c.entities().contains_key(&u.entity))
                             });
                             if !hosts {
-                                let recent = self.last_transfer.get(&u.entity).is_some_and(|t| {
-                                    self.ticks.saturating_sub(*t) <= IN_FLIGHT_TICKS
+                                // Transfers are recorded at the end of a step; one that completed during this step's
+                                // worker ticks (the entity is ACTIVE in another Cell than the last one recorded) is
+                                // 0 steps old.
+                                let unrecorded = self.cell_of(u.entity).is_some_and(|now| {
+                                    self.last_cell
+                                        .get(&u.entity)
+                                        .is_some_and(|last| *last != now)
                                 });
+                                let since = if unrecorded {
+                                    Some(0)
+                                } else {
+                                    self.last_transfer
+                                        .get(&u.entity)
+                                        .map(|t| self.ticks.saturating_sub(*t))
+                                };
+                                let recent = since.is_some_and(|d| d <= IN_FLIGHT_TICKS);
                                 let in_flight = recent
                                     || !self.workers.values().any(|w| {
                                         w.alive
@@ -1197,10 +1241,19 @@ impl Cluster {
                                                         .is_some_and(|h| h.is_active())
                                             })
                                     });
+                                let departing = since.is_some_and(|d| {
+                                    d <= self.cfg.departure_grace.get() + IN_FLIGHT_TICKS
+                                }) && self.forwards_to_holder(node, u.entity);
                                 if in_flight {
                                     self.routes.in_flight += 1;
+                                } else if departing {
+                                    self.routes.forwarded += 1;
                                 } else {
                                     self.routes.misrouted += 1;
+                                    if self.misroutes.len() < MAX_MISROUTES {
+                                        let m = self.misroute(u.entity, node, since);
+                                        self.misroutes.push(m);
+                                    }
                                 }
                             }
                         }
@@ -1210,6 +1263,47 @@ impl Cluster {
                 }
             }
         }
+    }
+
+    /// The record of one misroute ([`Cluster::misroutes`]).
+    fn misroute(&self, e: EntityId, node: NodeId, since: Option<u64>) -> Misroute {
+        let forwards = self
+            .workers
+            .get(&node)
+            .map(|w| {
+                w.w.cells()
+                    .filter_map(|c| c.rtj().forward(e).map(|f| (c.id(), f.target)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Misroute {
+            entity: e,
+            step: self.ticks,
+            since_transfer: since,
+            routed_to: node,
+            holders: self.holders(e),
+            forwards,
+        }
+    }
+
+    /// A live Cell on `node` forwards owner updates of `e` to a live holder: its RTJ has a forwarding entry for `e`
+    /// (the source of a committed handoff; `Cell::on_owner` sends stragglers on as `Forwarded`) whose target Cell holds
+    /// `e` ACTIVE or ARRIVING (`on_forwarded` applies updates from its source in both states).
+    fn forwards_to_holder(&self, node: NodeId, e: EntityId) -> bool {
+        let Some(w) = self.workers.get(&node).filter(|w| w.alive) else {
+            return false;
+        };
+        w.w.cells()
+            .filter(|c| c.phase() == CellPhase::Active)
+            .filter_map(|c| c.rtj().forward(e))
+            .any(|f| {
+                self.workers.values().filter(|x| x.alive).any(|x| {
+                    x.w.cell(f.target).is_some_and(|t| {
+                        t.phase() == CellPhase::Active
+                            && t.entities().get(&e).is_some_and(|h| h.is_held())
+                    })
+                })
+            })
     }
 
     /// One 30 Hz tick: every live worker over the bus (timed), the gateway, then the clients' owner updates for the

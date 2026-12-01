@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Test fixture (tests/vn-it/tests/m2_primitives.rs): P6 receipts and P4 fenced leases through the live server.
+/// The primitives conformance fixture.
+package test:prim@0.1.0;
+
+/// Net events of the fixture.
+interface types {
+  /// A deposit click, attested for the vault service (P6). `item` names the conformance case.
+  /// @vn net-event dir=client->sim rate=4/s burst=8 max-bytes=32 attest audience=service:test-prim/vault
+  record deposit {
+    /// @vn max-len=8
+    item: string,
+  }
+
+  /// Run a P4 conformance case on the sim side.
+  /// @vn net-event dir=client->sim rate=4/s burst=8 max-bytes=8
+  record run-case {
+    /// @vn range=0..20
+    case: u8,
+  }
+}
+
+/// The vault spends deposit receipts once (P6) and collects under a fenced lease (P4).
+/// @vn service placement=singleton
+interface vault {
+  /// A deposit request.
+  record put-req {
+    /// @vn max-len=8
+    item: string,
+  }
+
+  /// @vn open
+  enum vault-error {
+    other,
+  }
+
+  /// @vn mutating callers=self-sim receipt=test:prim/types.deposit receipt-bind(req.item = item)
+  put: async func(req: put-req) -> result<string, vault-error>;
+
+  /// @vn mutating fenced callers=self-sim
+  /// @vn param=n range=0..100
+  collect: async func(n: u8) -> result<string, vault-error>;
+}
+
+/// Another service: a deposit receipt is not for it (cross-audience, P6).
+/// @vn service placement=singleton
+interface other {
+  /// A deposit request.
+  record put-req {
+    /// @vn max-len=8
+    item: string,
+  }
+
+  /// @vn open
+  enum other-error {
+    other,
+  }
+
+  /// @vn mutating callers=self-sim receipt=test:prim/types.deposit receipt-bind(req.item = item)
+  put: async func(req: put-req) -> result<string, other-error>;
+}

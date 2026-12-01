@@ -53,6 +53,13 @@ const BOT_SEED: u64 = 1;
 /// The workers of [`Launch::children`] and [`Launch::dev`] (2 workers).
 const WORKERS: [&str; 2] = ["sim-0", "sim-1"];
 
+/// The worker-kill tests log the cell workers' transfer lines (debug), so an entity stuck OFFERING is told apart from a
+/// lost one ([`World::offering_since`]).
+const TRANSFER_LOG: &str = "vn_cell_worker::cell=debug";
+
+/// Offers of one entity refused in a row before the diagnosis calls it stuck OFFERING [INVENTED].
+const STUCK_REFUSALS: usize = 3;
+
 /// Census lines (one per second) the same set must hold before a recovery counts as back [INVENTED].
 const SETTLED_LINES: usize = 3;
 
@@ -137,6 +144,19 @@ fn victim_of(w: &World) -> (String, u64) {
         "no worker hosts an entity, so a kill tests nothing: {c:?}"
     );
     (name, hosted)
+}
+
+/// What the census misses, for failure messages: the decoded missing entity (a single loss) and every entity still
+/// OFFERING since log byte `from`. The census counts only ACTIVE and ARRIVING entities, so an entity in an endless
+/// Offer -> Refused loop reads as lost on every census line (A2, wave 5); this says which of the two it is.
+fn census_diagnosis(w: &World, want: &Census, from: usize) -> String {
+    let now = w.census();
+    let missing = now.as_ref().and_then(|c| w.missing_entity(want, c));
+    let offering = w.offering_since(from, STUCK_REFUSALS);
+    format!(
+        "census now {now:?}; missing entity {missing:?}; entities still OFFERING (>= {STUCK_REFUSALS} refusals in a row \
+         or escalated): {offering:#?}"
+    )
 }
 
 /// The pids of the workers now (`None`: not running).
@@ -344,13 +364,18 @@ fn binary_dev_200_bots_tick_p99() {
 #[ignore = "needs the vn-server binary (production child layout); run with --ignored"]
 fn binary_worker_kill_restores_every_entity_within_rto_and_keeps_every_session() {
     let dir = tempfile::tempdir().unwrap();
-    let w = start(&dir.path().join("w"), free_udp(), &Launch::children(120));
+    let w = start(
+        &dir.path().join("w"),
+        free_udp(),
+        &Launch::children(120).log(TRANSFER_LOG),
+    );
     let bots = w.fleet_in_background(1, 12, 30.0).unwrap();
     let before = w.stable_census(12, STABLE).unwrap();
     std::thread::sleep(checkpointed());
     let (victim, hosted) = victim_of(&w);
     let old = w.pid_of(&victim).unwrap();
     let mark = w.census_mark();
+    let from = w.log().len();
     let t0 = Instant::now();
     assert!(signal(old, "-9"));
     let back = w.census_back(&before, mark, true, t0, rto(ChildKind::Sim));
@@ -367,9 +392,10 @@ fn binary_worker_kill_restores_every_entity_within_rto_and_keeps_every_session()
     );
     assert!(
         back.is_some(),
-        "the same {} entities were not back within {:?} (last {after:?}):\n{}",
+        "the same {} entities were not back within {:?} (last {after:?}); {}:\n{}",
         before.entities,
         rto(ChildKind::Sim),
+        census_diagnosis(&w, &before, from),
         w.tail(60)
     );
     assert_eq!(
@@ -437,7 +463,11 @@ struct Round {
 fn binary_two_worker_kills_restore_every_entity_and_checkpoints_stay_accepted() {
     let drift = WallDrift::start();
     let dir = tempfile::tempdir().unwrap();
-    let w = start(&dir.path().join("w"), free_udp(), &Launch::children(300));
+    let w = start(
+        &dir.path().join("w"),
+        free_udp(),
+        &Launch::children(300).log(TRANSFER_LOG),
+    );
     let born = Instant::now();
     let bots = w.fleet_in_background(1, 12, 150.0).unwrap();
     let before = w.stable_census(12, STABLE).unwrap();
@@ -480,15 +510,16 @@ fn binary_two_worker_kills_restore_every_entity_and_checkpoints_stay_accepted() 
         let pid = w.pid_of(&victim).unwrap();
         let wall_drift_ms = drift.ms();
         let mark = w.census_mark();
+        let round_from = w.log().len();
         let t0 = Instant::now();
         assert!(signal(pid, "-9"));
         let back = w.census_back(&before, mark, true, t0, rto(ChildKind::Sim));
         assert!(
             back.is_some(),
-            "round {round}: the same {} entities were not back within {:?} after the kill of {victim} (last {:?}):\n{}",
+            "round {round}: the same {} entities were not back within {:?} after the kill of {victim}; {}:\n{}",
             before.entities,
             rto(ChildKind::Sim),
-            w.census(),
+            census_diagnosis(&w, &before, round_from),
             w.tail(80)
         );
         let after = w.census();
@@ -528,6 +559,7 @@ fn binary_two_worker_kills_restore_every_entity_and_checkpoints_stay_accepted() 
         .collect();
     let report = bots.join().unwrap();
     let end = w.census();
+    let end_diagnosis = census_diagnosis(&w, &before, from);
     let total_drift_ms = drift.ms();
     let v = stop_clean(w);
     for r in &rounds {
@@ -581,7 +613,7 @@ fn binary_two_worker_kills_restore_every_entity_and_checkpoints_stay_accepted() 
     );
     assert!(
         end.as_ref().is_some_and(|e| e.same_set(&before)),
-        "census at the end {end:?} is not the set before {before:?}"
+        "census at the end {end:?} is not the set before {before:?}; {end_diagnosis}"
     );
     let report = report.unwrap_or_else(|e| panic!("vn-bot fleet: {e}"));
     assert_eq!(report.connected, 12, "{}", report.to_text());
@@ -1112,8 +1144,8 @@ fn binary_supervisor_kill_leaves_no_orphans() {
     }
     assert_eq!(
         children_of(w.pid).len(),
-        8,
-        "ca cm store auth mgmt edge sim-0 sim-1"
+        9,
+        "ca cm store auth mgmt edge sim-0 sim-1 services"
     );
     assert!(kill9(w.pid));
     let _ = w.child.wait();

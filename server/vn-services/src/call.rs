@@ -143,6 +143,10 @@ pub struct ServiceCall {
     pub fence: Option<FencedLease>,
     /// A gateway receipt envelope (receipt plus attested record) for `receipt=` methods (P6).
     pub receipt: Option<Vec<u8>>,
+    /// The caller's attempt number under this CallId (0: the first send). A retry (≥1) of a CallId the host does not
+    /// know is refused ([`ServiceError::UnknownRetry`]): its first attempt may have run before a restart or a
+    /// handoff (P3 "never twice", runtime-architect ruling wave 5; no wall clock involved).
+    pub attempt: u32,
 }
 
 /// Why a call failed.
@@ -198,6 +202,14 @@ pub enum ServiceError {
     /// so it is refused, never applied twice (P3, ADR-0008 §D7). Not retryable.
     #[error("call id behind the dedupe watermark")]
     BehindDedupeWatermark,
+    /// The arguments do not validate against the method's IDL types (ADR-0006 §8): refused before the turn and before
+    /// `receipt-bind` (`receipt-bind` is only sound on validated values). Not retryable.
+    #[error("invalid arguments")]
+    InvalidArguments,
+    /// A retry (attempt ≥1) of a CallId this host does not know: the first attempt may have run on a previous
+    /// incarnation or partition holder, so it is refused, never run (P3). Not retryable.
+    #[error("retry of an unknown call")]
+    UnknownRetry,
 }
 
 /// The UUIDv7 Unix-ms time of a CallId.
@@ -237,6 +249,12 @@ impl Dedupe {
     /// The remembered result of `id`.
     pub(crate) fn get(&self, id: &CallId) -> Option<&CallResult> {
         self.map.get(id)
+    }
+
+    /// True if the table cannot take `extra` more results without evicting one (P3: a full table refuses new calls
+    /// instead of evicting a remembered result, runtime-architect ruling wave 5).
+    pub(crate) fn full_with(&self, extra: usize) -> bool {
+        self.map.len().saturating_add(extra) >= self.capacity
     }
 
     /// True if `id` is not remembered and at or below the eviction watermark.

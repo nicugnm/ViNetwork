@@ -279,11 +279,15 @@ struct Supervisor {
     reloads: Vec<PendingReload>,
     /// This run of the world (a boot): `auth` keeps its connect-token key per boot (`crate::front::child_api`).
     boot: u64,
+    /// The world's attestation root public key, hex (P6: verifiers pin it; `crate::receipts`).
+    attestation_root: String,
     /// The gateway's bound sessions as the edge last reported them (relayed to `mgmt`, W3code-10).
     edge_sessions: Option<u32>,
     /// `vn admin backup`s in flight (child layout, `crate::backup`), by the supervisor's request id.
     backups: HashMap<u32, PendingBackup>,
     next_backup: u32,
+    /// Live plugin workers (`plugin-N`) and the plugin host that asked for each.
+    plugin_workers: HashMap<ChildId, ChildId>,
 }
 
 /// A backup the supervisor relays between mgmt, cm and store.
@@ -534,6 +538,10 @@ fn fail<T>(m: impl Into<String>) -> Result<T, StartError> {
 impl Supervisor {
     fn new(cfg: RunConfig, opts: Options, stop: Arc<AtomicBool>) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::channel();
+        // P6: the attestation root (created on first start in `secrets/auth/`); its public half goes to every child
+        // that verifies receipts, and to `run/attestation-root.pub` for owner backends.
+        let (_, root_pub) = crate::receipts::attestation_root(&cfg.world_dir)
+            .map_err(|e| anyhow::anyhow!("attestation root: {e}"))?;
         Ok(Self {
             exe: std::env::current_exe()?,
             cfg,
@@ -570,9 +578,11 @@ impl Supervisor {
             last_census_log: Instant::now(),
             reloads: Vec::new(),
             boot: rand::random::<u64>() | 1,
+            attestation_root: crate::roles::hex32(&root_pub),
             edge_sessions: None,
             backups: HashMap::new(),
             next_backup: 1,
+            plugin_workers: HashMap::new(),
         })
     }
 
@@ -640,6 +650,10 @@ impl Supervisor {
                 identity: self.cfg.identity.clone(),
             }),
             boot: self.boot,
+            seclog_head: None,
+            attestation_root: self.attestation_root.clone(),
+            plugins: self.cfg.plugins.clone(),
+            plugin_group: None,
         }
     }
 
@@ -678,15 +692,44 @@ impl Supervisor {
         }
     }
 
+    /// Opens `name`'s security-log file for its next spawn (see [`crate::seclog::open_child_file`]).
+    fn open_seclog(&self, name: &str) -> Result<(std::fs::File, String), StartError> {
+        let wd = &self.cfg.world_dir;
+        let (file, seed) = crate::seclog::open_child_file(wd, name)?;
+        match seed {
+            crate::seclog::ChainSeed::Verified(head) => Ok((file, head)),
+            crate::seclog::ChainSeed::Broken(why) => {
+                drop(file);
+                let aside = crate::seclog::quarantine_child_files(wd, name)?;
+                // NEEDS (security-engineer): a catalogue type for this (`log.chain_broken`); until then a plain error.
+                tracing::error!(child = name, detail = %why, moved_to = %aside.display(), "security-log audit chain of a child does not verify: files moved aside, a new chain starts");
+                let (file, seed) = crate::seclog::open_child_file(wd, name)?;
+                match seed {
+                    crate::seclog::ChainSeed::Verified(head) => Ok((file, head)),
+                    crate::seclog::ChainSeed::Broken(why) => {
+                        fail(format!("{name}: security log still broken: {why}"))
+                    }
+                }
+            }
+        }
+    }
+
     /// Spawns one child (on this thread only: the parent-death signal follows the creating thread, V38).
     fn spawn(&mut self, kind: ChildKind, index: u32, node: u32) -> Result<ChildId, StartError> {
+        self.spawn_with(kind, index, node, None)
+    }
+
+    /// [`Self::spawn`] with one more descriptor in `Start` (a plugin worker's IPC socket).
+    fn spawn_with(
+        &mut self,
+        kind: ChildKind,
+        index: u32,
+        node: u32,
+        extra: Option<OwnedFd>,
+    ) -> Result<ChildId, StartError> {
         let (ours, theirs) = control::pair()?;
         let theirs_raw = theirs.as_raw_fd();
-        let name = if kind == ChildKind::Sim {
-            format!("sim-{index}")
-        } else {
-            kind.name().to_owned()
-        };
+        let name = crate::plan::child_name(kind, index);
         #[cfg(target_os = "linux")]
         let ring = if kind.has_ring() {
             Some(crate::ring::create(&name)?)
@@ -695,6 +738,10 @@ impl Supervisor {
         };
         #[cfg(not(target_os = "linux"))]
         let ring: Option<OwnedFd> = None;
+        // The child's security log (threat model §9): opened here append-only, passed with Start, rotated by size
+        // at (re)spawn; the chain head is verified first. A chain broken outside the pruner is moved aside (kept as
+        // evidence) and raised as a security event; the child starts a new chain.
+        let (seclog_file, seclog_head) = self.open_seclog(&name)?;
         let mut cmd = Command::new(&self.exe);
         cmd.arg("child")
             .arg("--kind")
@@ -733,11 +780,20 @@ impl Supervisor {
         self.next_id = self.next_id.saturating_add(1);
         let ours = Arc::new(ours);
         let sender = Sender::new(ours.clone());
-        let start = Msg::Start(serde_json::to_vec(&self.spec(node))?);
-        let sent = match &ring {
-            Some(r) => sender.try_send(&start, &[r.as_fd()]),
-            None => sender.try_send(&start, &[]),
+        let mut spec = self.spec(node);
+        spec.seclog_head = Some(seclog_head);
+        if kind == ChildKind::PluginWorker {
+            spec.plugin_group = u16::try_from(index).ok();
+        }
+        let start = Msg::Start(serde_json::to_vec(&spec)?);
+        let sent = match (&ring, &extra) {
+            (Some(r), _) | (None, Some(r)) => {
+                sender.try_send(&start, &[seclog_file.as_fd(), r.as_fd()])
+            }
+            (None, None) => sender.try_send(&start, &[seclog_file.as_fd()]),
         };
+        drop(extra);
+        drop(seclog_file);
         if let Err(e) = sent {
             kill(pid, true);
             return fail(format!("{name}: Start not sent: {e}"));
@@ -872,13 +928,31 @@ impl Supervisor {
             return;
         };
         let kind = me.kind;
+        // The services node gets one too: `auth`'s J3/J4 owner-hook calls (`crate::hook_lane`); and one to the store
+        // for durable idempotency keys (`crate::idem_lane`).
+        if matches!(kind, ChildKind::Store | ChildKind::Services) {
+            let other = if kind == ChildKind::Store {
+                ChildKind::Services
+            } else {
+                ChildKind::Store
+            };
+            if let Some(o) = self.ready_id(other) {
+                let (a, b) = if kind == ChildKind::Store {
+                    (id, o)
+                } else {
+                    (o, id)
+                };
+                self.lane_pair(a, ChildKind::Store, b, ChildKind::Services);
+            }
+        }
+        let lane_peer = |k: ChildKind| k.has_auth_lane() || k == ChildKind::Services;
         let pairs: Vec<(ChildId, ChildId)> = if kind == ChildKind::Auth {
             self.procs
                 .iter()
-                .filter(|(i, p)| **i != id && p.ready && !p.expected_exit && p.kind.has_auth_lane())
+                .filter(|(i, p)| **i != id && p.ready && !p.expected_exit && lane_peer(p.kind))
                 .map(|(i, _)| (id, *i))
                 .collect()
-        } else if kind.has_auth_lane() {
+        } else if lane_peer(kind) {
             self.ready_id(ChildKind::Auth)
                 .map(|a| (a, id))
                 .into_iter()
@@ -912,6 +986,34 @@ impl Supervisor {
                 &[y.as_fd()],
             );
         }
+    }
+
+    /// One lane between children `a` (of kind `ka`) and `b` (of kind `kb`): each gets one end naming the other.
+    fn lane_pair(&mut self, a: ChildId, ka: ChildKind, b: ChildId, kb: ChildKind) {
+        let (Some(pa), Some(pb)) = (self.procs.get(&a), self.procs.get(&b)) else {
+            return;
+        };
+        let (na, nb) = (pa.node, pb.node);
+        let Ok((x, y)) = control::pair() else {
+            tracing::error!("lane: socket pair failed");
+            return;
+        };
+        self.send(
+            a,
+            &Msg::Lane {
+                peer: nb,
+                peer_kind: kb.code(),
+            },
+            &[x.as_fd()],
+        );
+        self.send(
+            b,
+            &Msg::Lane {
+                peer: na,
+                peer_kind: ka.code(),
+            },
+            &[y.as_fd()],
+        );
     }
 
     /// A child broke the control protocol: it is killed (its exit is a crash, T4secu-6).
@@ -1035,6 +1137,18 @@ impl Supervisor {
                     p.failed = selftest_failed;
                     tracing::info!(child = %p.name, node = p.node, barriers = ?p.barriers.names(), selftest_failed = ?Check::names(selftest_failed), ready_ms = p.started.elapsed().as_millis() as u64, "child ready");
                 }
+                // TD4 for workers started after the gate: a public world never runs one whose self-test failed.
+                if kind == ChildKind::PluginWorker && self.wants_public() && selftest_failed != 0 {
+                    let why = format!(
+                        "plugin worker: self-test failed: {}",
+                        Check::names(selftest_failed).join(", ")
+                    );
+                    if let Some(p) = self.procs.get_mut(&id) {
+                        p.expected_exit = true;
+                        kill(p.pid, true);
+                    }
+                    self.refuse_public(&why);
+                }
             }
             m @ Msg::TickStats { .. } if kind == ChildKind::Sim => {
                 if let Some(p) = self.procs.get_mut(&id) {
@@ -1096,8 +1210,27 @@ impl Supervisor {
             Msg::ReloadRequest { req, only } if kind == ChildKind::Mgmt && ready => {
                 self.relay_reload(id, req, only);
             }
-            Msg::Reloaded { req, outcome } if matches!(kind, ChildKind::Sim | ChildKind::Edge) => {
+            Msg::Reloaded { req, outcome }
+                if matches!(kind, ChildKind::Sim | ChildKind::Edge | ChildKind::Services) =>
+            {
                 self.on_reloaded(id, req, &outcome);
+            }
+            Msg::PluginKill { pid } if kind == ChildKind::Plugins => {
+                // Only a worker this plugin host asked for.
+                let worker = self
+                    .plugin_workers
+                    .iter()
+                    .filter(|(_, h)| **h == id)
+                    .find_map(|(w, _)| self.procs.get(w).filter(|p| p.pid == pid).map(|_| *w));
+                match worker {
+                    Some(w) => {
+                        if let Some(p) = self.procs.get_mut(&w) {
+                            p.expected_exit = true;
+                        }
+                        kill(pid, true);
+                    }
+                    None => tracing::debug!(pid, "kill of an unknown plugin worker ignored"),
+                }
             }
             Msg::Backup { req, step, body } if ready => self.on_backup(id, kind, req, step, &body),
             Msg::Load { sessions } if kind == ChildKind::Edge && ready => {
@@ -1111,6 +1244,89 @@ impl Supervisor {
             }
             other => {
                 tracing::debug!(child = id, msg = ?other, "unexpected control message");
+            }
+        }
+    }
+
+    /// The plugin host `host` asks for the worker of plugin group `group` with `fds[0]` as its IPC socket: a
+    /// sandboxed `plugin-<group>` child (answered `PluginSpawned` or `Failed`). One live worker per group.
+    fn on_plugin_spawn(&mut self, host: ChildId, req: u32, group: u16, fds: Vec<OwnedFd>) {
+        let kind = self.procs.get(&host).map(|p| p.kind);
+        if kind != Some(ChildKind::Plugins) {
+            drop(fds);
+            return self.violation(
+                host,
+                "plugin worker requested by a child that is not the plugin host",
+            );
+        }
+        let groups = self.cfg.plugins.groups().len();
+        let mut fds = fds.into_iter();
+        let (Some(sock), None) = (fds.next(), fds.next()) else {
+            return self.violation(host, "plugin worker request without exactly one descriptor");
+        };
+        let refuse = |s: &mut Self, why: &str| {
+            tracing::warn!(req, group, reason = why, "plugin worker not started");
+            s.send(
+                host,
+                &Msg::Failed {
+                    req,
+                    code: 1,
+                    message: why.as_bytes().to_vec(),
+                },
+                &[],
+            );
+        };
+        if usize::from(group) >= groups {
+            return refuse(self, "unknown plugin group");
+        }
+        if self.stopping() {
+            return refuse(self, "the world is stopping");
+        }
+        // A worker of this group still alive (the host restarts only after an exit): replace it.
+        let old: Vec<ChildId> = self
+            .plugin_workers
+            .keys()
+            .copied()
+            .filter(|w| {
+                self.procs
+                    .get(w)
+                    .is_some_and(|p| p.index == u32::from(group))
+            })
+            .collect();
+        for w in old {
+            if let Some(p) = self.procs.get_mut(&w) {
+                p.expected_exit = true;
+                kill(p.pid, true);
+            }
+        }
+        match self.spawn_with(ChildKind::PluginWorker, u32::from(group), 0, Some(sock)) {
+            Ok(w) => {
+                self.plugin_workers.insert(w, host);
+                let pid = self.procs.get(&w).map_or(0, |p| p.pid);
+                self.send(host, &Msg::PluginSpawned { req, pid }, &[]);
+            }
+            Err(e) => {
+                let why = match e {
+                    StartError::Stopping => "the world is stopping".to_owned(),
+                    StartError::Failed(m) => m,
+                };
+                refuse(self, &why);
+            }
+        }
+    }
+
+    /// Kills the workers of plugin host `host` (it exited: they lost their host).
+    fn kill_plugin_workers(&mut self, host: ChildId) {
+        let ws: Vec<ChildId> = self
+            .plugin_workers
+            .iter()
+            .filter(|(_, h)| **h == host)
+            .map(|(w, _)| *w)
+            .collect();
+        for w in ws {
+            if let Some(p) = self.procs.get_mut(&w) {
+                p.expected_exit = true;
+                kill(p.pid, true);
             }
         }
     }
@@ -1267,7 +1483,11 @@ impl Supervisor {
             .procs
             .iter()
             .filter(|(_, p)| {
-                matches!(p.kind, ChildKind::Sim | ChildKind::Edge) && p.ready && !p.expected_exit
+                matches!(
+                    p.kind,
+                    ChildKind::Sim | ChildKind::Edge | ChildKind::Services
+                ) && p.ready
+                    && !p.expected_exit
             })
             .map(|(i, p)| (*i, p.name.clone()))
             .collect();
@@ -1354,7 +1574,11 @@ impl Supervisor {
             Event::Ctl(id, msg, fds) => {
                 if let Some(p) = self.procs.get(&id) {
                     p.inflight.fetch_sub(1, Ordering::AcqRel);
-                    drop(fds); // children never pass descriptors up
+                    // Only the plugin host passes a descriptor up: its new worker's socket end.
+                    if let Msg::PluginSpawn { req, group } = msg {
+                        return self.on_plugin_spawn(id, req, group, fds);
+                    }
+                    drop(fds); // children never pass descriptors up otherwise
                     self.on_ctl(id, msg);
                 }
             }
@@ -1377,6 +1601,20 @@ impl Supervisor {
                 let Some(p) = self.procs.remove(&id) else {
                     return;
                 };
+                if p.kind == ChildKind::PluginWorker {
+                    // The plugin host restarts its workers (with its own backoff and crash-loop rule).
+                    let host = self.plugin_workers.remove(&id);
+                    tracing::info!(child = %p.name, pid = p.pid, ?status, "plugin worker exited");
+                    self.set_row(&p.name, p.kind, 0, ChildState::Restarting);
+                    if let Some(h) = host {
+                        self.send(h, &Msg::PluginExited { pid: p.pid }, &[]);
+                    }
+                    self.forget(p, false);
+                    return;
+                }
+                if p.kind == ChildKind::Plugins {
+                    self.kill_plugin_workers(id);
+                }
                 if p.expected_exit {
                     tracing::info!(child = %p.name, pid = p.pid, ?status, "stopped child exited");
                     self.set_row(&p.name, p.kind, 0, ChildState::Restarting);
@@ -1643,21 +1881,7 @@ impl Supervisor {
     }
 
     fn all_children(&self) -> Vec<(ChildKind, u32)> {
-        let mut v = vec![
-            (ChildKind::Ca, 0),
-            (ChildKind::Cm, 0),
-            (ChildKind::Store, 0),
-            (ChildKind::Auth, 0),
-            (ChildKind::Mgmt, 0),
-            (ChildKind::Edge, 0),
-        ];
-        if self.cfg.front_bind.is_some() {
-            v.push((ChildKind::Front, 0));
-        }
-        for i in 0..self.cfg.worker_count() {
-            v.push((ChildKind::Sim, i));
-        }
-        v
+        crate::plan::children(&self.cfg)
     }
 
     /// The children that restart when `kind`/`index` dies.
@@ -1896,13 +2120,7 @@ impl Supervisor {
         self.gate();
         let restarted: Vec<String> = set
             .iter()
-            .map(|(k, i)| {
-                if *k == ChildKind::Sim {
-                    format!("sim-{i}")
-                } else {
-                    k.name().to_owned()
-                }
-            })
+            .map(|(k, i)| crate::plan::child_name(*k, *i))
             .collect();
         for r in &restarted {
             if let Some(row) = self.rows.get_mut(r) {
@@ -2170,6 +2388,17 @@ pub fn run(
 ) -> anyhow::Result<()> {
     sandbox::harden_supervisor();
     let stop = Arc::new(AtomicBool::new(false));
+    // The supervisor's own security log (it writes its directory directly) and the world cap over every child's.
+    let _seclog = crate::seclog::install(
+        cfg.world.get(),
+        None,
+        "supervisor",
+        "supervisor",
+        vn_seclog::Sink::Dir(crate::seclog::dir(&cfg.world_dir)),
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    crate::seclog::spawn_pruner(cfg.world_dir.clone(), stop.clone());
     let mut sup = Supervisor::new(cfg.clone(), opts, stop.clone())?;
     {
         let stop = stop.clone();

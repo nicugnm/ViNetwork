@@ -10,6 +10,11 @@
 //!   within [`MAX_DEFERRAL`] (5 min) of its start `[INVENTED]`;
 //! - a hook that fails, panics or times out **denies with a retry message** unless the owner set
 //!   [`FailPolicy::Open`] (logged as `auth.hook_fail_open`);
+//! - J3's rules apply to a **configured** hook (contracts §5.20 J3). A bridge whose side knows that no handler can
+//!   exist in the world's current configuration (no resource or plugin holds the `connection.hook` grant) answers
+//!   [`HookError::NotConfigured`]; the join then proceeds as with no hook at all ([`HookOutcome::NotConfigured`]).
+//!   Anything else — no handler registered *yet*, a handler that throws, a stopped hook resource, an unreachable
+//!   services node — is a failure of a configured hook and goes to the fail policy;
 //! - messages are plain text ≤512 B or a card; an invalid message never changes the decision's kind, it is
 //!   replaced by the framework default (logged as `auth.hook_error`);
 //! - bans, whitelists and priority are owner policy inside the hook (J5): the framework keeps none of them.
@@ -121,6 +126,12 @@ pub enum HookError {
     /// No decision within the deadline.
     #[error("connection hook timed out")]
     TimedOut,
+    /// No handler can exist: the world's current configuration has no resource or plugin granted the hook
+    /// (`connection.hook`). Not a failure: J3 (and J4 for the wait-list hook) apply to a *configured* hook only, so
+    /// the join proceeds as without one. Bridges answer this only when they know it; when unsure (their side is
+    /// unreachable or still starting) they fail, and the fail policy decides.
+    #[error("no connection hook is configured")]
+    NotConfigured,
 }
 
 /// What the hook sees (J3).
@@ -230,12 +241,18 @@ pub enum HookOutcome {
     FailedOpen(HookError),
     /// The hook failed and the policy is closed: denied with the retry message.
     FailedClosed(HookError, Message),
+    /// No hook is configured ([`HookError::NotConfigured`]): the join proceeds as without a hook (no fail policy,
+    /// nothing recorded for F-1).
+    NotConfigured,
 }
 
 impl HookOutcome {
     /// True if the join proceeds.
     pub fn admits(&self) -> bool {
-        matches!(self, HookOutcome::Accepted | HookOutcome::FailedOpen(_))
+        matches!(
+            self,
+            HookOutcome::Accepted | HookOutcome::FailedOpen(_) | HookOutcome::NotConfigured
+        )
     }
 }
 
@@ -301,6 +318,13 @@ pub async fn run_connection_hook(
                 tracing::warn!(target: "vn::security", r#type = "auth.hook_error", action = "correct", rule = "J3", player = player.get(), error = %e, "invalid deny message replaced");
             }
             HookOutcome::Denied(m)
+        }
+        Err(HookError::NotConfigured) => {
+            tracing::debug!(
+                player = player.get(),
+                "no connection hook configured; the join proceeds without one (J3)"
+            );
+            HookOutcome::NotConfigured
         }
         Err(e) => match cfg.fail {
             FailPolicy::Open => {
@@ -468,6 +492,40 @@ mod tests {
             out,
             HookOutcome::FailedClosed(HookError::Failed(_), _)
         ));
+    }
+
+    /// P1 (wave 5): "no hook configured" is not a failure of a configured hook: it admits under both policies,
+    /// while a configured hook that fails still meets the fail policy.
+    #[tokio::test]
+    async fn an_unconfigured_hook_admits_and_a_failing_configured_hook_meets_the_fail_policy() {
+        for fail in [FailPolicy::Closed, FailPolicy::Open] {
+            let c = HookConfig {
+                fail,
+                ..HookConfig::default()
+            };
+            let out =
+                run_connection_hook(&Fixed(Err(HookError::NotConfigured)), req(), c, progress())
+                    .await;
+            assert_eq!(out, HookOutcome::NotConfigured);
+            assert!(out.admits());
+        }
+        let out = run_connection_hook(
+            &Fixed(Err(HookError::Failed(
+                "no connection.request handler answered".into(),
+            ))),
+            req(),
+            HookConfig::default(),
+            progress(),
+        )
+        .await;
+        assert_eq!(
+            out,
+            HookOutcome::FailedClosed(
+                HookError::Failed("no connection.request handler answered".into()),
+                Message::text(RETRY_MESSAGE)
+            )
+        );
+        assert!(!out.admits());
     }
 
     #[test]

@@ -14,6 +14,7 @@
 //! sim executor reloads the changed resources at its next tick (`beforeReload` → stop → fresh VM → start, the runtime's
 //! `Executor::reload`) and acknowledges → the management answer reports how long the last acknowledgement took.
 
+pub mod calls;
 pub mod sim;
 
 use std::collections::{BTreeMap, HashMap};
@@ -452,6 +453,36 @@ impl ResourceHub {
     }
 }
 
+/// One script log line as an executor keeps it.
+pub type LogLine = (ResourceId, vn_runtime_core::executor::LogLevel, String);
+
+/// Which of an executor's kept log lines (`Executor::logs`, a bounded ring, oldest first) are new since the last
+/// call. Remembering only the last line skipped repeated identical lines (a script logging the same text twice in
+/// one tick lost the second); this matches the previous snapshot's tail against the new snapshot's head instead.
+#[derive(Debug, Default)]
+pub struct LogCursor {
+    prev: Vec<LogLine>,
+}
+
+impl LogCursor {
+    /// The lines of `now` that were not in the previous snapshot (the ring drops its oldest lines first).
+    pub fn fresh(&mut self, now: Vec<LogLine>) -> Vec<LogLine> {
+        // The largest overlap: `prev[shift..]` is a prefix of `now` for the smallest `shift` (lines that left the
+        // ring's front since the last call).
+        let mut start = 0;
+        for shift in 0..=self.prev.len() {
+            let tail = self.prev.get(shift..).unwrap_or_default();
+            if now.len() >= tail.len() && now.get(..tail.len()) == Some(tail) {
+                start = tail.len();
+                break;
+            }
+        }
+        let out = now.get(start..).unwrap_or_default().to_vec();
+        self.prev = now;
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,5 +569,29 @@ mod tests {
         hub.ack("sim-0", 3, vec![]);
         assert_eq!(hub.applied(3).0, 1);
         assert_eq!(hub.applied(4).0, 0);
+    }
+
+    /// Regression (wave 5, found by m2_primitives): the executors remembered only the last forwarded line, so a
+    /// script that logged the same text twice in a row lost the second line in the server log.
+    #[test]
+    fn repeated_identical_log_lines_are_all_forwarded_and_ring_drops_are_handled() {
+        use vn_runtime_core::executor::LogLevel;
+        let r = ResourceId::new("acme-a").unwrap();
+        let l = |s: &str| (r.clone(), LogLevel::Info, s.to_owned());
+        let mut c = LogCursor::default();
+        assert_eq!(c.fresh(vec![l("a")]), vec![l("a")]);
+        // The same text again: forwarded again.
+        assert_eq!(c.fresh(vec![l("a"), l("a")]), vec![l("a")]);
+        assert_eq!(
+            c.fresh(vec![l("a"), l("a"), l("a"), l("b")]),
+            vec![l("a"), l("b")]
+        );
+        // Nothing new.
+        assert!(c.fresh(vec![l("a"), l("a"), l("a"), l("b")]).is_empty());
+        // The ring dropped its two oldest lines and two arrived.
+        assert_eq!(
+            c.fresh(vec![l("a"), l("b"), l("c"), l("c")]),
+            vec![l("c"), l("c")]
+        );
     }
 }

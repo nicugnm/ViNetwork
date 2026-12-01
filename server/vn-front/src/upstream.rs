@@ -198,4 +198,9 @@ pub trait AuthUpstream: Send + Sync + 'static {
         meta: ForwardMeta,
         req: ForwardedResume,
     ) -> BoxFuture<'_, Result<ResumeReply, UpstreamError>>;
+    /// The current signed receipt key set (contracts P6: the bytes `vn_receipt::KeySet::sign` produces, verified by
+    /// owner backends against the world's attestation root). Default: not served.
+    fn receipt_keys(&self) -> BoxFuture<'_, Result<Vec<u8>, UpstreamError>> {
+        Box::pin(async { Err(UpstreamError("receipt key set not served".into())) })
+    }
 }

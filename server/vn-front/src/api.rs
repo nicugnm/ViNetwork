@@ -256,6 +256,17 @@ pub fn render_nonce(n: &IssuedNonce) -> Rendered {
     }
 }
 
+/// Renders the signed receipt key set (P6): `{"format": "vn-receipt-keyset/1", "signed": <base64>}` `[INVENTED]`
+/// layout; `signed` is the encoded `ReceiptKeySet` bus message an owner backend verifies with
+/// `vn_receipt::KeySet::verify` against the world's attestation root (`run/attestation-root.pub`).
+pub fn render_receipt_keys(signed: &[u8]) -> Rendered {
+    Rendered {
+        status: StatusCode::OK,
+        body: json!({"format": "vn-receipt-keyset/1", "signed": b64(signed)}),
+        retry_after: None,
+    }
+}
+
 /// Renders a join reply.
 pub fn render_join(r: &JoinReply) -> Rendered {
     match r {

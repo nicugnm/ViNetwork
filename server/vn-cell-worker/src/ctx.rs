@@ -23,6 +23,8 @@ pub trait KeyRing: Send + Sync {
 const LEASE_HISTORY: usize = 8;
 /// EntityId grants remembered. `[INVENTED]` bound.
 const MAX_BLOCKS: usize = 4096;
+/// Cells whose continuity is remembered. `[INVENTED]` bound (static Cells at 50k are a few thousand).
+const MAX_CONTINUITY: usize = 1 << 20;
 /// Grants are kept this long after their issue window closes (covers C6 fresh-id checks of late batches).
 const BLOCK_KEEP: TickSpan = TickSpan::from_secs(180);
 
@@ -30,6 +32,9 @@ const BLOCK_KEEP: TickSpan = TickSpan::from_secs(180);
 pub struct ClusterView {
     map: PartitionMap,
     history: BTreeMap<CellId, VecDeque<(LeaseEpoch, NodeId)>>,
+    /// Per Cell, the `continuity_epoch` (ADR-0003 §D3 rev 4.2): from grants and map deltas, raised above a fenced
+    /// lease by `CellFenced` at once (H6-11).
+    continuity: BTreeMap<CellId, LeaseEpoch>,
     blocks: VecDeque<EntityIdBlock>,
     keys: Arc<dyn KeyRing>,
 }
@@ -49,6 +54,7 @@ impl ClusterView {
         let mut v = Self {
             map,
             history: BTreeMap::new(),
+            continuity: BTreeMap::new(),
             blocks: VecDeque::new(),
             keys,
         };
@@ -91,6 +97,31 @@ impl ClusterView {
                 let _ = self.map.clear_lease(cell);
             }
         }
+    }
+
+    /// Records `cell`'s `continuity_epoch` from a grant or a map delta. It never goes below a value raised by a fence
+    /// (a delta older than the `CellFenced` this worker applied cannot revive the fenced lease's signatures).
+    pub fn set_continuity(&mut self, cell: CellId, continuity: Option<LeaseEpoch>) {
+        let Some(c) = continuity else { return };
+        if !self.continuity.contains_key(&cell) && self.continuity.len() >= MAX_CONTINUITY {
+            return;
+        }
+        let e = self.continuity.entry(cell).or_insert(c);
+        *e = (*e).max(c);
+    }
+
+    /// `CellFenced{cell, lease_epoch}`: every signature under `lease_epoch` or below is dead from now on (ADR-0003 §D7
+    /// rev 4.2, H6-11), without waiting for the grant that follows the fence.
+    pub fn fence(&mut self, cell: CellId, lease_epoch: LeaseEpoch) {
+        self.set_continuity(
+            cell,
+            Some(LeaseEpoch::new(lease_epoch.get().saturating_add(1))),
+        );
+    }
+
+    /// `cell`'s `continuity_epoch` as this worker knows it.
+    pub fn continuity(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.continuity.get(&cell).copied()
     }
 
     /// The node that held `(cell, lease_epoch)`, from the remembered history.
@@ -152,10 +183,21 @@ impl AuthorityContext for ClusterView {
     fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool {
         self.keys.verify_cm(digest, signature)
     }
+    fn verify_commit(&self, link: &vn_repl::CommittedLink) -> bool {
+        // H6-2: the signer held the source lease and signed the Commit digest with its certificate key.
+        let src = link.header.source;
+        self.holder_at(src.cell, src.lease_epoch) == Some(link.signer)
+            && self
+                .keys
+                .verify_node(link.signer, &link.header.commit_digest(), &link.commit)
+    }
     fn id_block_admits(&self, entity: EntityId, node: NodeId, now: Tick) -> bool {
         self.blocks
             .iter()
             .any(|b| b.admits_unseen(entity, node, now))
+    }
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.continuity(cell)
     }
 }
 
@@ -179,5 +221,8 @@ impl BatchContext for ClusterView {
         self.blocks.iter().any(|b| {
             b.node == node && b.contains(entity) && at >= b.grant_tick && b.may_issue_at(at)
         })
+    }
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.continuity(cell)
     }
 }

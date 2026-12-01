@@ -98,6 +98,9 @@ pub enum CaError {
     /// The deny-list is full (fail closed).
     #[error(transparent)]
     DenyList(#[from] DenyError),
+    /// The issuance log to continue does not verify from its genesis record (fail closed, W3code-9).
+    #[error("issuance log chain: {0}")]
+    Chain(#[from] crate::log::ChainError),
 }
 
 /// An enrollment request (arrives on the `ca` child's bus link or the supervisor's spawn path).
@@ -184,6 +187,45 @@ impl Ca {
             .map_err(PkiError::from)?;
         let inter = IntermediateCa::load(world, &dir)?;
         Self::new(inter, policy, sink)
+    }
+
+    /// Starts the `ca` child from `secrets/ca/`, continuing the issuance log after `last` (its last durable record,
+    /// from [`crate::log::last_verified`]; `None`: a new chain from sequence 0). See [`Ca::resuming`].
+    pub fn load_resuming(
+        world: WorldId,
+        secrets: &crate::secrets::SecretsDir,
+        policy: CaPolicy,
+        sink: Box<dyn LogSink>,
+        last: Option<&crate::log::LogRecord>,
+    ) -> Result<Self, CaError> {
+        let dir = secrets
+            .child(crate::secrets::CHILD_CA)
+            .map_err(PkiError::from)?;
+        let inter = IntermediateCa::load(world, &dir)?;
+        Self::resuming(inter, policy, sink, last)
+    }
+
+    /// A CA over `intermediate` whose issuance log continues after `last`, so one hash chain spans `ca` restarts
+    /// (W3code-9). The caller verifies the durable log from its genesis record first
+    /// ([`crate::log::last_verified`]); a record of another world is refused.
+    pub fn resuming(
+        intermediate: IntermediateCa,
+        policy: CaPolicy,
+        sink: Box<dyn LogSink>,
+        last: Option<&crate::log::LogRecord>,
+    ) -> Result<Self, CaError> {
+        let world = intermediate.world();
+        let Some(last) = last else {
+            return Self::new(intermediate, policy, sink);
+        };
+        if last.world != format!("{:016x}", world.get()) {
+            return Err(CaError::Chain(crate::log::ChainError::Malformed {
+                line: 0,
+            }));
+        }
+        let mut ca = Self::new(intermediate, policy, Box::new(crate::log::NullSink))?;
+        ca.log = IssuanceLog::resume(world, sink, last)?;
+        Ok(ca)
     }
 
     /// A CA over `intermediate`, logging to `sink`.

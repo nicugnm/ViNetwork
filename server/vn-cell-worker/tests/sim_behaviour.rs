@@ -339,8 +339,12 @@ fn poisoned_checkpoint_batch_captures_nothing() {
             cell: victim_cell,
             lease_epoch: vn_types::LeaseEpoch::new(1),
         },
-        target: atk_cell.0,
+        target: CellLeaseToken {
+            cell: atk_cell.0,
+            lease_epoch: atk_cell.1,
+        },
         decision: None,
+        attempt: 1,
     }
     .sign(&TestSigner(atk_node)); // signed with the attacker's own key, not the victim holder's
     let refusals_before = sim.store.refusals.len();
@@ -441,10 +445,11 @@ fn forged_third_party_claims_are_rejected_by_neighbour_cells() {
                 cell: holder,
                 lease_epoch: sim.cm.leases()[&holder].1,
             },
-            target: atk,
+            target: atk_tok,
             decision: None,
+            attempt: 1,
         }
-        .sign(&TestSigner(atk_node));
+        .commit(&TestSigner(atk_node));
         let pos = sim
             .workers
             .values()
@@ -462,7 +467,7 @@ fn forged_third_party_claims_are_rejected_by_neighbour_cells() {
             previous: Some(holder),
             position: pos,
             tick: sim.now,
-            link: AuthorityLink::Offer(forged),
+            link: AuthorityLink::Committed(forged),
         };
         let ghost = vn_cell_worker::msg::GhostMsg {
             entity: e,
@@ -474,7 +479,6 @@ fn forged_third_party_claims_are_rejected_by_neighbour_cells() {
             speed: 1.0,
             tick: sim.now,
             changed: Some(claim),
-            to: observer,
         };
         let events_before = sim.events.len();
         sim.inject(Envelope {

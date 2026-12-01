@@ -3,7 +3,7 @@
 // Recompiles the TypeScript contract fixtures with the built vn-tsc against the generated typings and writes the
 // Luau into out/ and out-service/ (committed; tests/ts_runtime.rs runs them, and fails if they are stale). One
 // compile per side, each with its own lualib bundle (vn-tsc includes only the lualib features a program uses): the
-// sim fixture (src/sim -> out/) and the service fixture (src/service -> out-service/).
+// sim fixture (src/sim -> out/) and the service fixtures (src/service: orders, gate -> out-service/).
 //
 //   node tools/vn-tsc/scripts/build.mjs        # once, builds vn-tsc into $VN_TSC_HOME
 //   node runtime/vn-runtime-luau/tests/ts/build.mjs [--check]
@@ -22,7 +22,7 @@ const { compile } = requireStaged("./build/vn-tsc/compile.js");
 
 const jobs = [
     { side: "sim", entries: ["src/sim/main.ts"], out: "out" },
-    { side: "service", entries: ["src/service/orders.ts"], out: "out-service" },
+    { side: "service", entries: ["src/service/orders.ts", "src/service/gate.ts"], out: "out-service" },
 ];
 const check = process.argv.includes("--check");
 let stale = false;

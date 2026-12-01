@@ -27,6 +27,18 @@ pub struct WorkerConfig {
     pub offer_buffer_max: TickSpan,
     /// Wait before re-offering after a refusal. `[INVENTED]` 250 ms.
     pub offer_retry_after: TickSpan,
+    /// A `Refused` (or `Defer`) counts only this long after its Offer was made (ADR-0003 rev 4.2, H6-1: 8 s =
+    /// 240 ticks, below `rtj_retention`); later answers are dropped and the source keeps querying and escalating.
+    pub offer_refuse_window: TickSpan,
+    /// An ARRIVING target repeats its `Accept` this often until the Commit arrives (H6-2: 8 ticks).
+    pub accept_repeat: TickSpan,
+    /// A handed-off entity is published as removed this long after its Commit, so the target's announcement
+    /// reaches common subscribers first (vn-it W3code-5 ladder regression after H6-2) `[INVENTED]` 16 ticks.
+    pub departure_grace: TickSpan,
+    /// A planned drain waits this long at most for its transfers in flight to settle before its final checkpoint
+    /// (ADR-0003 §D3 rev 4.2: a settled drain migrates at the same continuity, an unsettled one is swept). `[INVENTED]`
+    /// 2 s (above `offer_escalate_after`; an honest handoff settles in a few ticks).
+    pub drain_settle_max: TickSpan,
     /// Ghosts not refreshed for this long are dropped. `[INVENTED]` 1 s.
     pub ghost_ttl: TickSpan,
     /// Node heartbeat period (contracts §5.4: 1 s).
@@ -62,6 +74,10 @@ impl WorkerConfig {
             offer_escalate_after: TickSpan::from_secs(1),
             offer_buffer_max: TickSpan::from_secs(2),
             offer_retry_after: TickSpan::from_ticks(8),
+            offer_refuse_window: TickSpan::from_ticks(240),
+            accept_repeat: TickSpan::from_ticks(8),
+            departure_grace: TickSpan::from_ticks(16),
+            drain_settle_max: TickSpan::from_secs(2),
             ghost_ttl: TickSpan::from_secs(1),
             heartbeat: TickSpan::from_secs(1),
             max_inbox: 1 << 16,

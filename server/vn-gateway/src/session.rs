@@ -145,7 +145,7 @@ pub enum SessionState {
 
 /// An input waiting for its target's authority to become known (≤2 s, ADR-0003 §D7 "gateways buffer an unknown
 /// entity's owner updates ≤2 s").
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PendingItem {
     /// When it arrived.
     pub at: Instant,

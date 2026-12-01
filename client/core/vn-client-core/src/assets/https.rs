@@ -227,7 +227,7 @@ pub fn get(
         .collect();
     if addrs.is_empty() && !resolved.is_empty() {
         return Err(FetchError::Origin(format!(
-            "{} resolves only to non-public addresses (allowed on dev worlds only)",
+            "{} resolves only to non-public addresses (dev worlds only, and only on a host with the dev-origins flag)",
             origin.host
         )));
     }

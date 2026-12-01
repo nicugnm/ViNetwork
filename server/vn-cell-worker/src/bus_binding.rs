@@ -182,6 +182,8 @@ pub struct BindingStats {
     pub delivered: u64,
     /// Envelopes with no route (no lease holder, no link).
     pub unroutable: u64,
+    /// Frames addressed to another lease of a Cell held here, dropped (ADR-0003 rev 4.2 H6-6, `bus.stale_addressed`).
+    pub stale_addressed: u64,
     /// Envelopes with no catalogue type yet.
     pub unmapped: u64,
     /// Sends refused locally (backpressure, closed link, encode error).
@@ -485,6 +487,18 @@ impl WorkerBinding {
     ) {
         let peer = *inbound.peer();
         let from_cm = peer.has_role(Role::CellManager) && peer.node() == self.cfg.cell_manager;
+        // ADR-0003 rev 4.2 (H6-6): a frame addressed to another lease of a Cell this worker holds is dropped silently
+        // and counted (a replacement never answers for its predecessor; no security event).
+        let to_tok = inbound.header.to;
+        if let Some(t) = to_tok
+            && worker.cell(t.cell).is_some_and(|c| {
+                !vn_repl::same_continuity(self.mirror.continuity(t.cell), t, c.token())
+            })
+        {
+            self.stats.stale_addressed = self.stats.stale_addressed.saturating_add(1);
+            tracing::debug!(node = %self.node, to = ?t, ty = ?inbound.header.ty, "frame addressed to another lease of a held Cell: dropped");
+            return;
+        }
         let lease = inbound.header.lease;
         let from_cell = lease.map(|t| Endpoint::Cell(t.cell));
         let cm = |body: Message| Envelope {
@@ -514,11 +528,13 @@ impl WorkerBinding {
                         holder: g.holder,
                         lease_epoch: g.lease_epoch,
                     }),
+                    continuity: Some(g.continuity_epoch),
                 }));
                 ready.push(cm(Message::LeaseGrant(LeaseGrant {
                     cell: g.cell,
                     lease_epoch: g.lease_epoch,
                     holder: g.holder,
+                    continuity_epoch: g.continuity_epoch,
                     mode: g.mode,
                 })));
             }
@@ -531,6 +547,7 @@ impl WorkerBinding {
                                 cell,
                                 holder,
                                 lease_epoch,
+                                continuity_epoch,
                                 ..
                             } => ready.push(cm(Message::LeaseInfo {
                                 cell,
@@ -538,10 +555,13 @@ impl WorkerBinding {
                                     holder,
                                     lease_epoch,
                                 }),
+                                continuity: Some(continuity_epoch),
                             })),
-                            MapChange::CellRemoved { cell } => {
-                                ready.push(cm(Message::LeaseInfo { cell, lease: None }))
-                            }
+                            MapChange::CellRemoved { cell } => ready.push(cm(Message::LeaseInfo {
+                                cell,
+                                lease: None,
+                                continuity: self.mirror.continuity(cell),
+                            })),
                             MapChange::Partition { .. } => {}
                         }
                     }
@@ -566,7 +586,11 @@ impl WorkerBinding {
             }) if from_cm => {
                 self.mirror.remove(cell, lease_epoch);
                 self.bus.lease_view_changed();
-                ready.push(cm(Message::LeaseInfo { cell, lease: None }));
+                ready.push(cm(Message::LeaseInfo {
+                    cell,
+                    lease: None,
+                    continuity: self.mirror.continuity(cell),
+                }));
                 ready.push(cm(Message::CellFenced {
                     cell,
                     lease_epoch,
@@ -619,47 +643,152 @@ impl WorkerBinding {
                     self.stats.queries_answered = self.stats.queries_answered.saturating_add(1);
                 }
             }
-            // --- from Cells on other workers (lease and body bindings checked by the bus) ----------------------
+            // --- from Cells on other workers (lease, receiver token and body bindings checked by the bus) ----------
+            // ADR-0003 rev 4.2 (H6-6): the frame header names the receiving Cell's lease (`to`); a frame for another
+            // lease of a Cell held here was dropped above, and the Cell drops any transfer answer that no longer
+            // names its token when it processes it.
             BusMessage::Offer(o) => {
-                let to = o.offer.header.target;
+                let to = o.offer.header.target.cell;
                 push_cell(to, Message::Offer(Box::new(o)));
             }
-            BusMessage::Accept(Accept { entity, epoch, to }) => {
-                push_cell(to, Message::Accept { entity, epoch })
+            BusMessage::Accept(Accept {
+                entity,
+                epoch,
+                attempt,
+            }) => {
+                if let Some(to) = to_tok {
+                    push_cell(
+                        to.cell,
+                        Message::Accept {
+                            entity,
+                            epoch,
+                            attempt,
+                            to,
+                        },
+                    );
+                }
             }
-            BusMessage::Have(Have { entity, epoch, to }) => {
-                push_cell(to, Message::Have { entity, epoch })
+            BusMessage::Have(Have {
+                entity,
+                epoch,
+                attempt,
+            }) => {
+                if let Some(to) = to_tok {
+                    push_cell(
+                        to.cell,
+                        Message::Have {
+                            entity,
+                            epoch,
+                            attempt,
+                            to,
+                        },
+                    );
+                }
             }
             BusMessage::Refused(Refused {
-                entity, epoch, to, ..
-            }) => push_cell(to, Message::Refused { entity, epoch }),
-            BusMessage::Query(Query { entity, epoch, to }) => {
-                push_cell(to, Message::Query { entity, epoch })
+                entity,
+                epoch,
+                attempt,
+                ..
+            }) => {
+                if let Some(to) = to_tok {
+                    push_cell(
+                        to.cell,
+                        Message::Refused {
+                            entity,
+                            epoch,
+                            attempt,
+                            to,
+                        },
+                    );
+                }
             }
-            BusMessage::ForwardedOwner(f) => push_cell(
-                f.to,
-                Message::Forwarded {
-                    update: OwnerUpdate {
-                        session: f.session,
-                        player: f.player,
-                        gateway: f.gateway,
-                        entity: f.entity,
-                        ownership_epoch: f.ownership_epoch,
-                        owner_seq: f.owner_seq,
-                        kin: f.kin,
-                    },
-                    received: f.received,
-                },
-            ),
+            BusMessage::Query(Query {
+                entity,
+                epoch,
+                attempt,
+            }) => {
+                if let Some(to) = to_tok {
+                    push_cell(
+                        to.cell,
+                        Message::Query {
+                            entity,
+                            epoch,
+                            attempt,
+                            to,
+                        },
+                    );
+                }
+            }
+            BusMessage::Commit(vn_bus::msg::Commit {
+                entity,
+                epoch,
+                attempt,
+                commit,
+            }) => {
+                if let Some(to) = to_tok {
+                    push_cell(
+                        to.cell,
+                        Message::Commit {
+                            entity,
+                            epoch,
+                            attempt,
+                            commit,
+                            to,
+                        },
+                    );
+                }
+            }
+            BusMessage::Cancelled(vn_bus::msg::Cancelled {
+                entity,
+                epoch,
+                attempt,
+            }) => {
+                if let Some(to) = to_tok {
+                    push_cell(
+                        to.cell,
+                        Message::Cancelled {
+                            entity,
+                            epoch,
+                            attempt,
+                            to,
+                        },
+                    );
+                }
+            }
+            BusMessage::ForwardedOwner(f) => {
+                if let Some(to) = to_tok {
+                    push_cell(
+                        to.cell,
+                        Message::Forwarded {
+                            update: OwnerUpdate {
+                                session: f.session,
+                                player: f.player,
+                                gateway: f.gateway,
+                                entity: f.entity,
+                                ownership_epoch: f.ownership_epoch,
+                                owner_seq: f.owner_seq,
+                                kin: f.kin,
+                            },
+                            received: f.received,
+                        },
+                    );
+                }
+            }
             BusMessage::Ghost(g) => {
-                let to = g.to;
-                push_cell(to, Message::Ghost(Box::new(g)));
+                if let Some(to) = to_tok {
+                    push_cell(to.cell, Message::Ghost(Box::new(g)));
+                }
             }
-            BusMessage::GhostDrop(GhostDrop { entity, to }) => {
-                push_cell(to, Message::GhostDrop { entity })
+            BusMessage::GhostDrop(GhostDrop { entity }) => {
+                if let Some(to) = to_tok {
+                    push_cell(to.cell, Message::GhostDrop { entity });
+                }
             }
-            BusMessage::ArrivalCheckpointed(ArrivalCheckpointed { entity, epoch, to }) => {
-                push_cell(to, Message::ArrivalCheckpointed { entity, epoch })
+            BusMessage::ArrivalCheckpointed(ArrivalCheckpointed { entity, epoch }) => {
+                if let Some(to) = to_tok {
+                    push_cell(to.cell, Message::ArrivalCheckpointed { entity, epoch });
+                }
             }
             // --- from gateways (session binding checked by the bus, T12) ---------------------------------------
             BusMessage::ClientBatch(b) if peer.has_role(Role::Gateway) => {
@@ -949,54 +1078,135 @@ impl WorkerBinding {
             self.loopback.push_back(env);
             return;
         }
+        // ADR-0003 rev 4.2 (H6-6): every Cell-to-Cell type is addressed to the receiving Cell's lease in the frame
+        // header. Transfer messages name it themselves (the Offer's target, the answered frame's sender); the others
+        // go to the lease the map shows now.
+        let current = self.mirror.cell(to).map(|c| CellLeaseToken {
+            cell: to,
+            lease_epoch: c.lease_epoch,
+        });
+        let addressed = |t: CellLeaseToken| meta.with_to(t);
         match env.body {
             Message::Offer(o) => {
-                self.oneway(holder, &*o, meta);
+                let m = addressed(o.offer.header.target);
+                self.oneway(holder, &*o, m);
             }
-            Message::Accept { entity, epoch } => {
-                self.oneway(holder, &Accept { entity, epoch, to }, meta);
+            Message::Accept {
+                entity,
+                epoch,
+                attempt,
+                to: tok,
+            } => {
+                let m = Accept {
+                    entity,
+                    epoch,
+                    attempt,
+                };
+                self.oneway(holder, &m, addressed(tok));
             }
-            Message::Have { entity, epoch } => {
-                self.oneway(holder, &Have { entity, epoch, to }, meta);
+            Message::Have {
+                entity,
+                epoch,
+                attempt,
+                to: tok,
+            } => {
+                let m = Have {
+                    entity,
+                    epoch,
+                    attempt,
+                };
+                self.oneway(holder, &m, addressed(tok));
             }
-            Message::Refused { entity, epoch } => {
+            Message::Refused {
+                entity,
+                epoch,
+                attempt,
+                to: tok,
+            } => {
                 let m = Refused {
                     entity,
                     epoch,
+                    attempt,
                     reason: RefuseReason::NotAdmissible,
-                    to,
                 };
-                self.oneway(holder, &m, meta);
+                self.oneway(holder, &m, addressed(tok));
             }
-            Message::Query { entity, epoch } => {
-                self.oneway(holder, &Query { entity, epoch, to }, meta);
-            }
-            Message::Forwarded { update, received } => {
-                let m = ForwardedOwner {
-                    session: update.session,
-                    player: update.player,
-                    gateway: update.gateway,
-                    entity: update.entity,
-                    ownership_epoch: update.ownership_epoch,
-                    owner_seq: update.owner_seq,
-                    kin: update.kin,
-                    received,
-                    to,
+            Message::Query {
+                entity,
+                epoch,
+                attempt,
+                to: tok,
+            } => {
+                let m = Query {
+                    entity,
+                    epoch,
+                    attempt,
                 };
-                self.oneway(holder, &m, meta);
+                self.oneway(holder, &m, addressed(tok));
             }
-            Message::Ghost(mut g) => {
-                g.to = to;
-                self.oneway(holder, &*g, meta);
+            Message::Commit {
+                entity,
+                epoch,
+                attempt,
+                commit,
+                to: tok,
+            } => {
+                let m = vn_bus::msg::Commit {
+                    entity,
+                    epoch,
+                    attempt,
+                    commit,
+                };
+                self.oneway(holder, &m, addressed(tok));
             }
-            Message::GhostDrop { entity } => {
-                self.oneway(holder, &GhostDrop { entity, to }, meta);
+            Message::Cancelled {
+                entity,
+                epoch,
+                attempt,
+                to: tok,
+            } => {
+                let m = vn_bus::msg::Cancelled {
+                    entity,
+                    epoch,
+                    attempt,
+                };
+                self.oneway(holder, &m, addressed(tok));
             }
-            Message::ArrivalCheckpointed { entity, epoch } => {
-                self.oneway(holder, &ArrivalCheckpointed { entity, epoch, to }, meta);
+            other => {
+                let Some(tok) = current else {
+                    self.stats.unroutable = self.stats.unroutable.saturating_add(1);
+                    return;
+                };
+                let meta = addressed(tok);
+                match other {
+                    Message::Forwarded { update, received } => {
+                        let m = ForwardedOwner {
+                            session: update.session,
+                            player: update.player,
+                            gateway: update.gateway,
+                            entity: update.entity,
+                            ownership_epoch: update.ownership_epoch,
+                            owner_seq: update.owner_seq,
+                            kin: update.kin,
+                            received,
+                        };
+                        self.oneway(holder, &m, meta);
+                    }
+                    Message::Ghost(g) => {
+                        self.oneway(holder, &*g, meta);
+                    }
+                    Message::GhostDrop { entity } => {
+                        self.oneway(holder, &GhostDrop { entity }, meta);
+                    }
+                    Message::ArrivalCheckpointed { entity, epoch } => {
+                        self.oneway(holder, &ArrivalCheckpointed { entity, epoch }, meta);
+                    }
+                    Message::Delta(_) | Message::Keyframe(_) => {
+                        self.unmapped("cell-to-cell stream")
+                    }
+                    _ => self.unmapped("cell message"),
+                }
             }
-            Message::Delta(_) | Message::Keyframe(_) => self.unmapped("cell-to-cell stream"),
-            _ => self.unmapped("cell message"),
         }
     }
 
@@ -1119,14 +1329,15 @@ impl WorkerBinding {
                 cell,
                 lease_epoch,
                 planned,
+                settled,
             } => {
                 let m = CellLeaseRelease {
                     cell,
                     lease_epoch,
-                    reason: if planned {
-                        ReleaseReason::Released
-                    } else {
-                        ReleaseReason::Faulted
+                    reason: match (planned, settled) {
+                        (true, true) => ReleaseReason::Migrated,
+                        (true, false) => ReleaseReason::Released,
+                        (false, _) => ReleaseReason::Faulted,
                     },
                 };
                 self.oneway(

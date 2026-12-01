@@ -47,6 +47,37 @@ const SPINNER: &str = r#"
     vn.on("player.left", function() print("left") end)
 "#;
 
+/// A kill drops the entry's task, so the rest of that handler never runs; the resource's log says so (Q2-regress,
+/// wave 5: handler output lost to kills left no trace in the server log, the kill was only counted).
+#[test]
+fn a_kill_is_reported_in_the_resource_log() {
+    let h = harness();
+    h.load("spin", LIGHT, SPINNER).unwrap();
+    join(&h);
+    assert_eq!(counters(&h, "spin").kills, 1);
+    let warned: Vec<String> = h
+        .exec
+        .logs()
+        .into_iter()
+        .filter(|(r, l, m)| {
+            r.as_str() == "spin"
+                && *l == vn_runtime_core::executor::LogLevel::Warn
+                && m.starts_with("budget: an entry was killed")
+        })
+        .map(|(_, _, m)| m)
+        .collect();
+    assert_eq!(warned.len(), 1, "{:#?}", h.logs());
+    assert!(
+        warned[0].contains("the rest of that handler did not run"),
+        "{warned:?}"
+    );
+    assert!(
+        h.errors().is_empty(),
+        "a kill is a warning: {:#?}",
+        h.errors()
+    );
+}
+
 #[test]
 fn infinite_loops_are_killed_deterministically_and_repeats_suspend() {
     let h = harness();

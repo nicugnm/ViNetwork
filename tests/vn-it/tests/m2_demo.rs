@@ -100,6 +100,27 @@ fn core_stat(out: &str, key: &str) -> u64 {
     line_stat(out, "vn-mock-client:", key)
 }
 
+/// A counter of the edge's `GatewayStats` (`edge stopped stats=GatewayStats { …, key: N, … }`), summed over every
+/// edge that stopped; `None` if no edge logged its stats.
+fn gateway_stat(log: &str, key: &str) -> Option<u64> {
+    let pat = format!(" {key}: ");
+    let mut total = None;
+    for l in log
+        .lines()
+        .filter(|l| l.contains("edge stopped stats=GatewayStats"))
+    {
+        let n = l
+            .split(&pat)
+            .nth(1)
+            .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|v| v.parse::<u64>().ok());
+        if let Some(n) = n {
+            total = Some(total.unwrap_or(0) + n);
+        }
+    }
+    total
+}
+
 fn line_stat(out: &str, prefix: &str, key: &str) -> u64 {
     out.lines()
         .find(|l| l.starts_with(prefix))
@@ -144,6 +165,19 @@ fn demo(children: bool) {
     let bots = w
         .fleet_in_background(1000, BOTS, 25.0)
         .unwrap_or_else(|e| panic!("BLOCKED: {e}"));
+    // The scripted client's commands go out at fixed client frames (240 = 4 s after it starts), and the gateway drops
+    // a client event that arrives before the sender's avatar exists ("not placed yet", at-most-once; Q2-regress,
+    // wave 5). The examples' client sides emit on the command without waiting for their ped, and the world places an
+    // avatar only once a worker holds the Cell it goes into: 3.2-3.6 s after the start on loaded child-layout runs
+    // (A1/A2, wave 5). So the scripted client starts once a worker holds the Cell of session 7's placement: its
+    // avatar is then placed on the tick after it binds, long before frame 240. The same guard the `prim` fixture's
+    // client has (it waits for `localPed()`), on the test side because the examples are the subject of this test.
+    let placement_cell = w
+        .wait_placement_cell(7, Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("FAIL ({layout}): {e}"));
+    eprintln!(
+        "{layout}: Cell {placement_cell} (session 7's placement) is held; starting the scripted client"
+    );
     // vn-mock-client: the client sides from the assets origin, driven by script commands.
     let client = mock_client_binary().unwrap_or_else(|e| panic!("BLOCKED: {e}"));
     let dev = world.join("run/dev");
@@ -251,6 +285,7 @@ fn demo(children: bool) {
         after_reload.code, after_reload.output
     );
     let log = w.log();
+    let log_file = w.log_file.clone();
     let (code, v, orphans) = w.stop();
     eprintln!(
         "{layout}: vn-server exit {code:?}; scripts summary {}",
@@ -264,8 +299,20 @@ fn demo(children: bool) {
         })
         .collect();
 
+    // The gateway's count of client events it could not route (e.g. sent before the sender's avatar existed): named
+    // in the failure messages below so a dropped event is told apart from a script that did not answer. The edge logs
+    // its stats when it stops, so they are read from the full log on disk.
+    let rejected = gateway_stat(
+        &std::fs::read_to_string(&log_file).unwrap_or_default(),
+        "inputs_rejected",
+    );
+    eprintln!("{layout}: gateway inputs_rejected {rejected:?}");
     // The client core ran both client sides and delivered every server event to them.
-    assert_eq!(out.code, Some(0), "{layout}: vn-mock-client failed");
+    assert_eq!(
+        out.code,
+        Some(0),
+        "{layout}: vn-mock-client failed (gateway inputs_rejected: {rejected:?})"
+    );
     let text = &out.output;
     for (_, name) in EXAMPLES {
         for line in [
@@ -275,7 +322,7 @@ fn demo(children: bool) {
             assert!(
                 text.lines()
                     .any(|l| l.contains(&format!("script {name}:")) && l.contains(line)),
-                "{layout}: {name}'s client script never logged {line:?}"
+                "{layout}: {name}'s client script never logged {line:?} (gateway inputs_rejected: {rejected:?})"
             );
         }
     }
@@ -306,7 +353,7 @@ fn demo(children: bool) {
     );
     assert!(
         num(&v, "events_in") >= 6,
-        "{layout}: client events handled: {}",
+        "{layout}: client events handled: {} (gateway inputs_rejected: {rejected:?})",
         v["scripts"]
     );
     assert_eq!(num(&v, "events_refused"), 0, "{layout}: {}", v["scripts"]);
@@ -362,7 +409,11 @@ fn demo(children: bool) {
         .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default();
     assert_eq!(names, ["example-freeroam-luau"], "{layout}: {v}");
-    assert_eq!(v["applied"], 2, "{layout}: both workers' executors: {v}");
+    // Both workers' sim executors and the services node's executor (wave 5: service sides run in a services node).
+    assert_eq!(
+        v["applied"], 3,
+        "{layout}: both workers' and the services node's executors: {v}"
+    );
     assert_eq!(v["applied"], v["executors"], "{layout}: {v}");
     assert!(
         v["errors"].as_array().is_some_and(Vec::is_empty),

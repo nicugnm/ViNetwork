@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# vn-idl-ir: the language-neutral API IR of ADR-0006 rev 4.1 (`api.json`), the `@vn` tag model, identifier case
+# rules, the IR-driven value validators (ADR-0006 §8, contracts §5.13) and the plugin schema hash (ADR-0006 §5 M3).
+# Split out of `tools/vn-idl` so run-time consumers (the plugin host role, vn-plugin's schema codec) depend on a
+# runtime crate rather than on the toolchain (contracts rev 3 §3.3 B2: role crates depend only on core/*, runtime/*
+# and vn-bus). No WIT parser here: `vn-idl` owns the front end and re-exports these modules unchanged.
+[package]
+name = "vn-idl-ir"
+description = "ViNetwork API IR (api.json), @vn tags, the IR-driven value validators and the plugin schema hash, without the WIT toolchain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vn_idl_ir"
+path = "src/lib.rs"
+
+[dependencies]
+# The IR's api.json form (MIT OR Apache-2.0).
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The plugin schema hash `sha256:<hex>` (MIT OR Apache-2.0).
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

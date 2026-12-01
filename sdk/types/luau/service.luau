@@ -696,8 +696,9 @@ return function(host, prelude)
 		do
 			local raw = host["vn:connect/connection#on-request"]
 			if raw ~= nil then
+				local wrap = { [4] = prelude.resource(host, "vn:connect/hooks#pending-join", { ["defer"] = "defer", ["update"] = "update" }) }
 				ns["onRequest"] = function(fn)
-					return raw(prelude.handler(fn))
+					return raw(prelude.handler(prelude.wrapHandler(fn, wrap)))
 				end
 			end
 		end

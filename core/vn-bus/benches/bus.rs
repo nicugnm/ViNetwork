@@ -106,11 +106,13 @@ fn inproc_round_trip(c: &mut Criterion) {
     let b = mk(11, Role::CellWorker);
     let mut inbox = b.take_inbox().unwrap();
     let (link, _peer) = rt.block_on(async { inproc::connect(&a, &b).unwrap() });
-    let meta = SendMeta::at(Tick::new(1)).with_lease(sample_token(1, 2));
+    let meta = SendMeta::at(Tick::new(1))
+        .with_lease(sample_token(1, 2))
+        .with_to(sample_token(9, 1));
     let msg = Accept {
         entity: EntityId::new(1).unwrap(),
         epoch: AuthorityEpoch::new(1),
-        to: CellId::new(9),
+        attempt: 1,
     };
     const BATCH: u64 = 1000;
     let mut g = c.benchmark_group("inproc");

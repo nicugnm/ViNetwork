@@ -3,7 +3,7 @@
 #
 # Model-checks spec/tla/Authority.tla (and the sanity mutants in AuthorityMutants.tla) with TLC.
 #
-#   spec/tla/run.sh models/<name>.cfg [workers]     one model; prints the verdict line and the log path
+#   spec/tla/run.sh models/<name>.cfg [workers]     one model (or an absolute .cfg path); prints the verdict and the log
 #   spec/tla/run.sh all [workers]                   every model in models/, each compared with its EXPECT line
 #   spec/tla/run.sh table [workers]                 like "all", but prints a Markdown result table
 #
@@ -11,6 +11,10 @@
 # then ~/.cache/vinetwork/tools/tla/tla2tools.jar. JAVA picks the runtime, VN_TLC_HEAP the heap (default 6g).
 # TLC's state files and logs go to $VN_TLC_DIR (default ~/.cache/vinetwork/target/tlc), never into the repository.
 # VN_TLC_TIMEOUT (seconds, default 3600) bounds each run; a run that hits it reports "timeout".
+# VN_TLC_QUEUE=mem keeps TLC's BFS queue in the heap (tlc2.tool.queue.MemStateQueue, FIFO) instead of disk files and
+# turns TLC's periodic checkpoint off: disk use is then only the fingerprint trace (~tens of bytes per state), and a
+# run that outgrows the heap fails ("error") instead of filling the disk. Do not use StateDeque: it is LIFO, so
+# traces are not shortest and ProbeDepth bounds (TLCGet("level")) no longer mean "behaviours of <= n states".
 #
 # Each .cfg starts with "\* EXPECT: pass" or "\* EXPECT: <InvariantName>" (the invariant its counterexample
 # violates). A line "\* MODULE: <Name>" selects the root module (default Authority). "all" and "table" exit
@@ -29,6 +33,12 @@ heap="${VN_TLC_HEAP:-6g}"
 out_dir="${VN_TLC_DIR:-$HOME/.cache/vinetwork/target/tlc}"
 limit="${VN_TLC_TIMEOUT:-3600}"
 workers="${2:-4}"
+queue_opts=()
+tlc_opts=()
+if [[ "${VN_TLC_QUEUE:-disk}" == mem ]]; then
+    queue_opts=(-Dtlc2.tool.queue.IStateQueue=MemStateQueue)
+    tlc_opts=(-checkpoint 0)
+fi
 
 if [[ -z "$jar" || ! -f "$jar" ]]; then
     echo "tla2tools.jar not found (set TLA2TOOLS)" >&2
@@ -41,17 +51,19 @@ cfg_field() {
     awk -v f="$2" 'index($0, "\\* " f ": ") == 1 { v = substr($0, length(f) + 6); sub(/[ \t\r]+$/, "", v); print v; exit }' "$1"
 }
 
-# run_one <cfg relative to spec/tla>: sets verdict, states, distinct, depth, trace, secs; writes the log.
+# run_one <cfg relative to spec/tla, or absolute>: sets verdict, states, distinct, depth, trace, secs; writes the log.
 run_one() {
     local cfg="$1" name log rc module t0 t1
     name="$(basename "$cfg" .cfg)"
     log="$out_dir/$name.log"
-    module="$(cfg_field "$here/$cfg" MODULE)"
+    local path="$cfg"
+    [[ "$cfg" = /* ]] || path="$here/$cfg"
+    module="$(cfg_field "$path" MODULE)"
     module="${module:-Authority}"
     rc=0
     t0=$(date +%s)
-    (cd "$here" && timeout "$limit" "$java" -XX:+UseParallelGC "-Xmx$heap" -cp "$jar" tlc2.TLC \
-        -noGenerateSpecTE -workers "$workers" -metadir "$out_dir/$name.states" -config "$cfg" \
+    (cd "$here" && timeout "$limit" "$java" -XX:+UseParallelGC "-Xmx$heap" "${queue_opts[@]}" -cp "$jar" tlc2.TLC \
+        -noGenerateSpecTE "${tlc_opts[@]}" -workers "$workers" -metadir "$out_dir/$name.states" -config "$cfg" \
         "$module.tla") >"$log" 2>&1 || rc=$?
     t1=$(date +%s)
     rm -rf "$out_dir/$name.states"

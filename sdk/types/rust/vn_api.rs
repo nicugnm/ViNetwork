@@ -10,7 +10,7 @@
 #![allow(clippy::redundant_closure, clippy::needless_borrow, clippy::deref_addrof, clippy::let_unit_value)]
 
 /// The `vn:*` version train (ADR-0006 §4.1).
-pub const TRAIN: &str = "0.1.0";
+pub const TRAIN: &str = "0.1.1";
 
 /// Runtime support of the generated code: validation context and errors, metadata types.
 pub mod support {
@@ -674,7 +674,7 @@ pub mod support {
 
 /// Types every side shares. No money or item type exists in any vn:* package (contracts F2, D11).
 ///
-/// `vn:types@0.1.0`.
+/// `vn:types@0.1.1`.
 pub mod types {
     /// Ids, time, idempotency keys, leases and receipts. Client-safe: no Space, Cell or layer type (L10).
     ///
@@ -771,7 +771,7 @@ pub mod types {
             }
         }
 
-        /// Milliseconds: tick-derived for `time.now`, UTC for `time.wall` (SR9).
+        /// Milliseconds: world time (tick × 1000 / 30) for `time.now`, the UTC wall clock for `time.wall` (SR9, ADR-0012 D12).
         ///
         /// `vn:types/core.time-ms`, since 0.1.0.
         /// `@vn safe-int`
@@ -788,7 +788,8 @@ pub mod types {
             }
         }
 
-        /// Simulation tick, `floor((t - t0) * 30)` (C§2.5).
+        /// Simulation tick: monotonic, about 30 per second of running time, skipping ahead at a whole-world restart; not
+        /// `(wall - t0) * 30` and not a unique id (C§2.5, ADR-0012 D12).
         ///
         /// `vn:types/core.tick`, since 0.1.0.
         /// `@vn safe-int`
@@ -1318,7 +1319,7 @@ pub mod types {
 
 /// Logging, time, call ids and durable keys, resource config and the resource lifecycle hooks.
 ///
-/// `vn:runtime@0.1.0`.
+/// `vn:runtime@0.1.1`.
 pub mod runtime {
     /// Logging to the node's log, tagged with resource and side. Rate-limited per resource.
     ///
@@ -1397,7 +1398,24 @@ pub mod runtime {
         }
     }
 
-    /// Tick time and wall-clock time (SR9).
+    /// World time and wall-clock time (SR9, ADR-0004 revision 4.2; ADR-0012 D12).
+    ///
+    /// `vn.time.now()` returns **world time** in milliseconds: the current tick × 1000 / 30. On the server every script
+    /// that runs in the same tick sees the same value; on clients it is the session's estimate and is not authoritative.
+    /// World time never runs backwards and advances at about real speed, but it is **not a clock**: it does not advance
+    /// while the world is down, and a whole-world restart moves it forward by about 30-60 seconds (more after restoring a
+    /// backup). Do not turn it into a date, do not compare it with `vn.time.wall()`, and do not use it (or the tick) as a
+    /// unique id; use `vn.callId()` or `vn.durableKey(...)`.
+    ///
+    /// Entity timers (`timers.arm`) and lease cooldowns count world time. If the world restarts while one is pending, it
+    /// keeps its remaining world time, so it fires later in real time by however long the world was down; timers that
+    /// were due during the skipped seconds fire as soon as the world is back. `timers.after`, `timers.every` and
+    /// `vn.sleep` belong to the running script and are gone after any restart, reload or move.
+    ///
+    /// `vn.time.wall()` returns the UTC wall clock in milliseconds. Use it for anything that must hold in real time across
+    /// restarts (a ban that ends at a given hour, a daily reward) and for every timestamp you store in KV, send over HTTP or
+    /// write to your database. The wall clock can step when the host's clock is corrected, so do not use it to measure
+    /// short intervals; use `vn.time.now()` for that.
     ///
     /// `vn:runtime/time`, since 0.1.0; sides: client, service, sim
     pub mod time {
@@ -1428,15 +1446,29 @@ pub mod runtime {
 
         /// Host side of `vn:runtime/time`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
         pub trait Host<Ctx: ?Sized> {
-            /// Tick-derived time in ms; identical on every executor for one tick.
+            /// `vn.time.now()` returns **world time** in milliseconds: the current tick × 1000 / 30. On the server every script
+            /// that runs in the same tick sees the same value; on clients it is the session's estimate and is not authoritative.
+            /// World time never runs backwards and advances at about real speed, but it is **not a clock**: it does not advance
+            /// while the world is down, and a whole-world restart moves it forward by about 30-60 seconds (more after restoring a
+            /// backup). Do not turn it into a date, do not compare it with `vn.time.wall()`, and do not use it (or the tick) as a
+            /// unique id; use `vn.callId()` or `vn.durableKey(...)`.
+            ///
+            /// Entity timers (`timers.arm`) and lease cooldowns count world time. If the world restarts while one is pending, it
+            /// keeps its remaining world time, so it fires later in real time by however long the world was down; timers that
+            /// were due during the skipped seconds fire as soon as the world is back. `timers.after`, `timers.every` and
+            /// `vn.sleep` belong to the running script and are gone after any restart, reload or move.
             ///
             /// `vn:runtime/time#now`, since 0.1.0; `@vn cost=cheap`
             fn now(&self, ctx: &Ctx) -> super::super::types::core::TimeMs;
-            /// UTC wall clock in ms.
+            /// `vn.time.wall()` returns the UTC wall clock in milliseconds. Use it for anything that must hold in real time across
+            /// restarts (a ban that ends at a given hour, a daily reward) and for every timestamp you store in KV, send over HTTP or
+            /// write to your database. The wall clock can step when the host's clock is corrected, so do not use it to measure
+            /// short intervals; use `vn.time.now()` for that.
             ///
             /// `vn:runtime/time#wall`, since 0.1.0; `@vn cost=cheap`
             fn wall(&self, ctx: &Ctx) -> super::super::types::core::TimeMs;
-            /// The current simulation tick.
+            /// The current simulation tick (world time = tick × 1000 / 30). Like world time it skips ahead at a whole-world
+            /// restart and is not a unique id (ADR-0012 D12).
             ///
             /// `vn:runtime/time#tick`, since 0.1.0; `@vn cost=cheap`
             fn tick(&self, ctx: &Ctx) -> super::super::types::core::Tick;
@@ -1874,12 +1906,188 @@ pub mod runtime {
             Ok(())
         }
     }
+
+    /// Command registration on every side (`commands.register(name, { permission, help, console })`). Commands are owner
+    /// policy, not management RBAC, so they belong to the script runtime (ADR-0006 revision 4.2 §11, ADR-0007 delta 16).
+    /// This is the new home of `vn:mgmt/commands`, unchanged: the side worlds switch to it when the train moves to 0.2.0;
+    /// until then it is unstable and no world imports it.
+    ///
+    /// `vn:runtime/commands`, unstable (feature `vn-runtime-commands`)
+    pub mod commands {
+        use super::super::support as rt;
+
+        /// `vn:runtime/commands`.
+        pub const PATH: &str = "vn:runtime/commands";
+        /// Capability and badge metadata of `vn:runtime/commands`.
+        pub const INFO: rt::IfaceInfo = rt::IfaceInfo {
+            path: "vn:runtime/commands",
+            capability: "commands",
+            grant: false,
+            server_only: false,
+            exclusive_with: ::core::option::Option::None,
+            first_party_only: false,
+            consent: false,
+            kind: "host",
+            sides: &[],
+            since: ::core::option::Option::None,
+            unstable: ::core::option::Option::Some("vn-runtime-commands"),
+            deprecated: ::core::option::Option::None,
+            functions: &[
+                rt::FnInfo { name: "register", capability: ::core::option::Option::None, is_async: false, delivery: "", cost: ::core::option::Option::None, callers: &[], mutating: false, fenced: false, spatial: false, yields: false, errors_as_values: false, receipt: ::core::option::Option::None, receipt_bind: &[], max_results: ::core::option::Option::None, hook: ::core::option::Option::None, since: ::core::option::Option::None, unstable: ::core::option::Option::Some("vn-runtime-commands"), deprecated: ::core::option::Option::None },
+            ],
+        };
+
+        /// `vn:runtime/commands.command-name`, unstable (feature `vn-runtime-commands`).
+        /// `@vn max-len=32`
+        pub type CommandName = ::std::string::String;
+
+        /// `vn:runtime/commands.command-opts`, unstable (feature `vn-runtime-commands`).
+        /// `@vn options`
+        #[derive(Clone, Debug, PartialEq, Default)]
+        pub struct CommandOpts {
+            /// A world-config permission the invoker must hold; none = everyone on this side.
+            /// `@vn max-len=64`
+            pub permission: ::core::option::Option<::std::string::String>,
+            /// One-line help for `vn admin` and clients.
+            /// `@vn max-len=256`
+            pub help: ::core::option::Option<::std::string::String>,
+            /// Also callable from the `vn admin` console (server sides only).
+            pub console: ::core::option::Option<bool>,
+        }
+        impl rt::Validate for CommandOpts {
+            fn validate_in(&self, cx: &mut rt::Cx) -> ::core::result::Result<(), rt::ValidationError> {
+                cx.enter("permission");
+                if let ::core::option::Option::Some(v0) = &self.permission {
+                    rt::max_len(cx, v0.len(), 64)?;
+                }
+                cx.leave();
+                cx.enter("help");
+                if let ::core::option::Option::Some(v1) = &self.help {
+                    rt::max_len(cx, v1.len(), 256)?;
+                }
+                cx.leave();
+                Ok(())
+            }
+        }
+        impl rt::FromVal for CommandOpts {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["permission", "help", "console"])?;
+                ::core::result::Result::Ok(CommandOpts {
+                    permission: { cx.enter("permission"); let r = rt::d_option(rt::field(f, "permission"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    help: { cx.enter("help"); let r = rt::d_option(rt::field(f, "help"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                    console: { cx.enter("console"); let r = rt::d_option(rt::field(f, "console"), cx, |v, cx| rt::d_bool(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for CommandOpts {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.permission, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("permission"), v)); }
+                let v = rt::e_option(&self.help, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("help"), v)); }
+                let v = rt::e_option(&self.console, |v| rt::Val::Bool(*v)); if !v.is_empty() { m.push((::std::string::String::from("console"), v)); }
+                rt::Val::Map(m)
+            }
+        }
+
+
+        /// Validate the arguments of `vn:runtime/commands#register` (ADR-0006 §8).
+        pub fn validate_register_args(cx: &mut rt::Cx, name: &CommandName, opts: &CommandOpts, r#fn: &super::super::types::core::Handler) -> ::core::result::Result<(), rt::ValidationError> {
+            cx.enter("name");
+            rt::max_len(cx, name.len(), 32)?;
+            cx.leave();
+            cx.enter("opts");
+            rt::Validate::validate_in(opts, cx)?;
+            cx.leave();
+            Ok(())
+        }
+    }
+
+    /// Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).
+    ///
+    /// `vn:runtime/commands-dispatch`, unstable (feature `vn-runtime-commands`)
+    pub mod commands_dispatch {
+        use super::super::support as rt;
+
+        /// `vn:runtime/commands-dispatch`.
+        pub const PATH: &str = "vn:runtime/commands-dispatch";
+        /// Capability and badge metadata of `vn:runtime/commands-dispatch`.
+        pub const INFO: rt::IfaceInfo = rt::IfaceInfo {
+            path: "vn:runtime/commands-dispatch",
+            capability: "commands-dispatch",
+            grant: false,
+            server_only: false,
+            exclusive_with: ::core::option::Option::None,
+            first_party_only: false,
+            consent: false,
+            kind: "host",
+            sides: &[],
+            since: ::core::option::Option::None,
+            unstable: ::core::option::Option::Some("vn-runtime-commands"),
+            deprecated: ::core::option::Option::None,
+            functions: &[
+                rt::FnInfo { name: "on-command", capability: ::core::option::Option::None, is_async: false, delivery: "", cost: ::core::option::Option::None, callers: &[], mutating: false, fenced: false, spatial: false, yields: false, errors_as_values: false, receipt: ::core::option::Option::None, receipt_bind: &[], max_results: ::core::option::Option::None, hook: ::core::option::Option::None, since: ::core::option::Option::None, unstable: ::core::option::Option::Some("vn-runtime-commands"), deprecated: ::core::option::Option::None },
+            ],
+        };
+
+        /// `vn:runtime/commands-dispatch.invocation`, unstable (feature `vn-runtime-commands`).
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct Invocation {
+            /// None when invoked from the `vn admin` console.
+            pub player: ::core::option::Option<super::super::types::core::PlayerId>,
+            /// `@vn max-len=16`
+            pub args: ::std::vec::Vec<::std::string::String>,
+        }
+        impl rt::Validate for Invocation {
+            fn validate_in(&self, cx: &mut rt::Cx) -> ::core::result::Result<(), rt::ValidationError> {
+                cx.enter("player");
+                if let ::core::option::Option::Some(v0) = &self.player {
+                    rt::int(cx, i128::from(v0.0), 0_i128, 9007199254740991_i128)?;
+                }
+                cx.leave();
+                cx.enter("args");
+                rt::max_len(cx, self.args.len(), 16)?;
+                cx.leave();
+                Ok(())
+            }
+        }
+        impl rt::FromVal for Invocation {
+            fn from_val(v: &rt::Val, cx: &mut rt::Cx) -> ::core::result::Result<Self, rt::ValidationError> {
+                let f = rt::d_record(v, cx, &["player", "args"])?;
+                ::core::result::Result::Ok(Invocation {
+                    player: { cx.enter("player"); let r = rt::d_option(rt::field(f, "player"), cx, |v, cx| <super::super::types::core::PlayerId as rt::FromVal>::from_val(v, cx)); cx.leave(); r? },
+                    args: { cx.enter("args"); let r = rt::d_list(rt::field(f, "args"), cx, |v, cx| rt::d_string(v, cx)); cx.leave(); r? },
+                })
+            }
+        }
+        impl rt::ToVal for Invocation {
+            fn to_val(&self) -> rt::Val {
+                let mut m = ::std::vec::Vec::new();
+                let v = rt::e_option(&self.player, |v| rt::ToVal::to_val(v)); if !v.is_empty() { m.push((::std::string::String::from("player"), v)); }
+                let v = rt::e_list(&self.args, |v| rt::Val::Str((v).clone())); if !v.is_empty() { m.push((::std::string::String::from("args"), v)); }
+                rt::Val::Map(m)
+            }
+        }
+
+        /// Host side of `vn:runtime/commands-dispatch`: implemented by the server and the client core (`Ctx` is the runtime's caller context; registration functions, which take a `handler`, are the runtime's and not part of the trait).
+        pub trait Host<Ctx: ?Sized> {
+            /// `vn:runtime/commands-dispatch#on-command`, unstable (feature `vn-runtime-commands`)
+            fn on_command(&self, ctx: &Ctx, inv: Invocation);
+        }
+
+        /// Validate the arguments of `vn:runtime/commands-dispatch#on-command` (ADR-0006 §8).
+        pub fn validate_on_command_args(cx: &mut rt::Cx, inv: &Invocation) -> ::core::result::Result<(), rt::ValidationError> {
+            cx.enter("inv");
+            rt::Validate::validate_in(inv, cx)?;
+            cx.leave();
+            Ok(())
+        }
+    }
 }
 
 /// Typed events. Payloads are declared records (`Schema<T>`); the host validates them against the
 /// schema (C§5.13) before any handler runs. Validation is not authorization (SR6).
 ///
-/// `vn:events@0.1.0`.
+/// `vn:events@0.1.1`.
 pub mod events {
     /// Local events: synchronous, one executor, between resources that declare the schema (P1).
     ///
@@ -2079,7 +2287,7 @@ pub mod events {
 /// Typed network events. Schemas are resource records tagged `@vn net-event dir=...`; client->*
 /// events carry rate, burst, size and value limits that gateways enforce before routing (C§5.13).
 ///
-/// `vn:net@0.1.0`.
+/// `vn:net@0.1.1`.
 pub mod net {
     /// Client side: send events to the server, receive server events. Client->server delivery is
     /// at-most-once (reliable within a session); server->client is reliable within a session (C§5.2).
@@ -2408,7 +2616,7 @@ pub mod net {
 /// (SR2); writes need authority (SR4, `NotAuthorityError`). No gameplay types: models are opaque
 /// adapter names (\[UNKNOWN\] for GTA VI, Q-005).
 ///
-/// `vn:entities@0.1.0`.
+/// `vn:entities@0.1.1`.
 pub mod entities {
     /// Spawn, despawn and read or move entities on the sim side.
     ///
@@ -3674,7 +3882,7 @@ pub mod entities {
 /// migrate with the entity and survive handoffs, Space changes, reloads and VM restarts (SR7).
 /// `vn.sleep(ms)` in the prelude is built on `after`.
 ///
-/// `vn:timers@0.1.0`.
+/// `vn:timers@0.1.1`.
 pub mod timers {
     /// Executor-local timers on every side.
     ///
@@ -3937,7 +4145,7 @@ pub mod timers {
 /// `@vn state scope=... max-bytes=...`. Last committed value wins; a crash may lose <= C = 5 s
 /// (C§5.2). Not a ledger (contracts F6). Entity-scoped state is components (`vn:entities`).
 ///
-/// `vn:state@0.1.0`.
+/// `vn:state@0.1.1`.
 pub mod state {
     /// Server side: versioned reads and writes, views and change subscriptions.
     ///
@@ -4400,7 +4608,7 @@ pub mod state {
 /// calls with the callee's typed signatures; scripts normally never call them directly.
 /// Every call carries a `caller-context` the callee cannot forge (P6).
 ///
-/// `vn:services@0.1.0`.
+/// `vn:services@0.1.1`.
 pub mod services {
     /// Options of an at-least-once call (`CallOpts` in TS and Luau).
     ///
@@ -4994,7 +5202,7 @@ pub mod services {
 /// Client-side storage. Game input, HUD and natives come from the adapter's natives package
 /// (`vn:game-<adapter>@<build>`, ADR-0006 §7, \[UNKNOWN\] for GTA VI, Q-005), not from here.
 ///
-/// `vn:client@0.1.0`.
+/// `vn:client@0.1.1`.
 pub mod client {
     /// Per-world client storage, <= 1 MB per resource on this install (ADR-0004 §h).
     ///
@@ -5122,11 +5330,12 @@ pub mod client {
 /// (`mgmt.*`) is not generated until ADR-0007 is accepted (RES-15); start, stop and reload by
 /// `vn admin` arrive as the `resource.*` lifecycle hooks (`vn:runtime/lifecycle`).
 ///
-/// `vn:mgmt@0.1.0`.
+/// `vn:mgmt@0.1.1`.
 pub mod mgmt {
     /// Command registration on every side (`commands.register(name, { side, permission, args })`).
+    /// Deprecated: commands move to `vn:runtime/commands` at train 0.2.0 (ADR-0006 revision 4.2 §11).
     ///
-    /// `vn:mgmt/commands`, since 0.1.0; sides: client, service, sim
+    /// `vn:mgmt/commands`, since 0.1.0, deprecated since 0.1.1; `@vn replaced-by=vn:runtime/commands`; sides: client, service, sim
     pub mod commands {
         use super::super::support as rt;
 
@@ -5145,7 +5354,7 @@ pub mod mgmt {
             sides: &["client", "service", "sim"],
             since: ::core::option::Option::Some("0.1.0"),
             unstable: ::core::option::Option::None,
-            deprecated: ::core::option::Option::None,
+            deprecated: ::core::option::Option::Some("0.1.1"),
             functions: &[
                 rt::FnInfo { name: "register", capability: ::core::option::Option::None, is_async: false, delivery: "", cost: ::core::option::Option::None, callers: &[], mutating: false, fenced: false, spatial: false, yields: false, errors_as_values: false, receipt: ::core::option::Option::None, receipt_bind: &[], max_results: ::core::option::Option::None, hook: ::core::option::Option::None, since: ::core::option::Option::Some("0.1.0"), unstable: ::core::option::Option::None, deprecated: ::core::option::Option::None },
             ],
@@ -5217,8 +5426,9 @@ pub mod mgmt {
     }
 
     /// Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).
+    /// Deprecated: moves to `vn:runtime/commands-dispatch` at train 0.2.0 (ADR-0006 revision 4.2 §11).
     ///
-    /// `vn:mgmt/commands-dispatch`, since 0.1.0; sides: client, service, sim
+    /// `vn:mgmt/commands-dispatch`, since 0.1.0, deprecated since 0.1.1; `@vn replaced-by=vn:runtime/commands-dispatch`; sides: client, service, sim
     pub mod commands_dispatch {
         use super::super::support as rt;
 
@@ -5237,7 +5447,7 @@ pub mod mgmt {
             sides: &["client", "service", "sim"],
             since: ::core::option::Option::Some("0.1.0"),
             unstable: ::core::option::Option::None,
-            deprecated: ::core::option::Option::None,
+            deprecated: ::core::option::Option::Some("0.1.1"),
             functions: &[
                 rt::FnInfo { name: "on-command", capability: ::core::option::Option::None, is_async: false, delivery: "", cost: ::core::option::Option::None, callers: &[], mutating: false, fenced: false, spatial: false, yields: false, errors_as_values: false, receipt: ::core::option::Option::None, receipt_bind: &[], max_results: ::core::option::Option::None, hook: ::core::option::Option::None, since: ::core::option::Option::Some("0.1.0"), unstable: ::core::option::Option::None, deprecated: ::core::option::Option::None },
             ],
@@ -5308,7 +5518,7 @@ pub mod mgmt {
 /// The only client error path: a capped, rate-limited `client->service` event the client runtime
 /// sends for script errors. Frames index the session-signed bundle list, never paths.
 ///
-/// `vn:diag@0.1.0`.
+/// `vn:diag@0.1.1`.
 pub mod diag {
     /// `vn:diag/report`, since 0.1.0; sides: client
     pub mod report {
@@ -5444,7 +5654,7 @@ pub mod diag {
 /// Geography for scripts: area sets with `area.enter`/`area.leave`, visibility-bounded queries, and
 /// logical Spaces. Cells, Region-layers and AuthSpaceIds are invisible (L10, SR1).
 ///
-/// `vn:spatial@0.1.0`.
+/// `vn:spatial@0.1.1`.
 pub mod spatial {
     /// Visibility-bounded queries (V6): `near` reaches only what is mutually visible with the origin;
     /// `in-radius` takes an explicit Space. Geometric fan-out is forbidden.
@@ -5943,7 +6153,7 @@ pub mod spatial {
 /// plugin) decides accept, deny or defer; an optional `connection.waitlist` handler orders deferred
 /// joins in a full world. Never an in-world queue (D4, J4).
 ///
-/// `vn:connect@0.1.0`.
+/// `vn:connect@0.1.1`.
 pub mod connect {
     /// Identity providers are plugins (J1); `device-key` and `oidc` are built in.
     ///
@@ -6282,7 +6492,7 @@ pub mod connect {
         /// Every [`rt::Deliver`] (the runtime's executor) delivers `vn:connect/hooks` to the handlers scripts registered.
         impl<D: rt::Deliver + ?Sized> Dispatch for D {
             fn on_request(&self, player: super::super::types::core::PlayerId, claims: ::std::vec::Vec<super::identity_provider::Claim>, build: ::std::string::String, join: &PendingJoin) -> rt::HostFuture<::core::option::Option<Decision>> {
-                let fut = rt::Deliver::deliver_async(self, "vn:connect/hooks#on-request", ::std::vec![rt::ToVal::to_val(&player), rt::e_list(&claims, |v| rt::ToVal::to_val(v)), rt::Val::Str((&build).clone()), rt::Val::Nil]);
+                let fut = rt::Deliver::deliver_async(self, "vn:connect/hooks#on-request", ::std::vec![rt::ToVal::to_val(&player), rt::e_list(&claims, |v| rt::ToVal::to_val(v)), rt::Val::Str((&build).clone()), rt::ToVal::to_val(&**&join)]);
                 ::std::boxed::Box::pin(async move {
                     let v = fut.await?;
                     let mut cx = rt::Cx::new("vn:connect/hooks#on-request", false);
@@ -6353,7 +6563,7 @@ pub mod connect {
 /// Players as ids, never a world-wide player list on sim (ADR-0004 §d.1). Accounts, bans,
 /// whitelists and priority are owner policy (J5); the framework sanction is `sessions.kick`.
 ///
-/// `vn:players@0.1.0`.
+/// `vn:players@0.1.1`.
 pub mod players {
     /// `vn:players/players`, since 0.1.0; `@vn server-only`; sides: service, sim
     pub mod players {
@@ -6804,7 +7014,7 @@ pub mod players {
 /// is in the holder and the actor's Space is the lease's active Space (P4); the receiving host
 /// requests admission, never the caller.
 ///
-/// `vn:leases@0.1.0`.
+/// `vn:leases@0.1.1`.
 pub mod leases {
     /// `vn:leases/leases`, since 0.1.0; `@vn capability=leases server-only`; sides: service, sim
     pub mod leases {
@@ -7118,7 +7328,7 @@ pub mod leases {
 /// Inputs to the layer placer. Gamemodes influence placement only through these; they never choose a
 /// Space (L0, L3). Unstable until M4 (`vn-layers`, ADR-0006 §4.5).
 ///
-/// `vn:links@0.1.0`.
+/// `vn:links@0.1.1`.
 pub mod links {
     /// Typed links between entities (P5). Kinds are declared in data (hardness, TTL, cap, setters);
     /// `attach` and `combat` are framework-only. Acting on other players needs `links.others`.
@@ -7616,7 +7826,7 @@ pub mod links {
 /// Script- or operator-created Spaces (missions, apartments, arenas, lobbies) and cross-Space moves.
 /// Locked entities move only as a whole component (L11). Unstable until M4 (`vn-layers`).
 ///
-/// `vn:instances@0.1.0`.
+/// `vn:instances@0.1.1`.
 pub mod instances {
     /// `vn:instances/instances`, unstable (feature `vn-layers`); `@vn capability=instances.create namespace=instances server-only`; sides: service, sim
     pub mod instances {
@@ -7967,7 +8177,7 @@ pub mod instances {
 /// resource with a 2 s burst \[INVENTED, config\]. Single-key, linearizable, durable on ack; no lock
 /// spans a script yield. Owners MAY disable it. Not a ledger: a restore rolls KV back (SR8, S6).
 ///
-/// `vn:kv@0.1.0`.
+/// `vn:kv@0.1.1`.
 pub mod kv {
     /// `vn:kv/kv`, since 0.1.0; `@vn capability=kv server-only`; sides: service, sim
     pub mod kv {
@@ -8426,7 +8636,7 @@ pub mod kv {
 /// default, private, loopback, link-local, multicast, cluster and store addresses refused
 /// (contracts §5.12). At-most-once unless `idempotent` (then retried with `Idempotency-Key`).
 ///
-/// `vn:http@0.1.0`.
+/// `vn:http@0.1.1`.
 pub mod http {
     /// Exclusive with `script.eval`, also across declared dependencies and callers (ADR-0004 §h).
     ///
@@ -8777,7 +8987,7 @@ pub mod http {
 /// the host delivers hooks, events and calls. `shared` is pure code and must be a subset of every
 /// side. The client world never reaches a `server-only` interface (G2, lint `client-server-only`).
 ///
-/// `vn:api@0.1.0`.
+/// `vn:api@0.1.1`.
 pub mod api {
 }
 
@@ -8794,6 +9004,8 @@ pub const INTERFACES: &[&rt::IfaceInfo] = &[
     &runtime::lifecycle::INFO,
     &runtime::lifecycle_dispatch::INFO,
     &runtime::eval::INFO,
+    &runtime::commands::INFO,
+    &runtime::commands_dispatch::INFO,
     &events::events::INFO,
     &events::events_dispatch::INFO,
     &events::cluster::INFO,
@@ -8927,6 +9139,8 @@ pub mod bind {
         FnRow { key: "vn:runtime/lifecycle#on-before-reload", iface: "vn:runtime/lifecycle", hook: ::core::option::Option::Some("resource.beforeReload"), target: ::core::option::Option::Some("vn:runtime/lifecycle-dispatch#on-before-reload"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
         FnRow { key: "vn:runtime/lifecycle#reload-state", iface: "vn:runtime/lifecycle", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
         FnRow { key: "vn:runtime/eval#eval", iface: "vn:runtime/eval", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: true, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/commands#register", iface: "vn:runtime/commands", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:runtime/commands-dispatch#on-command"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
+        FnRow { key: "vn:runtime/commands-dispatch#on-command", iface: "vn:runtime/commands-dispatch", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
         FnRow { key: "vn:events/events#emit", iface: "vn:events/events", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
         FnRow { key: "vn:events/events#on", iface: "vn:events/events", hook: ::core::option::Option::None, target: ::core::option::Option::Some("vn:events/events-dispatch#on-event"), registration: true, returns_result: false, is_async: false, errors_as_values: false },
         FnRow { key: "vn:events/cluster#publish", iface: "vn:events/cluster", hook: ::core::option::Option::None, target: ::core::option::Option::None, registration: false, returns_result: false, is_async: false, errors_as_values: false },
@@ -9048,6 +9262,8 @@ pub mod bind {
         pub runtime_lifecycle: ::core::option::Option<::std::rc::Rc<dyn super::runtime::lifecycle::Host<Ctx>>>,
         /// `vn:runtime/eval`.
         pub runtime_eval: ::core::option::Option<::std::rc::Rc<dyn super::runtime::eval::Host<Ctx>>>,
+        /// `vn:runtime/commands-dispatch`.
+        pub runtime_commands_dispatch: ::core::option::Option<::std::rc::Rc<dyn super::runtime::commands_dispatch::Host<Ctx>>>,
         /// `vn:events/events`.
         pub events_events: ::core::option::Option<::std::rc::Rc<dyn super::events::events::Host<Ctx>>>,
         /// `vn:events/cluster`.
@@ -9117,6 +9333,7 @@ pub mod bind {
                 runtime_config: ::core::option::Option::None,
                 runtime_lifecycle: ::core::option::Option::None,
                 runtime_eval: ::core::option::Option::None,
+                runtime_commands_dispatch: ::core::option::Option::None,
                 events_events: ::core::option::Option::None,
                 events_cluster: ::core::option::Option::None,
                 net_client: ::core::option::Option::None,
@@ -9159,6 +9376,7 @@ pub mod bind {
                 runtime_config: self.runtime_config.clone(),
                 runtime_lifecycle: self.runtime_lifecycle.clone(),
                 runtime_eval: self.runtime_eval.clone(),
+                runtime_commands_dispatch: self.runtime_commands_dispatch.clone(),
                 events_events: self.events_events.clone(),
                 events_cluster: self.events_cluster.clone(),
                 net_client: self.net_client.clone(),
@@ -9207,6 +9425,7 @@ pub mod bind {
         "vn:runtime/config",
         "vn:runtime/lifecycle",
         "vn:runtime/eval",
+        "vn:runtime/commands-dispatch",
         "vn:events/events",
         "vn:events/cluster",
         "vn:net/client",
@@ -9248,6 +9467,7 @@ pub mod bind {
                 "vn:runtime/config" => self.runtime_config.is_some(),
                 "vn:runtime/lifecycle" => self.runtime_lifecycle.is_some(),
                 "vn:runtime/eval" => self.runtime_eval.is_some(),
+                "vn:runtime/commands-dispatch" => self.runtime_commands_dispatch.is_some(),
                 "vn:events/events" => self.events_events.is_some(),
                 "vn:events/cluster" => self.events_cluster.is_some(),
                 "vn:net/client" => self.net_client.is_some(),
@@ -9289,6 +9509,7 @@ pub mod bind {
                 "vn:runtime/config" => self.runtime_config = ::core::option::Option::None,
                 "vn:runtime/lifecycle" => self.runtime_lifecycle = ::core::option::Option::None,
                 "vn:runtime/eval" => self.runtime_eval = ::core::option::Option::None,
+                "vn:runtime/commands-dispatch" => self.runtime_commands_dispatch = ::core::option::Option::None,
                 "vn:events/events" => self.events_events = ::core::option::Option::None,
                 "vn:events/cluster" => self.events_cluster = ::core::option::Option::None,
                 "vn:net/client" => self.net_client = ::core::option::Option::None,
@@ -9419,6 +9640,14 @@ pub mod bind {
             super::runtime::eval::validate_eval_args(cx, &a0, &a1)?;
             let r = h.eval(ctx, a0, a1);
             ::core::result::Result::Ok(rt::Reply::Result(match r { ::core::result::Result::Ok(v) => { let _ = &v; ::core::result::Result::Ok(rt::e_option(&v, |v| rt::Val::Str((v).clone()))) } ::core::result::Result::Err(e) => { let _ = &e; ::core::result::Result::Err(rt::ToVal::to_val(&e)) } }))
+        }
+        "vn:runtime/commands-dispatch#on-command" => {
+            let h = hosts.runtime_commands_dispatch.as_ref().ok_or(rt::CallError::Unavailable("vn:runtime/commands-dispatch"))?;
+            cx.enter("inv"); let a0 = <super::runtime::commands_dispatch::Invocation as rt::FromVal>::from_val(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            super::runtime::commands_dispatch::validate_on_command_args(cx, &a0)?;
+            let v = h.on_command(ctx, a0);
+            let _ = &v;
+            ::core::result::Result::Ok(rt::Reply::Value(rt::Val::Nil))
         }
         "vn:events/events#emit" => {
             let h = hosts.events_events.as_ref().ok_or(rt::CallError::Unavailable("vn:events/events"))?;
@@ -10067,6 +10296,19 @@ pub mod bind {
                 args: ::std::vec![],
             })
         }
+        "vn:runtime/commands#register" => {
+            cx.enter("name"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
+            cx.enter("opts"); let a1 = <super::runtime::commands::CommandOpts as rt::FromVal>::from_val(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
+            cx.enter("fn"); let a2 = rt::d_u32(rt::item(args, 2), cx); cx.leave(); let a2 = a2?;
+            super::runtime::commands::validate_register_args(cx, &a0, &a1, &a2)?;
+            ::core::result::Result::Ok(rt::Registration {
+                key: "vn:runtime/commands#register",
+                target: "vn:runtime/commands-dispatch#on-command",
+                hook: ::core::option::Option::None,
+                handler: a2,
+                args: ::std::vec![("name", rt::Val::Str((&a0).clone())), ("opts", rt::ToVal::to_val(&a1))],
+            })
+        }
         "vn:events/events#on" => {
             cx.enter("schema"); let a0 = rt::d_string(rt::item(args, 0), cx); cx.leave(); let a0 = a0?;
             cx.enter("fn"); let a1 = rt::d_u32(rt::item(args, 1), cx); cx.leave(); let a1 = a1?;
@@ -10381,7 +10623,7 @@ pub mod bind {
 /// Schema hashes per package from `api.lock.json`, checked at Hello (ADR-0006 §5).
 pub const SCHEMA_HASHES: &[(&str, &str)] = &[
     ("vn:types", "sha256:4ecf4ee954339fd03dbc7c17c77c6538e4bb68a06521bf7e9249b3d93dd77e1c"),
-    ("vn:runtime", "sha256:34c7215c790f3766e294c259ff96aa8eea9ab485ebe88fb297ad8a127df6b558"),
+    ("vn:runtime", "sha256:2f9752b5642832825530ef60dea45d9e6fdf129f786b8f2e601d87a11dc78e86"),
     ("vn:events", "sha256:9ef34b0f8f5c4f02cfe4b486e8414946cc65c22af4c36348959ef8b497c5188a"),
     ("vn:net", "sha256:273570d9fece0a500fdad6886300bb13318e10202acc0db10fa74852849611f8"),
     ("vn:entities", "sha256:45690ee90b3c1632eb0f8292dbcb09aece9ca4369382b9ad43a917580d7af7d7"),
@@ -10389,7 +10631,7 @@ pub const SCHEMA_HASHES: &[(&str, &str)] = &[
     ("vn:state", "sha256:cd70546479755f91d2720f20f3031de092bea04ed3c11e5c37ca14b258ac0579"),
     ("vn:services", "sha256:b9fc74d7e1e1e6b89b2fd2c2ab427cf4642c81f73cd7abc0d130ca10059da511"),
     ("vn:client", "sha256:68a4a1ab8b9e90dc0edcb7d1839835d79621abde8f25e16057a46b6158bf1d69"),
-    ("vn:mgmt", "sha256:c48fb02737479b4666502026ca2cf54ea509a131d83f350ea2a196ea19963e60"),
+    ("vn:mgmt", "sha256:7d0f19b47a63e00ae5e80af207beaf8e962e6fcaee2892e5af89d13b336515c7"),
     ("vn:diag", "sha256:19a9f04452e53788152416d1d74b7479c8116c94e35a90d1454ac2f15ce41764"),
     ("vn:spatial", "sha256:9efb1e37fbd2e646e159587c5f997f89f21e780013b2322ea45fd82c4dd05acc"),
     ("vn:connect", "sha256:777786a8eeeae65582f98862bb80b34f777762d2e22550a5670909df79dfcc05"),

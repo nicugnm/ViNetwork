@@ -33,7 +33,7 @@ fn accept() -> Accept {
     Accept {
         entity: EntityId::new(1).unwrap(),
         epoch: AuthorityEpoch::new(1),
-        to: CellId::new(9),
+        attempt: 1,
     }
 }
 
@@ -43,6 +43,7 @@ fn header(ty: MessageType, ver: u8, lease: bool) -> FrameHeader {
         ver: SchemaVersion::new(ver),
         tick: Tick::new(1),
         lease: lease.then(|| sample_token(1, 2)),
+        to: lease.then(|| sample_token(9, 1)),
         trace: TraceContext::NONE,
         rpc: RpcMeta::None,
     }
@@ -51,38 +52,45 @@ fn header(ty: MessageType, ver: u8, lease: bool) -> FrameHeader {
 fn hostile_frames() -> Vec<(&'static str, Bytes)> {
     let good = encode_message(
         &accept(),
-        &SendMeta::default().with_lease(sample_token(1, 2)),
+        &SendMeta::default()
+            .with_lease(sample_token(1, 2))
+            .with_to(sample_token(9, 1)),
         RpcMeta::None,
         MAX,
     )
     .unwrap();
-    let body = &good[49..];
-    let mut out = Vec::new();
-    out.push((
-        "unknown type",
-        encode_frame(&header(MessageType::new(0x7777), 1, false), b"xyz", MAX).unwrap(),
-    ));
-    out.push((
-        "version N+1",
-        encode_frame(&header(Accept::TYPE, 2, true), body, MAX).unwrap(),
-    ));
-    out.push((
-        "version 0 (never existed)",
-        encode_frame(&header(Accept::TYPE, 0, true), body, MAX).unwrap(),
-    ));
+    let body = &good[57..];
+    let mut out = vec![
+        (
+            "unknown type",
+            encode_frame(&header(MessageType::new(0x7777), 1, false), b"xyz", MAX).unwrap(),
+        ),
+        (
+            "version N+1",
+            encode_frame(&header(Accept::TYPE, 3, true), body, MAX).unwrap(),
+        ),
+        (
+            "version 0 (never existed)",
+            encode_frame(&header(Accept::TYPE, 0, true), body, MAX).unwrap(),
+        ),
+        (
+            "version 1 of a clean-break type (ADR-0003 rev 4.2: no v1 reader)",
+            encode_frame(&header(Accept::TYPE, 1, true), body, MAX).unwrap(),
+        ),
+    ];
     let mut trailing = body.to_vec();
     trailing.push(0);
     out.push((
         "trailing bytes",
-        encode_frame(&header(Accept::TYPE, 1, true), &trailing, MAX).unwrap(),
+        encode_frame(&header(Accept::TYPE, 2, true), &trailing, MAX).unwrap(),
     ));
     out.push((
         "truncated body",
-        encode_frame(&header(Accept::TYPE, 1, true), &body[..body.len() - 1], MAX).unwrap(),
+        encode_frame(&header(Accept::TYPE, 2, true), &body[..body.len() - 1], MAX).unwrap(),
     ));
     out.push((
         "body above the type cap",
-        encode_frame(&header(Accept::TYPE, 1, true), &[0u8; 65], MAX).unwrap(),
+        encode_frame(&header(Accept::TYPE, 2, true), &[0u8; 65], MAX).unwrap(),
     ));
     let mut flags = good.to_vec();
     flags[7] = 0x80;
@@ -112,7 +120,7 @@ fn hostile_frames() -> Vec<(&'static str, Bytes)> {
     )
     .unwrap()
     .to_vec();
-    sub[49] = 0xff; // varint count 0xff 0xff 0x03 ...
+    sub[57] = 0xff; // varint count 0xff 0xff 0x03 ...
     sub.splice(50..50, [0xff, 0x03]);
     let len = u32::try_from(sub.len() - 4).unwrap();
     sub[..4].copy_from_slice(&len.to_le_bytes());
@@ -125,17 +133,18 @@ fn hostile_frames() -> Vec<(&'static str, Bytes)> {
         kin: vn_bus::msg::Kinematics::default(),
         speed: 0.0,
         changed: None,
-        to: CellId::new(9),
     };
     let mut nan = encode_message(
         &ghost,
-        &SendMeta::default().with_lease(sample_token(1, 2)),
+        &SendMeta::default()
+            .with_lease(sample_token(1, 2))
+            .with_to(sample_token(9, 1)),
         RpcMeta::None,
         MAX,
     )
     .unwrap()
     .to_vec();
-    nan[49 + 8 + 4 + 8..49 + 8 + 4 + 8 + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    nan[57 + 8 + 4 + 8..57 + 8 + 4 + 8 + 4].copy_from_slice(&f32::NAN.to_le_bytes());
     out.push(("non-finite float", nan.into()));
     out
 }
@@ -156,7 +165,9 @@ async fn malformed_frames_are_dropped_and_the_link_survives() {
         // A good frame after all of them still arrives.
         l.send(
             &accept(),
-            SendMeta::default().with_lease(sample_token(1, 2)),
+            SendMeta::default()
+                .with_lease(sample_token(1, 2))
+                .with_to(sample_token(9, 1)),
         )
         .await
         .unwrap();

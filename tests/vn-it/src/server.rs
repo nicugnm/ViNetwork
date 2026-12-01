@@ -114,6 +114,126 @@ impl Census {
     }
 }
 
+/// Parses one census line of the supervisor (`vn_server::census`), `None` for any other line.
+fn census_line(line: &str) -> Option<Census> {
+    if !(line.contains("vn_server::census") && line.contains(" entities=")) {
+        return None;
+    }
+    Some(Census {
+        entities: field(line, "entities")?.parse().ok()?,
+        xor: field(line, "xor")?.parse().ok()?,
+        sum: field(line, "sum")?.parse().ok()?,
+        workers: field(line, "workers")?.parse().ok()?,
+        per_worker: field(line, "per_worker").unwrap_or_default(),
+    })
+}
+
+/// The supervisor's `child exited` line of a cell worker (`child=sim-N`), logged when it takes the death from its
+/// queue and before it restarts the worker.
+fn is_worker_exit(line: &str) -> bool {
+    line.contains("vn_server::supervisor")
+        && line.contains("child exited")
+        && line.contains(" child=sim-")
+}
+
+/// The decision of [`World::census_back`] on the log text so far: after census line `mark`, the loss (a census line
+/// without `want`'s set, or a cell worker's `child exited` line; at once without `need_loss`) followed by a census
+/// line from all `workers` that shows exactly that set.
+fn set_back_in(log: &str, want: &Census, mark: usize, need_loss: bool, workers: u64) -> bool {
+    let mut lost = !need_loss;
+    let mut seen = 0usize;
+    for line in log.lines() {
+        if let Some(c) = census_line(line) {
+            seen += 1;
+            if seen <= mark {
+                continue;
+            }
+            let full = c.workers == workers && c.same_set(want);
+            if !lost {
+                lost = !full;
+            } else if full {
+                return true;
+            }
+        } else if seen >= mark && is_worker_exit(line) {
+            lost = true;
+        }
+    }
+    false
+}
+
+/// The decision of [`World::missing_entity`] on the log text.
+fn decode_missing(log: &str, want: &Census, now: &Census) -> Option<u64> {
+    if now.entities.checked_add(1) != Some(want.entities) {
+        return None;
+    }
+    let h = want.xor ^ now.xor;
+    if want.sum.wrapping_sub(now.sum) != h {
+        return None;
+    }
+    let is = |e: u64| vn_server::roles::worker::census_hash(e) == h;
+    let named = log.split("entity=").skip(1).filter_map(|r| {
+        r.split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse::<u64>()
+            .ok()
+    });
+    let mut found = None;
+    for e in named {
+        if is(e) {
+            found = Some(e);
+            break;
+        }
+    }
+    found.or_else(|| (0..1u64 << 22).find(|e| is(*e)))
+}
+
+/// The decision of [`World::offering_since`] on a log excerpt.
+fn offering_in(log: &str, min_refusals: usize) -> Vec<StuckOffer> {
+    let mut by: std::collections::BTreeMap<u64, StuckOffer> = std::collections::BTreeMap::new();
+    for line in log.lines().filter(|l| l.contains("vn_cell_worker::cell")) {
+        let Some(e) = field(line, "entity").and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        let s = by.entry(e).or_insert_with(|| StuckOffer {
+            entity: e,
+            ..StuckOffer::default()
+        });
+        if line.contains("offer refused: active again") {
+            s.refusals += 1;
+            s.cell = field(line, "cell").unwrap_or_default();
+            s.target = field(line, "target").unwrap_or_default();
+        } else if line.contains("offer refused ") {
+            s.why = field(line, "why").unwrap_or_default();
+        } else if line.contains("escalating") {
+            s.escalations += 1;
+            s.cell = field(line, "cell").unwrap_or_default();
+        } else if line.contains("accept: committed, entity handed off") {
+            s.refusals = 0;
+            s.escalations = 0;
+        }
+    }
+    by.into_values()
+        .filter(|s| s.refusals >= min_refusals.max(1) || s.escalations > 0)
+        .collect()
+}
+
+/// An entity whose handoff did not complete, as the cell workers logged it (see [`World::offering_since`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StuckOffer {
+    /// The EntityId.
+    pub entity: u64,
+    /// Offers of it refused in a row (`offer refused: active again`, debug) with no completed handoff after them.
+    pub refusals: usize,
+    /// Offers of it that went unanswered for 1 s (`offer unanswered for 1 s; escalating`, WARN).
+    pub escalations: usize,
+    /// The Cell that keeps offering it (from the last refusal or escalation).
+    pub cell: String,
+    /// The target Cell of the last refused Offer.
+    pub target: String,
+    /// The refusing Cell's reason for the last refusal (`why=`), if logged.
+    pub why: String,
+}
+
 /// Security-event lines of a `vn-server` log (threat model §9): the gateway's (`vn::security` target, field
 /// `type="…"`, subject `session=Some(N)`) and the Cells' (field `ty="…"`, subject `session=Some(SessionId(N))`).
 pub fn security_events(log: &str) -> Vec<&str> {
@@ -262,6 +382,8 @@ pub struct Launch {
     pub extra: Vec<String>,
     /// A wrapper program and its arguments run in front of `vn-server` (e.g. the no-Landlock seccomp wrapper).
     pub wrapper: Option<(PathBuf, Vec<String>)>,
+    /// More `--log` filter directives, appended to the default filter (or to `VN_IT_SERVER_LOG`).
+    pub log: Vec<String>,
 }
 
 impl Launch {
@@ -273,6 +395,7 @@ impl Launch {
             duration_s,
             extra: Vec::new(),
             wrapper: None,
+            log: Vec::new(),
         }
     }
     /// The one-process dev layout, 2 workers.
@@ -285,6 +408,12 @@ impl Launch {
     /// Adds `run` arguments.
     pub fn arg(mut self, a: &str) -> Self {
         self.extra.push(a.to_owned());
+        self
+    }
+    /// Adds a `--log` filter directive (e.g. `vn_cell_worker::cell=debug` for the transfer lines
+    /// [`World::offering_since`] reads).
+    pub fn log(mut self, directive: &str) -> Self {
+        self.log.push(directive.to_owned());
         self
     }
 }
@@ -323,8 +452,12 @@ impl World {
             None => Command::new(&bin),
         };
         // `VN_IT_SERVER_LOG` widens the server's log filter for a debugging run (the census must stay at debug).
-        let filter = std::env::var("VN_IT_SERVER_LOG")
+        let mut filter = std::env::var("VN_IT_SERVER_LOG")
             .unwrap_or_else(|_| "info,vn_server::census=debug".to_owned());
+        for d in &l.log {
+            filter.push(',');
+            filter.push_str(d);
+        }
         cmd.args(["--log", &filter])
             .args(["run", "--profile", "dev", "--workers"])
             .arg(l.workers.to_string())
@@ -492,19 +625,7 @@ impl World {
 
     /// Every census line so far, oldest first.
     pub fn censuses(&self) -> Vec<Census> {
-        self.log()
-            .lines()
-            .filter(|x| x.contains("vn_server::census") && x.contains(" entities="))
-            .filter_map(|line| {
-                Some(Census {
-                    entities: field(line, "entities")?.parse().ok()?,
-                    xor: field(line, "xor")?.parse().ok()?,
-                    sum: field(line, "sum")?.parse().ok()?,
-                    workers: field(line, "workers")?.parse().ok()?,
-                    per_worker: field(line, "per_worker").unwrap_or_default(),
-                })
-            })
-            .collect()
+        self.log().lines().filter_map(census_line).collect()
     }
 
     /// The last census line.
@@ -544,9 +665,16 @@ impl World {
         })
     }
 
-    /// After census line `mark` (taken just before a fault at `t0`): with `need_loss`, first waits for a line that no
-    /// longer shows `want`'s set, then for a line from every worker that shows exactly that set again. Returns the
-    /// time from `t0` to that line, `None` if it did not appear within `limit`.
+    /// After census line `mark` (taken just before a fault at `t0`): with `need_loss`, first waits for the loss, then
+    /// for a census line from every worker that shows exactly `want`'s set again. Returns the time from `t0` to that
+    /// line, `None` if it did not appear within `limit`.
+    ///
+    /// The loss is a census line after `mark` that no longer shows the set, or the supervisor's `child exited` line of
+    /// a cell worker after census line `mark`. A census line alone is not enough: the supervisor logs none while it
+    /// restarts a child, and the survivor can restore every entity by Resolve before the next one (A2, wave 5: a
+    /// restore in about 330 ms, between two 1-s lines), so a dip need not be logged at all. Only census lines after
+    /// the loss count as "back", so a line logged before the supervisor took the death (with the dead worker's last
+    /// stats still in it) is never taken for the recovery.
     pub fn census_back(
         &self,
         want: &Census,
@@ -557,17 +685,59 @@ impl World {
     ) -> Option<Duration> {
         let workers = self.workers;
         wait_for(limit, || {
-            let mut lost = !need_loss;
-            for c in self.censuses().iter().skip(mark) {
-                if !lost {
-                    lost = !(c.workers == workers && c.same_set(want));
-                } else if c.workers == workers && c.same_set(want) {
-                    return true;
-                }
-            }
-            false
+            set_back_in(&self.log(), want, mark, need_loss, workers)
         })
         .map(|_| t0.elapsed())
+    }
+
+    /// The EntityId `want` has and `now` lacks when `now` is `want` minus exactly one entity (the census XOR and sum
+    /// of a single loss are that entity's census hash), searched among the EntityIds the log names (`entity=N`) and
+    /// then among the first 2^22 ids. `None` for any other difference.
+    pub fn missing_entity(&self, want: &Census, now: &Census) -> Option<u64> {
+        decode_missing(&self.log(), want, now)
+    }
+
+    /// Entities still OFFERING since log byte `from`: at least `min_refusals` Offers refused in a row with no completed
+    /// handoff after them, or an Offer unanswered for 1 s. The census counts only ACTIVE and ARRIVING entities, so an
+    /// entity in an endless Offer → Refused loop reads as lost on every census line; this tells a stuck handoff from a
+    /// loss. Refusals need the cell workers' debug lines ([`Launch::log`]`("vn_cell_worker::cell=debug")`);
+    /// escalations are WARN and always logged.
+    pub fn offering_since(&self, from: usize, min_refusals: usize) -> Vec<StuckOffer> {
+        offering_in(&self.log_since(from), min_refusals)
+    }
+
+    /// Every Cell a cell worker logged `lease granted` for so far.
+    pub fn cells_granted(&self) -> std::collections::BTreeSet<u64> {
+        self.log()
+            .lines()
+            .filter(|l| l.contains("vn_cell_worker::worker") && l.contains("lease granted"))
+            .filter_map(|l| field(l, "cell")?.parse().ok())
+            .collect()
+    }
+
+    /// Waits until a cell worker holds the Cell `session`'s avatar is placed in (the dev map, the default
+    /// [`vn_server::world::MapSpec`]): from then on the world places that avatar on its next tick, so a client event it
+    /// sends after its ped appeared is not dropped as "not placed yet". Returns that Cell; `Err` with the log tail if
+    /// it was not granted within `limit`.
+    pub fn wait_placement_cell(&self, session: u64, limit: Duration) -> Result<u64, String> {
+        let world = vn_server::world::World::build(vn_server::world::MapSpec::default())
+            .map_err(|e| format!("the dev map: {e}"))?;
+        let s =
+            vn_types::SessionId::new(session).map_err(|e| format!("session {session}: {e:?}"))?;
+        let cell = u64::from(
+            world
+                .cell_at(world.placement(s))
+                .ok_or_else(|| format!("session {session} is placed outside the map"))?
+                .get(),
+        );
+        wait_for(limit, || self.cells_granted().contains(&cell))
+            .map(|_| cell)
+            .ok_or_else(|| {
+                format!(
+                    "Cell {cell} (session {session}'s placement) was not granted in {limit:?}:\n{}",
+                    self.tail(40)
+                )
+            })
     }
 
     /// Waits until `n` census lines after `mark` exist; returns them.
@@ -758,4 +928,159 @@ pub fn recoveries(v: &serde_json::Value) -> Vec<(String, u64, u64, bool)> {
 /// Counts `pat` in `text`.
 pub fn count(text: &str, pat: &str) -> usize {
     text.matches(pat).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Census and supervisor lines as `vn-server` logs them (A2's two-kill run `vn-server-1564-*.log`, wave 5).
+    const FULL: &str = "2026-12-01T18:05:34.048609Z DEBUG vn_server::census: census entities=12 \
+        xor=14334984389884458774 sum=3916664340243072108 workers=2 per_worker=sim-0:8/8,sim-1:4/4";
+    const FULL_AFTER: &str = "2026-12-01T18:05:36.075842Z DEBUG vn_server::census: census entities=12 \
+        xor=14334984389884458774 sum=3916664340243072108 workers=2 per_worker=sim-1:12/4,sim-0:0/0";
+    const DIP: &str = "2026-12-01T14:57:04.842909Z DEBUG vn_server::census: census entities=4 \
+        xor=7295038462733301395 sum=11301524805824311937 workers=2 per_worker=sim-1:4/4,sim-0:0/0";
+    const EXIT: &str = "2026-12-01T18:05:35.146174Z  WARN vn_server::supervisor: child exited child=sim-0 pid=1642 \
+        node=5 status=None effect=\"its Cells are fenced at once (supervisor report) and swept; leases reassigned\"";
+    const RECOVERED: &str = "2026-12-01T18:05:35.178166Z  INFO vn_server::supervisor: recovered child=sim-0 \
+        rto_ms=32 target_ms=8000 restarted=[\"sim-0\"]";
+
+    fn want() -> Census {
+        census_line(FULL).unwrap()
+    }
+
+    fn log(lines: &[&str]) -> String {
+        lines.join("\n")
+    }
+
+    #[test]
+    fn a_restore_between_two_census_lines_counts_from_the_supervisors_exit_line() {
+        // The kill came after the second line (mark 2); the survivor restored every entity before the next census.
+        let l = log(&[FULL, FULL, EXIT, RECOVERED, FULL_AFTER]);
+        assert!(set_back_in(&l, &want(), 2, true, 2));
+        // The census alone shows no dip here (the decision before wave 5 waited for one until its limit).
+        assert!(!set_back_in(
+            &log(&[FULL, FULL, FULL_AFTER]),
+            &want(),
+            2,
+            true,
+            2
+        ));
+    }
+
+    #[test]
+    fn a_census_line_before_the_exit_line_is_not_the_recovery() {
+        // The supervisor logged one more line with the dead worker's last stats before it took the death.
+        assert!(!set_back_in(
+            &log(&[FULL, FULL, FULL, EXIT]),
+            &want(),
+            2,
+            true,
+            2
+        ));
+        let l = log(&[FULL, FULL, FULL, EXIT, RECOVERED, FULL_AFTER]);
+        assert!(set_back_in(&l, &want(), 2, true, 2));
+    }
+
+    #[test]
+    fn an_exit_before_the_mark_is_not_this_faults_loss() {
+        // An earlier kill (round 1) is before census line `mark`: round 2 still needs its own loss.
+        let l = log(&[FULL, EXIT, FULL_AFTER, FULL, FULL]);
+        assert!(!set_back_in(&l, &want(), 3, true, 2));
+    }
+
+    #[test]
+    fn a_logged_dip_still_counts_and_a_partial_set_is_not_back() {
+        assert!(set_back_in(
+            &log(&[FULL, DIP, FULL_AFTER]),
+            &want(),
+            1,
+            true,
+            2
+        ));
+        assert!(!set_back_in(&log(&[FULL, EXIT, DIP]), &want(), 1, true, 2));
+        // The same set from fewer workers than the world runs is not back.
+        let one = FULL_AFTER.replace("workers=2", "workers=1");
+        assert!(!set_back_in(
+            &log(&[FULL, EXIT, one.as_str()]),
+            &want(),
+            1,
+            true,
+            2
+        ));
+    }
+
+    #[test]
+    fn without_need_loss_the_first_full_line_after_the_mark_is_back() {
+        assert!(set_back_in(&log(&[DIP, FULL_AFTER]), &want(), 0, false, 2));
+        assert!(!set_back_in(&log(&[DIP]), &want(), 0, false, 2));
+    }
+
+    #[test]
+    fn an_endless_refused_offer_loop_is_reported_as_offering_and_a_completed_handoff_clears_it() {
+        // The cell workers' transfer lines (debug) as A2's run `vn-server-14993-*.log` logged them, wave 5.
+        let mut lines = Vec::new();
+        for attempt in 2..=5 {
+            lines.push(format!(
+                "[sim-0] 2026-12-01T14:58:39.336642Z DEBUG vn_cell_worker::cell: offer refused cell=50 entity=6 \
+                 attempt={attempt} from=27 why=\"not_verified\" phase=Active"
+            ));
+            lines.push(format!(
+                "[sim-1] 2026-12-01T14:58:39.364967Z DEBUG vn_cell_worker::cell: offer refused: active again \
+                 cell=27 entity=6 attempt={attempt} target=50"
+            ));
+        }
+        for l in [
+            "[sim-1] 2026-12-01T14:56:44.198126Z DEBUG vn_cell_worker::cell: offer refused: active again cell=16 \
+             entity=8 attempt=1 target=27",
+            "[sim-1] 2026-12-01T14:56:44.265847Z DEBUG vn_cell_worker::cell: accept: committed, entity handed off \
+             cell=16 entity=8 epoch=1 attempt=2 target=27",
+            "[sim-0] 2026-12-01T14:57:01.000000Z  WARN vn_cell_worker::cell: offer unanswered for 1 s; escalating \
+             cell=49 entity=9",
+        ] {
+            lines.push(l.to_owned());
+        }
+        let stuck = offering_in(&lines.join("\n"), 3);
+        assert_eq!(
+            stuck,
+            vec![
+                StuckOffer {
+                    entity: 6,
+                    refusals: 4,
+                    escalations: 0,
+                    cell: "27".to_owned(),
+                    target: "50".to_owned(),
+                    why: "not_verified".to_owned(),
+                },
+                StuckOffer {
+                    entity: 9,
+                    refusals: 0,
+                    escalations: 1,
+                    cell: "49".to_owned(),
+                    target: String::new(),
+                    why: String::new(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_single_loss_decodes_to_its_entity() {
+        let want = want();
+        let h = vn_server::roles::worker::census_hash(65_538);
+        let now = Census {
+            entities: want.entities - 1,
+            xor: want.xor ^ h,
+            sum: want.sum.wrapping_sub(h),
+            workers: 2,
+            per_worker: String::new(),
+        };
+        assert_eq!(
+            decode_missing("cell=3 entity=65538 entity=3", &want, &now),
+            Some(65_538)
+        );
+        assert_eq!(decode_missing("", &want, &now), Some(65_538));
+        assert_eq!(decode_missing("", &want, &want), None);
+    }
 }

@@ -163,8 +163,12 @@ fn entity(e: &Ent, tick: Tick, w: &mut World) -> Option<(CheckpointEntity, bool)
                     cell: CellId::new(2),
                     lease_epoch: LeaseEpoch::new(1),
                 },
-                target: CellId::new(1),
+                target: CellLeaseToken {
+                    cell: CellId::new(1),
+                    lease_epoch: LeaseEpoch::new(1),
+                },
                 decision: None,
+                attempt: 1,
             }
             .sign(&Signer(NodeId::new(2)));
             // link 3: an epoch jump (k + 2) on an honest Offer.
@@ -181,8 +185,12 @@ fn entity(e: &Ent, tick: Tick, w: &mut World) -> Option<(CheckpointEntity, bool)
                     cell: CellId::new(2),
                     lease_epoch: LeaseEpoch::new(1),
                 },
-                target: CellId::new(if e.junk.is_multiple_of(2) { 1 } else { 3 }),
+                target: CellLeaseToken {
+                    cell: CellId::new(if e.junk.is_multiple_of(2) { 1 } else { 3 }),
+                    lease_epoch: LeaseEpoch::new(1),
+                },
                 decision: None,
+                attempt: 1,
             };
             let o = match e.junk % 3 {
                 0 => header.sign(&Signer(NodeId::new(3))),
@@ -245,8 +253,12 @@ fn entity(e: &Ent, tick: Tick, w: &mut World) -> Option<(CheckpointEntity, bool)
                     cell: CellId::new(2),
                     lease_epoch: LeaseEpoch::new(1),
                 },
-                target: CellId::new(1),
+                target: CellLeaseToken {
+                    cell: CellId::new(1),
+                    lease_epoch: LeaseEpoch::new(1),
+                },
                 decision: None,
+                attempt: 1,
             }
             .sign(&Signer(NodeId::new(2)));
             record.authority_epoch = AuthorityEpoch::new(k + 1);

@@ -562,3 +562,31 @@ bus_message!(ReceiptKeySet {
     delivery: AtMostOnce,
     clause: "ADR-0002 §D9 row 9; P6",
 });
+
+wire_struct! {
+    /// A gateway announces its own receipt public key to `auth` (P6; contracts §3.1 "each gateway has its own receipt
+    /// key"). The gateway is the authenticated sender (its certificate NodeId), never a body field, so a gateway can
+    /// announce keys only for itself; `auth` puts them into the signed [`ReceiptKeySet`]. Sent at start, on every
+    /// key rotation, and again while `auth` has not confirmed it in a broadcast key set.
+    pub struct ReceiptKeyAnnounce {
+        /// Ed25519 public key (the private key never leaves the gateway).
+        pub public_key: [u8; 32],
+        /// Valid from.
+        pub not_before: UnixMillis,
+        /// Valid until.
+        pub not_after: UnixMillis,
+    }
+}
+bus_message!(ReceiptKeyAnnounce {
+    ty: 0x2106,
+    max: 64,
+    plane: Control,
+    kind: oneway,
+    from: GATEWAY,
+    to: AUTH,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "P6; contracts §3.1 (per-gateway receipt key); [INVENTED] wave 5, NEEDS network-architect ratification",
+});

@@ -27,13 +27,23 @@ vn-cell-manager = { workspace = true }
 vn-store = { workspace = true }
 vn-ca = { workspace = true }
 vn-mgmt = { workspace = true }
+# The security-event log of every process (threat model §9).
+vn-seclog = { workspace = true }
 # Resources in the live world (M2): the runtime and its Luau host for the sim executors, vn-assets for client bundles.
 vn-runtime-core = { workspace = true }
 vn-runtime-luau = { workspace = true }
+# P6: gateway receipts (minting at the edge, the envelope in the sim, key sets in auth).
+vn-receipt = { workspace = true }
+# The services role: service-scope scripts (ScriptServices), P4 fence hosts.
+vn-services = { workspace = true }
 vn-assets = { workspace = true }
 # The /join front (M2): vn-front's HTTPS role over vn-auth's JoinService and identity providers.
 vn-auth = { workspace = true }
 vn-front = { workspace = true }
+# Native plugins (ADR-0001 §2): the plugin host (Linux; its portable config types elsewhere), the pinned IR model.
+vn-plugin-host = { workspace = true }
+vn-plugin = { workspace = true }
+vn-idl-ir = { workspace = true }
 rcgen = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util"] }

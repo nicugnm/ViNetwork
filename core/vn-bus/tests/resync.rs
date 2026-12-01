@@ -28,6 +28,11 @@ fn at(tick: u64) -> SendMeta {
     SendMeta::at(Tick::new(tick)).with_lease(sample_token(1, 2))
 }
 
+/// Metadata of a Cell-addressed Offer to Cell 2 (lease 1, the sample Offer's target).
+fn addressed(tick: u64) -> SendMeta {
+    at(tick).with_to(sample_token(2, 1))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lagging_subscriber_gets_resync() {
     for mode in MODES {
@@ -136,7 +141,7 @@ async fn backpressure_bounds_the_queue_and_send_waits() {
         let mut accepted = 0u64;
         let mut e = 1u64;
         loop {
-            match l.try_send(&ghost(e), at(1)) {
+            match l.try_send(&ghost(e), addressed(1)) {
                 Ok(()) => {
                     accepted += 1;
                     e += 1;
@@ -145,7 +150,7 @@ async fn backpressure_bounds_the_queue_and_send_waits() {
                 }
                 Err(SendError::Backpressure) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if l.try_send(&ghost(e), at(1)) == Err(SendError::Backpressure) {
+                    if l.try_send(&ghost(e), addressed(1)) == Err(SendError::Backpressure) {
                         break;
                     }
                     accepted += 1;
@@ -161,7 +166,7 @@ async fn backpressure_bounds_the_queue_and_send_waits() {
         // A waiting send completes once the receiver drains; nothing is dropped and order holds.
         let marker = 1_000_000u64;
         let l2 = l.clone();
-        let waiting = tokio::spawn(async move { l2.send(&ghost(marker), at(1)).await });
+        let waiting = tokio::spawn(async move { l2.send(&ghost(marker), addressed(1)).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waiting.is_finished(), "{mode:?}: send must wait for room");
         for e in 1..=accepted {
@@ -193,14 +198,14 @@ async fn closing_drops_queued_frames_at_most_once() {
     let (l, peer) = link(Mode::InProc, &a, &b).await;
     let mut accepted = 0u64;
     for e in 1..=20u64 {
-        if l.try_send(&ghost(e), at(1)).is_ok() {
+        if l.try_send(&ghost(e), addressed(1)).is_ok() {
             accepted += 1;
         }
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(l.queued_frames() > 0);
     l.close();
-    assert_eq!(l.try_send(&ghost(99), at(1)), Err(SendError::Closed));
+    assert_eq!(l.try_send(&ghost(99), addressed(1)), Err(SendError::Closed));
     // Frames already on the wire are still delivered; the peer sees the close once its role drains them.
     let mut delivered = 0u64;
     while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(200), b.inbox.recv()).await {

@@ -19,11 +19,13 @@
 #define VN_CORE_ABI_MAJOR 1
 
 // ABI minor of `vn_client_core.h`.
-#define VN_CORE_ABI_MINOR 2
+#define VN_CORE_ABI_MINOR 3
 
 // `major << 16 | minor`. Minor 1 (wave 2): `vn_core_connect_token`, disconnect reasons 7-9; `vn_core_connect` (the
 // plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`. Minor 2 (wave 3, additive): client
-// scripting, `vn_core_scripts_enable` and `vn_core_get_script_stats`.
+// scripting, `vn_core_scripts_enable` and `vn_core_get_script_stats`. Minor 3 (wave 5, W3secu-2): the scripts flag
+// `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS` (same struct size); pinned `tls_roots_pem` no longer let a dev
+// world fetch assets from a private origin, only that flag does.
 #define VN_CORE_ABI_VERSION ((VN_CORE_ABI_MAJOR << 16) | VN_CORE_ABI_MINOR)
 
 // Connection states (`vn_core_get_state`, `vn_core_pump_out.state`).
@@ -113,6 +115,13 @@
 // Most trusted manifest keys in `vn_core_scripts_config` [INVENTED].
 #define VN_CORE_SCRIPTS_MAX_KEYS 16
 
+// `vn_core_scripts_config.flags` (ABI 1.3, W3secu-2): this host is a development host, so a world whose Welcome
+// announces the dev profile may serve its assets from a loopback, private or link-local origin. Without it (the
+// zero default) the core never dials a non-public assets origin, whatever the server claims and whatever
+// `tls_roots_pem` pins. Set it only in development tools pointed at a dev world, never from anything a server sends.
+// A 1.2 core refuses the bit (`VN_E_INVALID_ARGUMENT`); check `vn_core_abi_version()` first.
+#define VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS 1
+
 // Opaque client core handle.
 typedef struct vn_core vn_core;
 
@@ -175,7 +184,7 @@ typedef struct vn_core_pump_out {
 typedef struct vn_core_scripts_config {
     // `sizeof(vn_core_scripts_config)` of the caller.
     uint32_t struct_size;
-    // 0 (no flags are defined).
+    // `VN_CORE_SCRIPTS_FLAG_*` (ABI 1.3); 0 = none, the default. Undefined bits are refused.
     uint32_t flags;
     // The world (consent records are kept per world, resource and capability).
     uint64_t world_id;
@@ -189,7 +198,8 @@ typedef struct vn_core_scripts_config {
     uint32_t reserved;
     // Local asset cache directory (UTF-8 path); empty = no cache.
     vn_str cache_dir;
-    // PEM trust anchors for the assets origin; empty = the web PKI roots.
+    // PEM trust anchors for the assets origin; empty = the web PKI roots. They decide which certificates are
+    // trusted, never which addresses may be dialled (see `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS`).
     vn_str tls_roots_pem;
 } vn_core_scripts_config;
 
@@ -383,11 +393,13 @@ VN_ADAPTER_NOEXCEPT;
 // Enable client scripting (ABI 1.2): from now on `vn_core_pump` also runs the client script host at the same safe
 // point. The server's resource list names the resources; their files come from its HTTPS assets origin, are
 // verified against a manifest signed by one of `trusted_keys` and run in sandboxed Luau VMs under the client
-// budgets and capability ceiling (contracts sec. 5.10, 5.12). Once per core, in any state.
+// budgets and capability ceiling (contracts sec. 5.10, 5.12). The assets origin is dialled on public addresses only,
+// unless the world announces the dev profile and the host set `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS`
+// (ABI 1.3). Once per core, in any state.
 //
 // Errors: `VN_E_STATE` if already enabled; `VN_E_INVALID_ARGUMENT` for a bad config (no or too many keys, a key that
-// is not an Ed25519 point, non-UTF-8 strings, bad trust anchors); `VN_E_IO` if the cache directory or the asset
-// worker cannot be set up.
+// is not an Ed25519 point, non-UTF-8 strings, bad trust anchors, undefined flag bits); `VN_E_IO` if the cache
+// directory or the asset worker cannot be set up.
 //
 // # Safety
 // `core` as for [`vn_core_destroy`]; `config` points to a readable `vn_core_scripts_config` with `struct_size` set,

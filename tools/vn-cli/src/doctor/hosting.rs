@@ -150,7 +150,7 @@ pub(super) struct WorldProcs {
     /// `vn-server` processes of this uid serving another world.
     others: Vec<(Proc, PathBuf)>,
     /// `vn-server` processes of this uid whose world is not on the command line.
-    unknown: Vec<Proc>,
+    pub(super) unknown: Vec<Proc>,
     /// Anything else running under this uid (not this process or its ancestors).
     foreign: Vec<Proc>,
 }

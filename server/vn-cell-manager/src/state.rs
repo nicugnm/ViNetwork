@@ -44,6 +44,57 @@ pub const MAX_COMMAND_BYTES: usize = 64 << 10;
 pub const MAX_STATE_BYTES: usize = 512 << 20;
 /// Checkpoint interval C (contracts C1), used for the id-block relevance window.
 pub const CHECKPOINT_INTERVAL: TickSpan = TickSpan::from_secs(5);
+/// Most partitions of the fenced-lease authority `[INVENTED]` cap (P4, §5.4; default P = 1024).
+pub const MAX_FENCE_PARTITIONS: u16 = 4096;
+/// Largest fenced-lease journal record (the authority's record cap, 2 KiB `[INVENTED]`).
+pub const MAX_FENCE_RECORD: usize = 2048;
+/// Most journal records kept per authority partition `[INVENTED]` (compaction keeps a partition far below it).
+pub const MAX_FENCE_RECORDS_PER_PARTITION: usize = 16_384;
+/// Most journal bytes kept per authority partition `[INVENTED]`.
+pub const MAX_FENCE_PARTITION_BYTES: usize = 1 << 20;
+/// Most journal bytes kept over all authority partitions `[INVENTED]` (≈ 200k live leases of ≈600 B; the state
+/// must stay well below [`MAX_STATE_BYTES`]).
+pub const MAX_FENCE_BYTES: usize = 128 << 20;
+/// Most sequence numbers one [`CmCommand::FenceTrim`] drops (keeps the command below [`MAX_COMMAND_BYTES`]).
+pub const MAX_FENCE_TRIM: usize = 4096;
+
+/// One partition of the fenced-lease authority (`vn.leases/authority`, contracts P4, §5.4): its lease and its
+/// journal. The authority runs in the cell manager's own process (§5.4 "the single authority"), so the lease has no
+/// holder node: every grant bumps the epoch, and an append is committed only under the current epoch, so an
+/// authority that lost the partition (a refused append, a restart) can never commit again.
+///
+/// The records are opaque bytes the authority writes (its own `[INVENTED]` layout); this state machine only keeps
+/// them in order, bounded, and drops the ones the authority's compaction names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FencePartition {
+    /// The current lease epoch (0 = never granted).
+    pub lease_epoch: LeaseEpoch,
+    /// The next record's sequence number.
+    next_seq: u64,
+    /// Records `(seq, bytes)` in log order (strictly increasing `seq`).
+    records: VecDeque<(u64, Vec<u8>)>,
+    /// Total record bytes.
+    bytes: usize,
+}
+
+impl FencePartition {
+    /// The journal records in log order, with their sequence numbers.
+    pub fn records(&self) -> impl Iterator<Item = (u64, &[u8])> {
+        self.records.iter().map(|(s, r)| (*s, r.as_slice()))
+    }
+    /// Number of records.
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+    /// True if the journal is empty.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+    /// Total record bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
 
 /// The lease key of a Cell: (region, layer, cell). CellIds are never reused, so `cell` alone is unique; region
 /// and layer make the authority space of the key explicit (Region-layer (R, i), contracts §2.1).
@@ -127,6 +178,10 @@ pub enum LeaseState {
     Released,
     /// Expired (holder session lost, deny-listed, or cell-manager restart): fenced.
     Expired,
+    /// Released by a **settled planned drain** (ADR-0003 §D3 rev 4.2): the holder's final checkpoint is complete and
+    /// continuous, so the next `GrantMigrated` keeps `continuity_epoch` (no sweep). Any other grant, and a cell-manager
+    /// restart (which sweeps it like `Released`), raises the continuity.
+    Migrated,
 }
 
 impl LeaseState {
@@ -137,6 +192,7 @@ impl LeaseState {
             Self::Revoking => 2,
             Self::Released => 3,
             Self::Expired => 4,
+            Self::Migrated => 5,
         }
     }
     const fn from_code(c: u8) -> Option<Self> {
@@ -146,6 +202,7 @@ impl LeaseState {
             2 => Some(Self::Revoking),
             3 => Some(Self::Released),
             4 => Some(Self::Expired),
+            5 => Some(Self::Migrated),
             _ => None,
         }
     }
@@ -175,6 +232,10 @@ pub struct CellLease {
     pub holder: Option<NodeId>,
     /// Current lease epoch (per lease; never decreases).
     pub lease_epoch: LeaseEpoch,
+    /// The lease epoch since which the Cell's state is continuous (ADR-0003 §D3 rev 4.2, H6-11): set to the new
+    /// epoch by every grant except `GrantMigrated` (a settled planned migration keeps it). Signatures under a lease
+    /// below it are dead. Never above `lease_epoch`.
+    pub continuity_epoch: LeaseEpoch,
     /// State.
     pub state: LeaseState,
     /// Tick of the last state change.
@@ -396,6 +457,28 @@ pub enum CmCommand {
         /// Leader tick.
         tick: Tick,
     },
+    /// The holder released the Cell after a **settled** planned drain (ADR-0003 §D3 rev 4.2): state `Migrated`, so
+    /// the next `GrantMigrated` keeps the continuity.
+    ReleaseMigrated {
+        /// Cell.
+        cell: CellId,
+        /// The holder's epoch.
+        lease_epoch: LeaseEpoch,
+        /// Leader tick.
+        tick: Tick,
+    },
+    /// Grants a `Migrated` Cell to `node` at the next epoch **keeping `continuity_epoch`** (a planned migration: the
+    /// new holder restores the final checkpoint as it is), if the current epoch is `expect`.
+    GrantMigrated {
+        /// Cell.
+        cell: CellId,
+        /// New holder (a `cell-worker` node).
+        node: NodeId,
+        /// The epoch the leader saw (compare-and-set).
+        expect: LeaseEpoch,
+        /// Leader tick.
+        tick: Tick,
+    },
     /// The node's session expired: every lease it holds expires (fenced).
     ExpireNode {
         /// The node.
@@ -486,6 +569,44 @@ pub enum CmCommand {
         /// The winner's lease epoch then.
         winner_lease_epoch: LeaseEpoch,
     },
+    /// Grants fenced-lease authority partitions to the authority in this process (P4, §5.4): `only` one partition,
+    /// or all of them; each granted partition's lease epoch is bumped (above the restore floor). `partitions` (P) is
+    /// fixed by the first grant; a grant naming another P is refused.
+    FenceGrant {
+        /// P of the authority.
+        partitions: u16,
+        /// One partition, or every partition.
+        only: Option<u16>,
+    },
+    /// Appends one record to partition `partition`'s journal **only if** its lease epoch is still `lease_epoch` (the
+    /// conditional append of the authority's `JournalSink`).
+    FenceAppend {
+        /// Partition.
+        partition: u16,
+        /// The partition lease epoch the write is conditional on.
+        lease_epoch: LeaseEpoch,
+        /// The record (opaque, ≤ [`MAX_FENCE_RECORD`]).
+        record: Vec<u8>,
+    },
+    /// Drops records the authority's compaction found obsolete, under the same condition as [`Self::FenceAppend`].
+    FenceTrim {
+        /// Partition.
+        partition: u16,
+        /// The partition lease epoch the trim is conditional on.
+        lease_epoch: LeaseEpoch,
+        /// Sequence numbers to drop (≤ [`MAX_FENCE_TRIM`]; unknown ones are ignored).
+        drop: Vec<u64>,
+    },
+    /// Re-records a journal record of a restored backup (ADR-0008 §D6) into a partition never granted in this data
+    /// directory. The restored epochs lie below the restore floor, so they are never minted again.
+    FenceRestore {
+        /// P of the authority.
+        partitions: u16,
+        /// Partition.
+        partition: u16,
+        /// The record.
+        record: Vec<u8>,
+    },
 }
 
 /// The response to a [`CmCommand`].
@@ -518,6 +639,8 @@ pub enum CmResponse {
     },
     /// Refused.
     Refused(Refusal),
+    /// The sequence number of an appended fenced-lease journal record.
+    FenceSeq(u64),
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -682,6 +805,67 @@ impl Encode for CmCommand {
                 winner.encode(w)?;
                 winner_lease_epoch.encode(w)
             }
+            Self::FenceGrant { partitions, only } => {
+                w.write_u8(19)?;
+                w.write_u16(*partitions)?;
+                only.encode(w)
+            }
+            Self::FenceAppend {
+                partition,
+                lease_epoch,
+                record,
+            } => {
+                w.write_u8(20)?;
+                w.write_u16(*partition)?;
+                lease_epoch.encode(w)?;
+                w.write_bytes(record, MAX_FENCE_RECORD)
+            }
+            Self::FenceTrim {
+                partition,
+                lease_epoch,
+                drop,
+            } => {
+                w.write_u8(21)?;
+                w.write_u16(*partition)?;
+                lease_epoch.encode(w)?;
+                w.write_seq_len(drop.len(), MAX_FENCE_TRIM)?;
+                for s in drop {
+                    w.write_u64(*s)?;
+                }
+                Ok(())
+            }
+            Self::FenceRestore {
+                partitions,
+                partition,
+                record,
+            } => {
+                w.write_u8(22)?;
+                w.write_u16(*partitions)?;
+                w.write_u16(*partition)?;
+                w.write_bytes(record, MAX_FENCE_RECORD)
+            }
+            Self::ReleaseMigrated {
+                cell,
+                lease_epoch,
+                tick,
+            } => {
+                w.write_u8(23)?;
+                cell.encode(w)?;
+                lease_epoch.encode(w)?;
+                tick.encode(w)
+            }
+            Self::GrantMigrated {
+                cell,
+                node,
+                expect,
+                tick,
+            } => {
+                w.write_u8(24)?;
+                cell.encode(w)?;
+                node.encode(w)?;
+                expect.encode(w)?;
+                tick.encode(w)
+            }
         }
     }
 }
@@ -769,6 +953,45 @@ impl<'de> Decode<'de> for CmCommand {
                 winner: CellId::decode(r)?,
                 winner_lease_epoch: LeaseEpoch::decode(r)?,
             },
+            19 => Self::FenceGrant {
+                partitions: r.read_u16()?,
+                only: Option::<u16>::decode(r)?,
+            },
+            20 => Self::FenceAppend {
+                partition: r.read_u16()?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+                record: r.read_bytes(MAX_FENCE_RECORD)?.to_vec(),
+            },
+            21 => {
+                let partition = r.read_u16()?;
+                let lease_epoch = LeaseEpoch::decode(r)?;
+                let n = r.read_seq_len(MAX_FENCE_TRIM)?;
+                let mut drop = Vec::with_capacity(n.min(r.remaining()));
+                for _ in 0..n {
+                    drop.push(r.read_u64()?);
+                }
+                Self::FenceTrim {
+                    partition,
+                    lease_epoch,
+                    drop,
+                }
+            }
+            22 => Self::FenceRestore {
+                partitions: r.read_u16()?,
+                partition: r.read_u16()?,
+                record: r.read_bytes(MAX_FENCE_RECORD)?.to_vec(),
+            },
+            23 => Self::ReleaseMigrated {
+                cell: CellId::decode(r)?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+                tick: Tick::decode(r)?,
+            },
+            24 => Self::GrantMigrated {
+                cell: CellId::decode(r)?,
+                node: NodeId::decode(r)?,
+                expect: LeaseEpoch::decode(r)?,
+                tick: Tick::decode(r)?,
+            },
             _ => return Err(DecodeError::InvalidValue { what: "CmCommand" }),
         })
     }
@@ -818,6 +1041,10 @@ impl Encode for CmResponse {
                 w.write_u8(7)?;
                 w.write_u8(why.code())
             }
+            Self::FenceSeq(seq) => {
+                w.write_u8(8)?;
+                w.write_u64(*seq)
+            }
         }
     }
 }
@@ -842,6 +1069,7 @@ impl<'de> Decode<'de> for CmResponse {
                 Refusal::from_code(r.read_u8()?)
                     .ok_or(DecodeError::InvalidValue { what: "Refusal" })?,
             ),
+            8 => Self::FenceSeq(r.read_u64()?),
             _ => return Err(DecodeError::InvalidValue { what: "CmResponse" }),
         })
     }
@@ -875,6 +1103,10 @@ pub struct ConsensusState {
     fence_generation: u64,
     /// Cluster time high-water mark (W3code-1; `Tick::ZERO` = none logged yet).
     clock_mark: Tick,
+    /// The fenced-lease authority's partitions (P4; empty until the first [`CmCommand::FenceGrant`]).
+    fence: Vec<FencePartition>,
+    /// Total journal bytes over `fence` (derived).
+    fence_bytes: usize,
     // ---- not replicated state ----
     publisher: Option<watch::Sender<SharedMap>>,
     published_version: Option<u64>,
@@ -895,6 +1127,7 @@ impl PartialEq for ConsensusState {
             && self.map_version == o.map_version
             && self.fence_generation == o.fence_generation
             && self.clock_mark == o.clock_mark
+            && self.fence == o.fence
     }
 }
 
@@ -985,6 +1218,22 @@ impl ConsensusState {
     pub fn clock_mark(&self) -> Tick {
         self.clock_mark
     }
+    /// P of the fenced-lease authority (0 until its first grant).
+    pub fn fence_partition_count(&self) -> u16 {
+        u16::try_from(self.fence.len()).unwrap_or(u16::MAX)
+    }
+    /// A fenced-lease authority partition.
+    pub fn fence_partition(&self, p: u16) -> Option<&FencePartition> {
+        self.fence.get(usize::from(p))
+    }
+    /// Every fenced-lease authority partition, in partition order.
+    pub fn fence_partitions(&self) -> impl Iterator<Item = &FencePartition> {
+        self.fence.iter()
+    }
+    /// Total fenced-lease journal bytes.
+    pub fn fence_bytes(&self) -> usize {
+        self.fence_bytes
+    }
     /// The largest tick any logged record carries (enrollments, lease changes, id grants, decisions, the clock
     /// mark): the lower bound of a restarted world's timeline when its log predates clock marks.
     pub fn max_logged_tick(&self) -> Tick {
@@ -1007,6 +1256,9 @@ impl ConsensusState {
             .values()
             .map(|l| l.lease_epoch.get())
             .chain(self.partitions.iter().map(|p| p.lease_epoch.get()))
+            // Fenced-lease epochs are `partition lease epoch × 2^21 + n`: a restore floor above every authority
+            // partition's epoch makes every epoch minted after the restore exceed every epoch minted before.
+            .chain(self.fence.iter().map(|p| p.lease_epoch.get()))
             .fold(self.floors.lease_epoch, u32::max);
         CmMarks {
             entity_id_block: self
@@ -1062,6 +1314,7 @@ impl ConsensusState {
                     dilation_m: l.def.dilation_m,
                     holder: if l.state.is_held() { l.holder } else { None },
                     lease_epoch: l.lease_epoch,
+                    continuity_epoch: l.continuity_epoch,
                     state: l.state,
                 })
                 .collect(),
@@ -1088,6 +1341,20 @@ impl ConsensusState {
         }
         if !roles.iter().any(|r| rec.roles.contains(*r)) {
             return Err(Refusal::WrongRole);
+        }
+        Ok(())
+    }
+
+    /// The authority's partition table at P = `partitions` (created by the first grant or restore; P never changes).
+    fn fence_table(&mut self, partitions: u16) -> Result<(), Refusal> {
+        if partitions == 0 || partitions > MAX_FENCE_PARTITIONS {
+            return Err(Refusal::Invalid);
+        }
+        if self.fence.is_empty() {
+            self.fence = vec![FencePartition::default(); usize::from(partitions)];
+        } else if self.fence.len() != usize::from(partitions) {
+            // P is fixed at first deploy (changing it is a migration, contracts §2.5).
+            return Err(Refusal::Invalid);
         }
         Ok(())
     }
@@ -1202,6 +1469,7 @@ impl ConsensusState {
                         def,
                         holder: None,
                         lease_epoch: LeaseEpoch::ZERO,
+                        continuity_epoch: LeaseEpoch::ZERO,
                         state: LeaseState::Vacant,
                         since: Tick::ZERO,
                     },
@@ -1226,6 +1494,8 @@ impl ConsensusState {
                         def,
                         holder: None,
                         lease_epoch,
+                        // Restored state is not continuous with anything live: the next grant starts a new continuity.
+                        continuity_epoch: lease_epoch,
                         state: LeaseState::Expired,
                         since: tick,
                     },
@@ -1276,6 +1546,12 @@ impl ConsensusState {
                 node,
                 expect,
                 tick,
+            }
+            | CmCommand::GrantMigrated {
+                cell,
+                node,
+                expect,
+                tick,
             } => {
                 self.check_node(node, &[Role::CellWorker])?;
                 let current = *self.cells.get(&cell).ok_or(Refusal::UnknownCell)?;
@@ -1285,10 +1561,19 @@ impl ConsensusState {
                 if current.lease_epoch != expect {
                     return Err(Refusal::EpochMismatch);
                 }
+                // A planned migration keeps the continuity only from a settled drain (`Migrated`); every other grant
+                // (first grant, after a fence, after an unsettled release, after a cm restart) starts a new one.
+                let migrated = matches!(cmd, CmCommand::GrantMigrated { .. });
+                if migrated && current.state != LeaseState::Migrated {
+                    return Err(Refusal::Invalid);
+                }
                 let epoch = self.next_lease_epoch(current.lease_epoch)?;
                 if let Some(l) = self.cells.get_mut(&cell) {
                     l.holder = Some(node);
                     l.lease_epoch = epoch;
+                    if !migrated || l.continuity_epoch == LeaseEpoch::ZERO {
+                        l.continuity_epoch = epoch;
+                    }
                     l.state = LeaseState::Granted;
                     l.since = tick;
                 }
@@ -1307,15 +1592,20 @@ impl ConsensusState {
                 cell,
                 lease_epoch,
                 tick,
+            }
+            | CmCommand::ReleaseMigrated {
+                cell,
+                lease_epoch,
+                tick,
             } => {
                 let l = self.cells.get_mut(&cell).ok_or(Refusal::UnknownCell)?;
                 if l.lease_epoch != lease_epoch || !l.state.is_held() {
                     return Err(Refusal::EpochMismatch);
                 }
-                l.state = if matches!(cmd, CmCommand::RevokeCell { .. }) {
-                    LeaseState::Revoking
-                } else {
-                    LeaseState::Released
+                l.state = match cmd {
+                    CmCommand::RevokeCell { .. } => LeaseState::Revoking,
+                    CmCommand::ReleaseMigrated { .. } => LeaseState::Migrated,
+                    _ => LeaseState::Released,
                 };
                 l.since = tick;
                 self.bump_map();
@@ -1430,6 +1720,122 @@ impl ConsensusState {
                 self.clock_mark = self.clock_mark.max(tick);
                 Ok(CmResponse::Ok)
             }
+            CmCommand::FenceGrant { partitions, only } => {
+                if only.is_some_and(|p| p >= partitions) {
+                    return Err(Refusal::UnknownPartition);
+                }
+                self.fence_table(partitions)?;
+                let targets: Vec<usize> = match only {
+                    Some(p) => vec![usize::from(p)],
+                    None => (0..self.fence.len()).collect(),
+                };
+                let mut epochs = Vec::with_capacity(targets.len());
+                for i in &targets {
+                    let cur = self.fence.get(*i).ok_or(Refusal::UnknownPartition)?;
+                    epochs.push(self.next_lease_epoch(cur.lease_epoch)?);
+                }
+                for (i, e) in targets.iter().zip(&epochs) {
+                    if let Some(p) = self.fence.get_mut(*i) {
+                        p.lease_epoch = *e;
+                    }
+                }
+                Ok(match (only, epochs.first()) {
+                    (Some(partition), Some(lease_epoch)) => CmResponse::Partition {
+                        partition,
+                        lease_epoch: *lease_epoch,
+                    },
+                    _ => CmResponse::Ok,
+                })
+            }
+            CmCommand::FenceAppend {
+                partition,
+                lease_epoch,
+                ref record,
+            } => {
+                if record.is_empty() || record.len() > MAX_FENCE_RECORD {
+                    return Err(Refusal::Invalid);
+                }
+                let total = self.fence_bytes;
+                let p = self
+                    .fence
+                    .get_mut(usize::from(partition))
+                    .ok_or(Refusal::UnknownPartition)?;
+                if p.lease_epoch == LeaseEpoch::ZERO || p.lease_epoch != lease_epoch {
+                    return Err(Refusal::EpochMismatch);
+                }
+                let bytes = p.bytes.saturating_add(record.len());
+                if p.records.len() >= MAX_FENCE_RECORDS_PER_PARTITION
+                    || bytes > MAX_FENCE_PARTITION_BYTES
+                    || total.saturating_add(record.len()) > MAX_FENCE_BYTES
+                {
+                    return Err(Refusal::Capacity);
+                }
+                let seq = p.next_seq;
+                p.next_seq = seq.checked_add(1).ok_or(Refusal::Exhausted)?;
+                p.records.push_back((seq, record.clone()));
+                p.bytes = bytes;
+                self.fence_bytes = total.saturating_add(record.len());
+                Ok(CmResponse::FenceSeq(seq))
+            }
+            CmCommand::FenceTrim {
+                partition,
+                lease_epoch,
+                ref drop,
+            } => {
+                if drop.len() > MAX_FENCE_TRIM {
+                    return Err(Refusal::Invalid);
+                }
+                let p = self
+                    .fence
+                    .get_mut(usize::from(partition))
+                    .ok_or(Refusal::UnknownPartition)?;
+                if p.lease_epoch == LeaseEpoch::ZERO || p.lease_epoch != lease_epoch {
+                    return Err(Refusal::EpochMismatch);
+                }
+                let drop: std::collections::BTreeSet<u64> = drop.iter().copied().collect();
+                let before = p.bytes;
+                p.records.retain(|(s, _)| !drop.contains(s));
+                p.bytes = p.records.iter().map(|(_, r)| r.len()).sum();
+                self.fence_bytes = self
+                    .fence_bytes
+                    .saturating_sub(before.saturating_sub(p.bytes));
+                Ok(CmResponse::Ok)
+            }
+            CmCommand::FenceRestore {
+                partitions,
+                partition,
+                ref record,
+            } => {
+                if record.is_empty() || record.len() > MAX_FENCE_RECORD {
+                    return Err(Refusal::Invalid);
+                }
+                if partition >= partitions {
+                    return Err(Refusal::UnknownPartition);
+                }
+                self.fence_table(partitions)?;
+                let total = self.fence_bytes;
+                let p = self
+                    .fence
+                    .get_mut(usize::from(partition))
+                    .ok_or(Refusal::UnknownPartition)?;
+                if p.lease_epoch != LeaseEpoch::ZERO {
+                    // Only into a partition never granted here (a restore runs into a fresh data directory).
+                    return Err(Refusal::LeaseHeld);
+                }
+                let bytes = p.bytes.saturating_add(record.len());
+                if p.records.len() >= MAX_FENCE_RECORDS_PER_PARTITION
+                    || bytes > MAX_FENCE_PARTITION_BYTES
+                    || total.saturating_add(record.len()) > MAX_FENCE_BYTES
+                {
+                    return Err(Refusal::Capacity);
+                }
+                let seq = p.next_seq;
+                p.next_seq = seq.checked_add(1).ok_or(Refusal::Exhausted)?;
+                p.records.push_back((seq, record.clone()));
+                p.bytes = bytes;
+                self.fence_bytes = total.saturating_add(record.len());
+                Ok(CmResponse::FenceSeq(seq))
+            }
             CmCommand::Prune { before } => {
                 // An id grant stays as long as an unseen id or a fresh checkpoint record may cite it.
                 let keep = |b: &EntityIdBlock| {
@@ -1474,13 +1880,25 @@ impl ConsensusState {
 // Snapshot encoding (logical record stream)
 // ----------------------------------------------------------------------------------------------------------------
 
-/// Snapshot format: 2 adds the cluster time mark (W3code-1); format 1 snapshots still restore (mark zero).
-const STATE_FORMAT: u8 = 2;
+/// Snapshot format: 4 adds each Cell's `continuity_epoch` (ADR-0003 rev 4.2, H6-11); 3 added the fenced-lease
+/// authority journal (P4, wave 5); 2 added the cluster time mark (W3code-1). Format 1-3 snapshots still restore
+/// (mark zero; no journal; every Cell's continuity = its lease epoch, so nothing signed under an earlier lease is
+/// taken as continuous).
+const STATE_FORMAT: u8 = 4;
+const STATE_FORMAT_V3: u8 = 3;
+const STATE_FORMAT_V2: u8 = 2;
 const STATE_FORMAT_V1: u8 = 1;
 
 impl Encode for ConsensusState {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
-        w.write_u8(STATE_FORMAT)?;
+        self.encode_format(w, STATE_FORMAT)
+    }
+}
+
+impl ConsensusState {
+    /// Encodes in snapshot `format` (the current one, or an older one for the restore tests of old formats).
+    fn encode_format(&self, w: &mut Writer, format: u8) -> Result<(), EncodeError> {
+        w.write_u8(format)?;
         match &self.world {
             None => w.write_u8(0)?,
             Some(wi) => {
@@ -1505,6 +1923,9 @@ impl Encode for ConsensusState {
             l.lease_epoch.encode(w)?;
             l.state.encode(w)?;
             l.since.encode(w)?;
+            if format >= STATE_FORMAT {
+                l.continuity_epoch.encode(w)?;
+            }
         }
         w.write_seq_len(self.partitions.len(), usize::from(MAX_SERVICE_PARTITIONS))?;
         for p in &self.partitions {
@@ -1540,14 +1961,65 @@ impl Encode for ConsensusState {
         self.floors.encode(w)?;
         w.write_u64(self.map_version)?;
         w.write_u64(self.fence_generation)?;
-        self.clock_mark.encode(w)
+        if format >= STATE_FORMAT_V2 {
+            self.clock_mark.encode(w)?;
+        }
+        if format < STATE_FORMAT_V3 {
+            return Ok(());
+        }
+        w.write_seq_len(self.fence.len(), usize::from(MAX_FENCE_PARTITIONS))?;
+        for p in &self.fence {
+            p.lease_epoch.encode(w)?;
+            w.write_u64(p.next_seq)?;
+            w.write_seq_len(p.records.len(), MAX_FENCE_RECORDS_PER_PARTITION)?;
+            for (seq, rec) in &p.records {
+                w.write_u64(*seq)?;
+                w.write_bytes(rec, MAX_FENCE_RECORD)?;
+            }
+        }
+        Ok(())
     }
 }
 
 impl ConsensusState {
+    /// Decodes the fenced-lease journal (format 3): per partition its lease epoch, next sequence number and records.
+    fn decode_fence(r: &mut Reader<'_>) -> Result<(Vec<FencePartition>, usize), DecodeError> {
+        let n = r.read_seq_len(usize::from(MAX_FENCE_PARTITIONS))?;
+        let mut fence = Vec::with_capacity(n.min(r.remaining()));
+        let mut total = 0usize;
+        for _ in 0..n {
+            let lease_epoch = LeaseEpoch::decode(r)?;
+            let next_seq = r.read_u64()?;
+            let k = r.read_seq_len(MAX_FENCE_RECORDS_PER_PARTITION)?;
+            let mut records = VecDeque::with_capacity(k.min(r.remaining()));
+            let mut bytes = 0usize;
+            for _ in 0..k {
+                let seq = r.read_u64()?;
+                let rec = r.read_bytes(MAX_FENCE_RECORD)?.to_vec();
+                bytes = bytes.saturating_add(rec.len());
+                records.push_back((seq, rec));
+            }
+            total = total.saturating_add(bytes);
+            fence.push(FencePartition {
+                lease_epoch,
+                next_seq,
+                records,
+                bytes,
+            });
+        }
+        Ok((fence, total))
+    }
+
     fn decode_state(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let format = r.read_u8()?;
-        if format != STATE_FORMAT && format != STATE_FORMAT_V1 {
+        if ![
+            STATE_FORMAT,
+            STATE_FORMAT_V3,
+            STATE_FORMAT_V2,
+            STATE_FORMAT_V1,
+        ]
+        .contains(&format)
+        {
             return Err(DecodeError::InvalidValue {
                 what: "ConsensusState format",
             });
@@ -1578,12 +2050,23 @@ impl ConsensusState {
         let last_node = r.read_u32()?;
         let mut cells = BTreeMap::new();
         for _ in 0..r.read_seq_len(MAX_CELLS)? {
+            let def = CellDef::decode(r)?;
+            let holder = Option::decode(r)?;
+            let lease_epoch = LeaseEpoch::decode(r)?;
+            let state = LeaseState::decode(r)?;
+            let since = Tick::decode(r)?;
+            let continuity_epoch = if format == STATE_FORMAT {
+                LeaseEpoch::decode(r)?
+            } else {
+                lease_epoch
+            };
             let l = CellLease {
-                def: CellDef::decode(r)?,
-                holder: Option::decode(r)?,
-                lease_epoch: LeaseEpoch::decode(r)?,
-                state: LeaseState::decode(r)?,
-                since: Tick::decode(r)?,
+                def,
+                holder,
+                lease_epoch,
+                continuity_epoch,
+                state,
+                since,
             };
             if cells.insert(l.def.key.cell, l).is_some() {
                 return Err(DecodeError::InvalidValue {
@@ -1634,6 +2117,11 @@ impl ConsensusState {
         } else {
             Tick::decode(r)?
         };
+        let (fence, fence_bytes) = if format >= STATE_FORMAT_V3 {
+            Self::decode_fence(r)?
+        } else {
+            (Vec::new(), 0)
+        };
         let state = Self {
             world,
             nodes,
@@ -1648,6 +2136,8 @@ impl ConsensusState {
             map_version,
             fence_generation,
             clock_mark,
+            fence,
+            fence_bytes,
             publisher: None,
             published_version: None,
         };
@@ -1693,12 +2183,48 @@ impl ConsensusState {
         if self.cells.values().any(|l| !holder_ok(l.state, l.holder)) {
             return refuse("held cell without an enrolled, admitted holder");
         }
+        // A continuity above the lease it dates is reachable by no command (grants set it to the new epoch or keep it).
+        if self
+            .cells
+            .values()
+            .any(|l| l.continuity_epoch > l.lease_epoch)
+        {
+            return refuse("cell continuity above its lease epoch");
+        }
         if self
             .partitions
             .iter()
             .any(|p| !holder_ok(p.state, p.holder))
         {
             return refuse("held partition without an enrolled, admitted holder");
+        }
+        // The fenced-lease journal (P4): what FenceAppend/FenceRestore/FenceTrim keep. Records are non-empty and
+        // bounded, sequence numbers strictly increase and lie below the partition's next one, per-partition and
+        // total sizes stay within their caps.
+        if self.fence.len() > usize::from(MAX_FENCE_PARTITIONS) {
+            return refuse("fence partitions");
+        }
+        let mut total = 0usize;
+        for p in &self.fence {
+            let mut last: Option<u64> = None;
+            let mut bytes = 0usize;
+            for (seq, rec) in &p.records {
+                if rec.is_empty() || last.is_some_and(|l| *seq <= l) || *seq >= p.next_seq {
+                    return refuse("fence journal record");
+                }
+                last = Some(*seq);
+                bytes = bytes.saturating_add(rec.len());
+            }
+            if bytes != p.bytes
+                || bytes > MAX_FENCE_PARTITION_BYTES
+                || p.records.len() > MAX_FENCE_RECORDS_PER_PARTITION
+            {
+                return refuse("fence journal size");
+            }
+            total = total.saturating_add(bytes);
+        }
+        if total != self.fence_bytes || total > MAX_FENCE_BYTES {
+            return refuse("fence journal total size");
         }
         Ok(())
     }
@@ -1859,5 +2385,289 @@ mod tests {
         restore(&s).expect("an issued decision restores");
         s.decisions.insert(0, DecisionRecord { id: 0, ..d });
         assert!(restore(&s).is_err(), "decision id 0");
+    }
+
+    fn run_ok(s: &mut ConsensusState, c: CmCommand) -> CmResponse {
+        let r = s.apply_command(&c);
+        assert!(!matches!(r, CmResponse::Refused(_)), "{c:?} refused: {r:?}");
+        r
+    }
+
+    /// ADR-0003 §D3 rev 4.2 (`continuity_epoch`): a first grant starts a continuity; a settled planned migration
+    /// (`ReleaseMigrated` → `GrantMigrated`) keeps it; any other grant (after a release that was no settled drain, or
+    /// after a fence) starts a new one; `GrantMigrated` is refused unless the Cell is `Migrated`; and the value survives
+    /// a snapshot.
+    #[test]
+    fn continuity_survives_planned_migrations_only() {
+        let mut s = reachable();
+        let node = *s.nodes.keys().next().unwrap();
+        let c1 = CellId::new(1);
+        let lease = |s: &ConsensusState| {
+            let l = s.cell(c1).unwrap();
+            (l.lease_epoch.get(), l.continuity_epoch.get(), l.state)
+        };
+        assert_eq!(lease(&s), (1, 1, LeaseState::Granted), "first grant");
+        let grant_migrated = |s: &mut ConsensusState, expect: u32| {
+            s.apply_command(&CmCommand::GrantMigrated {
+                cell: c1,
+                node,
+                expect: LeaseEpoch::new(expect),
+                tick: Tick::new(9),
+            })
+        };
+        assert!(
+            matches!(grant_migrated(&mut s, 1), CmResponse::Refused(_)),
+            "held"
+        );
+        run_ok(
+            &mut s,
+            CmCommand::ReleaseMigrated {
+                cell: c1,
+                lease_epoch: LeaseEpoch::new(1),
+                tick: Tick::new(4),
+            },
+        );
+        assert_eq!(lease(&s), (1, 1, LeaseState::Migrated));
+        assert!(!matches!(grant_migrated(&mut s, 1), CmResponse::Refused(_)));
+        assert_eq!(lease(&s), (2, 1, LeaseState::Granted), "planned migration");
+        restore(&s).expect("restores");
+        let bytes = <ConsensusState as StateMachineCore<CmConfig>>::encode_state(&s).unwrap();
+        let mut back = ConsensusState::new();
+        <ConsensusState as StateMachineCore<CmConfig>>::restore_state(&mut back, &bytes).unwrap();
+        assert_eq!(lease(&back), (2, 1, LeaseState::Granted), "snapshot");
+        // An unsettled release: the next grant is a new continuity, and GrantMigrated is refused.
+        run_ok(
+            &mut s,
+            CmCommand::ReleaseCell {
+                cell: c1,
+                lease_epoch: LeaseEpoch::new(2),
+                tick: Tick::new(5),
+            },
+        );
+        assert!(matches!(
+            grant_migrated(&mut s, 2),
+            CmResponse::Refused(Refusal::Invalid)
+        ));
+        run_ok(
+            &mut s,
+            CmCommand::GrantCell {
+                cell: c1,
+                node,
+                expect: LeaseEpoch::new(2),
+                tick: Tick::new(6),
+            },
+        );
+        assert_eq!(lease(&s), (3, 3, LeaseState::Granted), "after a release");
+        // A fence (node session lost): the next grant is a new continuity too.
+        run_ok(
+            &mut s,
+            CmCommand::ExpireNode {
+                node,
+                tick: Tick::new(7),
+            },
+        );
+        run_ok(
+            &mut s,
+            CmCommand::GrantCell {
+                cell: c1,
+                node,
+                expect: LeaseEpoch::new(3),
+                tick: Tick::new(8),
+            },
+        );
+        assert_eq!(lease(&s), (4, 4, LeaseState::Granted), "after a fence");
+    }
+
+    /// P4 journal (wave 5): the append is conditional on the partition's current lease epoch, every grant bumps it
+    /// (above the restore floor), P is fixed by the first grant, the caps hold, and trims and restores keep the
+    /// rules.
+    #[test]
+    fn the_fence_journal_appends_only_under_the_current_partition_epoch() {
+        let mut s = reachable();
+        let append = |p: u16, e: u32, r: &[u8]| CmCommand::FenceAppend {
+            partition: p,
+            lease_epoch: LeaseEpoch::new(e),
+            record: r.to_vec(),
+        };
+        // Nothing granted yet: no partition exists.
+        assert_eq!(
+            s.apply_command(&append(0, 1, b"x")),
+            CmResponse::Refused(Refusal::UnknownPartition)
+        );
+        run_ok(
+            &mut s,
+            CmCommand::FenceGrant {
+                partitions: 4,
+                only: None,
+            },
+        );
+        assert_eq!(s.fence_partition_count(), 4);
+        assert_eq!(
+            s.apply_command(&append(1, 1, b"grant")),
+            CmResponse::FenceSeq(0)
+        );
+        assert_eq!(
+            s.apply_command(&append(1, 2, b"x")),
+            CmResponse::Refused(Refusal::EpochMismatch)
+        );
+        // A re-grant of partition 1 bumps it; the old epoch can no longer commit, the new one can.
+        assert_eq!(
+            run_ok(
+                &mut s,
+                CmCommand::FenceGrant {
+                    partitions: 4,
+                    only: Some(1),
+                },
+            ),
+            CmResponse::Partition {
+                partition: 1,
+                lease_epoch: LeaseEpoch::new(2),
+            }
+        );
+        assert_eq!(
+            s.apply_command(&append(1, 1, b"late")),
+            CmResponse::Refused(Refusal::EpochMismatch)
+        );
+        assert_eq!(
+            s.apply_command(&append(1, 2, b"next")),
+            CmResponse::FenceSeq(1)
+        );
+        // P is fixed; partitions out of range and empty or oversized records are refused.
+        for bad in [
+            CmCommand::FenceGrant {
+                partitions: 8,
+                only: None,
+            },
+            CmCommand::FenceGrant {
+                partitions: 4,
+                only: Some(4),
+            },
+            append(1, 2, b""),
+            append(1, 2, &[0u8; MAX_FENCE_RECORD + 1]),
+        ] {
+            assert!(
+                matches!(s.apply_command(&bad), CmResponse::Refused(_)),
+                "{bad:?}"
+            );
+        }
+        // Trim under the current epoch drops the named records only.
+        assert_eq!(
+            s.apply_command(&CmCommand::FenceTrim {
+                partition: 1,
+                lease_epoch: LeaseEpoch::new(1),
+                drop: vec![0],
+            }),
+            CmResponse::Refused(Refusal::EpochMismatch)
+        );
+        run_ok(
+            &mut s,
+            CmCommand::FenceTrim {
+                partition: 1,
+                lease_epoch: LeaseEpoch::new(2),
+                drop: vec![0, 77],
+            },
+        );
+        let p1 = s.fence_partition(1).unwrap();
+        assert_eq!(
+            p1.records()
+                .map(|(q, r)| (q, r.to_vec()))
+                .collect::<Vec<_>>(),
+            vec![(1, b"next".to_vec())]
+        );
+        assert_eq!((p1.bytes(), s.fence_bytes()), (4, 4));
+        // The restore floor lifts every later grant; a restore writes only into never-granted partitions.
+        run_ok(
+            &mut s,
+            CmCommand::AdvanceFloors {
+                floors: Floors {
+                    lease_epoch: 10,
+                    ..Floors::default()
+                },
+            },
+        );
+        run_ok(
+            &mut s,
+            CmCommand::FenceGrant {
+                partitions: 4,
+                only: None,
+            },
+        );
+        assert!(s.fence_partitions().all(|p| p.lease_epoch.get() >= 10));
+        assert_eq!(
+            s.apply_command(&CmCommand::FenceRestore {
+                partitions: 4,
+                partition: 0,
+                record: b"r".to_vec(),
+            }),
+            CmResponse::Refused(Refusal::LeaseHeld)
+        );
+        // The marks of a backup include the authority's epochs (restore floors above them).
+        assert!(s.backup_marks().lease_epoch >= 10);
+        // The journal survives a snapshot round trip.
+        let bytes = <ConsensusState as StateMachineCore<CmConfig>>::encode_state(&s).unwrap();
+        let mut back = ConsensusState::new();
+        <ConsensusState as StateMachineCore<CmConfig>>::restore_state(&mut back, &bytes).unwrap();
+        assert!(back == s);
+    }
+
+    /// Snapshots of format 2 (before the journal) still restore, with an empty journal; decoded journals that no
+    /// command sequence produces are refused (H3secu-1 extended to the journal).
+    #[test]
+    fn fence_journal_snapshots_restore_old_formats_and_refuse_unreachable_journals() {
+        let s = reachable();
+        let bytes = <ConsensusState as StateMachineCore<CmConfig>>::encode_state(&s).unwrap();
+        assert_eq!(bytes[0], STATE_FORMAT);
+        // Formats 2 and 3 (no continuity per Cell; 2 without the journal) still restore: every Cell's continuity is
+        // its lease epoch, which is what `reachable()` granted (a first grant starts a continuity).
+        for old in [STATE_FORMAT_V3, STATE_FORMAT_V2] {
+            let mut w = Writer::new(4096);
+            s.encode_format(&mut w, old).unwrap();
+            let mut back = ConsensusState::new();
+            <ConsensusState as StateMachineCore<CmConfig>>::restore_state(&mut back, w.as_slice())
+                .unwrap();
+            assert!(
+                back == s && back.fence_partition_count() == 0,
+                "format {old}"
+            );
+        }
+
+        let mut s = reachable();
+        run_ok(
+            &mut s,
+            CmCommand::FenceGrant {
+                partitions: 2,
+                only: None,
+            },
+        );
+        for r in [b"a".as_slice(), b"bb", b"ccc"] {
+            run_ok(
+                &mut s,
+                CmCommand::FenceAppend {
+                    partition: 0,
+                    lease_epoch: LeaseEpoch::new(1),
+                    record: r.to_vec(),
+                },
+            );
+        }
+        restore(&s).expect("a reachable journal restores");
+        let good = <ConsensusState as StateMachineCore<CmConfig>>::encode_state(&s).unwrap();
+        let tamper = |f: &dyn Fn(&mut ConsensusState)| {
+            let mut t = ConsensusState::new();
+            <ConsensusState as StateMachineCore<CmConfig>>::restore_state(&mut t, &good).unwrap();
+            f(&mut t);
+            restore(&t)
+        };
+        assert!(
+            tamper(&|t| t.fence[0].records[1].0 = 0).is_err(),
+            "sequence not increasing"
+        );
+        assert!(
+            tamper(&|t| t.fence[0].next_seq = 2).is_err(),
+            "sequence at or above next_seq"
+        );
+        assert!(
+            tamper(&|t| t.fence[0].records[0].1.clear()).is_err(),
+            "empty record"
+        );
     }
 }

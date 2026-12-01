@@ -22,7 +22,8 @@ use libfuzzer_sys::fuzz_target;
 use vn_fuzz::mac64;
 use vn_repl::{
     AuthorityChanged, AuthorityContext, AuthorityFetch, AuthorityLink, AuthorityRecord,
-    AuthorityRecordBody, AuthorityView, DecisionId, Digest32, OfferHeader, OfferSigner, Outcome,
+    AuthorityRecordBody, AuthorityView, CommittedLink, DecisionId, Digest32, OfferHeader, OfferSigner,
+    Outcome,
     Resolve, ResolveBody, Signature64, SignedOffer, ViewConfig,
 };
 use vn_types::{
@@ -116,6 +117,10 @@ impl AuthorityContext for World {
     fn verify_decision(&self, d: DecisionId, e: EntityId, c: CellId) -> bool {
         self.decisions.contains(&(d, e, c))
     }
+    fn verify_commit(&self, l: &CommittedLink) -> bool {
+        l.signer == NodeId::new(l.header.source.cell.get())
+            && l.commit == NodeKey(l.signer).sign(&l.header.commit_digest())
+    }
     fn verify_cm(&self, d: &Digest32, s: &Signature64) -> bool {
         *s == mac(CM_SECRET, d)
     }
@@ -145,10 +150,11 @@ fn transfer(
         entity: e,
         epoch: AuthorityEpoch::new(k),
         source: w.token(from),
-        target: CellId::new(to),
+        target: w.token(to),
         decision: None,
+        attempt: 1,
     }
-    .sign(&NodeKey(NodeId::new(from)));
+    .commit(&NodeKey(NodeId::new(from)));
     AuthorityChanged {
         entity: e,
         epoch: AuthorityEpoch::new(k + 1),
@@ -156,7 +162,7 @@ fn transfer(
         previous: Some(CellId::new(from)),
         position: pos,
         tick: Tick::new(tick),
-        link: AuthorityLink::Offer(offer),
+        link: AuthorityLink::Committed(offer),
     }
 }
 
@@ -280,16 +286,28 @@ fuzz_target!(|steps: Vec<Step>| {
                 let delta = u32::from(epoch_delta % 6);
                 let previous = u32::from(previous % 5);
                 let link = match link_kind % 6 {
-                    0 => AuthorityLink::Decision(DecisionId(junk)),
-                    1 => AuthorityLink::Offer(
+                    // A committed link bound to a junk decision id (H6-3: no bare decision link exists any more).
+                    0 => AuthorityLink::Committed(
                         OfferHeader {
                             entity: ent(),
                             epoch: AuthorityEpoch::new(epoch),
                             source: w.token(previous.clamp(1, 4)),
-                            target: CellId::new(BYZ),
-                            decision: None,
+                            target: w.token(BYZ),
+                            decision: Some(DecisionId(junk)),
+                            attempt: 1,
                         }
-                        .sign(&NodeKey(NodeId::new(BYZ))),
+                        .commit(&NodeKey(NodeId::new(previous.clamp(1, 4)))),
+                    ),
+                    1 => AuthorityLink::Committed(
+                        OfferHeader {
+                            entity: ent(),
+                            epoch: AuthorityEpoch::new(epoch),
+                            source: w.token(previous.clamp(1, 4)),
+                            target: w.token(BYZ),
+                            decision: None,
+                            attempt: 1,
+                        }
+                        .commit(&NodeKey(NodeId::new(BYZ))),
                     ),
                     2 => {
                         transfer(
@@ -324,17 +342,28 @@ fuzz_target!(|steps: Vec<Step>| {
                         },
                         signature: Signature64([junk as u8; 64]),
                     }),
-                    _ => AuthorityLink::Offer(SignedOffer {
-                        header: OfferHeader {
+                    // H6-2 (trace b1): the holder's genuine **Offer** signature in the Commit slot (what a refuser
+                    // holds), or a junk one.
+                    _ => {
+                        let header = OfferHeader {
                             entity: ent(),
                             epoch: AuthorityEpoch::new(epoch),
                             source: w.token(holder),
-                            target: CellId::new(BYZ),
+                            target: w.token(BYZ),
                             decision: None,
-                        },
-                        signer: NodeId::new(holder),
-                        signature: Signature64(mac64(junk, &[0u8; 32])),
-                    }),
+                            attempt: 1,
+                        };
+                        let commit = if junk % 2 == 0 {
+                            header.sign(&NodeKey(NodeId::new(holder))).signature
+                        } else {
+                            Signature64(mac64(junk, &[0u8; 32]))
+                        };
+                        AuthorityLink::Committed(CommittedLink {
+                            header,
+                            signer: NodeId::new(holder),
+                            commit,
+                        })
+                    }
                 };
                 let claim = AuthorityChanged {
                     entity: ent(),

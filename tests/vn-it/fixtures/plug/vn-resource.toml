@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Test fixture (tests/vn-it/tests/m3_plugins.rs): a Luau sim script calls the plugin-rust template plugin
+# (`acme-garage`, sdk/templates/plugin-rust) through the live server. Not an example.
+
+[resource]
+name = "test-plug"
+version = "0.1.0"
+api = "0.1"
+publisher = "test"
+schema = "schema.wit"
+
+[sides.sim]
+entry = "src/sim/main.luau"
+
+[sides.client]
+entry = "src/client/main.luau"
+
+[capabilities]
+request = ["plugin:acme-garage/garage"]

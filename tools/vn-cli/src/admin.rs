@@ -21,12 +21,14 @@
 //! [INVENTED default].
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Read/write timeout for one exchange [INVENTED].
+#[cfg(unix)]
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Row limit for `top`, `sessions` and `logs` (`vn_mgmt::proto::DEFAULT_LIMIT`).
 pub const DEFAULT_LIMIT: u32 = 100;
@@ -41,8 +43,10 @@ pub const MAX_STOP_GRACE_S: u32 = 3600;
 /// Default world directory [INVENTED].
 pub const DEFAULT_DATA_DIR: &str = "vn-data";
 
-/// Why an admin request failed.
+/// Why an admin request failed. Off Unix only [`AdminError::Usage`] and [`AdminError::Unsupported`] are constructed
+/// (no transport yet); the others are matched by callers on every platform.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum AdminError {
     /// No socket file.
     NotRunning(PathBuf),
@@ -229,6 +233,7 @@ pub fn check_reason(reason: Option<&str>) -> Result<Option<String>, AdminError> 
     }
 }
 
+#[cfg(unix)]
 fn to_value<T: Serialize>(v: &T) -> Result<Value, AdminError> {
     serde_json::to_value(v).map_err(|e| AdminError::BadResponse(e.to_string()))
 }
@@ -800,12 +805,59 @@ pub(crate) mod tests {
         use vn_mgmt::{AuditLog, MgmtServer, NoChildren, NullAuditSink, PeerPolicy, ServerConfig};
         use vn_types::{CellId, SessionId};
 
+        /// The archive bytes the backup-serving fake writes.
+        pub(crate) const FAKE_ARCHIVE: &[u8] = b"vnbak/1 fake archive for the vn backup tests";
+
         #[derive(Default)]
         pub(crate) struct Fake {
             pub(crate) kicked: Mutex<Vec<(u64, Option<String>)>>,
+            /// Some: serves `backup` by writing [`FAKE_ARCHIVE`] under `<world>/data/backups/` (vn-server's rules:
+            /// `plaintext` required, `secrets` refused). None: `backup` is unsupported (the trait default).
+            pub(crate) backup_world: Option<PathBuf>,
+            /// Report a digest that does not match the archive.
+            pub(crate) tamper: Mutex<bool>,
         }
 
         impl MgmtBackend for Fake {
+            fn backup(
+                &self,
+                req: vn_mgmt::backend::BackupRequest,
+            ) -> BoxFuture<'_, Result<vn_mgmt::backend::BackupOutcome, BackendError>> {
+                let tamper = *self.tamper.lock().unwrap();
+                let world = self.backup_world.clone();
+                Box::pin(async move {
+                    let Some(world) = world else {
+                        return Err(BackendError::Unsupported);
+                    };
+                    if req.secrets {
+                        return Err(BackendError::Refused(
+                            "secrets are never written into an unencrypted archive".into(),
+                        ));
+                    }
+                    if !req.plaintext {
+                        return Err(BackendError::Refused(
+                            "archives are not encrypted yet: pass plaintext (backups hold personal data)"
+                                .into(),
+                        ));
+                    }
+                    let file = "vnbak-fake-1.vnbak".to_owned();
+                    let dir = world.join("data/backups");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(&file), FAKE_ARCHIVE).unwrap();
+                    let digest = if tamper {
+                        crate::codec::sha256_tag(b"something else")
+                    } else {
+                        crate::codec::sha256_tag(FAKE_ARCHIVE)
+                    };
+                    Ok(vn_mgmt::backend::BackupOutcome {
+                        file,
+                        bytes: FAKE_ARCHIVE.len() as u64,
+                        sha256: digest,
+                        snapshot_unix_ms: 1,
+                    })
+                })
+            }
+
             fn status(&self) -> BoxFuture<'_, Result<StatusReport, BackendError>> {
                 Box::pin(async {
                     Ok(StatusReport {
@@ -902,6 +954,8 @@ pub(crate) mod tests {
         /// A running vn-mgmt server; dropping it shuts the server down.
         pub(crate) struct Live {
             pub(crate) path: PathBuf,
+            /// The world directory the socket lives in.
+            pub(crate) world: PathBuf,
             pub(crate) backend: Arc<Fake>,
             stop: Option<tokio::sync::oneshot::Sender<()>>,
             thread: Option<std::thread::JoinHandle<()>>,
@@ -928,10 +982,24 @@ pub(crate) mod tests {
                 .unwrap()
         }
 
+        /// A vn-mgmt server whose backend does not serve `backup`.
         pub(crate) fn start() -> Live {
+            start_backend(false)
+        }
+
+        /// A vn-mgmt server whose backend serves `backup` into the world directory ([`Live::world`]).
+        pub(crate) fn start_with_backup() -> Live {
+            start_backend(true)
+        }
+
+        fn start_backend(serves_backup: bool) -> Live {
             let dir = short_tempdir();
             let path = world_socket(dir.path());
-            let backend = Arc::new(Fake::default());
+            let world = dir.path().to_path_buf();
+            let backend = Arc::new(Fake {
+                backup_world: serves_backup.then(|| world.clone()),
+                ..Fake::default()
+            });
             let server = MgmtServer::bind(
                 ServerConfig::new(path.clone()),
                 PeerPolicy::for_world_user(Arc::new(NoChildren)),
@@ -955,6 +1023,7 @@ pub(crate) mod tests {
             });
             Live {
                 path,
+                world,
                 backend,
                 stop: Some(tx),
                 thread: Some(thread),

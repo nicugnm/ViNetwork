@@ -2,7 +2,7 @@
 // ViNetwork v0 API: client-only facilities (ADR-0004 §h client ceiling "Always").
 /// Client-side storage. Game input, HUD and natives come from the adapter's natives package
 /// (`vn:game-<adapter>@<build>`, ADR-0006 §7, [UNKNOWN] for GTA VI, Q-005), not from here.
-package vn:client@0.1.0;
+package vn:client@0.1.1;
 
 /// Per-world client storage, <= 1 MB per resource on this install (ADR-0004 §h).
 @since(version = 0.1.0)

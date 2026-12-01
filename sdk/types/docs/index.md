@@ -3,7 +3,7 @@
 
 # ViNetwork API reference
 
-Version train `0.1.0` (ADR-0006 §4). Generated from the WIT sources; one page per interface.
+Version train `0.1.1` (ADR-0006 §4). Generated from the WIT sources; one page per interface.
 
 Capabilities marked *grant* need a manifest request and an operator grant; *baseline* interfaces are available on their sides. *server-only* interfaces never reach the client world (G2).
 
@@ -20,6 +20,8 @@ Capabilities marked *grant* need a manifest request and an operator grant; *base
 | [`vn:runtime/lifecycle`](vn/runtime/lifecycle.md) | x | x | x |  | baseline | since 0.1.0 |
 | [`vn:runtime/lifecycle-dispatch`](vn/runtime/lifecycle-dispatch.md) | x | x | x |  | baseline | since 0.1.0 |
 | [`vn:runtime/eval`](vn/runtime/eval.md) |  | x | x |  | `script.eval` (grant), server-only, exclusive with `http`, first-party only | since 0.1.0 |
+| [`vn:runtime/commands`](vn/runtime/commands.md) |  |  |  |  | baseline | unstable (feature `vn-runtime-commands`) |
+| [`vn:runtime/commands-dispatch`](vn/runtime/commands-dispatch.md) |  |  |  |  | baseline | unstable (feature `vn-runtime-commands`) |
 | [`vn:events/events`](vn/events/events.md) | x | x | x |  | baseline | since 0.1.0 |
 | [`vn:events/events-dispatch`](vn/events/events-dispatch.md) | x | x | x |  | baseline | since 0.1.0 |
 | [`vn:events/cluster`](vn/events/cluster.md) |  | x | x |  | baseline, server-only | since 0.1.0 |
@@ -49,8 +51,8 @@ Capabilities marked *grant* need a manifest request and an operator grant; *base
 | [`vn:services/services-dispatch`](vn/services/services-dispatch.md) |  |  | x |  | baseline, server-only | since 0.1.0 |
 | [`vn:services/plugins`](vn/services/plugins.md) |  | x | x |  | `plugins` (grant), server-only | since 0.1.0 |
 | [`vn:client/storage`](vn/client/storage.md) | x |  |  |  | baseline | since 0.1.0 |
-| [`vn:mgmt/commands`](vn/mgmt/commands.md) | x | x | x |  | baseline | since 0.1.0 |
-| [`vn:mgmt/commands-dispatch`](vn/mgmt/commands-dispatch.md) | x | x | x |  | baseline | since 0.1.0 |
+| [`vn:mgmt/commands`](vn/mgmt/commands.md) | x | x | x |  | baseline | since 0.1.0, deprecated since 0.1.1 |
+| [`vn:mgmt/commands-dispatch`](vn/mgmt/commands-dispatch.md) | x | x | x |  | baseline | since 0.1.0, deprecated since 0.1.1 |
 | [`vn:diag/report`](vn/diag/report.md) | x |  |  |  | baseline | since 0.1.0 |
 | [`vn:spatial/query`](vn/spatial/query.md) |  | x |  |  | baseline, server-only | since 0.1.0 |
 | [`vn:spatial/areas`](vn/spatial/areas.md) |  | x |  |  | baseline, server-only | since 0.1.0 |

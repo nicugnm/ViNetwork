@@ -7,6 +7,10 @@
 //! integers, so the hot path never reads the clock. A stale registration can never kill a later entry: the flag holds
 //! the *sequence* of the entry that expired, and every entry has a new sequence.
 //!
+//! The deadlines here are wall-clock instants. On Linux the VM's interrupt confirms an expiry against the thread's
+//! CPU clock before it kills, and a preempted entry is re-registered for the CPU time it has left under a new
+//! sequence (`vm::Budget`); the overrun report below stays a wall-clock "still running" signal.
+//!
 //! Luau calls the interrupt at function calls and loop back-edges, never inside a C builtin, so an entry stuck in one
 //! long builtin (a quadratic plain `string.find`, `string.rep` of hundreds of megabytes) cannot be stopped in its
 //! thread. When an entry is still running at [`UNENFORCEABLE_FACTOR`] times its deadline, the watchdog thread calls

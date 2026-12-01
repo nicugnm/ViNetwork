@@ -3,7 +3,7 @@
 /// The login flow's owner hooks. One `connection.request` handler per world (a service method or a
 /// plugin) decides accept, deny or defer; an optional `connection.waitlist` handler orders deferred
 /// joins in a full world. Never an in-world queue (D4, J4).
-package vn:connect@0.1.0;
+package vn:connect@0.1.1;
 
 /// Identity providers are plugins (J1); `device-key` and `oidc` are built in.
 /// @vn plugin-service server-only
@@ -38,7 +38,7 @@ interface identity-provider {
 @since(version = 0.1.0)
 interface connection {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{handler, subscription};
+  use vn:types/core@0.1.1.{handler, subscription};
 
   /// Only one handler per world; refused unless world config names this resource (J3).
   /// @vn handler=fn:hooks.on-request
@@ -57,7 +57,7 @@ interface connection {
 @since(version = 0.1.0)
 interface hooks {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{player-id, time-ms};
+  use vn:types/core@0.1.1.{player-id, time-ms};
   @since(version = 0.1.0)
   use identity-provider.{claim};
 

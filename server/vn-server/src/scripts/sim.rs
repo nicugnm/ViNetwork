@@ -207,6 +207,9 @@ pub(crate) struct Sim {
     spawned: RefCell<HashMap<ResourceId, u32>>,
     state: Arc<WorldState>,
     counters: Arc<ScriptCounters>,
+    /// Recovered copies whose P4 re-check has not passed yet: scripts may not act through them (contracts P4 "a
+    /// stale entity copy never acts").
+    unverified: RefCell<std::collections::HashSet<EntityId>>,
 }
 
 impl Sim {
@@ -230,6 +233,9 @@ impl Sim {
     }
 
     fn authority(&self, e: EntityId) -> bool {
+        if self.unverified.borrow().contains(&e) {
+            return false;
+        }
         let Ok(w) = self.w.try_borrow() else {
             return false;
         };
@@ -741,6 +747,89 @@ impl vn_api::state::state::Host<CallerContext> for SimHosts {
     }
 }
 
+/// The TD5 actor binding of the sim host (P4 `vn:leases`): the acting entity of a call is the entry's entity when
+/// this worker holds its authority and the copy is not awaiting its recovered-copy re-check; every entity of M2 is in
+/// the base Space (no Space moves before the M4 placer). A holder names one entity this worker holds (no attachment
+/// groups yet: the group is the entity) or the scene members present here.
+struct SimBinding(Rc<Sim>);
+
+impl vn_services::fence_host::ActorBinding for SimBinding {
+    fn actor(&self, ctx: &CallerContext) -> Option<vn_services::fence::Actor> {
+        let e = ctx.entity()?;
+        if !self.0.authority(e) {
+            return None;
+        }
+        Some(vn_services::fence::Actor {
+            entity: e,
+            space: ctx.space().unwrap_or(vn_types::SpaceRef::BASE),
+        })
+    }
+
+    fn holder(
+        &self,
+        _ctx: &CallerContext,
+        req: &vn_api::leases::leases::Holder,
+        space: vn_types::SpaceRef,
+    ) -> Option<vn_services::fence::Holder> {
+        if space != vn_types::SpaceRef::BASE {
+            return None;
+        }
+        match (&req.entity, &req.scene) {
+            (Some(e), None) => {
+                let e = eid(e)?;
+                self.0
+                    .authority(e)
+                    .then(|| vn_services::fence::Holder::Entity {
+                        anchor: e,
+                        group: vec![e],
+                    })
+            }
+            (None, Some(members)) => {
+                let w = self.0.w.try_borrow().ok()?;
+                let present: Vec<EntityId> = members
+                    .iter()
+                    .filter_map(eid)
+                    .filter(|e| self.0.exists_locked(&w, *e))
+                    .collect();
+                (!present.is_empty())
+                    .then_some(vn_services::fence::Holder::Scene { members: present })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One recovered entity copy waiting for its P4 re-check (`Executor::arrive_recovered`).
+struct Recheck {
+    entity: EntityId,
+    cell: CellId,
+    verdict: core::pin::Pin<
+        Box<dyn core::future::Future<Output = vn_runtime_core::executor::RecoveredArrival>>,
+    >,
+}
+
+/// How long a copy waits before its re-check is asked again after `Unavailable` `[INVENTED]`.
+const RECHECK_RETRY: Duration = Duration::from_secs(1);
+
+/// What a sim executor reaches over the bus: service calls (`vn:services`) and the P4 lease authority (`vn:leases`,
+/// recovered-copy re-checks). `Default`: neither (unit tests without a cluster).
+#[derive(Default)]
+pub struct SimLinks {
+    /// The worker's bus (service calls go to the services node).
+    pub bus: Option<Bus>,
+    /// The cell manager's lease authority.
+    pub authority: Option<Arc<dyn vn_services::fence_host::AuthorityClient>>,
+}
+
+impl core::fmt::Debug for SimLinks {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SimLinks")
+            .field("bus", &self.bus.is_some())
+            .field("authority", &self.authority.is_some())
+            .finish()
+    }
+}
+
 /// The sim executor of one worker.
 pub struct SimScripts {
     exec: Executor,
@@ -751,7 +840,13 @@ pub struct SimScripts {
     /// Sim-side bundle digests loaded now.
     loaded: BTreeMap<ResourceId, [u8; 32]>,
     joined: HashMap<SessionId, PlayerId>,
-    log_tail: Option<(ResourceId, LogLevel, String)>,
+    log_cursor: super::LogCursor,
+    /// Cells seen RECOVERING (their entities are restored copies once the Cell turns ACTIVE).
+    recovering: std::collections::HashSet<CellId>,
+    /// Recovered copies whose P4 re-check is running.
+    rechecks: Vec<Recheck>,
+    /// Recovered copies to re-check again (after `Unavailable`), with when.
+    retry: Vec<(EntityId, CellId, Instant)>,
 }
 
 impl core::fmt::Debug for SimScripts {
@@ -773,7 +868,9 @@ impl SimScripts {
         clock: vn_cell_worker::driver::TickClock,
         w: Rc<RefCell<CellWorker>>,
         hub: Arc<ResourceHub>,
+        links: SimLinks,
     ) -> Self {
+        let SimLinks { bus, authority } = links;
         let sim = Rc::new(Sim {
             w,
             world,
@@ -784,14 +881,46 @@ impl SimScripts {
             spawned: RefCell::new(HashMap::new()),
             state: hub.state(),
             counters: hub.counters(),
+            unverified: RefCell::new(std::collections::HashSet::new()),
         });
         let hosts_rc = Rc::new(SimHosts(sim.clone()));
+        // P4: `vn:leases` over the cell manager's lease authority, with this worker as the TD5 actor binding.
+        let leases: Option<Rc<dyn vn_api::leases::leases::Host<CallerContext>>> =
+            authority.as_ref().map(|a| {
+                let h: Rc<dyn vn_api::leases::leases::Host<CallerContext>> =
+                    Rc::new(vn_services::fence_host::LeasesHost::new(
+                        a.clone(),
+                        Rc::new(SimBinding(sim.clone())),
+                        vn_services::fence_host::system_wall(),
+                    ));
+                h
+            });
+        // §5.2: resource service calls over the bus to the services node; plugin calls (P8) to the plugin host.
+        let calls = bus.map(|b| {
+            Rc::new(super::calls::ServiceCalls::new(
+                b,
+                vn_bus::msg::ScriptSide::Sim,
+            ))
+        });
+        let services: Option<Rc<dyn vn_api::services::services::Host<CallerContext>>> =
+            calls.clone().map(|c| {
+                let h: Rc<dyn vn_api::services::services::Host<CallerContext>> = c;
+                h
+            });
+        let plugins: Option<Rc<dyn vn_api::services::plugins::Host<CallerContext>>> =
+            calls.map(|c| {
+                let h: Rc<dyn vn_api::services::plugins::Host<CallerContext>> = c;
+                h
+            });
         let api = ApiHosts {
             players_players: Some(hosts_rc.clone()),
             entities_entities: Some(hosts_rc.clone()),
             entities_components: Some(hosts_rc.clone()),
             net_server: Some(hosts_rc.clone()),
             state_state: Some(hosts_rc),
+            leases_leases: leases,
+            services_services: services,
+            services_plugins: plugins,
             ..ApiHosts::default()
         };
         let cfg = ExecutorConfig {
@@ -834,10 +963,90 @@ impl SimScripts {
             generation: 0,
             loaded: BTreeMap::new(),
             joined: HashMap::new(),
-            log_tail: None,
+            log_cursor: super::LogCursor::default(),
+            recovering: std::collections::HashSet::new(),
+            rechecks: Vec::new(),
+            retry: Vec::new(),
         };
+        if let Some(a) = authority {
+            // P4: recovered copies are re-checked against the authority before any script sees them.
+            me.exec
+                .set_lease_recheck(Rc::new(vn_services::fence_host::AuthorityRecheck(a)));
+        }
         me.sync(None);
         me
+    }
+
+    /// P4 "a stale entity copy never acts": every entity of a Cell that turns ACTIVE after RECOVERING (a crash
+    /// recovery or a restart restored it from a checkpoint) goes through `Executor::arrive_recovered` before scripts
+    /// may act through it: `Delivered` → it may act (scripts got `entity.arrived{recovered}`); `Stale` → despawned;
+    /// `Unavailable` (the authority cannot see every lease yet) → stays unverified and is asked again.
+    fn recheck_recovered(&mut self, now: Tick) {
+        let mut arrived: Vec<(EntityId, CellId)> = Vec::new();
+        {
+            let Ok(w) = self.sim.w.try_borrow() else {
+                return;
+            };
+            for c in w.cells() {
+                match c.phase() {
+                    CellPhase::Recovering => {
+                        self.recovering.insert(c.id());
+                    }
+                    CellPhase::Active if self.recovering.remove(&c.id()) => {
+                        arrived.extend(c.entities().keys().map(|e| (*e, c.id())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let due = Instant::now();
+        let (again, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.retry)
+            .into_iter()
+            .partition(|(_, _, at)| *at <= due);
+        self.retry = later;
+        arrived.extend(again.into_iter().map(|(e, c, _)| (e, c)));
+        for (e, cell) in arrived {
+            self.sim.unverified.borrow_mut().insert(e);
+            let verdict = self.exec.arrive_recovered(e, vn_types::SpaceRef::BASE);
+            self.rechecks.push(Recheck {
+                entity: e,
+                cell,
+                verdict,
+            });
+        }
+        if self.rechecks.is_empty() {
+            return;
+        }
+        use vn_runtime_core::executor::RecoveredArrival;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut keep = Vec::with_capacity(self.rechecks.len());
+        for mut r in std::mem::take(&mut self.rechecks) {
+            match r.verdict.as_mut().poll(&mut cx) {
+                std::task::Poll::Pending => keep.push(r),
+                std::task::Poll::Ready(RecoveredArrival::Delivered) => {
+                    self.sim.unverified.borrow_mut().remove(&r.entity);
+                    tracing::debug!(worker = %self.name, entity = %r.entity, "recovered copy re-checked: it may act (P4)");
+                }
+                std::task::Poll::Ready(RecoveredArrival::Stale) => {
+                    self.sim.unverified.borrow_mut().remove(&r.entity);
+                    let gone = self
+                        .sim
+                        .w
+                        .try_borrow_mut()
+                        .is_ok_and(|mut w| w.despawn(r.cell, r.entity, now));
+                    tracing::warn!(worker = %self.name, entity = %r.entity, despawned = gone, "recovered copy is stale (a live fenced lease names another Space): despawned (P4)");
+                }
+                std::task::Poll::Ready(RecoveredArrival::Unavailable) => {
+                    tracing::info!(worker = %self.name, entity = %r.entity, "recovered copy not re-checked yet (the lease authority cannot see every lease): it stays unverified (P4)");
+                    self.retry
+                        .push((r.entity, r.cell, Instant::now() + RECHECK_RETRY));
+                }
+                std::task::Poll::Ready(RecoveredArrival::Gone) => {
+                    self.sim.unverified.borrow_mut().remove(&r.entity);
+                }
+            }
+        }
+        self.rechecks = keep;
     }
 
     /// Loads, reloads or unloads to the hub's current generation if it moved (dev hot reload, contracts §5.6).
@@ -970,6 +1179,7 @@ impl SimScripts {
         }
         self.exec.begin_scope();
         self.exec.begin_tick();
+        self.recheck_recovered(now);
         for ev in events {
             self.client_event(ev);
         }
@@ -989,12 +1199,23 @@ impl SimScripts {
             return;
         };
         let ped = self.sim.ped_of(ev.player);
+        // P6: the bound gateway's receipt travels as the bus `Receipt`; its attested record is exactly the routed
+        // payload bytes (the gateway minted over them), so the envelope scripts carry is rebuilt here. A receipt that
+        // does not fit the envelope is dropped (the handler sees none; a receipt= callee refuses the call).
+        let receipt = ev.receipt.and_then(|r| {
+            vn_receipt::ReceiptEnvelope {
+                receipt: r,
+                record: ev.payload.clone(),
+            }
+            .encode()
+            .ok()
+            .and_then(vn_runtime_core::host::Receipt::new)
+        });
         let ctx = EntryContext {
             player: Some(ev.player),
             session: Some(ev.session),
             entity: ped,
-            // TODO(M2): gateway receipts for `@vn attest` events (P6); the gateway issues none yet.
-            receipt: None,
+            receipt,
             ..EntryContext::default()
         };
         match self
@@ -1066,15 +1287,8 @@ impl SimScripts {
     }
 
     fn forward_logs(&mut self) {
-        let all = self.exec.logs();
-        let start = match &self.log_tail {
-            None => 0,
-            Some(t) => all
-                .iter()
-                .rposition(|l| l == t)
-                .map_or(0, |i| i.saturating_add(1)),
-        };
-        for (r, level, msg) in all.get(start..).unwrap_or_default() {
+        let fresh = self.log_cursor.fresh(self.exec.logs());
+        for (r, level, msg) in &fresh {
             match level {
                 LogLevel::Info => {
                     tracing::info!(target: "vn_server::script", worker = %self.name, resource = %r, "{msg}")
@@ -1086,9 +1300,6 @@ impl SimScripts {
                     tracing::error!(target: "vn_server::script", worker = %self.name, resource = %r, "{msg}")
                 }
             }
-        }
-        if let Some(l) = all.last() {
-            self.log_tail = Some(l.clone());
         }
     }
 

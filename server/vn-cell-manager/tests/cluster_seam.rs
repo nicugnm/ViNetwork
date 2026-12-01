@@ -2278,3 +2278,286 @@ async fn inproc_a_cm_log_that_cannot_append_fences_every_holder_and_holds_every_
     );
     c.shutdown().await;
 }
+
+/// W3code-8 regression: a planned migration raises no `repl.stale_lease` on honest workers. Moving clients cross the
+/// seam between the two Cells (ghosts, deltas and handoffs flow between the workers) while one Cell migrates to a
+/// worker that joined later. Before the fix the draining Cell kept publishing until it surrendered, and a receiver
+/// reported every frame of a Cell its map no longer listed (released, or not yet learned) as a stale lease.
+async fn planned_migration_raises_no_stale_lease(mode: Mode) {
+    let mut c = Cluster::build(mode, true, 1).await;
+    let a = c.worker_nodes()[0];
+    wait_live(&mut c, &[a]).await;
+    assert!(
+        c.run_until(Duration::from_secs(10), false, |c| active_cells(c, a).len()
+            == 2)
+            .await,
+        "the only worker never got both Cells"
+    );
+    c.spawn_clients(C1, 6, 110.0, 6.0).await;
+    c.spawn_clients(C2, 6, 146.0, -6.0).await;
+    c.run_until(Duration::from_secs(1), true, |_| false).await;
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    let balanced = c
+        .run_until(Duration::from_secs(25), true, |c| {
+            active_cells(c, a).len() == 1
+                && active_cells(c, b).len() == 1
+                && c.cm_bus.migrations().is_empty()
+                && c.cm_bus.owed_cells().is_empty()
+        })
+        .await;
+    assert!(balanced, "not redistributed");
+    c.run_until(Duration::from_secs(3), true, |_| false).await;
+    let stale: Vec<_> = c
+        .workers
+        .values_mut()
+        .flat_map(|w| w.w.take_events())
+        .filter(|e| e.ty == "repl.stale_lease")
+        .collect();
+    assert!(
+        c.cm_bus
+            .stats()
+            .migrations
+            .load(std::sync::atomic::Ordering::Relaxed)
+            >= 1,
+        "no migration happened"
+    );
+    assert!(
+        stale.is_empty(),
+        "stale-lease events on honest workers: {stale:?}"
+    );
+    assert_eq!(c.security_events(), 0, "bus security events");
+    assert!(c.duplicates.is_empty(), "{:?}", c.duplicates);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_planned_migration_raises_no_stale_lease_on_honest_workers() {
+    planned_migration_raises_no_stale_lease(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_planned_migration_raises_no_stale_lease_on_honest_workers() {
+    planned_migration_raises_no_stale_lease(Mode::Uds).await;
+}
+
+/// ADR-0003 §D3 rev 4.2 (`continuity_epoch`, brief §3.6/§3.9 item 4): a planned migration whose drain settled is
+/// **no fence**. The Cell moves to the new worker at the next lease epoch of the same continuity
+/// (`GrantMode::Migrate`): no `CellFenced`, no sweep, no Resolve; every entity keeps its proof; handoffs that cross
+/// the migration complete (frames and links naming the predecessor's lease serve the successor); at no point is an
+/// entity on no Cell for longer than a transfer takes, and at the end each is held exactly once. Before this change
+/// every planned migration was a release plus a sweep that fenced the lease and re-certified every entity by Resolve.
+async fn planned_migration_keeps_continuity(mode: Mode) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut c = Cluster::build(mode, true, 1).await;
+    let a = c.worker_nodes()[0];
+    wait_live(&mut c, &[a]).await;
+    assert!(
+        c.run_until(Duration::from_secs(10), false, |c| active_cells(c, a).len()
+            == 2)
+            .await,
+        "the only worker never got both Cells"
+    );
+    c.spawn_clients(C1, 6, 110.0, 6.0).await;
+    c.spawn_clients(C2, 6, 146.0, -6.0).await;
+    c.run_until(Duration::from_secs(1), true, |_| false).await;
+    let continuity_before: Vec<(CellId, u32, u32)> = [C1, C2]
+        .iter()
+        .map(|cell| {
+            c.cm.read(|s| {
+                let l = s.cell(*cell).unwrap();
+                (*cell, l.lease_epoch.get(), l.continuity_epoch.get())
+            })
+        })
+        .collect();
+    let (sweeps0, resolves0) = (
+        c.cm_bus.stats().sweeps_started.load(Relaxed),
+        c.cm_bus.stats().resolves.load(Relaxed),
+    );
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    // An entity may be on no Cell only while a transfer is in flight (a few ticks), never across the migration.
+    let mut missing: BTreeMap<EntityId, u32> = BTreeMap::new();
+    let mut worst = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let mut balanced = false;
+    while Instant::now() < deadline {
+        c.run_until(TICK, true, |_| false).await;
+        let (lost, _) = c.census();
+        missing.retain(|e, _| lost.contains(e));
+        for e in lost {
+            let n = missing.entry(e).or_insert(0);
+            *n += 1;
+            worst = worst.max(*n);
+        }
+        if active_cells(&c, a).len() == 1
+            && active_cells(&c, b).len() == 1
+            && c.cm_bus.migrations().is_empty()
+        {
+            balanced = true;
+            break;
+        }
+    }
+    assert!(balanced, "not redistributed");
+    c.run_until(Duration::from_secs(3), true, |_| false).await;
+    let (lost, dup) = c.census();
+    assert!(
+        lost.is_empty() && dup.is_empty(),
+        "lost {lost:?}, duplicated {dup:?}"
+    );
+    assert!(c.duplicates.is_empty(), "{:?}", c.duplicates);
+    assert!(
+        worst <= 30,
+        "an entity was on no Cell for {worst} ticks across the planned migration"
+    );
+    let stats = c.cm_bus.stats();
+    assert!(
+        stats.migrations_continuous.load(Relaxed) >= 1,
+        "the planned migration did not complete at the same continuity (migrations started: {})",
+        stats.migrations.load(Relaxed)
+    );
+    assert_eq!(
+        stats.sweeps_started.load(Relaxed),
+        sweeps0,
+        "a settled planned migration runs no sweep"
+    );
+    assert_eq!(
+        stats.resolves.load(Relaxed),
+        resolves0,
+        "no entity is re-certified by Resolve across a planned migration"
+    );
+    let moved: Vec<(CellId, u32, u32, u32)> = continuity_before
+        .iter()
+        .filter_map(|(cell, lease, cont)| {
+            let (l, k) = c.cm.read(|s| {
+                let x = s.cell(*cell).unwrap();
+                (x.lease_epoch.get(), x.continuity_epoch.get())
+            });
+            (l > *lease).then_some((*cell, *cont, l, k))
+        })
+        .collect();
+    assert!(!moved.is_empty(), "no Cell moved");
+    for (cell, cont, lease, now_cont) in moved {
+        assert_eq!(
+            now_cont, cont,
+            "{cell}: lease {lease} has continuity {now_cont}, its predecessor's was {cont}"
+        );
+    }
+    let stale: Vec<_> = c
+        .workers
+        .values_mut()
+        .flat_map(|w| w.w.take_events())
+        .filter(|e| e.ty.starts_with("repl."))
+        .collect();
+    assert!(stale.is_empty(), "repl events on honest workers: {stale:?}");
+    assert_eq!(c.security_events(), 0, "bus security events");
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_a_settled_planned_migration_keeps_continuity_without_a_sweep() {
+    planned_migration_keeps_continuity(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_a_settled_planned_migration_keeps_continuity_without_a_sweep() {
+    planned_migration_keeps_continuity(Mode::Uds).await;
+}
+
+/// Root cause of the vn-it two-worker-kill census "loss" (A2, wave 5): an entity created by a worker that later died
+/// lives on in a Cell that holds it **by Resolve**. A receiver that has never seen it (a neighbour Cell whose lease
+/// changed, or any first-time receiver) fetches with no anchor. The walk started at the dead creator, got no answer,
+/// and the corroboration accepted only Offer-proven (`HolderVia`) holders, so the fetch failed for ever: that
+/// neighbour refused every Offer of the entity (`not_verified`), the entity cycled OFFERING → Refused every 10 ticks
+/// at the border, and the census (1 s samples, phase-locked to that cycle) never counted it. Now the walk starts at
+/// the winner of the cell manager's own newest Resolve (ADR-0003 §D7 rev 4.2, H6-4).
+async fn unanchored_fetch_finds_a_resolve_restored_entity(mode: Mode) {
+    let mut c = Cluster::new(mode).await;
+    let nodes = c.worker_nodes();
+    let (a, b) = (nodes[0], nodes[1]);
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await,
+        "Cells never became ACTIVE on their workers"
+    );
+    // One entity, created by A (from A's id block), standing still in Cell 1.
+    c.spawn_clients(C1, 1, 50.0, 0.0).await;
+    let e = c.clients[0].entity;
+    assert!(
+        c.run_until(Duration::from_secs(12), false, |c| checkpointed_by(
+            c,
+            C1,
+            a,
+            &[e]
+        ))
+        .await,
+        "A never checkpointed the entity"
+    );
+    // A dies: its Cells are fenced and swept; the entity is restored into Cell 1 on B by a Resolve.
+    c.crash(a);
+    assert!(
+        c.run_until(Duration::from_secs(25), false, |c| {
+            c.cell_of(e) == Some(C1)
+                && c.workers[&b]
+                    .w
+                    .cell(C1)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await,
+        "the entity was not restored on B: {:?}",
+        c.holders(e)
+    );
+    let held = c.workers[&b].w.cell(C1).unwrap().token();
+    let proof = c.workers[&b].w.cell(C1).unwrap().entities()[&e].inbound;
+    assert!(
+        matches!(proof, vn_repl::InboundLink::Resolve(_)),
+        "restored by Resolve: {proof:?}"
+    );
+    // A receiver that never saw the entity (here the store, over the bus like any receiver) fetches it without an
+    // anchor; the workers keep ticking so the walk's `AuthorityQuery` is answered.
+    let link = c.nodes[&c.store_node].bus.link_to(c.cm_node).unwrap();
+    let fetch = vn_repl::AuthorityFetch {
+        entity: e,
+        anchor: None,
+        request: vn_repl::FetchId(7),
+    };
+    let meta = vn_bus::SendMeta::at(c.clock.now());
+    let h = tokio::spawn(async move { link.request(&fetch, meta, Duration::from_secs(4)).await });
+    c.run_until(Duration::from_secs(6), false, |_| h.is_finished())
+        .await;
+    let rec = match h.await.unwrap() {
+        Ok(r) => r.body,
+        Err(err) => panic!(
+            "an unanchored fetch certified nothing ({err:?}): the walk started at the dead creator and the \
+             Resolve-proven holder could not corroborate"
+        ),
+    };
+    assert_eq!(rec.holder, held, "the record names the Resolve's winner");
+    assert_eq!(rec.entity, e);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_an_unanchored_fetch_finds_an_entity_restored_by_resolve_after_its_creator_died() {
+    unanchored_fetch_finds_a_resolve_restored_entity(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_an_unanchored_fetch_finds_an_entity_restored_by_resolve_after_its_creator_died() {
+    unanchored_fetch_finds_a_resolve_restored_entity(Mode::Uds).await;
+}

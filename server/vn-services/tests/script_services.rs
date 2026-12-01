@@ -305,6 +305,7 @@ impl World {
             deadline: self.now() + Duration::from_secs(20),
             fence: None,
             receipt: None,
+            attempt: 0,
         }
     }
     /// Runs the host and the executor until `id` completes (or `rounds` pass).
@@ -731,6 +732,8 @@ fn p6_key_set_rotation_revokes_a_gateway_and_never_rolls_back() {
             fenced: false,
             receipt: None,
             binds: Vec::new(),
+            resources: vn_services::script::ResourceAcl::ANY,
+            args_path: None,
         }],
     };
     w.host.register(late).unwrap();

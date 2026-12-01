@@ -20,6 +20,9 @@ vn-repl = { workspace = true }
 vn-runtime-core = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# P6: gateway receipts for `@vn attest` events (the per-gateway Minter and the envelope).
+vn-receipt = { workspace = true }
+vn-bus = { workspace = true }
 # A3 decision links (Offer signatures by cell keys) and cell-manager signatures (Resolve, AuthorityRecord)
 ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }

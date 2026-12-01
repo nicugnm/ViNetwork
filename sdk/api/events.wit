@@ -2,13 +2,13 @@
 // ViNetwork v0 API: local resource events and cluster messages (P1, P2; ADR-0004 §d.1).
 /// Typed events. Payloads are declared records (`Schema<T>`); the host validates them against the
 /// schema (C§5.13) before any handler runs. Validation is not authorization (SR6).
-package vn:events@0.1.0;
+package vn:events@0.1.1;
 
 /// Local events: synchronous, one executor, between resources that declare the schema (P1).
 @since(version = 0.1.0)
 interface events {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{schema-id, handler, subscription};
+  use vn:types/core@0.1.1.{schema-id, handler, subscription};
 
   /// Deliver `payload` to this executor's handlers of `schema`, synchronously, in registration order.
   /// @vn typed=schema payload=payload
@@ -34,7 +34,7 @@ interface events-dispatch {
 @since(version = 0.1.0)
 interface cluster {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{schema-id, handler, subscription};
+  use vn:types/core@0.1.1.{schema-id, handler, subscription};
 
   /// Publish to every subscribed executor of this resource. Best effort, per publisher order.
   /// @vn typed=schema payload=payload

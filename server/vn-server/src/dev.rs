@@ -207,9 +207,20 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     for _ in 0..n_workers {
         worker_nodes.push(enroll(&[Role::CellWorker]).await?);
     }
+    // The services node: the resources' service sides (contracts §5.1 `service`).
+    let services_node = enroll(&[Role::Services]).await?;
+    // The plugin host (`crate::plugins`, Linux, only with approved plugins); its workers are `vn-server plugin-worker`.
+    let plugins_node = if cfg!(target_os = "linux") && !cfg.plugins.is_empty() {
+        Some(enroll(&[Role::PluginHost]).await?)
+    } else {
+        None
+    };
     tracing::info!(cells = world.cell_count(), newly_defined = defined, workers = n_workers, %cm_node, %store_node, %auth_node, %edge_node, "dev cluster: nodes enrolled");
 
-    // Buses (in-process, serialize always).
+    // Buses (in-process, serialize always). The cell manager's TD5 assignment table (which script node hosts which
+    // resource: lease calls name a resource the sender must host) is filled once the resources are known.
+    let cm_assign = Arc::new(Assignments::new());
+    let script_assign = Arc::new(roles::services::ScriptAssignment::new());
     let cm_bus = {
         let id = PeerIdentity::for_roles(cfg.world, cm_node, RoleSet::single(Role::CellManager))
             .map_err(|e| anyhow::anyhow!("identity: {e}"))?;
@@ -219,7 +230,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
             AuthzViews {
                 leases: Arc::new(cmgr.lease_view()),
                 sessions: Arc::new(DenyAll),
-                assignment: Arc::new(Assignments::new()),
+                assignment: cm_assign.clone(),
             },
             Arc::new(TracingSecuritySink),
         );
@@ -262,9 +273,48 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         )?;
         workers.push((*n, nb, mirror, sessions));
     }
+    let services_bus = node_bus(
+        cfg.world,
+        services_node,
+        RoleSet::single(Role::Services),
+        AuthzViews {
+            leases: Arc::new(MapMirror::new()),
+            sessions: Arc::new(DenyAll),
+            assignment: script_assign.clone(),
+        },
+    )?;
+    for n in &worker_nodes {
+        script_assign.add_node(*n, true);
+    }
+    script_assign.add_node(services_node, false);
+    let plugins_bus = match plugins_node {
+        Some(n) => Some((
+            n,
+            node_bus(
+                cfg.world,
+                n,
+                RoleSet::single(Role::PluginHost),
+                AuthzViews {
+                    leases: Arc::new(MapMirror::new()),
+                    sessions: Arc::new(DenyAll),
+                    assignment: script_assign.clone(),
+                },
+            )?,
+        )),
+        None => None,
+    };
     // Full mesh.
-    let mut all: Vec<&Bus> = vec![&cm_bus.bus, &store_bus.bus, &auth_bus.bus, &edge_bus.bus];
+    let mut all: Vec<&Bus> = vec![
+        &cm_bus.bus,
+        &store_bus.bus,
+        &auth_bus.bus,
+        &edge_bus.bus,
+        &services_bus.bus,
+    ];
     for (_, nb, _, _) in &workers {
+        all.push(&nb.bus);
+    }
+    if let Some((_, nb)) = &plugins_bus {
         all.push(&nb.bus);
     }
     for i in 0..all.len() {
@@ -322,6 +372,17 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     )
     .await?;
     let auth = Arc::new(AuthState::default());
+    // P6: the receipt key set under the world's attestation root (`secrets/auth/`, as in the child layout).
+    let (root, root_pub) = crate::receipts::attestation_root(&cfg.world_dir)?;
+    auth.set_receipts(crate::receipts::KeySetAuthority::new(
+        root,
+        Some(
+            cfg.world_dir
+                .join("secrets")
+                .join("auth")
+                .join(crate::receipts::VERSION_FILE),
+        ),
+    ));
     // Auth lanes (`crate::lane`, in memory here): the edge's session ends and live reports, connect-token keys.
     let (auth_lanes, auth_lanes_rx) = tokio::sync::mpsc::channel(16);
     tokio::spawn(roles::auth::run(
@@ -343,6 +404,8 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     let edge_counters = Arc::new(EdgeCounters::default());
     // The `/join` front (M2, `[front] bind`): `JoinService` with the world's identity providers; the edge accepts
     // its connect-token key next to the dev key, and `auth` checks its sessions' binds (T4).
+    // The hooks are configured while the hub's resources include a `connection.hook` resource (J3, `crate::hooks`).
+    let (script_hooks, hook_host) = crate::hooks::channel_with(crate::hooks::presence(hub.clone()));
     let front = match cfg.front_bind {
         Some(bind) => {
             let f = crate::front::start(crate::front::FrontStart {
@@ -352,7 +415,16 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
                 bind,
                 identity: &cfg.identity,
                 edge: addr,
-                hooks: crate::front::OwnerHooks::default(),
+                // J3/J4: the world's `connection.request` / `connection.waitlist` script handlers, served by the
+                // services node's executor (`crate::hooks`).
+                hooks: script_hooks.owner_hooks(),
+                receipt_keys: Some({
+                    let auth = auth.clone();
+                    Arc::new(move || {
+                        auth.with_receipts(crate::receipts::KeySetAuthority::current_bytes)
+                            .flatten()
+                    })
+                }),
                 stop: stop_rx.clone(),
             })
             .await?;
@@ -435,6 +507,102 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         })?;
         threads.push(t);
     }
+
+    // TD5 assignment: every script node hosts every world resource (each executor loads them all); refreshed after
+    // a reload adds resources.
+    {
+        let (hub, cm_assign, script_assign) =
+            (hub.clone(), cm_assign.clone(), script_assign.clone());
+        let mut nodes = worker_nodes.clone();
+        nodes.push(services_node);
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            let mut generation = u64::MAX;
+            let mut iv = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tokio::select! {
+                    _ = iv.tick() => {}
+                    _ = stop.changed() => {}
+                }
+                if *stop.borrow() {
+                    return;
+                }
+                let (g, res) = hub.current();
+                if g == generation {
+                    continue;
+                }
+                generation = g;
+                let names = res.names();
+                script_assign.set_resources(names.iter().cloned());
+                for n in &nodes {
+                    for r in &names {
+                        let _ = cm_assign.host(*n, r.clone());
+                    }
+                }
+            }
+        });
+    }
+    // The services node, on its own thread (its executor is not `Send`).
+    let services_stats = Arc::new(roles::services::ServicesStats::default());
+    {
+        let spec = roles::services::ServicesSpec {
+            node: services_node,
+            world: cfg.world,
+            cm: cm_node,
+            attestation_root: root_pub,
+            hub: hub.clone(),
+            clock,
+            authority: Some(crate::fence::bus_client(services_bus.bus.clone(), cm_node)),
+            partitions: cmgr.world().map_or(1, |w| w.service_partitions),
+            name: "services".to_owned(),
+            // P3 across restarts of the services thread's process: the store's durable key table.
+            idem: match vn_store::idem::IdemTable::open(
+                &cfg.world_dir.join("data").join("store").join("idem"),
+                vn_types::UnixMillis::now().get(),
+            ) {
+                Ok(t) => Some(crate::idem_lane::IdemClient::local(Arc::new(
+                    std::sync::Mutex::new(t),
+                ))),
+                Err(e) => anyhow::bail!("idempotency-key table: {e}"),
+            },
+        };
+        let (bus, stop, stats) = (
+            services_bus.bus.clone(),
+            stop_rx.clone(),
+            services_stats.clone(),
+        );
+        let h = handle.clone();
+        let t = std::thread::Builder::new()
+            .name("services".into())
+            .spawn(move || {
+                let _g = h.enter();
+                roles::services::run_blocking(spec, bus, stop, stats, Some(hook_host));
+            })?;
+        threads.push(t);
+    }
+    // The plugin host: native plugins in `vn-server plugin-worker` processes (dev: no sandbox, like this process).
+    #[cfg(target_os = "linux")]
+    if let Some((node, nb)) = &plugins_bus {
+        let spec = crate::plugins::NodeSpec {
+            node: *node,
+            world: cfg.world,
+            world_dir: cfg.world_dir.clone(),
+            section: cfg.plugins.clone(),
+            attestation_root: root_pub,
+            hub: Some(hub.clone()),
+            spawner: crate::plugins::dev_spawner().map_err(|e| anyhow::anyhow!(e))?,
+            authority: Some(crate::fence::bus_client(nb.bus.clone(), cm_node)),
+        };
+        let (bus, stop) = (nb.bus.clone(), stop_rx.clone());
+        let stats = Arc::new(crate::plugins::PluginsStats::default());
+        tokio::spawn(async move {
+            if let Err(e) = crate::plugins::serve(spec, bus, stop, stats).await {
+                tracing::error!(error = %e, "plugins node failed: plugin calls are not served");
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = &plugins_bus;
 
     // Management socket.
     let children: Vec<ChildStatus> = Vec::new();

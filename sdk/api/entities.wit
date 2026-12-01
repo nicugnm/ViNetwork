@@ -3,14 +3,14 @@
 /// Networked entities and their declared components. Entity state lives only in components
 /// (SR2); writes need authority (SR4, `NotAuthorityError`). No gameplay types: models are opaque
 /// adapter names ([UNKNOWN] for GTA VI, Q-005).
-package vn:entities@0.1.0;
+package vn:entities@0.1.1;
 
 /// Spawn, despawn and read or move entities on the sim side.
 /// @vn server-only
 @since(version = 0.1.0)
 interface entities {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id, player-id, vec3};
+  use vn:types/core@0.1.1.{entity-id, player-id, vec3};
 
   /// Framework entity classes; the adapter maps them to game objects.
   /// @vn open
@@ -98,7 +98,7 @@ interface entities {
 @since(version = 0.1.0)
 interface components {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id, schema-id};
+  use vn:types/core@0.1.1.{entity-id, schema-id};
   @since(version = 0.1.0)
   use entities.{entity-error};
 
@@ -127,7 +127,7 @@ interface components {
 @since(version = 0.1.0)
 interface entity-hooks {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{handler, subscription, schema-id};
+  use vn:types/core@0.1.1.{handler, subscription, schema-id};
 
   /// Restrict a hook to entities carrying a component.
   @since(version = 0.1.0)
@@ -169,9 +169,9 @@ interface entity-hooks {
 @since(version = 0.1.0)
 interface entity-dispatch {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id};
+  use vn:types/core@0.1.1.{entity-id};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{space-ref};
+  use vn:types/server@0.1.1.{space-ref};
 
   /// @vn open
   @since(version = 0.1.0)
@@ -279,7 +279,7 @@ interface entity-dispatch {
 @since(version = 0.1.0)
 interface view {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id, player-id, schema-id, vec3};
+  use vn:types/core@0.1.1.{entity-id, player-id, schema-id, vec3};
 
   /// @vn cost=cheap
   @since(version = 0.1.0)

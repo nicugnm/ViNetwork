@@ -16,8 +16,6 @@ path = "src/main.rs"
 
 [dependencies]
 vn-types = { workspace = true }
-# `vn admin`: vn_mgmt::client::MgmtClient over the 0600 management socket (contracts §5.18).
-vn-mgmt = { workspace = true }
 # `vn world init`: the per-world root CA, the intermediate in secrets/ca/ and the secrets-directory rules
 # (ADR-0001 rev 4 §8, contracts §5.7 "Secrets"); `vn build`/`vn verify`: Ed25519 operator keys from PKCS#8 PEM.
 vn-ca = { workspace = true }
@@ -44,6 +42,9 @@ ed25519-dalek = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+# `vn admin`, `vn backup`: vn_mgmt::client::MgmtClient over the 0600 management socket (contracts §5.18). Unix only:
+# off Unix `vn admin` reports the missing named-pipe transport (TODO(M2)) and needs no client.
+vn-mgmt = { workspace = true }
 # geteuid for the ownership checks of `vn world init` (same version and features as vn-ca and vn-mgmt).
 rustix = { workspace = true }
 

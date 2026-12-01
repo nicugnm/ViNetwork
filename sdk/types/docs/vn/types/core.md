@@ -85,7 +85,7 @@ export type Epoch = number
 
 ### `time-ms` (type)
 
-Milliseconds: tick-derived for `time.now`, UTC for `time.wall` (SR9).
+Milliseconds: world time (tick × 1000 / 30) for `time.now`, the UTC wall clock for `time.wall` (SR9, ADR-0012 D12).
 
 since 0.1.0 · `@vn safe-int`
 
@@ -103,7 +103,8 @@ export type TimeMs = number
 
 ### `tick` (type)
 
-Simulation tick, `floor((t - t0) * 30)` (C§2.5).
+Simulation tick: monotonic, about 30 per second of running time, skipping ahead at a whole-world restart; not
+`(wall - t0) * 30` and not a unique id (C§2.5, ADR-0012 D12).
 
 since 0.1.0 · `@vn safe-int`
 

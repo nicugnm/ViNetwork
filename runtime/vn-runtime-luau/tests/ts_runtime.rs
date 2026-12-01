@@ -258,3 +258,89 @@ fn an_abandoned_typescript_service_turn_never_continues_past_an_await() {
         core::task::Poll::Pending => panic!("a new turn was not answered: {:#?}", h.logs()),
     }
 }
+
+// ---- TypeScript connection hook (J3) ----------------------------------------------------------------------------
+
+const GATE: &str = include_str!("ts/out-service/src/service/gate.luau");
+
+/// Records what a hook's `join.defer` / `join.update` reached (the embedder's pending join).
+#[derive(Default)]
+struct JoinRec(std::sync::Mutex<Vec<String>>);
+
+impl vn_runtime_core::join::PendingJoinHost for JoinRec {
+    fn defer(&self, m: Option<vn_runtime_core::join::Message>) {
+        self.0.lock().unwrap().push(format!("defer {m:?}"));
+    }
+    fn update(&self, m: Option<vn_runtime_core::join::Message>) {
+        self.0.lock().unwrap().push(format!("update {m:?}"));
+    }
+}
+
+/// J3 (ADR-0004 rev 4.2 §d.4.1) from TypeScript: the compiled `connection.onRequest` handler gets the live
+/// `pending-join` handle (`join.defer(m)` compiles to `join:defer(m)`), defers at once, awaits 30 s and decides.
+#[test]
+fn a_typescript_connection_hook_defers_through_the_live_handle_and_decides_later() {
+    use vn_runtime_core::join::{Decision, Message, PendingJoinHost};
+    let h = harness_with(
+        Opts {
+            side: vn_runtime_core::side::Side::Service,
+            ..Opts::default()
+        },
+        None,
+    );
+    let text = "[resource]\nname = \"ts-gate\"\nversion = \"1.0.0\"\napi = \"1.0\"\n[capabilities]\nrequest = \
+                [\"connection.hook\"]\n[sides.service.gate]\nentry = \"src/service/gate.ts\"\nplacement = \"singleton\"\n";
+    let mut req = request(Manifest::parse(text).unwrap(), &[]);
+    req.bundle = Bundle::new([
+        ("src/service/gate.luau", GATE),
+        ("lualib_bundle.luau", SERVICE_LUALIB),
+    ])
+    .unwrap();
+    req.approval
+        .capabilities
+        .insert(vn_runtime_core::capability::Capability::ConnectionHook);
+    h.exec.load(req).unwrap();
+    h.step(Duration::from_millis(5));
+    h.assert_clean();
+
+    let ok = std::sync::Arc::new(JoinRec::default());
+    let old = std::sync::Arc::new(JoinRec::default());
+    let host = |r: &std::sync::Arc<JoinRec>| -> std::sync::Arc<dyn PendingJoinHost> { r.clone() };
+    let mut accepted =
+        h.exec
+            .deliver_join_request(PlayerId::new(7).unwrap(), Vec::new(), "1".into(), host(&ok));
+    let mut denied = h.exec.deliver_join_request(
+        PlayerId::new(8).unwrap(),
+        Vec::new(),
+        "0".into(),
+        host(&old),
+    );
+    h.step(Duration::from_millis(5));
+    assert!(poll_once(&mut accepted).is_pending(), "{:#?}", h.logs());
+    assert_eq!(
+        *ok.0.lock().unwrap(),
+        [format!(
+            "defer {:?}",
+            Some(Message::Text("checking player 7".into()))
+        )]
+    );
+    for _ in 0..31 {
+        h.step(Duration::from_secs(1));
+    }
+    match poll_once(&mut accepted) {
+        core::task::Poll::Ready(d) => assert_eq!(d, Some(Decision::Accept), "{:#?}", h.logs()),
+        core::task::Poll::Pending => panic!("not decided after the await: {:#?}", h.logs()),
+    }
+    match poll_once(&mut denied) {
+        core::task::Poll::Ready(d) => assert_eq!(
+            d,
+            Some(Decision::Deny(Message::Text(
+                "update your client to build 1".into()
+            )))
+        ),
+        core::task::Poll::Pending => panic!("not decided: {:#?}", h.logs()),
+    }
+    assert_eq!(ok.0.lock().unwrap().len(), 2, "defer then update");
+    assert_eq!(h.exec.live_joins(), 0);
+    h.assert_clean();
+}

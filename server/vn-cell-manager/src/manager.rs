@@ -172,6 +172,9 @@ pub struct HeartbeatAck {
     pub map_version: u64,
 }
 
+/// One authority partition's journal: `(sequence number, record bytes)` in log order ([`CellManager::fence_journal`]).
+pub type FenceJournal = Vec<(u64, Vec<u8>)>;
+
 /// The cell manager's part of a backup ([`CellManager::backup_image`]; ADR-0008 §D6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CmImage {
@@ -194,6 +197,9 @@ pub struct CmRestoreReport {
     pub id_grants: usize,
     /// Resolve decisions re-recorded.
     pub decisions: usize,
+    /// Fenced-lease journal records re-recorded (P4: live leases and cooldowns survive a restore; every epoch minted
+    /// after it exceeds the restored ones, because the floor lies above every authority partition epoch).
+    pub fence_records: usize,
     /// The restore floors now in force.
     pub floors: Floors,
     /// The tick the cluster timeline resumes beyond.
@@ -447,10 +453,28 @@ impl CellManager {
 
     async fn propose(&self, cmd: CmCommand) -> Result<CmResponse, CmError> {
         let resp = self.raft.client_write(cmd).await.map_err(raft_err)?;
+        self.await_published().await;
         match resp.data {
             CmResponse::Refused(why) => Err(CmError::Refused(why)),
             other => Ok(other),
         }
+    }
+
+    /// Waits until the published partition map has caught up with the applied state: the state machine answers a
+    /// command before it publishes (vn-storage calls `after_apply` after the responses), so without this a caller
+    /// could read the map from before its own command (seen as a flake of `leases.rs::partition_map_is_published_and_
+    /// its_version_never_goes_back` after a restart's `FenceAll`). Bounded: at most 1 s.
+    async fn await_published(&self) {
+        let want = self.sm.read(ConsensusState::map_version);
+        let mut rx = self.map_rx.clone();
+        let wait = async {
+            while rx.borrow().version < want {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), wait).await;
     }
 
     /// The world clock origin and identity.
@@ -462,6 +486,11 @@ impl CellManager {
     /// adopted epoch; never the wall clock).
     pub fn now_tick(&self) -> Tick {
         self.timeline.tick_at(self.clock.now())
+    }
+
+    /// Local monotonic time on this cell manager's clock (lease TTLs of the fenced-lease authority, P4).
+    pub fn mono_now(&self) -> Instant {
+        self.clock.now()
     }
 
     /// The cell manager's position on the world timeline (`t − t0`, µs) at local instant `at` (B8 reference).
@@ -619,6 +648,21 @@ impl CellManager {
             })
             .await?;
             report.decisions = report.decisions.saturating_add(1);
+        }
+        let parts = restored.fence_partition_count();
+        let journal: Vec<(u16, Vec<u8>)> = restored
+            .fence_partitions()
+            .zip(0u16..)
+            .flat_map(|(p, i)| p.records().map(move |(_, r)| (i, r.to_vec())))
+            .collect();
+        for (partition, record) in journal {
+            self.propose(CmCommand::FenceRestore {
+                partitions: parts,
+                partition,
+                record,
+            })
+            .await?;
+            report.fence_records = report.fence_records.saturating_add(1);
         }
         report.floors = self.read(ConsensusState::floors);
         report.resume = resume;
@@ -930,6 +974,51 @@ impl CellManager {
         self.grant_unchecked(cell, node, lease.lease_epoch).await
     }
 
+    /// Grants a `Migrated` Cell (released by a settled planned drain) to `node` at the next lease epoch, **keeping its
+    /// `continuity_epoch`** (ADR-0003 §D3 rev 4.2): the new holder restores the final checkpoint as it is, with no
+    /// sweep. Refused unless the Cell is `Migrated`.
+    pub async fn grant_cell_migrated(
+        &self,
+        cell: CellId,
+        node: NodeId,
+    ) -> Result<CellLeaseToken, CmError> {
+        self.check_grantee(node, Role::CellWorker)?;
+        if !self.is_live(node) {
+            return Err(CmError::NotLive(node));
+        }
+        if self.is_drifting(node) {
+            return Err(CmError::ClockDrift(node));
+        }
+        let lease = self
+            .sm
+            .read(|s| s.cell(cell).copied())
+            .ok_or(CmError::Refused(Refusal::UnknownCell))?;
+        if lease.state != LeaseState::Migrated {
+            return Err(CmError::Refused(Refusal::Invalid));
+        }
+        match self
+            .propose(CmCommand::GrantMigrated {
+                cell,
+                node,
+                expect: lease.lease_epoch,
+                tick: self.now_tick(),
+            })
+            .await?
+        {
+            CmResponse::Lease(t) => {
+                tracing::info!(
+                    cell = cell.get(),
+                    node = node.get(),
+                    epoch = t.lease_epoch.get(),
+                    continuity = lease.continuity_epoch.get(),
+                    "cell lease granted (planned migration, same continuity)"
+                );
+                Ok(t)
+            }
+            other => Err(CmError::Unexpected(other)),
+        }
+    }
+
     async fn grant_unchecked(
         &self,
         cell: CellId,
@@ -993,6 +1082,18 @@ impl CellManager {
     /// The holder released `token`.
     pub async fn release_cell(&self, token: CellLeaseToken) -> Result<(), CmError> {
         self.propose(CmCommand::ReleaseCell {
+            cell: token.cell,
+            lease_epoch: token.lease_epoch,
+            tick: self.now_tick(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// The holder released `token` after a **settled** planned drain: state `Migrated`, so the next
+    /// [`CellManager::grant_cell_migrated`] keeps the continuity (ADR-0003 §D3 rev 4.2).
+    pub async fn release_cell_migrated(&self, token: CellLeaseToken) -> Result<(), CmError> {
+        self.propose(CmCommand::ReleaseMigrated {
             cell: token.cell,
             lease_epoch: token.lease_epoch,
             tick: self.now_tick(),
@@ -1079,6 +1180,90 @@ impl CellManager {
             CmResponse::Partition { lease_epoch, .. } => Ok(lease_epoch),
             other => Err(CmError::Unexpected(other)),
         }
+    }
+
+    // ---- fenced-lease authority journal (P4) -----------------------------------------------------------------------
+
+    /// Grants every partition of the fenced-lease authority (P = `partitions`, fixed by the first grant) to the
+    /// authority in this process, each at a bumped lease epoch (contracts P4, §5.4). Returns the epochs, in partition
+    /// order. Every append the authority made under an earlier epoch is refused from now on.
+    pub async fn fence_grant_all(&self, partitions: u16) -> Result<Vec<LeaseEpoch>, CmError> {
+        self.propose(CmCommand::FenceGrant {
+            partitions,
+            only: None,
+        })
+        .await?;
+        Ok(self
+            .sm
+            .read(|s| s.fence_partitions().map(|p| p.lease_epoch).collect()))
+    }
+
+    /// Re-grants one authority partition at a bumped lease epoch (the authority lost it: a refused append).
+    pub async fn fence_grant(
+        &self,
+        partitions: u16,
+        partition: u16,
+    ) -> Result<LeaseEpoch, CmError> {
+        match self
+            .propose(CmCommand::FenceGrant {
+                partitions,
+                only: Some(partition),
+            })
+            .await?
+        {
+            CmResponse::Partition { lease_epoch, .. } => Ok(lease_epoch),
+            other => Err(CmError::Unexpected(other)),
+        }
+    }
+
+    /// The conditional append of the authority's journal: committed (durable, one voter: fsynced) only if
+    /// `partition` is still at `lease_epoch`. Returns the record's sequence number; `Refused(EpochMismatch)` if the
+    /// partition moved on, `Refused(Capacity)` if its journal is full.
+    pub async fn fence_append(
+        &self,
+        partition: u16,
+        lease_epoch: LeaseEpoch,
+        record: Vec<u8>,
+    ) -> Result<u64, CmError> {
+        match self
+            .propose(CmCommand::FenceAppend {
+                partition,
+                lease_epoch,
+                record,
+            })
+            .await?
+        {
+            CmResponse::FenceSeq(seq) => Ok(seq),
+            other => Err(CmError::Unexpected(other)),
+        }
+    }
+
+    /// Drops journal records the authority's compaction found obsolete (same condition as [`Self::fence_append`]).
+    pub async fn fence_trim(
+        &self,
+        partition: u16,
+        lease_epoch: LeaseEpoch,
+        drop: Vec<u64>,
+    ) -> Result<(), CmError> {
+        self.propose(CmCommand::FenceTrim {
+            partition,
+            lease_epoch,
+            drop,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// One authority partition's lease epoch and journal (records with their sequence numbers, in log order).
+    pub fn fence_journal(&self, partition: u16) -> Option<(LeaseEpoch, FenceJournal)> {
+        self.sm.read(|s| {
+            s.fence_partition(partition).map(|p| {
+                (
+                    p.lease_epoch,
+                    p.records().map(|(seq, r)| (seq, r.to_vec())).collect(),
+                )
+            })
+        })
     }
 
     // ---- EntityId blocks -----------------------------------------------------------------------------------------

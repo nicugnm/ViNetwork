@@ -44,6 +44,7 @@
 pub mod archive;
 pub mod backup;
 pub mod checkpoint;
+pub mod idem;
 pub mod partition;
 pub mod records;
 pub mod scrub;

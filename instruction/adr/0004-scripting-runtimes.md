@@ -1,7 +1,9 @@
 # ADR-0004: Scripting runtimes, sandbox, and the distributed programming model
 
-- Status: **Proposed** (revision 4, 2026-11-29). Author: runtime-architect. Reviewers: chief-architect,
+- Status: **Proposed** (revision 4.2, 2026-12-01). Author: runtime-architect. Reviewers: chief-architect,
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
+  Revision 4.2 (2026-12-01) records wave-5 rulings: J3 deferral (§d.4), world time (SR9), `mgmt.*` and
+  `mgmt.notify` (§h), P3 and service-validation M2 gates (§k); changelog at the end.
   security-engineer (T4 on §h), network-architect (§c, §d.3), scripting-engineer, gameplay-designer (§d.3).
 - Reviews: rounds 1-3 in `reviews/`. Revision 4 applies D11 and `spec/contracts.md` rev 3 and maps every r3 finding
   aimed here (changelog at the end). Proposed until the human accepts it with contracts rev 3 and acknowledges the
@@ -140,7 +142,17 @@ Rules (exercised by `vn dev --chaos-handoff`, the test harness and serialize-alw
   database behind a plugin or HTTP API, never in components, records or KV used as a ledger (a Cell crash loses up to
   C = 5 s, F6); copy-sensitive sites use fenced leases (P4); value moves carry idempotency keys and, where the owner
   requires them, receipts (P6). §e shows the pattern.
-- **SR9** `vn.time.now()` is tick time, `vn.time.wall()` the wall clock. **SR10** Luau handlers run in coroutines
+- **SR9 World time** (ADR-0012 D12, contracts §5.9). `vn.time.now()` is world time: `tick × 1000 / 30` ms of the
+  executor's current tick (sim: constant within a tick and equal on every executor; service: the executor's tick;
+  client: the session's TIMESYNC estimate, never authoritative). It is monotonic and runs at about real rate (a node
+  may slew ≤5 %), but it is **not** `wall − t0`: downtime does not count, and a whole-world restart skips it forward
+  ≈30-60 s (more after a restore), so it is neither a date nor comparable with `vn.time.wall()`. Entity timers
+  (`timers.arm`) and P4 cooldowns count world time: across a restart they keep their remaining world time (firing
+  later in wall time by the downtime), and those due inside the skipped span fire at recovery. Executor-local timers
+  (`timers.after/every`, `vn.sleep`) do not survive restarts at all (§c.3). Real-time deadlines that must survive
+  restarts, and timestamps written to KV, HTTP or owner databases, use `vn.time.wall()` (UTC, may step). Neither the
+  tick nor `now()` is a unique id or a cross-restart ordering key (ADR-0012 N6): use `vn.callId()` or
+  `vn.durableKey(...)`. The SDK carries the exact text of the revision 4.2 changelog. **SR10** Luau handlers run in coroutines
   (`vn.sleep`, `vn.spawn`); TS awaits host promises; microtasks are charged to the entry.
 - **SR11 VM fault rule (A6).** When a Cell tick or service turn faults, or a host function panics under an entry,
   every VM that ran in it is **tainted** and replaced through `resource.start`, then `entity.arrived{reason:
@@ -188,7 +200,7 @@ Base-Space rules (it is world-wide): `net.emitSpace` on it is refused (use `net.
 | Services | `services.keyed(S, key)`, `services.singleton(S)` | async, at-least-once, one CallId, `callers` ACL, SR5 |
 | State, queries | components (`replicate=owner` default), `attrs` (≤4 KB); `vn.state.*`; `world.query(space, ...)` | components server-write only; no world-wide player list on `sim` |
 | Cluster messages | `cluster.publish(S, v)`, `cluster.subscribe(S, fn)` | at-most-once, rate-limited |
-| Commands, config | `commands.register(name, { side, permission, args })`; `[config]` typed entries, `config.get` | permissions are world-config grants (RBAC with ADR-0007) |
+| Commands, config | `commands.register(name, { side, permission, args })`; `[config]` typed entries, `config.get` | permissions are owner policy in world config, not management RBAC (ADR-0007 delta 16); commands never reach management operations |
 
 #### d.2 Generic primitives (C§5.3)
 | Primitive | API | Rules |
@@ -219,15 +231,57 @@ nested KV write is refused, the outer effect lands within the deadline or not at
 | `instances.create(opts)`, `instances.move(e, inst)`, `instances.moveComponent(e, inst)`, `world.teleport(e, pos, space?)` | sim, service | L11: `instances.create` (quota); `instances.move` (+ `.others` beyond the acting player's ped and attachment group); locked entities fail with `LockedError` except via the audited `.locked` whole-component move |
 
 #### d.4 Identity and connection (C§5.20)
-- One handler per world (service method or plugin, named in world config): `connection.onRequest(async (req) => ...)`
-  gets `req.player`, `req.claims` (per `identity.claims`; IPs only with `identity.ip`) and `req.build`; it returns
-  `accept()` or `deny(message)`, or calls `req.defer(message)` and `req.update(message | card)` and decides within 5 min
-  [INVENTED]. Messages are text ≤512 B or a card checked against the client core's schema (no HTML or script). A hook
-  that throws or exceeds 20 s denies with a retry message unless the owner set `fail = open` (J3).
+- One handler per world (service-side resource or plugin, named in world config):
+  `connection.onRequest(async (player, claims, build, join) => ...)` (claims per `identity.claims`; IPs only with
+  `identity.ip`) returns `{ tag: "accept" }` or `{ tag: "deny", val: message }`; `join.defer(message)` and
+  `join.update(message)` defer the join, which must then be decided within 5 min [INVENTED] (§d.4.1). Messages are
+  text ≤512 B or a card checked against the client core's schema (no HTML or script). A hook that throws or misses its
+  deadline denies with a retry message unless the owner set `fail = open` (J3, with threat-model F-1's
+  recently-accepted rule).
 - `connection.onWaitlist((entry) => rank)` orders deferred joins in a full world (reservation ≤60 s); without it a full
   world answers `world_full` with retry (J4, Q-026 default). Identity providers are plugins implementing
   `vn:connect/identity-provider`; `device-key` and `oidc` are built in (J1). Bans, whitelists and priority are owner
   policy in these hooks; `sessions.kick` (audited) is the only framework sanction (J5).
+
+**d.4.1 J3 deferral (`pending-join`, revision 4.2).** WIT unchanged (`sdk/api/connect.wit`, ADR-0006 §3a):
+`resource pending-join { defer: func(m: message); update: func(m: message); }` and `on-request: async func(player:
+player-id, claims: list<claim>, build: string, join: borrow<pending-join>) -> decision`. Generated surface (already in `sdk/types`): TS
+`join: PendingJoin` with methods `join.defer(m)`, `join.update(m)`; Luau `join:defer(m)`, `join:update(m)`; plugins (M3) get a `vn_pending_join*` with `defer`/`update` entries in `vn_plugin.h`.
+- **Handle.** The dispatcher passes a live handle (never `nil`), valid from the call until the handler returns or
+  fails; it is a `borrow`, so `close()`/`dispose()` is a no-op and storing it past the handler is useless: calls after
+  the decision, the deadline or a VM restart are ignored and logged once (`auth.hook_error`, rule J3). Neither call
+  yields or returns anything.
+- **Semantics.** The first `defer` or `update` moves the join to *deferred* (they differ only in name; later calls
+  replace the message). Updates coalesce, latest wins: the client sees the newest message at its next `/join/poll`
+  (long polls ≤20 s), so no rate limit applies beyond the entry's CPU budget. An invalid message (empty, >512 B,
+  control characters, a card failing the schema, or any card before the card schema ships) is replaced by the default
+  text, never refused, and logged.
+- **Deadlines.** Undeferred: 20 s from the hook's start. Deferred: 5 min [INVENTED] (`connection.max_deferral_s`, ≤
+  600) from the hook's start, not from the `defer` call. The hook runs as a **hook entry** on the service executor, one
+  coroutine per join: it does not hold a service activation (§c, C§5.4 one-turn-per-key does not apply), and the
+  C§5.2 20 s call deadline is replaced by these two; the 250 ms CPU-per-entry budget applies per resumption (C§5.10).
+  The hook is **at-most-once** per join: a timeout, throw, VM taint (SR11) or executor restart ends it under the fail
+  policy and it is never re-run.
+- **Capacity (J2/J4 interplay).** Capacity (step 3) runs before the hook (step 4). An undeferred hook keeps the
+  step-3 reservation (20 s < its 60 s TTL). On deferral `auth` **releases** the reservation at once, so deferred
+  joins never pin slots; when the hook accepts, step 3 runs again with the join's original arrival time as `since`:
+  a free slot admits, a full world with an `on-waitlist` hook re-enters the wait-list (the client then sees its
+  position, the 60 s reservation applies on admission), and a full world without one answers `world_full` with
+  `retry_after`. A deny or failure never re-enters capacity.
+- **What the client sees.** `/join` answers *pending* after ≤2 s; `/join/poll` returns `deferred{message}`, then
+  `waiting{position}` if it re-enters the wait-list, then `admitted` or `denied{reason, message}`. A client that stops
+  polling does not cancel the hook (abandonment is not signalled to scripts in M2); an admitted outcome nobody
+  collects within the front's result TTL (60 s) releases its reservation.
+- **Limits.** Deferred joins count against `front`'s in-flight cap (wait-list bound + 2,048 [INVENTED]); beyond it
+  new joins answer `unavailable`. The hook's coroutines are charged to the hook resource's memory budget. Per-IP and
+  per-account issuance caps (T8) run before the hook, so clients cannot multiply deferrals cheaply.
+- **Failure modes** (all logged with rule J3): throw or panic → fail policy; deadline → fail policy (closed: deny
+  with the retry message; open: admit only accounts the hook accepted recently, F-1); hook resource stopped or
+  reloaded mid-deferral → as a throw; services child down at step 4 → as a timeout after 20 s.
+- **M2 tests (R1/I1):** defer then accept after 30 s admits; update after the decision is ignored; defer then silence
+  hits the 5 min deadline under both fail policies; a deferral releases the reservation and an accept in a full world
+  with a wait-list hook re-enters it with the original `since`; two concurrent deferred joins on one singleton-hosted
+  hook do not block each other; an invalid card is replaced by the default text.
 
 ### e) Non-normative example: an economy on an owner's DB plugin (C§1 F4, F6)
 The owner's plugin `acme-bank` (any database; schemas in ADR-0006 §3b) runs each method as one transaction: insert the
@@ -318,7 +372,8 @@ cache MAC'd per entry under a per-install key. Hostile-source compile and run is
 | `leases`, `links.set`, `links.others`, `locks.set`, `placement.hints`; `instances.create`, `instances.move`, `.others`, `.locked` (audited), `world.teleport` | §d.2-§d.3, each with quotas and per-target rate limits |
 | `connection.hook`, `identity.claims`, `identity.ip`, `identity.account`, `sessions.kick` | J1-J5; audited |
 | `luau.native` | native codegen, server only |
-| `mgmt.*` | not generated until ADR-0007 is accepted (RES-15); until then `vn admin` only |
+| `mgmt.*` | **never generated** (ADR-0007 §D5, delta 16): no script world imports a management operation; operators use `vn admin` and the ADR-0007 API; in-game moderation uses `sessions.kick`, `instances.move`, `world.teleport` |
+| `mgmt.notify` | the one management-related script capability (ADR-0007 §D6): a **service-side** handler `audit.onNotify(fn)` (WIT `vn:runtime/mgmt-notify`, ADR-0006 §11) receives the audit record minus `detail` for R3 ops, credential changes, recovery use and owner-tier ops; one handler per world named in world config (or a plugin, M3, or a webhook configured in `mgmt`); delivery is a cursor over the audit chain: ordered by `seq`, at-least-once (dedupe on `seq`), resumes after restarts, retried ≤24 h [INVENTED] then skipped with a `mgmt.notify_dropped` audit record; detection only, the handler cannot veto or delay an op; an escalation grant (approval record in production); lands with the ADR-0007 slice that emits these records, not M2 |
 | filesystem, processes, sockets | no API exists |
 
 **Client ceiling** (C§5.12; classes [INVENTED] until ADR-0005), compiled into `vn-client-core`, raised only by a
@@ -357,7 +412,10 @@ a view talks only to its own resource's client side.
 - **M2 exit:** the freeroam sample (sim, service, client) in Luau and TS; reload < 1 s; hostile-client fuzz clean;
   client ceiling enforced on the mock natives classes; TP1-TP10 merged; differential, reproducibility, attestation and
   SR11 tests green; the primitives conformance of ADR-0006 §8 incl. RES-5 and RES-14; §e green against an HTTP mock
-  backend; Luau fuzzing running; §b.5 (a) measured. **M3:** plugins (P8), §e on its sample DB plugin, `vn-luau-dap`.
+  backend; Luau fuzzing running; §b.5 (a) measured; **P3 never-twice across a services-child restart and a partition
+  handoff** and **generated validation of every service call's arguments** (revision 4.2, item H2). **M3:** plugins
+  (P8), §e on its sample DB plugin, `vn-luau-dap`, full ≥24 h durable CallId results for services, service result
+  validation.
   **M4:** the layer API leaves `vn-layers`.
 
 ## Consequences
@@ -397,3 +455,52 @@ DB-backed `world` scope → record authority + KV; `http:fetch` → P7 `http`; p
 
 Not aimed here: RED-1, RED-2, RED-6, RED-7, RED-9 to RED-16, RED-18, RED-19; SEC-5 to SEC-7, SEC-12 to SEC-15, SEC-19
 to SEC-23. RED-9's threat model gates this ADR's sign-off.
+
+## Revision 4.2 — 2026-12-01
+Wave-5 rulings (runtime-architect; routed from `handoff/wave4/integration-needs.md`; report
+`handoff/wave5/RA-rulings.md`). Contract deltas are listed there; `contracts.md` is not edited here.
+
+| Item | Ruling |
+|---|---|
+| J3 deferral (H1b) | §d.4 reworded to the generated handler shape; new §d.4.1: live `borrow` handle, coalescing updates, 20 s / 5 min deadlines from the hook's start, hook entries outside the activation lock and the 20 s call deadline, at-most-once, **deferral releases the capacity reservation and an accept re-runs step 3 with the original `since`**, client view, limits, failure modes, M2 tests |
+| ADR-0007 delta 16 | §h `mgmt.*` → never generated; `mgmt.notify` row; §d.1 commands are owner policy, not management RBAC |
+| ADR-0012 D12 / F11 | SR9 rewritten (world time); SDK text below |
+| H2 limits | §k: P3 never-twice across restarts and handoffs and service-argument validation are M2 exit; 24 h durable CallId results and result validation M3 (rules below) |
+
+**P3 for resource services at M2** (H2 limit 1). Required for M2 exit, because P3 is a safety contract and the §e
+test injects crashes: (a) a retry (attempt ≥1, carried in the call envelope) of a CallId unknown to the activation is
+refused `BehindDedupeWatermark` (not retryable), so a restart or partition handoff can refuse a retry but never runs
+it twice (no wall clock involved, ADR-0012 T13); (b) calls whose `idem` is not their CallId (`vn.durableKey`, owner
+keys) are recorded in the store's per-resource dedupe records (ADR-0008 §D7, same table and quota as KV) before the
+result is acknowledged, ≥24 h; a full table **refuses** new keyed calls (`unavailable`) instead of evicting records
+younger than 24 h. Deferred to M3: durable storage of CallId results so a retry after a restart gets the stored
+result instead of a refusal (liveness only; the 10 min in-memory table plus (a) is safe), and the 24 h CallId
+retention. Reason: the 20 s deadline bounds CallId retries, so only durable keys need durable records at M2.
+
+**Service-argument validation** (H2 limit 2). Required for M2 exit: the service runtime runs the generated ADR-0006
+§8 validators on every service call's arguments (shape, size, UTF-8, cases, `range`, `max-len`, finiteness) before
+the turn and before `receipt-bind` compares them; failures answer `invalid-arguments`. Reason: callers are other
+resources, treated as hostile (AGENTS.md rule 6), and `receipt-bind` is only sound on validated values; the
+validators already exist for events, so the cost is wiring. Declarations come from the bundle's IR fragment that
+`vn build` emits (ADR-0006 revision 4.2), retiring `services.json`. Service **result** validation moves to M3 with
+plugin results (the caller chose its dependency; lower risk).
+
+**SDK text (F11; R1 puts it verbatim in the `vn:runtime/time` doc comments, the generated `.d.ts`/`.d.luau` and the
+docs guide "Time").**
+
+> `vn.time.now()` returns **world time** in milliseconds: the current tick × 1000 / 30. On the server every script
+> that runs in the same tick sees the same value; on clients it is the session's estimate and is not authoritative.
+> World time never runs backwards and advances at about real speed, but it is **not a clock**: it does not advance
+> while the world is down, and a whole-world restart moves it forward by about 30-60 seconds (more after restoring a
+> backup). Do not turn it into a date, do not compare it with `vn.time.wall()`, and do not use it (or the tick) as a
+> unique id; use `vn.callId()` or `vn.durableKey(...)`.
+>
+> Entity timers (`timers.arm`) and lease cooldowns count world time. If the world restarts while one is pending, it
+> keeps its remaining world time, so it fires later in real time by however long the world was down; timers that
+> were due during the skipped seconds fire as soon as the world is back. `timers.after`, `timers.every` and
+> `vn.sleep` belong to the running script and are gone after any restart, reload or move.
+>
+> `vn.time.wall()` returns the UTC wall clock in milliseconds. Use it for anything that must hold in real time across
+> restarts (a ban that ends at a given hour, a daily reward) and for every timestamp you store in KV, send over HTTP or
+> write to your database. The wall clock can step when the host's clock is corrected, so do not use it to measure
+> short intervals; use `vn.time.now()` for that.

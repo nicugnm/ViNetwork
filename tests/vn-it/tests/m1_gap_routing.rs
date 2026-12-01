@@ -178,7 +178,8 @@ async fn gap_routing(mode: Mode) {
     );
     assert_eq!(
         c.routes.misrouted, 0,
-        "every gateway-routed update reached a holder"
+        "every gateway-routed update reached a holder: {:#?}",
+        c.misroutes
     );
     // The updates the gateway routed after the gap are applied at C1: the record follows the client.
     let sent_seq = c.clients[0].seq;

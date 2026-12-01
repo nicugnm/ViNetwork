@@ -70,11 +70,12 @@ pub fn mem_world(resources: &[DevResource]) -> (MemFetch, Vec<SignedResource>) {
     (mem, out)
 }
 
-/// Script host config trusting the test signer.
+/// Script host config trusting the test signer (a player's host: no dev flag).
 pub fn scripts_config(fetch: Option<MemFetch>) -> ScriptsConfig {
     ScriptsConfig {
         trusted_manifest_keys: vec![signer().public_key()],
         tls_roots_pem: None,
+        allow_private_dev_origins: false,
         cache_dir: None,
         world_id: WorldId::new(DEV_WORLD_ID),
         world_name: "test world".into(),
@@ -150,6 +151,36 @@ fn client_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 2], 50_000))
 }
 
+/// A connect token for `server` sealed under `key` the way `auth` seals one (`vn_net::crypto::generate_connect_token`,
+/// the dev world's user data), created one second after the server's start (the netcode 1.03 restart rule).
+fn auth_token(key: [u8; 32], start_unix: u64, server: SocketAddr, session: u64) -> Vec<u8> {
+    use rand::SeedableRng;
+    use vn_net::crypto::{ConnectTokenParams, Key, generate_connect_token};
+    use vn_proto::netcode::{AddressList, VnUserData};
+    let user = VnUserData {
+        world_id: WorldId::new(DEV_WORLD_ID),
+        session_id: vn_types::SessionId::new(session).unwrap(),
+        proto_minor: vn_proto::PROTOCOL_MINOR,
+        group: 0,
+    };
+    let create = start_unix + 1;
+    let params = ConnectTokenParams {
+        protocol_id: vn_proto::PROTOCOL_ID,
+        create_timestamp: create,
+        expire_timestamp: create + 30,
+        timeout_seconds: 10,
+        client_id: session,
+        server_addresses: AddressList::new(vec![server]).unwrap(),
+        user_data: user.encode(),
+    };
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x5EED);
+    generate_connect_token(&Key::from_bytes(key), &params, &mut rng)
+        .unwrap()
+        .encode()
+        .unwrap()
+        .to_vec()
+}
+
 impl Rig {
     /// Scripts only (no session): the host calls `ClientScripts` directly.
     pub fn new(adapter_config: &str, cfg: ScriptsConfig) -> Rig {
@@ -158,10 +189,26 @@ impl Rig {
 
     /// A client core in session with the dev-server double, scripts pumped through `ClientScripts::pump`.
     pub fn with_server(adapter_config: &str, cfg: ScriptsConfig, server: DevServerConfig) -> Rig {
-        Rig::build(adapter_config, cfg, Some(server))
+        Rig::build(adapter_config, cfg, Some((server, server_addr())))
     }
 
-    fn build(adapter_config: &str, cfg: ScriptsConfig, server: Option<DevServerConfig>) -> Rig {
+    /// As [`Rig::with_server`], with the dev-server double answering at `at` on the in-memory network (e.g. a public
+    /// address: a world on the internet that announces the dev profile in `Welcome`, as the double always does).
+    /// Dev tokens are loopback-only, so the token is sealed the way `auth` seals one (same key, same user data).
+    pub fn with_server_at(
+        adapter_config: &str,
+        cfg: ScriptsConfig,
+        server: DevServerConfig,
+        at: SocketAddr,
+    ) -> Rig {
+        Rig::build(adapter_config, cfg, Some((server, at)))
+    }
+
+    fn build(
+        adapter_config: &str,
+        cfg: ScriptsConfig,
+        server: Option<(DevServerConfig, SocketAddr)>,
+    ) -> Rig {
         let api = mock_table();
         let ci = vn_adapter_create_info {
             seed: 7,
@@ -177,12 +224,18 @@ impl Rig {
         let scripts = ClientScripts::new(cfg).unwrap();
         let (core, net, session) = match server {
             None => (None, None, 0),
-            Some(server_cfg) => {
+            Some((server_cfg, at)) => {
                 let net = MemNet::new();
-                let srv_io = net.endpoint(server_addr());
+                let srv_io = net.endpoint(at);
                 let cli = net.endpoint(client_addr());
-                let mut server = DevServer::new(server_cfg, server_addr(), 0).unwrap();
-                let (token, session) = server.mint_token(0).unwrap();
+                let (token_key, start_unix) = (server_cfg.token_key, server_cfg.start_unix);
+                let mut server = DevServer::new(server_cfg, at, 0).unwrap();
+                let (token, session) = if at.ip().is_loopback() {
+                    let (t, s) = server.mint_token(0).unwrap();
+                    (t.to_vec(), s)
+                } else {
+                    (auth_token(token_key, start_unix, at, 1), 1)
+                };
                 let mut core = ClientCore::new(CoreConfig {
                     client_build: "scripts-test".into(),
                     rng_seed: Some(3),

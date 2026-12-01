@@ -2,7 +2,7 @@
 // ViNetwork v0 API: visibility-bounded queries, area sets and Spaces (V5, V6, SR1, SR12; C§2.1).
 /// Geography for scripts: area sets with `area.enter`/`area.leave`, visibility-bounded queries, and
 /// logical Spaces. Cells, Region-layers and AuthSpaceIds are invisible (L10, SR1).
-package vn:spatial@0.1.0;
+package vn:spatial@0.1.1;
 
 /// Visibility-bounded queries (V6): `near` reaches only what is mutually visible with the origin;
 /// `in-radius` takes an explicit Space. Geometric fan-out is forbidden.
@@ -10,11 +10,11 @@ package vn:spatial@0.1.0;
 @since(version = 0.1.0)
 interface query {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id, vec3};
+  use vn:types/core@0.1.1.{entity-id, vec3};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{space-ref};
+  use vn:types/server@0.1.1.{space-ref};
   @since(version = 0.1.0)
-  use vn:entities/entities@0.1.0.{entity-kind};
+  use vn:entities/entities@0.1.1.{entity-kind};
 
   /// @vn options
   @since(version = 0.1.0)
@@ -42,9 +42,9 @@ interface query {
 @since(version = 0.1.0)
 interface areas {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id, vec3, handler, subscription};
+  use vn:types/core@0.1.1.{entity-id, vec3, handler, subscription};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{area-set};
+  use vn:types/server@0.1.1.{area-set};
 
   /// Static geometry only: is `e` within `radius` of an area of `set` (ADR-0004 §e)?
   /// @vn cost=cheap
@@ -77,9 +77,9 @@ interface areas {
 @since(version = 0.1.0)
 interface areas-dispatch {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id};
+  use vn:types/core@0.1.1.{entity-id};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{area-set};
+  use vn:types/server@0.1.1.{area-set};
 
   @since(version = 0.1.0)
   record area-event {
@@ -99,9 +99,9 @@ interface areas-dispatch {
 @since(version = 0.1.0)
 interface spaces {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id, handler, subscription};
+  use vn:types/core@0.1.1.{entity-id, handler, subscription};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{space-ref};
+  use vn:types/server@0.1.1.{space-ref};
 
   /// The base Space (id 1).
   /// @vn cost=cheap
@@ -124,9 +124,9 @@ interface spaces {
 @since(version = 0.1.0)
 interface spaces-dispatch {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{time-ms};
+  use vn:types/core@0.1.1.{time-ms};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{space-ref};
+  use vn:types/server@0.1.1.{space-ref};
 
   @since(version = 0.1.0)
   record space-closing {

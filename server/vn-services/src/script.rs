@@ -40,7 +40,7 @@ use vn_receipt::{Expect, ReceiptEnvelope, ReceiptError, Verifier, VerifierConfig
 use vn_runtime_core::executor::{EntryContext, Executor};
 use vn_runtime_core::host::{Attested, Receipt};
 use vn_runtime_core::manifest::{Manifest, Placement};
-use vn_runtime_core::receipt::{Bind, check_binds_wire, parse_binds};
+use vn_runtime_core::receipt::{Bind, BindSubjects, check_binds_wire_with, parse_binds};
 use vn_runtime_core::vn_api::services::call::CallError;
 use vn_runtime_core::vn_api::services::services_dispatch::Dispatch as _;
 use vn_runtime_core::vn_api::support::{HostFuture, Val};
@@ -78,6 +78,51 @@ pub struct MethodDecl {
     pub receipt: Option<String>,
     /// `receipt-bind(...)`.
     pub binds: Vec<Bind>,
+    /// Which calling resources the method admits (`callers=`, ADR-0006 §2), checked by [`ScriptServices`] against
+    /// the caller's resource (TD5-bound by the bus) for sim and service callers. `services.json` declarations carry
+    /// no resource ACL ([`ResourceAcl::ANY`]).
+    pub resources: ResourceAcl,
+    /// The IR function path (`<ns>:<pkg>/<iface>#<fn>`) whose parameters validate the call's arguments before the
+    /// turn (`schema.json`); `None` for `services.json` declarations, which carry no argument types.
+    pub args_path: Option<String>,
+}
+
+/// The calling resources a method admits (WIT `callers=`, ADR-0006 §2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResourceAcl {
+    /// `self`, `self-sim`, `self-service`: the declaring resource.
+    pub own: bool,
+    /// `dependents`: a resource whose manifest declares a dependency on the declaring resource.
+    pub dependents: bool,
+    /// `granted`: a resource the world config grants `svc:<resource>.<service>/<method>`.
+    pub granted: bool,
+    /// `any-resource`.
+    pub any: bool,
+}
+
+impl ResourceAcl {
+    /// Any resource (the interim `services.json`, which has no resource ACL).
+    pub const ANY: ResourceAcl = ResourceAcl {
+        own: true,
+        dependents: true,
+        granted: true,
+        any: true,
+    };
+}
+
+/// What the resource ACL consults (implemented by the server from the world's manifests and world-config grants).
+/// Without one, `dependents` and `granted` admit nobody (fail closed).
+pub trait ResourcePolicy {
+    /// True if `caller`'s manifest declares a dependency on `callee`.
+    fn depends_on(&self, caller: &ResourceId, callee: &ResourceId) -> bool;
+    /// True if the world config grants `caller` the capability `svc:<callee>.<service>/<method>`.
+    fn granted(
+        &self,
+        caller: &ResourceId,
+        callee: &ResourceId,
+        service: &str,
+        method: &str,
+    ) -> bool;
 }
 
 /// Placement of a script service.
@@ -227,6 +272,8 @@ pub fn parse_declarations(
                 fenced: flag("fenced"),
                 receipt,
                 binds,
+                resources: ResourceAcl::ANY,
+                args_path: None,
             });
         }
         let (placement, partitions) = match side.placement {
@@ -251,6 +298,221 @@ pub fn parse_declarations(
         ));
     }
     Ok(out)
+}
+
+/// The caller kinds of a WIT `callers=` list (ADR-0006 §2): `self` = the resource's sim and service sides,
+/// `self-sim`, `self-service`, `dependents` / `granted` / `any-resource` = sim and service sides of other resources,
+/// `client` = `client->service` events relayed by the session's gateway with a receipt.
+fn callers_of_wit(list: &[String]) -> Option<(Callers, ResourceAcl)> {
+    let mut kinds = Vec::new();
+    let mut acl = ResourceAcl::default();
+    for c in list {
+        match c.as_str() {
+            "self" => {
+                acl.own = true;
+                kinds.extend([CallerKind::Sim, CallerKind::Service]);
+            }
+            "self-sim" => {
+                acl.own = true;
+                kinds.push(CallerKind::Sim);
+            }
+            "self-service" => {
+                acl.own = true;
+                kinds.push(CallerKind::Service);
+            }
+            "dependents" => {
+                acl.dependents = true;
+                kinds.extend([CallerKind::Sim, CallerKind::Service]);
+            }
+            "granted" => {
+                acl.granted = true;
+                kinds.extend([CallerKind::Sim, CallerKind::Service]);
+            }
+            "any-resource" => {
+                acl.any = true;
+                kinds.extend([CallerKind::Sim, CallerKind::Service]);
+            }
+            "client" => kinds.push(CallerKind::Client),
+            _ => return None,
+        }
+    }
+    (!kinds.is_empty()).then(|| (Callers::of(&kinds), acl))
+}
+
+/// The service declarations of a bundle's `schema.json` (`vn build`, ADR-0006 rev 4.2 §11; replaces
+/// `services.json`), and the parsed file (its IR validates the call arguments, [`ScriptServices::set_schema`]).
+/// Placement: the WIT `placement=` tag, else the manifest's; every manifest service must be declared, and nothing
+/// else.
+pub fn declarations_from_schema(
+    manifest: &Manifest,
+    json: &[u8],
+    keyed_partitions: u16,
+) -> Result<(Vec<ServiceDecl>, Arc<vn_idl_ir::bundle::SchemaFile>), DeclError> {
+    use vn_idl_ir::bundle::{Placement as WitPlacement, SchemaFile};
+    let schema = SchemaFile::parse(json).map_err(|e| DeclError::Malformed(e.to_string()))?;
+    let declared = schema.services();
+    let mut out = Vec::new();
+    for (name, side) in &manifest.services {
+        let decl = declared.iter().find(|d| &d.name == name).ok_or_else(|| {
+            DeclError::Service(name.clone(), "not declared in schema.json".into())
+        })?;
+        let bad = |why: &str| DeclError::Service(name.clone(), why.to_owned());
+        if decl.methods.is_empty() || decl.methods.len() > MAX_METHODS {
+            return Err(bad("1..=64 methods"));
+        }
+        let mut methods = Vec::new();
+        for m in &decl.methods {
+            if m.name.is_empty() || m.name.len() > MAX_METHOD {
+                return Err(bad("bad method name"));
+            }
+            let (callers, resources) =
+                callers_of_wit(&m.callers).ok_or_else(|| bad("bad or missing callers="))?;
+            let receipt = match &m.receipt {
+                Some(r) if r.is_empty() || r.len() > 64 => return Err(bad("bad receipt event")),
+                r => r.clone(),
+            };
+            let binds = match &m.receipt_bind {
+                Some(b) => parse_binds(b).map_err(|e| bad(&e.to_string()))?,
+                None => Vec::new(),
+            };
+            if !binds.is_empty() && receipt.is_none() {
+                return Err(bad("receipt-bind without receipt="));
+            }
+            methods.push(MethodDecl {
+                name: m.name.clone(),
+                callers,
+                mutating: m.mutating,
+                fenced: m.fenced,
+                receipt,
+                binds,
+                resources,
+                args_path: Some(m.path.clone()),
+            });
+        }
+        let keyed = match decl.placement {
+            WitPlacement::Singleton => false,
+            WitPlacement::Keyed { .. } => true,
+            WitPlacement::Unspecified => matches!(side.placement, Placement::Keyed { .. }),
+        };
+        let (placement, partitions) = if keyed {
+            (ScriptPlacement::Keyed, keyed_partitions.max(1))
+        } else {
+            (ScriptPlacement::Singleton, 1)
+        };
+        out.push(ServiceDecl {
+            resource: manifest.name.clone(),
+            service: name.clone(),
+            placement,
+            partitions,
+            methods,
+        });
+    }
+    if let Some(extra) = declared
+        .iter()
+        .find(|d| !manifest.services.contains_key(&d.name))
+    {
+        return Err(DeclError::Service(
+            extra.name.clone(),
+            "not a [sides.service] of the manifest".into(),
+        ));
+    }
+    Ok((out, Arc::new(schema)))
+}
+
+/// Validates a call's wire arguments (a record of parameter name → value, `vn_runtime_core::wire`) against the IR
+/// function `path` of `schema` (ADR-0006 §8; RA ruling 5: every service call, before the turn and `receipt-bind`).
+pub fn validate_call_args(
+    schema: &vn_idl_ir::bundle::SchemaFile,
+    path: &str,
+    args: &[u8],
+    client_input: bool,
+) -> Result<(), String> {
+    use vn_idl_ir::validate::Validator;
+    let decoded =
+        vn_runtime_core::wire::decode_value(args).map_err(|e| format!("arguments: {e}"))?;
+    let (iface, fname) = path.split_once('#').ok_or("bad function path")?;
+    let f = schema
+        .api
+        .packages
+        .iter()
+        .flat_map(|p| p.interfaces.iter())
+        .find(|i| i.path == iface)
+        .and_then(|i| i.functions.iter().find(|f| f.name == fname))
+        .ok_or("unknown function")?;
+    let fields: Vec<(String, vn_runtime_core::Value)> = match decoded {
+        vn_runtime_core::Value::Map(entries) => entries
+            .into_iter()
+            .filter_map(|(k, v)| match k {
+                vn_runtime_core::value::MapKey::Str(s) => String::from_utf8(s).ok().map(|s| (s, v)),
+                vn_runtime_core::value::MapKey::Num(_) => None,
+            })
+            .collect(),
+        vn_runtime_core::Value::Nil if f.params.is_empty() => Vec::new(),
+        _ => return Err("arguments are not a record of parameters".into()),
+    };
+    let known = |k: &str| {
+        f.params
+            .iter()
+            .any(|p| p.name == k || kebab_to_camel(&p.name) == k)
+    };
+    if let Some((k, _)) = fields.iter().find(|(k, _)| !known(k)) {
+        return Err(format!("unknown argument {k:?}"));
+    }
+    let mut values = Vec::with_capacity(f.params.len());
+    for p in &f.params {
+        let camel = kebab_to_camel(&p.name);
+        let v = fields
+            .iter()
+            .find(|(k, _)| *k == p.name || *k == camel)
+            .map(|(_, v)| to_ir(v));
+        values.push(v.unwrap_or(vn_idl_ir::validate::Value::Opt(None)));
+    }
+    Validator::new(&schema.api)
+        .validate_args(path, &values, client_input)
+        .map_err(|r| format!("{} {}: {}", r.path, r.rule, r.detail))
+}
+
+fn kebab_to_camel(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut up = false;
+    for c in s.chars() {
+        if c == '-' {
+            up = true;
+        } else if up {
+            out.extend(c.to_uppercase());
+            up = false;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A script-wire value as the IR validator's value (numbers as floats: integral floats pass integer types; maps with
+/// string keys as records, `nil` fields omitted).
+fn to_ir(v: &vn_runtime_core::Value) -> vn_idl_ir::validate::Value {
+    use vn_idl_ir::validate::Value as Ir;
+    use vn_runtime_core::Value as V;
+    match v {
+        V::Nil => Ir::Opt(None),
+        V::Bool(b) => Ir::Bool(*b),
+        V::Number(n) => Ir::Float(*n),
+        V::String(s) => Ir::Str(s.clone()),
+        V::Buffer(b) => Ir::Bytes(b.clone()),
+        V::Array(items) => Ir::List(items.iter().map(to_ir).collect()),
+        V::Map(entries) => Ir::Record(
+            entries
+                .iter()
+                .filter(|(_, v)| !matches!(v, V::Nil))
+                .filter_map(|(k, v)| match k {
+                    vn_runtime_core::value::MapKey::Str(s) => {
+                        String::from_utf8(s.clone()).ok().map(|k| (k, to_ir(v)))
+                    }
+                    vn_runtime_core::value::MapKey::Num(_) => None,
+                })
+                .collect(),
+        ),
+    }
 }
 
 /// The session table the services node learns from `auth` (`SessionRecord`, T12): which gateway a session is bound
@@ -381,6 +643,10 @@ pub struct ScriptServices {
     queued: usize,
     completions: Vec<Completion>,
     stats: ScriptStats,
+    /// `schema.json` of each resource (argument types of its service methods).
+    schemas: HashMap<ResourceId, Arc<vn_idl_ir::bundle::SchemaFile>>,
+    /// Dependencies and `svc:` grants for the `dependents` / `granted` resource ACLs.
+    policy: Option<Rc<dyn ResourcePolicy>>,
 }
 
 impl core::fmt::Debug for ScriptServices {
@@ -416,7 +682,44 @@ impl ScriptServices {
             queued: 0,
             completions: Vec::new(),
             stats: ScriptStats::default(),
+            schemas: HashMap::new(),
+            policy: None,
         }
+    }
+
+    /// The world's dependencies and grants for `callers=dependents` / `granted` (none: those admit nobody).
+    pub fn set_resource_policy(&mut self, policy: Rc<dyn ResourcePolicy>) {
+        self.policy = Some(policy);
+    }
+
+    /// The resource ACL of `m` for `caller` (sim and service callers name their resource; TD5-bound by the bus).
+    fn resource_allowed(&self, d: &ServiceDecl, m: &MethodDecl, call: &ServiceCall) -> bool {
+        if !matches!(call.caller.kind, CallerKind::Sim | CallerKind::Service) {
+            return true;
+        }
+        let acl = m.resources;
+        if acl.any {
+            return true;
+        }
+        let Some(caller) = call
+            .caller
+            .resource
+            .as_deref()
+            .and_then(|r| ResourceId::new(r).ok())
+        else {
+            return false;
+        };
+        (acl.own && caller == d.resource)
+            || self.policy.as_ref().is_some_and(|p| {
+                (acl.dependents && p.depends_on(&caller, &d.resource))
+                    || (acl.granted && p.granted(&caller, &d.resource, &d.service, &m.name))
+            })
+    }
+
+    /// The `schema.json` of `resource` (from [`declarations_from_schema`]): the argument types its methods'
+    /// [`MethodDecl::args_path`] name. A method with an `args_path` whose schema is missing is refused.
+    pub fn set_schema(&mut self, resource: ResourceId, schema: Arc<vn_idl_ir::bundle::SchemaFile>) {
+        self.schemas.insert(resource, schema);
     }
 
     /// The lease authority client for `fenced` methods (none: every fenced call is refused).
@@ -594,7 +897,7 @@ impl ScriptServices {
             .get(&call.service)
             .ok_or(ServiceError::UnknownService)?;
         let m = d.method(&call.method).ok_or(ServiceError::UnknownMethod)?;
-        if !m.callers.allows(call.caller.kind) {
+        if !m.callers.allows(call.caller.kind) || !self.resource_allowed(d, m, call) {
             return Err(ServiceError::CallerNotAllowed);
         }
         if call.key.len() > MAX_KEY || call.args.len() > MAX_ARGS {
@@ -628,9 +931,18 @@ impl ScriptServices {
             self.stats.dedupe_hits = self.stats.dedupe_hits.saturating_add(1);
             return Submitted::InFlight;
         }
+        if call.attempt >= 1 {
+            // A retry of a call this host does not know: its first attempt may have run before a restart or on the
+            // partition's previous holder (P3: never twice).
+            return Submitted::Done(Err(ServiceError::UnknownRetry));
+        }
         if self.dedupe.behind(&call.call_id) {
             // Possibly ran and was evicted from the table: refused, never applied twice (P3).
             return Submitted::Done(Err(ServiceError::BehindDedupeWatermark));
+        }
+        if self.dedupe.full_with(self.inflight.len().saturating_add(1)) {
+            // A full table refuses new calls instead of evicting a remembered result (P3).
+            return Submitted::Done(Err(ServiceError::Overloaded));
         }
         let partition = match self.check(&call, now) {
             Ok(p) => p,
@@ -742,6 +1054,28 @@ impl ScriptServices {
             return fail(self, ServiceError::UnknownMethod, &key);
         };
 
+        // ---- ADR-0006 §8: the arguments against the method's IDL types, before the turn and `receipt-bind` ----
+        if let Some(path) = &method.args_path {
+            let checked = match self.schemas.get(&decl.resource) {
+                Some(s) => {
+                    validate_call_args(s, path, &call.args, call.caller.kind == CallerKind::Client)
+                }
+                None => Err("no schema for the resource".to_owned()),
+            };
+            if let Err(why) = checked {
+                tracing::warn!(
+                    target: "vn::security",
+                    r#type = "val.idl_reject",
+                    rule = "ADR-0006.8",
+                    action = "reject",
+                    resource = decl.resource.as_str(),
+                    detail = %why,
+                    "service call arguments refused"
+                );
+                return fail(self, ServiceError::InvalidArguments, &key);
+            }
+        }
+
         // ---- P6: the receipt (required for `receipt=` methods; it asserts the player for any method) ----
         let mut entry = EntryContext {
             entity: call.caller.entity,
@@ -760,8 +1094,19 @@ impl ScriptServices {
                 let verified = self.verify_receipt(&call, env, expected.as_deref());
                 match verified {
                     Ok(v) => {
+                        // `$key` is the keyed activation's key, `$player` the verified PlayerId.
+                        let subjects = BindSubjects {
+                            key: (decl.placement == ScriptPlacement::Keyed)
+                                .then_some(call.key.as_slice()),
+                            player: Some(v.player.get()),
+                        };
                         if expected.is_some()
-                            && let Err(e) = check_binds_wire(&method.binds, &call.args, &v.record)
+                            && let Err(e) = check_binds_wire_with(
+                                &method.binds,
+                                &call.args,
+                                &v.record,
+                                &subjects,
+                            )
                         {
                             self.stats.receipts_refused =
                                 self.stats.receipts_refused.saturating_add(1);

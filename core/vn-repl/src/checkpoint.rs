@@ -139,6 +139,9 @@ pub struct OfferCopy {
     pub inbound: InboundLink,
     /// The source's lineage at the Offer.
     pub lineage: Lineage,
+    /// The source's Commit of this Offer, once it signed it (ADR-0003 rev 4.2 §2.1, H6-2; batch schema 2): a
+    /// successor of the same continuity re-sends it on a repeated Accept, the sweep reads it as the committed link.
+    pub commit: Option<Signature64>,
 }
 
 impl Encode for OfferCopy {
@@ -146,7 +149,8 @@ impl Encode for OfferCopy {
         self.offer.encode(w)?;
         self.record.encode(w)?;
         self.inbound.encode(w)?;
-        self.lineage.encode(w)
+        self.lineage.encode(w)?;
+        self.commit.encode(w)
     }
 }
 impl<'de> Decode<'de> for OfferCopy {
@@ -156,6 +160,7 @@ impl<'de> Decode<'de> for OfferCopy {
             record: EntityRecord::decode(r)?,
             inbound: InboundLink::decode(r)?,
             lineage: Lineage::decode(r)?,
+            commit: Option::<Signature64>::decode(r)?,
         })
     }
 }
@@ -264,6 +269,11 @@ pub trait BatchContext {
     fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool;
     /// True if `entity` comes from a block granted to `node` that could issue it at `at`.
     fn id_block_admits(&self, entity: EntityId, node: NodeId, at: Tick) -> bool;
+    /// `cell`'s `continuity_epoch` (ADR-0003 §D3 rev 4.2; see `AuthorityContext::continuity_epoch`). `None` if unknown.
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        let _ = cell;
+        None
+    }
 }
 
 /// Tunables of [`validate_batch`] (`[INVENTED]`).
@@ -347,7 +357,7 @@ pub fn link_proves(
         }
         InboundLink::Offer(o) => {
             o.header.entity == record.id
-                && o.header.target == cell
+                && o.header.target.cell == cell
                 && epoch.is_pair_successor_of(o.header.epoch)
                 && ctx.verify_offer(o)
         }
@@ -378,13 +388,13 @@ pub fn lineage_ok(
     }
     let chained = lineage.windows(2).all(|w| match (w.first(), w.get(1)) {
         (Some(a), Some(b)) => {
-            a.header.target == b.header.source.cell
+            a.header.target.cell == b.header.source.cell
                 && b.header.epoch.is_pair_successor_of(a.header.epoch)
         }
         _ => false,
     });
     chained
-        && lineage.last().is_some_and(|l| l.header.target == cell)
+        && lineage.last().is_some_and(|l| l.header.target.cell == cell)
         && lineage
             .iter()
             .all(|l| l.header.entity == entity && ctx.verify_offer(l))
@@ -456,7 +466,7 @@ pub fn validate_batch(
         let carried = prev_epochs.get(&id) == Some(&k) || prev_copies.get(&id) == Some(&k);
         // This Cell's own Offer, under a lease epoch it held, to another Cell.
         let ok = h.source.cell == batch.cell
-            && h.target != batch.cell
+            && h.target.cell != batch.cell
             && h.source.lease_epoch <= batch.lease_epoch
             && h.entity == id
             && h.epoch == k
@@ -582,8 +592,12 @@ mod tests {
                 cell: CellId::new(1),
                 lease_epoch: LeaseEpoch::new(1),
             },
-            target: CellId::new(target),
+            target: CellLeaseToken {
+                cell: CellId::new(target),
+                lease_epoch: LeaseEpoch::new(1),
+            },
             decision: None,
+            attempt: 1,
         }
         .sign(&Signer)
     }
@@ -643,8 +657,12 @@ mod tests {
                 cell: CellId::new(2),
                 lease_epoch: LeaseEpoch::new(1),
             },
-            target: CellId::new(3),
+            target: CellLeaseToken {
+                cell: CellId::new(3),
+                lease_epoch: LeaseEpoch::new(1),
+            },
             decision: None,
+            attempt: 1,
         }
         .sign(&Signer);
         let copy = OfferCopy {
@@ -652,6 +670,7 @@ mod tests {
             record: rec(500, 10.0, 4),
             inbound: InboundLink::Offer(offer(500, 3, 2)),
             lineage: BoundedVec::new(vec![offer(500, 3, 2)]).unwrap(),
+            commit: None,
         };
         let mut b2 = batch(300, vec![]);
         b2.offer_copies = BoundedVec::new(vec![copy]).unwrap();

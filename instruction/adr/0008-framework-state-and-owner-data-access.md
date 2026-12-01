@@ -1,6 +1,9 @@
 # ADR-0008: Framework state and owner data access
 
-- Status: **Proposed** (revision 4.1). Date: 2026-11-29. Author: server-engineer. Reviewers: chief-architect (accepts),
+- Status: **Proposed** (revision 4.3; §D4 was edited on 2026-12-01 by chief-architect with the authority rulings of
+  ADR-0003 "Revision 4.2" — proofs and Commits in batches, write gate for replacements, cold-start pair evidence —
+  and "Revision 4.3" — dead-proof records left out, fenced batches kept until settled, deferred tombstones).
+  Date: 2026-11-29. Author: server-engineer. Reviewers: chief-architect (accepts),
   network-architect (§D4, §D5), runtime-architect (§D7-§D9), security-engineer (T4 on §D2, §D6-§D9 against
   `spec/threat-model.md` v0), tooling-engineer (§D6, §D10).
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
@@ -133,29 +136,63 @@ secrets/<child>/                                         separate root (contract
 
 - **One batch per Cell per C = 5 s** (C1; ≤8 MiB [INVENTED]; a fuzz-decoded `vn-proto` schema):
   `{CellId, AuthSpaceId, lease_epoch, tick, entities[], offer_copies[], tombstones[]}`; an entity carries
-  `{EntityId, authority_epoch, position, inbound link, components}`.
+  `{EntityId, authority_epoch, position, proof, lineage, components}`. ⟨rev 4.2⟩ The **proof** is `Fresh`, a signed
+  Offer (with the source's Commit once the Cell holds it; an entity without it is ARRIVING) or a Resolve; an Offer
+  copy carries the Offer, the state, the source's own proof and the Commit once signed. Batch schema 2.
 - **Fence floor.** `CheckpointRecover{cell, lease_epoch}` raises floor[cell] to lease_epoch and returns the last batch
   in one apply. `CheckpointWrite` applies only if the sender holds (cell, lease_epoch) in the cell manager's lease table
   as the store follows it (B4), lease_epoch ≥ floor and (lease_epoch, tick) exceeds the stored pair; otherwise `Fenced`.
-  A zombie Cell's late write never replaces its successor's recovery point.
+  A zombie Cell's late write never replaces its successor's recovery point. ⟨rev 4.2, H6-12⟩ Nor does a successor
+  replace its predecessor's: the store refuses a lease's writes (`Recovering`) until the cell manager delivered that
+  lease's sweep result (`CheckpointOpen{cell, lease_epoch}`), keeps the fenced lease's last batch until the cell
+  manager closes the sweep, and answers `CheckpointLatest{cell, lease_epoch}` for that lease. ⟨rev 4.3, N1-2,
+  N1-3⟩ "Closes" means `SweepClosed{cell, lease_epoch}`, which the cell manager sends only when every entity that
+  batch names is **settled** (contracts A4): the store shows it in a committed batch of a current lease at or above
+  the decided epoch, as a record with a complete proof, an own Offer copy or a tombstone (the cell manager reads
+  that with `CheckpointLatest` for the holder's current lease). Kept batches are stored per (cell, lease_epoch), so
+  a Cell fenced again before its first sweep closed keeps both; a successor's writes never replace them. They are
+  the recovery point of an entity whose new holder dies before its own batch holds it.
 - **Write-time validation** (contracts C6; batches are writer-chosen, so `store` checks them against the lease table):
   every position lies in the writer Cell's leased bounds dilated as in A3; an EntityId absent from the Cell's previous
-  batch carries its inbound link (the predecessor's signed Offer digest at k, a cm decision id or a Resolve) and
-  authority_epoch exactly k + 1 (or the Resolve's epoch), or is fresh from an id block granted to the writer's node
-  within its issue window; a tombstone names only an entity the Cell's previous batch held. A failing batch is refused
-  (`Invalid`, `repl` security event); the cell manager may then fence the Cell. Cost: bounds compares on ≤10,000
-  records/s and ≈675 signature checks/s at 50k [computed from C2 and ADR-0003 §D12].
+  batch carries its proof — ⟨rev 4.2⟩ the predecessor's signed Offer at k naming the writer's lease (or an earlier
+  lease of the same continuity) with its Commit if the Cell holds it, from a source lease that is not dead, and with
+  a binding cm decision record if it carries a decision id; or a Resolve naming the writer — and authority_epoch
+  exactly k + 1 (or the Resolve's epoch), or is fresh from an id block granted to the writer's node within its issue
+  window; an Offer copy is the writer's own Offer with a valid proof of its epoch; a tombstone names only an entity
+  the Cell's previous batch held. A decision id alone is no proof. A failing batch is refused (`Invalid`, `repl`
+  security event); the cell manager may then fence the Cell. ⟨rev 4.3, N1-1⟩ One case is not a failure: a record or
+  Offer copy new to the batch whose proof verifies but comes from a dead lease (its source was fenced after the
+  arrival and before this batch). The store leaves that record out, commits the rest and returns the skipped
+  EntityIds in the write answer (counter `store.checkpoint_dead_proof_skipped`; no security event, no fencing). The
+  Cell treats a skipped entity as not checkpointed (no acknowledgement to its source, no tombstone), keeps it,
+  reports it (C4) and writes it again once the sweep re-certified it by Resolve; a Byzantine writer gains nothing,
+  the record is not stored. Cost: bounds compares on ≤10,000 records/s and ≈1,040
+  signature checks/s at 50k [computed from C2 and ADR-0003 §D12].
 - **Offer copies and tombstones ride in checkpoints** [INVENTED rule, new]. A source includes each retained Offer copy
-  until its first checkpoint starting ≥ C after the target's acknowledging checkpoint committed; a Cell includes
-  `{EntityId, authority_epoch}` tombstones for entities it despawned in the last 3C. Every checkpointed entity is then
+  until its first checkpoint starting ≥ C after the target's acknowledging checkpoint committed (⟨rev 4.2⟩ a target
+  acknowledges only an arrival whose Commit it holds, so the copy and its Commit outlive every ARRIVING state); a
+  Cell includes
+  `{EntityId, authority_epoch}` tombstones for entities it despawned in the last 3C. ⟨rev 4.3⟩ **Deferred
+  tombstone** [INVENTED rule]: when a Cell despawns an entity that no committed batch of it holds (it arrived, or
+  was restored by a Resolve, since the last checkpoint), its next batch carries the entity's last record with its
+  proof and the batch after that the tombstone. Every entity a Cell held ACTIVE is then in one of its batches
+  before it disappears, so the source's Offer copy is acknowledged and an open sweep decision is settled; a crash
+  before the tombstone's batch brings the entity back (such a despawn can be undone up to 2C later, against C for
+  an entity that was already checkpointed). Every checkpointed entity is then
   in some committed batch at all times, even across a whole-world crash that loses all RTJ memory (a cluster of one
   losing power). Cost at ≈675 handoffs/s (50k, ADR-0003 §D12): ≈7% more bytes, ≤20% worst case [computed].
 - **Cold start** (after a stop, crash or restore) treats every Cell as fenced: each is granted a new lease_epoch and
   recovers through `CheckpointRecover`. Authority comes from the Raft-committed lease table plus the latest validated
-  batch of each committed (cell, lease_epoch), never from batch contents alone. Per EntityId: one candidate → its Cell;
-  several → pair evidence (the target's record at k + 1 whose inbound link is the source's signed Offer at k beats that
-  Offer copy; a tombstone at k beats only the same Cell's record at ≤ k); anything still contested goes to the cell
-  manager's A4 sweep, whose winner gets `Resolve{max verified + 2}`. "Highest epoch wins" is never applied (A3). Planned
+  batch of each committed (cell, lease_epoch), never from batch contents alone. ⟨rev 4.3⟩ It also reads every
+  fenced-lease batch the store still keeps for an unsettled entity (the cell manager's log lists the unclosed
+  leases): the latest batch of such a Cell may be its replacement's, written after the sweep and empty of the
+  entity, while the winner had not checkpointed it yet. Per EntityId: one candidate → its Cell;
+  several → pair evidence ⟨rev 4.2, H6-7, H6-9⟩ under contracts A4: the target's record at k + 1 beats the source's
+  record or Offer copy at k **with the Commit** (in either batch), and without it only the source's Offer copy of
+  that very Offer; an uncommitted Offer never beats the source's own record at k; links along the lineage count the
+  same way; a tombstone at k beats only the same Cell's record at ≤ k. Two candidates whose links form a proof
+  P1-P3 are an equivocation (ADR-0003 §D7). Anything still contested goes to the cell manager's A4 sweep; every
+  restored entity gets `Resolve{max verified + 2}`. "Highest epoch wins" is never applied (A3). Planned
   stops (`vn admin stop`) write a final checkpoint at a tick barrier, so a planned restart rolls nothing back. Entities
   created < C before a crash and never checkpointed stay lost (RES-16).
 
@@ -373,3 +410,27 @@ Paragraph fixes from `reviews/2026-11-29-review-r4.md` (no new design round).
 | D11 "session keys" | §D3: session metadata (keys live in the secrets directory) |
 | RED4-5, RED4-14 | R8 rows in the contracts register; R8-6 gated at M2; hand-offs 1, 2 and 4 landed; §D6 `lease_epoch` per lease (no longer [ASSUMED]) |
 | RED4-2, RED4-7, SEC4-12 (same paragraphs) | §D7 `store` requests the P4 admission for fenced writes; §D8(a) ctx carries the host-verified `attested`, in-process plugins only without secrets, egress or `net.direct`; §D8(d) acts only for `ctx.attested()`'s player |
+
+## Revision 4.2 — 2026-12-01
+
+Edits by chief-architect with the ruling on the TLA+ findings (ADR-0003 "Revision 4.2"); only §D4 changed.
+
+| Finding | Resolution in §D4 |
+|---|---|
+| H6-2 Commit | entity proof and Offer copies carry the Commit; an arrival without it is ARRIVING and is not acknowledged to its source |
+| H6-3 decision link | a decision id is valid only on a signed Offer whose header the cm's decision record binds |
+| H6-7, H6-9 a bare Offer beats the source's record | cold-start pair evidence needs the Commit, or the source's Offer copy of that very Offer |
+| H6-11 dead leases; H6-12 Byzantine replacement | a new proof must name the writer's lease (or its continuity) and come from a lease that is not dead; no write before the sweep result (`Recovering`); the fenced lease's last batch is kept until the sweep closes |
+| Version | batch schema 2; dev stores are re-created (no deployed world) |
+
+## Revision 4.3 — 2026-12-01
+
+Edits by chief-architect with the ruling on the second model round (ADR-0003 "Revision 4.3"); only §D4 changed.
+
+| Finding | Resolution in §D4 |
+|---|---|
+| N1-1 an honest batch refused because a new proof died | the store leaves the dead-proof record or copy out, commits the rest and names the skipped entities in the write answer; no security event |
+| N1-2, N1-3 an entity lost when its new holder dies before a batch of it holds the entity | `SweepClosed` only when every entity the fenced batch names is settled; kept batches per (cell, lease_epoch) |
+| Despawn before the first checkpoint (found while ruling; not modelled) | deferred tombstone: the record once, then the tombstone |
+| A whole-world crash with an open decision (found while ruling; scratch run, 16 states) | the cold start also reads the kept fenced-lease batches |
+| Version | the write answer gains the skipped ids (`spec/net.md`); batch schema 2 unchanged |

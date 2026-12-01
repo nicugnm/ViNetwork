@@ -77,7 +77,7 @@ reserved_not_built = ["vn-runtime-v8"]
 # that the contracts sheet has not caught up with yet.
 [canonical]
 packages = [
-    "vn-types", "vn-proto", "vn-net", "vn-repl", "vn-spatial", "vn-bus", "vn-mockworld",
+    "vn-types", "vn-proto", "vn-net", "vn-repl", "vn-spatial", "vn-bus", "vn-storage", "vn-mockworld",
     "vn-relay", "vn-gateway", "vn-front", "vn-egress", "vn-assets", "vn-voice",
     "vn-cell-worker", "vn-services", "vn-plugin-host",
     "vn-cell-manager", "vn-ca", "vn-auth", "vn-store", "vn-kv", "vn-mgmt",
@@ -86,3 +86,16 @@ packages = [
     "vn-client-core", "vn-adapter-mock", "vn-mock-client",
     "vn-cli", "vn-idl", "vn-tsc", "vn-luau-dap", "vn-bot", "vn-capture", "vn-launcher", "vn-updater",
 ]
+# Shipping crates that exist ahead of the contracts §4.1 table (accepted without a warning, but named on every run
+# until chief-architect adds them to §4.1 and they move up into `packages`):
+#   vn-idl-ir   runtime/: the API IR (api.json), @vn tags, IR-driven validators (R1-idl-sdk, wave 5; ADR-0006)
+#   vn-receipt  runtime/: P6 gateway receipts, minting and the reference verifier (H2, wave 4b; ADR-0006 P6)
+#   vn-seclog   core/: the security-event writer, vn:security/event v1 (H2, wave 4b; threat model §9)
+pending_contracts = ["vn-idl-ir", "vn-receipt", "vn-seclog"]
+# Test-only crates (§4.1 lists tests/ and conformance suites by path, not by package). Exempt from the name check;
+# the lint warns when a shipping crate links one through a normal or build edge.
+#   vn-it                   tests/vn-it: M1/M2 exit-criteria integration, chaos and conformance tests
+#   vn-plugin-host-fixture  server/vn-plugin-host/tests/fixture-plugin: fault-injection plugin (dev-dependency)
+#   vn-receipt-vectors      sdk/receipt/vectors: P6 vectors shared by the Rust and Node verifiers (ADR-0006 §10)
+#   vn-tsc-runner           tools/vn-tsc/runner: runs vn-tsc output for the TypeScript differential suite
+test_packages = ["vn-it", "vn-plugin-host-fixture", "vn-receipt-vectors", "vn-tsc-runner"]

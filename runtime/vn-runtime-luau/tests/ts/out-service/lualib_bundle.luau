@@ -609,5 +609,6 @@ end
 
 return {
   __TS__AsyncAwaiter = __TS__AsyncAwaiter,
-  __TS__Await = __TS__Await
+  __TS__Await = __TS__Await,
+  __TS__NumberToString = __TS__NumberToString
 }

@@ -1,6 +1,6 @@
 # ADR-0006: Public API IDL, code generation, SDKs, versioning and docs
 
-- Status: **Proposed** (revision 4.1, 2026-11-29). Author: runtime-architect. Reviewers: chief-architect,
+- Status: **Proposed** (revision 4.2, 2026-12-01; wave-5 rulings, changelog at the end). Author: runtime-architect. Reviewers: chief-architect,
   scripting-engineer (generators, harness), network-architect (codecs, wire ids, receipts), security-engineer
   (validation, receipts, natives classes, plugin harnesses), tooling-engineer (docs site, CI).
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
@@ -85,14 +85,14 @@ Syntax: `/// @vn key[=value] ...` as an item's last doc lines; `vn idl lint` rej
 | `component replicate=owner\|nearby\|space\|none persist=<bool> max-bytes=<n> space-change=keep\|drop` (record) | ECS component; default `owner`; `max-bytes` required (ADR-0003 rich-state term); `drop` only on real Space changes |
 | `state scope=space\|region\|world max-bytes=<n> view=<bool>` (record) | replicated state record (4§c.2) |
 | `net-event dir=client->sim\|client->service\|sim->client\|service->client rate=<n>/s burst=<n> max-bytes=<n>` (record) | typed event; `client->*` needs `rate`, `burst`, `max-bytes`, `range` on numbers, `max-len` on strings and lists |
-| `attest audience=<plugin:<p>/<svc>\|https://<host>>` (`client->*` event) | the session's bound gateway signs a receipt per accepted event for that one audience (P6), within the ≤2/s attest cap (C§5.11) |
+| `attest audience=<plugin:<p>/<svc>\|service:<resource>/<service>\|https://<host>>` (`client->*` event) | the session's bound gateway signs a receipt per accepted event for that one audience (P6), within the ≤2/s attest cap (C§5.11); names kebab-case, the whole audience ≤128 B; rules under "Receipt audiences" |
 | `reach=<kind>` (`entity-id` field of a `client->sim` event) | V5: before dispatch the host checks mutual visibility at the claim tick, the kind's reach radius and line of sight |
 | `ui-message dir=script->view\|view->script max-bytes=<n>` (record) | typed UI traffic (4§j) |
 | `export` / `service placement=singleton\|keyed key=<type>` / `plugin-service` (interface) | sync exports; async resource services (C§5.4); plugin services (P8) behind `plugin:<id>/<service>[#<fn>]` |
 | `callers=<list>` (export or service function) | ACL: `self` (export default), `self-sim`, `self-service`, `dependents`, `granted` (`svc:` grant), `any-resource` (warning); required on services |
 | `mutating` (function) | at-least-once: the runtime supplies an idempotency key (the CallId by default; a typed field for plugins) and dedupes resource services ≥24 h (P3) |
 | `fenced` (`mutating` function) | needs a `fence` option; the receiving host (plugin host, service runtime, `store`, `egress`) requests admission at the lease authority, which admits only if the epoch is current and the TD5-bound actor is in the holder and its active Space (P4); the callee gets (key, epoch) |
-| `receipt=<event>` + `receipt-bind(<arg path> = <event field>, …)` (service or plugin function) | the call carries a fresh, unused receipt and the attested event record; before invoking, the plugin host (or the service runtime) checks the signature, the bound gateway, audience = self, `exp` and single use, recomputes the payload digest and refuses unless every bound argument equals its attested field (P6). The callee gets `ctx.attested` (verified player and event) and acts only for that player |
+| `receipt=<event>` + `receipt-bind(<arg path> = <event field>, …)` (service or plugin function) | the call carries a fresh, unused receipt and the attested event record; before invoking, the plugin host (or the service runtime) checks the signature, the bound gateway, audience = self, `exp` and single use, recomputes the payload digest and refuses unless every bound argument equals its attested field (P6). The callee gets `ctx.attested` (verified player and event) and acts only for that player. Reserved paths: `$key` (the service key) on the left, `$player` (the attested PlayerId) on the right; a `receipt=` method of a `placement=keyed` service must bind `$key` |
 | `unbound` (field of a `receipt=` function's argument) | the owner accepts that this field is not tied to the player's event (docs badge) |
 | `server-only`, `exclusive-with=<cap>`, `provenance=first-party` (interface) | never in the client world; not requestable together (`script.eval` ⟂ `http`, also across dependencies and callers); first-party provenance only (TD2) |
 | `spatial`, `errors=value`, `yields` (function) | visibility-bounded (V6; joins the cheat-bot isolation cases); results as values; yielding badge |
@@ -106,9 +106,24 @@ carries that player's receipt (TD5); nested calls forward the inbound receipt, a
 service-originated call with no acting player (P6). A compromised script child can still assert what it hosts and
 spend receipts it received, once per audience, within 30 s, only with the arguments the player sent (RES-3).
 
+**Receipt audiences (revision 4.2).** One event, one audience, one receipt. `plugin:<p>/<svc>` is verified by the
+plugin host, `https://<host>` by the owner backend (SDK verifier), `service:<resource>/<service>` by that service's
+runtime before the turn (`<service>` = a `[sides.service.<name>]` of `<resource>`). A receipt is **spent** only where
+audience = self (every other verifier refuses it as cross-audience); every hop may **carry** it, and any receipt ≤30 s
+old is acting-player evidence for nested calls. `service:` receipts are verified inside the script domain (the callee's
+script child), so they bound compromised *callers* only; against a compromised child hosting the audience use
+`plugin:`/`https:` or `isolation = "dedicated"` (RES-3). Single use per audience is enforced per activation (its replay
+cache; a new activation incarnation refuses receipts minted before it started), and binding `$key` sends each receipt
+to exactly one activation; singleton services need no binding. `client->service` events get an implicit receipt
+(audience = the target service) for player assertion only; it draws on the attest-cap bucket and, over the cap, the
+event is delivered without one (not refused). An explicit `attest` on a `client->service` event may name any audience
+and follows the explicit rules (refused over the cap). `vn check` warns when no bundle in the build spends an event's
+`service:` or `plugin:` audience.
+
 **Lint gate** (`vn idl lint`, CI; error unless noted): unknown or misplaced tag; bare 64-bit integer in a script world;
 a `client->*` event missing `rate`/`burst`/`max-bytes`, `range` or `max-len`; `attest`, `reach` or `receipt=` in the
-wrong place or naming a non-`attest` event; `attest` without `audience` or with `max-bytes` > 768 [INVENTED]; a
+wrong place or naming a non-`attest` event; `attest` without `audience`, with an audience outside the three forms or >128 B, or with `max-bytes` > 768
+[INVENTED]; a `receipt=` method of a keyed service without `receipt-bind($key = …)`; a
 `receipt=` function with an argument field neither bound by `receipt-bind` nor marked `unbound`, a `receipt-bind` path
 or field that does not type-match, or a `player-id` argument (the callee uses `ctx.attested`); `fenced` without
 `mutating`; a component without `max-bytes`; a service function without `callers`; `any-resource` (warning); an `open`
@@ -312,7 +327,8 @@ these signatures (`shop.buy({ item, count }, { receipt })`, `bank.credit({ fence
 - **Validators** check shape, size, UTF-8, cases, `range`, `max-len`, finiteness. Gateways run them on every
   `client->*` message before routing, enforce rate, burst and the attest cap, and sign `attest` receipts; executors
   run them again; unknown client cases are rejected; `mutating` arguments and plugin arguments and results are
-  validated too. Marshalling: depth ≤64, ≤65,536 elements, ≤16 MB per value [INVENTED], cycles rejected, never an
+  validated too; from revision 4.2 the service runtime validates **every** service call's arguments before the turn
+  and before `receipt-bind` (M2 exit), results from M3. Marshalling: depth ≤64, ≤65,536 elements, ≤16 MB per value [INVENTED], cycles rejected, never an
   abort. Rejections are dropped, counted and logged (C§5.8). Validation is not authorization.
 - **Fuzzing:** a cargo-fuzz target and boundary corpus (min−1, min, max, max+1, NaN, ±Inf, −0, `max-len`+1, invalid
   UTF-8, unknown case) per first-party `client->*` event, 60 s per PR and continuous; `vn check --fuzz-events` and
@@ -344,6 +360,49 @@ on the generated bindings against a mock plugin. **Fail →** Option 2 (KDL fron
 | Examples (`sdk/examples`, **non-normative**, C§1 F4) | `freeroam` in Luau and TS (spawns, vehicles, commands, KV preferences, HUD); `economy-safely` = 4§e on an owner DB plugin with idempotency keys, fencing and receipts | M2 (HTTP mock backend); M3 (sample DB plugin) |
 | Test harness | `vn check --test` (TS and Luau test APIs): resources in one process on `vn-mockworld` with `vn-mock-client` bots in 4§j's deterministic mode; client events through the generated validators, receipts from a mock gateway; plugins and HTTP stubbed from WIT; chaos switches (handoffs, Space changes, Cell crashes at 0.5 C/0.9 C, VM taints, retries, lost replies); §8 conformance on the resource's own tags | M2 |
 | Dev loop | `vn new` → `vn dev` (loopback dev profile: watch, compile, hot reload < 1 s, unsigned resources, mock world with `vn-bot`, `--chaos-handoff`; `vn-luau-dap` from M3) → `vn check` (types, lints, `--differential`, `--fuzz-events`, `--test`) → `vn build` → `vn verify` → `vn deploy` | M2 |
+
+### 11. Management catalogue and notifications (revision 4.2; ADR-0007 deltas 16-17)
+- **`vn:mgmt` is the ADR-0007 operation catalogue, not a script API.** It lives in `sdk/mgmt/*.wit` with its own
+  train (`vn:mgmt@1.x` = `/mgmt/v1`) and lock `sdk/mgmt/mgmt.lock.json`, under the §4.3-§4.4 diff rules; it is not in
+  `sdk/api`, not in the `vn:*` script train, and `vn idl lint` refuses any `vn:api/*` world that imports or exports a
+  `vn:mgmt` item and any `@vn mgmt` tag outside `sdk/mgmt`. Shape: one interface per op family (`sessions`, `deny`,
+  `resources`, …); one function per op taking one `<op>-args` record (the HTTP body) and returning
+  `result<<op>-result, problem>`; the op id is `<interface>.<function>` with `-` → `_` (`sessions.kick_many`).
+  Function tag: `@vn mgmt class=r0|r0s|r1|r2|r3 [mass] step-up=none|s1|s2|s2-cond|q scope=<world|region|group|
+  instances|resource|own> roles=<v,mo,op,ow,au> [local-only] [lro] [cancel] [since-slice=<A-G>]` (`s2-cond` =
+  `config.reload`'s rule, decided in code). Field tags (`max-len`, `range`, `safe-int`) drive the validators.
+  Generators: Rust dispatch trait and validators for `vn-mgmt`, OpenAPI 3.1, MDX docs, and the TS client
+  `@vinetwork/mgmt` (plain TypeScript for Node and browsers: not `vn-tsc`, not the X1-X15 dialect). No Luau, no
+  script typings, no `vn_plugin.h` entries. Until codegen lands, slice A's hand-written table is diffed against it.
+- **Script command registration moves out of `vn:mgmt`.** `sdk/api/mgmt.wit`'s `commands` and `commands-dispatch`
+  move unchanged into `vn:runtime` (script surface `commands.register` unchanged): step 1 marks them `@deprecated`
+  and relocks; step 2 bumps the train to 0.2.0 (a breaking bump while 0.x), removes them from `vn:mgmt`, adds them to
+  `vn:runtime`, removes `sdk/api/mgmt.wit` and updates examples to `api = "0.2"`. Reason: the client world imports
+  commands, G2 forbids management in client worlds, and commands are owner policy, not management RBAC (delta 16).
+- **`mgmt.notify`** (ADR-0004 §h) is script-facing and stays in the script train, in `vn:runtime`:
+  ```wit
+  /// Owner notification sink for management events (ADR-0007 §D6); detection only.
+  /// @vn server-only capability=mgmt.notify namespace=audit
+  interface mgmt-notify {
+    use vn:types/core@0.2.0.{handler, subscription};
+    /// One handler per world, refused unless world config `mgmt.notify.handler` names this resource.
+    /// @vn handler=fn:mgmt-notify-dispatch.on-notify
+    on-notify: func(fn: handler) -> subscription;
+  }
+  /// @vn server-only
+  interface mgmt-notify-dispatch {
+    use vn:types/core@0.2.0.{time-ms};
+    /// @vn open
+    enum op-class { other, r0s, r1, r2, r3 }
+    /// @vn open
+    enum outcome { other, succeeded, failed, denied }
+    /// The audit record minus `detail`. `seq` is the dedupe key (at-least-once, ordered).
+    record notice { /** @vn safe-int */ seq: u64, at: time-ms, /** @vn max-len=64 */ op: string, class: op-class,
+      /** @vn max-len=64 */ principal: string, outcome: outcome, /** @vn max-len=128 */ scope: string }
+    on-notify: func(n: notice);
+  }
+  ```
+  (Field tags inline for brevity; the real file uses `///` lines. Gates elided: `@since` the train that ships it.)
 
 ## Consequences
 - **Positive:** one schema language for API, resources and plugins; one binding, so TS and Luau cannot drift;
@@ -380,3 +439,39 @@ Paragraph fixes from `reviews/2026-11-29-review-r4.md` (RED4-2 / SEC4-1 major, S
 | SDK example can mint (SEC4-9) | §3b: `purchase` loses `player`, `grant` (units 1..1,000,000) removed; `buy` binds item and count; `credit` takes no amount; the plugin acts for `ctx.attested`'s player only. ADR-0004 §e must follow (hand-off) |
 | Conformance; nested calls; attest_seq | §8 adds altered bound arguments, cross-audience, foreign-gateway and nested-call cases; §2 caller context forwards receipts on nested calls (contracts P6) |
 | Consistency (RED4-7; §3a) | `fenced`: the receiving host requests admission (P4); §3a `caller-context.attested` and a `receipt` large enough for its event record (`attest` events ≤768 B [INVENTED], lint) |
+
+## Revision 4.2 — 2026-12-01
+Wave-5 rulings (runtime-architect; report `handoff/wave5/RA-rulings.md`; contract deltas listed there).
+
+| Item | Resolution |
+|---|---|
+| H2: `service:` audience | Ratified: §2 `attest` row, `receipt=` reserved paths `$key`/`$player`, lint (three forms, ≤128 B, keyed services bind `$key`), "Receipt audiences" paragraph (spend vs carry, in-script-domain verification bound, implicit `client->service` receipts over the cap delivered without one). `tools/vn-idl` `valid_audience` accepts `service:<kebab>/<kebab>` |
+| H2: service declarations | `vn build` emits the resource's IR fragment (its `api.json` subset: service methods with `callers`, `mutating`, `fenced`, `receipt=`, `receipt-bind`, argument types and tags, ordinals) into the bundle as `schema.json`, covered by the manifest's file hashes; the service runtime reads declarations and validators from it; the interim `services.json` is retired |
+| H2: limits | §8: every service call's arguments validated at M2, results at M3; P3 for services in ADR-0004 revision 4.2 |
+| H1b: J3 deferral | WIT unchanged; semantics in ADR-0004 §d.4.1 |
+| ADR-0012 F11 | `vn:runtime/time` doc comments take the verbatim text in ADR-0004 revision 4.2 (doc-only; no lock change expected) |
+| ADR-0007 deltas 16-17 | §11: `vn:mgmt` = management catalogue in `sdk/mgmt`, own train and lock, never in a script world; script commands move to `vn:runtime` (two-step, train 0.2.0); `mgmt.notify` interface |
+
+**ADR-0011 D8 (voice) against this profile** — fixes for the voice owner before slice V0's `sdk/api/voice.wit`:
+1. Versions: `vn:voice` joins the train (`@0.x`, `use vn:types/core@<train>`), not `@1.0.0`; every item gated, and
+   `@unstable(feature = vn-voice)` until the voice slices ship (§4.5).
+2. Inline `/** @vn … */` is not valid input: field tags go on `///` lines above the field, parameter tags as
+   `@vn param=<name> …` on the function (`set-volume`: `param=gain range=0..2 finite`; `bind-talk-slot`:
+   `param=slot range=0..3`; `mute`/`deafen`: `param=ttl-s range=1..86400`).
+3. Unbounded values: `channel-opts.max-listeners` `range=1..10000`; `member-opts.priority` a range; `report.note`
+   `max-len=256` and `reason` `range=0..15`; `voice-report.source` needs `range` (lint: numbers in `client->*` events).
+4. Floats: `range-m` and `gain` add `finite` (server-only records are not covered by the client-float rule).
+5. Tuples are discouraged (§6): `members` returns `list<member>` (`record member { player, opts }`) and pages with
+   `max-results=1024` plus a cursor, since channels allow 10,000 listeners; `source-kind.channel` takes a record
+   `{ handle: u16, tag: option<string> }`.
+6. `voice.broadcast` is described as a value-dependent grant; capabilities are per function, so add
+   `create-broadcast` with `@vn capability=voice.broadcast` and cap `create` at the world's listener limit.
+7. `rolloff` and `floor` will grow: mark them `@vn open` with `other` first now (W06).
+8. `proximity.get` is synchronous while the state lives at the voice role: make it `async`, or document that it reads
+   the executor's replicated view (and its staleness).
+9. Hooks: `voice.speakingChanged` becomes a `@vn hook=voice.speakingChanged` registration with a dispatch interface,
+   like the other §5.5 hooks; the report hook likewise, delivering `report` on the service side.
+10. Client: `sources`, `channels`, `slots` get `max-results`; client labels and tags are server-supplied text, so the
+   client core renders them as text only. No other conflict: interfaces with an explicit capability are server-only
+   grants, `vn:voice/client` without one is the client baseline (profile capability rule), and no PlayerId or
+   channel-id reaches clients (u16 handles), which fits G2 and L10.

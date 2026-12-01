@@ -31,7 +31,7 @@ use vn_gateway::partition::{CellInfo, PartitionUpdate};
 use vn_gateway::types::Aabb2;
 use vn_gateway::{BindResult, Edge, EdgeConfig, EdgeOutput, Effect, Gateway, GatewayConfig};
 use vn_net::crypto::Key;
-use vn_net::{DevTokenMint, RouteConfig, Server, ServerConfig};
+use vn_net::{DevTokenMint, RouteConfig, Server, ServerConfig, WallClock};
 use vn_proto::netcode::CONNECT_TOKEN_BYTES;
 use vn_types::{
     AuthSpaceId, AuthorityEpoch, CellId, CellLeaseToken, ENTITY_ID_BLOCK_BITS,
@@ -358,6 +358,10 @@ impl GatewayHost {
         scfg.max_clients =
             u32::try_from(cfg.spawn_points.len().saturating_add(16)).unwrap_or(u32::MAX);
         scfg.rng_seed = Some(secret(5));
+        // The host runs on a virtual clock (`step(now_us)`), so token and route-ticket expiry must follow it too: with
+        // the default `Detect` the real start reading below resolves to the system clock, which a fast or slow
+        // virtual run leaves behind (H3-net-fuzz; vn-net `wallclock`).
+        scfg.wall_clock = WallClock::Simulated;
         scfg.route = Some(RouteConfig {
             key: Key::from_bytes(route_key),
             world_id: WORLD.get(),
@@ -395,16 +399,32 @@ impl GatewayHost {
         })
     }
 
-    /// A loopback dev connect token for `session` listing this gateway.
+    /// A loopback dev connect token for `session` listing this gateway, created at the virtual time `now_us` (µs
+    /// since start, the clock [`GatewayHost::step`] runs on). Mint each token when its bot connects: the gateway
+    /// reads token expiry on the same virtual clock, so a token created at the start second is refused once its 30 s
+    /// lifetime has passed in virtual time.
     pub fn mint_token(
         &self,
         session: u64,
+        now_us: u64,
         rng: &mut impl Rng,
     ) -> Result<[u8; CONNECT_TOKEN_BYTES], String> {
         let id = SessionId::new(session).map_err(|e| e.to_string())?;
         self.mint
-            .mint(id, &[self.addr], self.unix, rng)
+            .mint(id, &[self.addr], self.unix_at(now_us), rng)
             .map_err(|e| e.to_string())
+    }
+
+    /// Unix seconds at the virtual time `now_us`: the start second advanced by whole virtual seconds, one second
+    /// ahead of the gateway's own simulated wall clock (its start reading is the start second minus one, so a token
+    /// minted at virtual 0 is created after the gateway started; the 2 s skew allowance covers the ceiling).
+    pub fn unix_at(&self, now_us: u64) -> u64 {
+        self.unix.saturating_add(now_us / 1_000_000)
+    }
+
+    /// Where the gateway reads Unix time for token expiry ([`vn_net::WallSource::Simulated`] here).
+    pub fn wall_source(&self) -> vn_net::WallSource {
+        self.edge.transport().wall_source()
     }
 
     /// Advances to `now_us` (virtual µs since start): datagrams in from `io`, the Cell stream, the gateway's clocks,

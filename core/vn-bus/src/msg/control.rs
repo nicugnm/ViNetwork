@@ -9,12 +9,12 @@
 use vn_types::{
     AuthSpaceId, BoundedBytes, BoundedVec, CellId, Decode, DecodeError, Encode, EncodeError,
     EntityId, EntityIdBlock, FenceEpoch, FencedLease, InteriorId, LayerGroupId, LayerIndex,
-    LeaseEpoch, NodeId, Reader, RegionId, Role, RoleSet, SpaceId, SpaceRef, Tick, UnixMillis,
-    Writer,
+    LeaseEpoch, LeaseKey, NodeId, Reader, RegionId, ResourceId, Role, RoleSet, SpaceId, SpaceRef,
+    Tick, UnixMillis, Writer,
 };
 
-use super::common::{Aabb, Actor, DecisionId, Signature, signing_input};
-use crate::authz::{CA, CELL_MANAGER, CELL_WORKER, NON_RELAY, SCRIPT_HOSTS, SERVICES};
+use super::common::{Aabb, Actor, CallId, DecisionId, Signature, signing_input};
+use crate::authz::{CA, CELL_MANAGER, CELL_WORKER, NON_RELAY, SERVICES};
 
 wire_struct! {
     /// The 1 s node heartbeat that renews all of a node's leases (§5.4; B8 tick offset).
@@ -101,12 +101,17 @@ wire_enum_u8! {
         Recover = 1,
         /// A re-grant to the same holder whose fenced state is intact (A4 after a cm restart): resume.
         Resume = 2,
+        /// A planned migration (ADR-0003 §D3 rev 4.2): the previous holder drained with every transfer settled and
+        /// wrote a final checkpoint; the new holder restores it as it is (proofs, lineages, Offer copies) with **no
+        /// sweep**, at the next lease epoch of the **same continuity** (`continuity_epoch` unchanged).
+        Migrate = 3,
     }
 }
 
 wire_struct! {
-    /// A cell lease `{CellId, AuthSpaceId, interior, bounds, holder NodeId, lease_epoch}` (ADR-0003 §D3). Only to
-    /// `cell-worker` (B11); `holder` MUST be the receiving node (checked by the bus).
+    /// A cell lease `{CellId, AuthSpaceId, interior, bounds, holder NodeId, lease_epoch, continuity_epoch}` (ADR-0003
+    /// §D3 rev 4.2). Only to `cell-worker` (B11); `holder` MUST be the receiving node (checked by the bus). Schema 2: the
+    /// `continuity_epoch` field (clean break, no version-1 reader).
     pub struct CellLeaseGrant {
         /// The Cell.
         pub cell: CellId,
@@ -120,13 +125,16 @@ wire_struct! {
         pub holder: NodeId,
         /// The granted epoch.
         pub lease_epoch: LeaseEpoch,
+        /// The lease epoch since which the Cell's state is continuous (ADR-0003 §D3 rev 4.2): equal to `lease_epoch`
+        /// after a first grant or a fence, unchanged by a planned migration (`GrantMode::Migrate`) and a resume.
+        pub continuity_epoch: LeaseEpoch,
         /// Partition-map version of the grant.
         pub map_version: u64,
         /// Grant mode.
         pub mode: GrantMode,
     }
 }
-bus_message!(CellLeaseGrant {
+bus_message!(CellLeaseGrant v2 breaking {
     ty: 0x2003,
     max: 64,
     plane: Control,
@@ -184,6 +192,10 @@ wire_enum_u8! {
         Released = 0,
         /// A FAULTED Cell surrenders its lease at once (ADR-0001 I1, ADR-0003 §D7).
         Faulted = 1,
+        /// A planned drain finished with **every transfer settled** (no Offer outstanding, no arrival without its
+        /// Commit) and its final checkpoint durable: the cell manager grants the Cell on with `GrantMode::Migrate` at
+        /// the same continuity and runs no sweep (ADR-0003 §D3 rev 4.2). An unsettled drain releases as `Released`.
+        Migrated = 2,
     }
 }
 
@@ -256,6 +268,8 @@ pub enum MapChange {
         holder: NodeId,
         /// Epoch.
         lease_epoch: LeaseEpoch,
+        /// The lease epoch since which the Cell's state is continuous (ADR-0003 §D3 rev 4.2; schema 2 of the delta).
+        continuity_epoch: LeaseEpoch,
     },
     /// A Cell left the map.
     CellRemoved {
@@ -283,6 +297,7 @@ impl Encode for MapChange {
                 bounds,
                 holder,
                 lease_epoch,
+                continuity_epoch,
             } => {
                 w.write_u8(0)?;
                 cell.encode(w)?;
@@ -290,7 +305,8 @@ impl Encode for MapChange {
                 interior.encode(w)?;
                 bounds.encode(w)?;
                 holder.encode(w)?;
-                lease_epoch.encode(w)
+                lease_epoch.encode(w)?;
+                continuity_epoch.encode(w)
             }
             MapChange::CellRemoved { cell } => {
                 w.write_u8(1)?;
@@ -312,14 +328,30 @@ impl Encode for MapChange {
 impl<'de> Decode<'de> for MapChange {
     fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
         match r.read_u8()? {
-            0 => Ok(MapChange::CellLease {
-                cell: CellId::decode(r)?,
-                auth_space: AuthSpaceId::decode(r)?,
-                interior: Option::<InteriorId>::decode(r)?,
-                bounds: Aabb::decode(r)?,
-                holder: NodeId::decode(r)?,
-                lease_epoch: LeaseEpoch::decode(r)?,
-            }),
+            0 => {
+                let c = MapChange::CellLease {
+                    cell: CellId::decode(r)?,
+                    auth_space: AuthSpaceId::decode(r)?,
+                    interior: Option::<InteriorId>::decode(r)?,
+                    bounds: Aabb::decode(r)?,
+                    holder: NodeId::decode(r)?,
+                    lease_epoch: LeaseEpoch::decode(r)?,
+                    continuity_epoch: LeaseEpoch::decode(r)?,
+                };
+                // A continuity above the lease it dates is meaningless (no lease has state from its future).
+                if let MapChange::CellLease {
+                    lease_epoch,
+                    continuity_epoch,
+                    ..
+                } = &c
+                    && continuity_epoch > lease_epoch
+                {
+                    return Err(DecodeError::InvalidValue {
+                        what: "MapChange.continuity_epoch",
+                    });
+                }
+                Ok(c)
+            }
             1 => Ok(MapChange::CellRemoved {
                 cell: CellId::decode(r)?,
             }),
@@ -349,7 +381,7 @@ wire_struct! {
         pub changes: BoundedVec<MapChange, MAP_DELTA_MAX_CHANGES>,
     }
 }
-bus_message!(PartitionMapDelta {
+bus_message!(PartitionMapDelta v2 breaking {
     ty: 0x2007,
     max: 1024 * 1024,
     plane: Control,
@@ -478,48 +510,545 @@ bus_message!(PlaceDecision {
     clause: "ADR-0002 §D9 row 8; L3",
 });
 
+// ---------------------------------------------------------------------------------------------------------------
+// P4 fenced leases at the lease authority (contracts §5.3 P4, §5.4; ADR-0004 §d.2). The authority runs in the
+// cell-manager process (§5.4 "the single authority"); every type below is a request to it or its answer.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The receiving hosts that request a fenced operation's admission (contracts P4: "`store` for KV, the plugin host
+/// or service runtime for calls, `egress` for HTTP"). Cell workers receive no fenced operation.
+pub const FENCE_ADMITTERS: RoleSet =
+    RoleSet::of(&[Role::Services, Role::PluginHost, Role::Store, Role::Egress]);
+/// The executors that host `vn:leases` (sim executors in cell workers, service executors).
+pub const LEASE_CALLERS: RoleSet = RoleSet::of(&[Role::CellWorker, Role::Services]);
+/// Members of a lease holder component (scene or attachment group; WIT `@vn max-len=64`).
+pub const LEASE_HOLDER_MAX_MEMBERS: usize = 64;
+
+wire_enum_u8! {
+    /// The lease authority's verdict on a fenced operation (contracts P4; one linearization point per key).
+    pub enum FenceVerdict {
+        /// (key, epoch) is current, the actor is a member of the holder and in the active Space.
+        Admitted = 0,
+        /// The epoch is not current (moved on, released or expired).
+        Stale = 1,
+        /// The actor is not a member of the holder component.
+        NotMember = 2,
+        /// The actor is a member but not in the lease's active Space (the other half of a split holder, a stale copy).
+        WrongSpace = 3,
+        /// The authority cannot decide now (its partition is being re-granted, or it is not running): retry later;
+        /// never read as admitted.
+        Unavailable = 4,
+    }
+}
+
 wire_struct! {
-    /// A fenced-operation admission check at the lease authority (P4).
-    // TODO(M2): fenced leases and their linearizable check are an M2 primitive (contracts P4, §5.4).
+    /// A fenced-operation admission check at the lease authority (P4). The **receiving host** binds the actor (TD5):
+    /// the acting entity (a player acts through its avatar entity) and that entity's Space, never values the
+    /// caller's runtime asserted for itself.
+    ///
+    /// Schema version 2: the actor is the bound acting entity and the Space carries its kind (`SpaceRef`), so the
+    /// authority compares the exact active Space. Version 1 (`lease, actor: Actor, space: SpaceId`) is read only for an
+    /// acting entity in the base Space: a v1 body cannot name the kind of any other Space, and a player is not a bound
+    /// acting entity.
     pub struct FenceCheck {
         /// The presented lease.
         pub lease: FencedLease,
-        /// The acting member of the holder component.
-        pub actor: Actor,
-        /// The actor's Space.
-        pub space: SpaceId,
+        /// The acting entity (a member of the holder component if admitted).
+        pub actor: EntityId,
+        /// The actor's Space now.
+        pub space: SpaceRef,
     }
 }
-bus_message!(FenceCheck {
+
+/// Decodes a version-1 [`FenceCheck`] body (B1 N−1 window; see the type's docs for what it can express).
+fn fence_check_v1(r: &mut Reader<'_>) -> Result<FenceCheck, DecodeError> {
+    let lease = FencedLease::decode(r)?;
+    let actor = match Actor::decode(r)? {
+        Actor::Entity(e) => e,
+        Actor::Player(_) => {
+            return Err(DecodeError::InvalidValue {
+                what: "FenceCheck v1 actor (a player is not a bound acting entity)",
+            });
+        }
+    };
+    let id = SpaceId::decode(r)?;
+    if !id.is_base() {
+        return Err(DecodeError::InvalidValue {
+            what: "FenceCheck v1 space (no kind for a non-base Space)",
+        });
+    }
+    Ok(FenceCheck {
+        lease,
+        actor,
+        space: SpaceRef::BASE,
+    })
+}
+
+bus_message!(FenceCheck v2(fence_check_v1) {
     ty: 0x200A,
     max: 256,
     plane: Control,
     kind: request(FenceCheckResult),
-    from: SCRIPT_HOSTS,
+    from: FENCE_ADMITTERS,
     to: CELL_MANAGER,
     lease: none,
     stream: None,
     monotonic: false,
     delivery: Rpc,
-    clause: "P4; §5.4 fenced checks",
+    clause: "P4 receiving-host admission; §5.4 fenced checks are linearizable reads",
 });
 
 wire_struct! {
-    /// The answer to a `FenceCheck`.
+    /// The answer to a [`FenceCheck`]. Schema version 2 carries the full verdict; a version-1 body (`admitted: bool,
+    /// current: Option<FenceEpoch>`) reads as `Admitted` or `Stale` (v1 could say nothing else). v2 no longer
+    /// discloses the key's current epoch.
     pub struct FenceCheckResult {
-        /// Admitted?
-        pub admitted: bool,
-        /// The current epoch of the key, if any.
-        pub current: Option<FenceEpoch>,
+        /// The verdict.
+        pub verdict: FenceVerdict,
     }
 }
-bus_message!(FenceCheckResult {
+
+/// Decodes a version-1 [`FenceCheckResult`] body.
+fn fence_check_result_v1(r: &mut Reader<'_>) -> Result<FenceCheckResult, DecodeError> {
+    let admitted = r.read_bool()?;
+    let _current = Option::<FenceEpoch>::decode(r)?;
+    Ok(FenceCheckResult {
+        verdict: if admitted {
+            FenceVerdict::Admitted
+        } else {
+            FenceVerdict::Stale
+        },
+    })
+}
+
+bus_message!(FenceCheckResult v2(fence_check_result_v1) {
     ty: 0x200B,
     max: 16,
     plane: Control,
     kind: response,
     from: CELL_MANAGER,
-    to: SCRIPT_HOSTS,
+    to: FENCE_ADMITTERS,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "P4",
+});
+
+wire_struct! {
+    /// A lease key in its resource's namespace.
+    pub struct ScopedLeaseKey {
+        /// The resource whose namespace the key lives in (the sender must host it, TD5).
+        pub resource: ResourceId,
+        /// The key.
+        pub key: LeaseKey,
+    }
+}
+
+/// A lease holder: an engagement component (contracts P4). The sending host resolves it (an entity with its
+/// attachment group; the scene members present in the caller's Space); the authority validates it (non-empty, no
+/// duplicates, the anchor in its group, the actor a member).
+#[derive(Debug, Clone, PartialEq)]
+pub enum HolderComponent {
+    /// One entity with its attachment group (anchor included).
+    Entity {
+        /// The entity the script named.
+        anchor: EntityId,
+        /// Its attachment group at acquire, anchor included.
+        group: BoundedVec<EntityId, LEASE_HOLDER_MAX_MEMBERS>,
+    },
+    /// A scene: the members present in the caller's Space at acquire.
+    Scene {
+        /// The members.
+        members: BoundedVec<EntityId, LEASE_HOLDER_MAX_MEMBERS>,
+    },
+}
+
+impl Encode for HolderComponent {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            HolderComponent::Entity { anchor, group } => {
+                w.write_u8(0)?;
+                anchor.encode(w)?;
+                group.encode(w)
+            }
+            HolderComponent::Scene { members } => {
+                w.write_u8(1)?;
+                members.encode(w)
+            }
+        }
+    }
+}
+impl<'de> Decode<'de> for HolderComponent {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        match r.read_u8()? {
+            0 => Ok(HolderComponent::Entity {
+                anchor: EntityId::decode(r)?,
+                group: BoundedVec::decode(r)?,
+            }),
+            1 => Ok(HolderComponent::Scene {
+                members: BoundedVec::decode(r)?,
+            }),
+            _ => Err(DecodeError::InvalidValue {
+                what: "HolderComponent",
+            }),
+        }
+    }
+}
+
+/// What a [`LeaseMutate`] does (`vn:leases`: `leases.acquire`, `lease.renew`, `lease.release`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LeaseOp {
+    /// `leases.acquire(key, {holder, ttlS, cooldownS})`; the authority checks the ranges (TTL 1 s..24 h, cooldown
+    /// ≤7 d).
+    Acquire {
+        /// The holder component.
+        holder: HolderComponent,
+        /// TTL in ms.
+        ttl_ms: u64,
+        /// World-scoped cooldown after release or expiry, in ms.
+        cooldown_ms: u64,
+    },
+    /// `lease.renew()` (fenced).
+    Renew {
+        /// The presented epoch.
+        epoch: FenceEpoch,
+    },
+    /// `lease.release()` (fenced, idempotent).
+    Release {
+        /// The presented epoch.
+        epoch: FenceEpoch,
+    },
+}
+
+impl Encode for LeaseOp {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            LeaseOp::Acquire {
+                holder,
+                ttl_ms,
+                cooldown_ms,
+            } => {
+                w.write_u8(0)?;
+                holder.encode(w)?;
+                w.write_u64(*ttl_ms)?;
+                w.write_u64(*cooldown_ms)
+            }
+            LeaseOp::Renew { epoch } => {
+                w.write_u8(1)?;
+                epoch.encode(w)
+            }
+            LeaseOp::Release { epoch } => {
+                w.write_u8(2)?;
+                epoch.encode(w)
+            }
+        }
+    }
+}
+impl<'de> Decode<'de> for LeaseOp {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        match r.read_u8()? {
+            0 => Ok(LeaseOp::Acquire {
+                holder: HolderComponent::decode(r)?,
+                ttl_ms: r.read_u64()?,
+                cooldown_ms: r.read_u64()?,
+            }),
+            1 => Ok(LeaseOp::Renew {
+                epoch: FenceEpoch::decode(r)?,
+            }),
+            2 => Ok(LeaseOp::Release {
+                epoch: FenceEpoch::decode(r)?,
+            }),
+            _ => Err(DecodeError::InvalidValue { what: "LeaseOp" }),
+        }
+    }
+}
+
+wire_struct! {
+    /// A lease mutation for a script's `vn:leases` call (P4). At-least-once (P3): senders retry with the **same**
+    /// CallId; the authority answers a retry from its dedupe table and refuses one behind its eviction watermark,
+    /// never applying it twice. The sending executor binds the actor (TD5): the acting entity and its Space.
+    pub struct LeaseMutate {
+        /// The script call's CallId (UUIDv7).
+        pub call: CallId,
+        /// The key.
+        pub key: ScopedLeaseKey,
+        /// The acting entity.
+        pub actor: EntityId,
+        /// Its Space now (the active Space of a new grant).
+        pub space: SpaceRef,
+        /// What to do.
+        pub op: LeaseOp,
+    }
+}
+bus_message!(LeaseMutate {
+    ty: 0x2011,
+    max: 1024,
+    plane: Control,
+    kind: request(LeaseAnswer),
+    from: LEASE_CALLERS,
+    to: CELL_MANAGER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "P4 leases.acquire/renew/release; P3 CallId dedupe; §5.4 grants are logged, renewals never",
+});
+
+/// The outcome of a [`LeaseMutate`] (one-to-one with the authority's answers).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LeaseOutcome {
+    /// Acquired: the fencing token.
+    Granted {
+        /// The lease.
+        lease: FencedLease,
+    },
+    /// Renewed.
+    Renewed,
+    /// Released (or already released).
+    Released,
+    /// Held or cooling down (`Denied{until}`; the sender converts to UTC with one fresh wall-clock reading).
+    Denied {
+        /// Time until the key may be acquired, from the answer, in ms.
+        retry_after_ms: u64,
+    },
+    /// The presented epoch is not current, the lease expired, the actor is not a member or not in the active Space
+    /// (`stale-lease`).
+    Stale,
+    /// Malformed holder, out-of-range TTL or cooldown, the actor not a member of the holder it asks for, or the call
+    /// behind the dedupe watermark (`other`).
+    Refused,
+    /// The resource holds its maximum of live leases (`quota`).
+    Quota,
+    /// The authority does not serve the key's partition now (failover, start): retry.
+    Unavailable,
+    /// Too many mutations wait on this key: retry.
+    Busy,
+}
+
+impl Encode for LeaseOutcome {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            LeaseOutcome::Granted { lease } => {
+                w.write_u8(0)?;
+                lease.encode(w)
+            }
+            LeaseOutcome::Renewed => w.write_u8(1),
+            LeaseOutcome::Released => w.write_u8(2),
+            LeaseOutcome::Denied { retry_after_ms } => {
+                w.write_u8(3)?;
+                w.write_u64(*retry_after_ms)
+            }
+            LeaseOutcome::Stale => w.write_u8(4),
+            LeaseOutcome::Refused => w.write_u8(5),
+            LeaseOutcome::Quota => w.write_u8(6),
+            LeaseOutcome::Unavailable => w.write_u8(7),
+            LeaseOutcome::Busy => w.write_u8(8),
+        }
+    }
+}
+impl<'de> Decode<'de> for LeaseOutcome {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(match r.read_u8()? {
+            0 => LeaseOutcome::Granted {
+                lease: FencedLease::decode(r)?,
+            },
+            1 => LeaseOutcome::Renewed,
+            2 => LeaseOutcome::Released,
+            3 => LeaseOutcome::Denied {
+                retry_after_ms: r.read_u64()?,
+            },
+            4 => LeaseOutcome::Stale,
+            5 => LeaseOutcome::Refused,
+            6 => LeaseOutcome::Quota,
+            7 => LeaseOutcome::Unavailable,
+            8 => LeaseOutcome::Busy,
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    what: "LeaseOutcome",
+                });
+            }
+        })
+    }
+}
+
+wire_struct! {
+    /// The answer to a [`LeaseMutate`].
+    pub struct LeaseAnswer {
+        /// The CallId answered.
+        pub call: CallId,
+        /// The outcome.
+        pub outcome: LeaseOutcome,
+    }
+}
+bus_message!(LeaseAnswer {
+    ty: 0x2012,
+    max: 320,
+    plane: Control,
+    kind: response,
+    from: CELL_MANAGER,
+    to: LEASE_CALLERS,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "P4",
+});
+
+wire_struct! {
+    /// `leases.view(key)`: the key's current grant (a linearizable read of committed state, §5.4).
+    pub struct LeaseLookup {
+        /// The key.
+        pub key: ScopedLeaseKey,
+    }
+}
+bus_message!(LeaseLookup {
+    ty: 0x2013,
+    max: 256,
+    plane: Control,
+    kind: request(LeaseLookupResult),
+    from: LEASE_CALLERS,
+    to: CELL_MANAGER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "P4 leases.view; §5.4 linearizable reads",
+});
+
+/// The outcome of a [`LeaseLookup`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum LeaseLookupOutcome {
+    /// No live grant.
+    Vacant,
+    /// The live grant.
+    Held {
+        /// The fencing token.
+        lease: FencedLease,
+        /// The active Space.
+        active_space: SpaceRef,
+        /// Time to expiry from the answer, in ms.
+        expires_in_ms: u64,
+        /// The holder component.
+        holder: HolderComponent,
+    },
+    /// The authority does not serve the key's partition now.
+    Unavailable,
+}
+
+impl Encode for LeaseLookupOutcome {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        match self {
+            LeaseLookupOutcome::Vacant => w.write_u8(0),
+            LeaseLookupOutcome::Held {
+                lease,
+                active_space,
+                expires_in_ms,
+                holder,
+            } => {
+                w.write_u8(1)?;
+                lease.encode(w)?;
+                active_space.encode(w)?;
+                w.write_u64(*expires_in_ms)?;
+                holder.encode(w)
+            }
+            LeaseLookupOutcome::Unavailable => w.write_u8(2),
+        }
+    }
+}
+impl<'de> Decode<'de> for LeaseLookupOutcome {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(match r.read_u8()? {
+            0 => LeaseLookupOutcome::Vacant,
+            1 => LeaseLookupOutcome::Held {
+                lease: FencedLease::decode(r)?,
+                active_space: SpaceRef::decode(r)?,
+                expires_in_ms: r.read_u64()?,
+                holder: HolderComponent::decode(r)?,
+            },
+            2 => LeaseLookupOutcome::Unavailable,
+            _ => {
+                return Err(DecodeError::InvalidValue {
+                    what: "LeaseLookupOutcome",
+                });
+            }
+        })
+    }
+}
+
+wire_struct! {
+    /// The answer to a [`LeaseLookup`].
+    pub struct LeaseLookupResult {
+        /// The outcome.
+        pub outcome: LeaseLookupOutcome,
+    }
+}
+bus_message!(LeaseLookupResult {
+    ty: 0x2014,
+    max: 1024,
+    plane: Control,
+    kind: response,
+    from: CELL_MANAGER,
+    to: LEASE_CALLERS,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "P4",
+});
+
+wire_struct! {
+    /// The P4 re-check of a recovered entity copy before scripts run ("a stale entity copy never acts"): is a live
+    /// entity lease anchored on `entity` active in another Space than `space`?
+    pub struct LeaseHolderCheck {
+        /// The recovered entity.
+        pub entity: EntityId,
+        /// The Space of this copy.
+        pub space: SpaceRef,
+    }
+}
+bus_message!(LeaseHolderCheck {
+    ty: 0x2015,
+    max: 32,
+    plane: Control,
+    kind: request(LeaseHolderCheckResult),
+    from: CELL_WORKER,
+    to: CELL_MANAGER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "P4 entity.arrived{recovered} re-check",
+});
+
+wire_enum_u8! {
+    /// The authority's verdict on a recovered entity copy.
+    pub enum HolderVerdict {
+        /// No live entity lease is anchored on the entity: the copy may run.
+        NoLease = 0,
+        /// Every live entity lease anchored on it is active in this copy's Space: the copy may run.
+        Live = 1,
+        /// A live entity lease anchored on it is active in another Space: this copy is stale (despawn it).
+        Stale = 2,
+        /// The authority cannot see every lease now: keep the copy recovering and ask again (fail closed).
+        Unavailable = 3,
+    }
+}
+
+wire_struct! {
+    /// The answer to a [`LeaseHolderCheck`] (the verdict only: the anchored leases may belong to other resources).
+    pub struct LeaseHolderCheckResult {
+        /// The verdict.
+        pub verdict: HolderVerdict,
+    }
+}
+bus_message!(LeaseHolderCheckResult {
+    ty: 0x2016,
+    max: 8,
+    plane: Control,
+    kind: response,
+    from: CELL_MANAGER,
+    to: CELL_WORKER,
     lease: none,
     stream: None,
     monotonic: false,
@@ -739,5 +1268,211 @@ mod tests {
         assert!(decode_versioned::<HeartbeatAck>(SchemaVersion::new(3), &body).is_err());
         // A v1 body read as v2 is short: refused, never misread.
         assert!(decode_versioned::<HeartbeatAck>(SchemaVersion::new(2), &v1).is_err());
+    }
+
+    fn worst_lease() -> FencedLease {
+        FencedLease {
+            resource: ResourceId::new(&"r".repeat(ResourceId::MAX_LEN)).unwrap(),
+            key: LeaseKey::new(&"k".repeat(LeaseKey::MAX_LEN)).unwrap(),
+            epoch: FenceEpoch::new(u64::MAX),
+        }
+    }
+
+    fn worst_members() -> BoundedVec<EntityId, LEASE_HOLDER_MAX_MEMBERS> {
+        BoundedVec::new(
+            (0..LEASE_HOLDER_MAX_MEMBERS)
+                .map(|i| EntityId::new((1u64 << 52) + i as u64).unwrap())
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn instance(id: u64) -> SpaceRef {
+        SpaceRef::new(SpaceId::new(id).unwrap(), vn_types::SpaceKind::Instance).unwrap()
+    }
+
+    fn round_trip<M: Versioned + PartialEq + core::fmt::Debug>(m: &M) {
+        let body = encode_versioned(m).unwrap();
+        assert!(
+            body.len() <= M::MAX_ENCODED_LEN,
+            "{} B > {}",
+            body.len(),
+            M::MAX_ENCODED_LEN
+        );
+        assert_eq!(&decode_versioned::<M>(M::VERSION, &body).unwrap(), m);
+        for cut in 0..body.len() {
+            assert!(decode_versioned::<M>(M::VERSION, &body[..cut]).is_err());
+        }
+    }
+
+    /// FenceCheck v2 (wave 5, H2 NEEDS): the full Space with its kind and a five-way verdict; v1 bodies still decode
+    /// where they can say what they mean, and a v1 body that cannot is refused, never misread.
+    #[test]
+    fn fence_check_v2_round_trips_and_reads_what_v1_could_express() {
+        let check = FenceCheck {
+            lease: worst_lease(),
+            actor: EntityId::new(7).unwrap(),
+            space: instance(u64::from(u32::MAX)),
+        };
+        assert_eq!(FenceCheck::VERSION, SchemaVersion::new(2));
+        round_trip(&check);
+        for verdict in FenceVerdict::ALL {
+            round_trip(&FenceCheckResult { verdict: *verdict });
+        }
+        // v1: lease, Actor::Entity, SpaceId::BASE → the base SpaceRef.
+        let v1 = |actor: Actor, space: SpaceId| {
+            let mut w = Writer::new(512);
+            check.lease.encode(&mut w).unwrap();
+            actor.encode(&mut w).unwrap();
+            space.encode(&mut w).unwrap();
+            w.into_vec()
+        };
+        let base = v1(Actor::Entity(EntityId::new(7).unwrap()), SpaceId::BASE);
+        let old = decode_versioned::<FenceCheck>(SchemaVersion::new(1), &base).unwrap();
+        assert_eq!(
+            (old.actor, old.space),
+            (EntityId::new(7).unwrap(), SpaceRef::BASE)
+        );
+        // A non-base v1 Space has no kind; a v1 player actor is not a bound entity: both refused.
+        let layer = v1(
+            Actor::Entity(EntityId::new(7).unwrap()),
+            SpaceId::new(9).unwrap(),
+        );
+        assert!(decode_versioned::<FenceCheck>(SchemaVersion::new(1), &layer).is_err());
+        let player = v1(
+            Actor::Player(vn_types::PlayerId::new(3).unwrap()),
+            SpaceId::BASE,
+        );
+        assert!(decode_versioned::<FenceCheck>(SchemaVersion::new(1), &player).is_err());
+        assert!(decode_versioned::<FenceCheck>(SchemaVersion::new(3), &base).is_err());
+        // v1 results: admitted → Admitted, else Stale.
+        for (admitted, current, want) in [
+            (true, Some(FenceEpoch::new(4)), FenceVerdict::Admitted),
+            (false, None, FenceVerdict::Stale),
+        ] {
+            let mut w = Writer::new(16);
+            w.write_bool(admitted).unwrap();
+            current.encode(&mut w).unwrap();
+            let r =
+                decode_versioned::<FenceCheckResult>(SchemaVersion::new(1), &w.into_vec()).unwrap();
+            assert_eq!(r.verdict, want);
+        }
+        assert!(
+            decode_versioned::<FenceCheckResult>(SchemaVersion::new(2), &[5]).is_err(),
+            "unknown verdicts are refused"
+        );
+    }
+
+    /// The lease messages at their worst-case sizes fit their caps and refuse every truncation.
+    #[test]
+    fn lease_messages_round_trip_at_their_largest() {
+        let key = ScopedLeaseKey {
+            resource: worst_lease().resource,
+            key: worst_lease().key,
+        };
+        let call = CallId::from_parts(1_800_000_000_000, [0xA5; 10]);
+        let holders = [
+            HolderComponent::Entity {
+                anchor: EntityId::new(1u64 << 52).unwrap(),
+                group: worst_members(),
+            },
+            HolderComponent::Scene {
+                members: worst_members(),
+            },
+        ];
+        for holder in &holders {
+            round_trip(&LeaseMutate {
+                call,
+                key: key.clone(),
+                actor: EntityId::new(1u64 << 52).unwrap(),
+                space: instance(u64::from(u32::MAX)),
+                op: LeaseOp::Acquire {
+                    holder: holder.clone(),
+                    ttl_ms: u64::MAX,
+                    cooldown_ms: u64::MAX,
+                },
+            });
+            round_trip(&LeaseLookupResult {
+                outcome: LeaseLookupOutcome::Held {
+                    lease: worst_lease(),
+                    active_space: instance(u64::from(u32::MAX)),
+                    expires_in_ms: u64::MAX,
+                    holder: holder.clone(),
+                },
+            });
+        }
+        for op in [
+            LeaseOp::Renew {
+                epoch: FenceEpoch::new(3),
+            },
+            LeaseOp::Release {
+                epoch: FenceEpoch::new(u64::MAX),
+            },
+        ] {
+            round_trip(&LeaseMutate {
+                call,
+                key: key.clone(),
+                actor: EntityId::new(9).unwrap(),
+                space: SpaceRef::BASE,
+                op,
+            });
+        }
+        for outcome in [
+            LeaseOutcome::Granted {
+                lease: worst_lease(),
+            },
+            LeaseOutcome::Renewed,
+            LeaseOutcome::Released,
+            LeaseOutcome::Denied {
+                retry_after_ms: u64::MAX,
+            },
+            LeaseOutcome::Stale,
+            LeaseOutcome::Refused,
+            LeaseOutcome::Quota,
+            LeaseOutcome::Unavailable,
+            LeaseOutcome::Busy,
+        ] {
+            round_trip(&LeaseAnswer { call, outcome });
+        }
+        round_trip(&LeaseLookup { key });
+        for outcome in [LeaseLookupOutcome::Vacant, LeaseLookupOutcome::Unavailable] {
+            round_trip(&LeaseLookupResult { outcome });
+        }
+        round_trip(&LeaseHolderCheck {
+            entity: EntityId::new(1u64 << 52).unwrap(),
+            space: instance(u64::from(u32::MAX)),
+        });
+        for verdict in HolderVerdict::ALL {
+            round_trip(&LeaseHolderCheckResult { verdict: *verdict });
+        }
+        // A holder with 65 members is refused at decode (bounded, never allocated past the cap).
+        let mut w = Writer::new(2048);
+        w.write_u8(1).unwrap();
+        w.write_seq_len(LEASE_HOLDER_MAX_MEMBERS + 1, usize::MAX)
+            .unwrap();
+        assert!(vn_types::codec::decode_exact::<HolderComponent>(&w.into_vec()).is_err());
+    }
+
+    /// Who may send what (P4: the receiving host requests admission; B11: relays have no control-plane RPCs).
+    #[test]
+    fn fence_and_lease_senders_are_the_p4_hosts() {
+        use crate::authz::Routed;
+        for r in [Role::Services, Role::PluginHost, Role::Store, Role::Egress] {
+            assert!(FenceCheck::RULE.senders.contains(r), "{r:?}");
+        }
+        for r in [Role::CellWorker, Role::Gateway, Role::Relay, Role::Auth] {
+            assert!(!FenceCheck::RULE.senders.contains(r), "{r:?}");
+        }
+        assert_eq!(LeaseMutate::RULE.senders, LEASE_CALLERS);
+        assert_eq!(LeaseLookup::RULE.senders, LEASE_CALLERS);
+        assert_eq!(LeaseHolderCheck::RULE.senders, CELL_WORKER);
+        for rule in [
+            &FenceCheck::RULE,
+            &LeaseMutate::RULE,
+            &LeaseLookup::RULE,
+            &LeaseHolderCheck::RULE,
+        ] {
+            assert_eq!(rule.receivers, CELL_MANAGER, "{}", rule.name);
+        }
     }
 }

@@ -135,10 +135,12 @@ fn worker_kills_restore_the_same_entities_twice_and_the_recovered_world_stays_du
     let s = Server::start(&dir.path().join("w"), free_udp(), 240, &[]);
     s.wait_ready(READY);
     let kids = children_of(s.pid);
+    // The plan of this world: ca cm store auth mgmt edge sim-0 sim-1 services (front, plugins only when configured).
+    let planned = s.planned_children();
     assert_eq!(
         kids.len(),
-        8,
-        "ca cm store auth mgmt edge sim-0 sim-1: {kids:?}"
+        planned.len(),
+        "planned {planned:?}, running {kids:?}"
     );
     // 12 walking clients, connected through both kills.
     let bots = bots_in_background(&s, 1, 12, 150.0);
@@ -166,11 +168,7 @@ fn worker_kills_restore_the_same_entities_twice_and_the_recovered_world_stays_du
     let ok = wait_for(Duration::from_secs(5), || {
         let st = s.status();
         let names: Vec<&str> = st.children.iter().map(|c| c.name.as_str()).collect();
-        [
-            "ca", "cm", "store", "auth", "mgmt", "edge", "sim-0", "sim-1",
-        ]
-        .iter()
-        .all(|n| names.contains(n))
+        planned.iter().all(|n| names.contains(&n.as_str()))
             && st.children.iter().any(|c| {
                 c.name == victim && c.state == "ready" && c.pid == Some(new) && c.restarts == 2
             })
@@ -816,7 +814,8 @@ fn killing_the_supervisor_kills_every_child() {
     let mut s = Server::start(&dir.path().join("w"), free_udp(), 60, &[]);
     s.wait_ready(READY);
     let kids: Vec<u32> = children_of(s.pid).into_iter().map(|(p, _)| p).collect();
-    assert_eq!(kids.len(), 8);
+    let planned = s.planned_children();
+    assert_eq!(kids.len(), planned.len(), "planned {planned:?}");
     s.child.kill().unwrap(); // SIGKILL: no cleanup code runs in the supervisor
     let _ = s.child.wait();
     let t = Instant::now();

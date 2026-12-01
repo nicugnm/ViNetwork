@@ -117,6 +117,9 @@ pub struct Rule {
     pub delivery: Delivery,
     /// The governing clauses.
     pub clause: &'static str,
+    /// Cell-addressed (ADR-0003 rev 4.2, H6-6): the frame header carries the receiving Cell's `(to_cell,
+    /// to_lease_epoch)`.
+    pub addressed: bool,
 }
 
 /// Every role.
@@ -299,6 +302,18 @@ pub enum Denial {
         /// Type name.
         ty: &'static str,
     },
+    /// A Cell-addressed type without the receiver token in the frame header (ADR-0003 rev 4.2, H6-6).
+    #[error("{ty} requires the receiving Cell's (to_cell, to_lease_epoch)")]
+    MissingAddress {
+        /// Type name.
+        ty: &'static str,
+    },
+    /// A type that is not Cell-addressed with a receiver token.
+    #[error("{ty} must not carry a receiver token")]
+    UnexpectedAddress {
+        /// Type name.
+        ty: &'static str,
+    },
     /// The token's epoch is older than the current lease.
     #[error("stale lease {token:?}: current epoch {current:?}")]
     StaleLease {
@@ -358,9 +373,11 @@ impl Denial {
             Denial::Role { .. } => SecurityEventKind::RoleDenied,
             Denial::Domain { .. } => SecurityEventKind::DomainDenied,
             Denial::Misrouted { .. } => SecurityEventKind::Misrouted,
-            Denial::Kind { .. } | Denial::MissingLease { .. } | Denial::UnexpectedLease { .. } => {
-                SecurityEventKind::KindViolation
-            }
+            Denial::Kind { .. }
+            | Denial::MissingLease { .. }
+            | Denial::UnexpectedLease { .. }
+            | Denial::MissingAddress { .. }
+            | Denial::UnexpectedAddress { .. } => SecurityEventKind::KindViolation,
             Denial::StaleLease { .. } | Denial::NotLeaseHolder { .. } => {
                 SecurityEventKind::StaleLease
             }
@@ -378,6 +395,9 @@ impl Denial {
             Denial::Role { .. } | Denial::Domain { .. } | Denial::Misrouted { .. } => "B4/B11",
             Denial::Kind { .. } | Denial::MissingLease { .. } | Denial::UnexpectedLease { .. } => {
                 "B1/B7"
+            }
+            Denial::MissingAddress { .. } | Denial::UnexpectedAddress { .. } => {
+                "B7; ADR-0003 rev 4.2 H6-6"
             }
             Denial::StaleLease { .. }
             | Denial::NotLeaseHolder { .. }
@@ -404,6 +424,17 @@ pub fn check_kind(rule: &Rule, rpc: &RpcMeta, has_lease: bool) -> Result<(), Den
     match (rule.lease, has_lease) {
         (LeaseRule::Required, false) => Err(Denial::MissingLease { ty: rule.name }),
         (LeaseRule::None, true) => Err(Denial::UnexpectedLease { ty: rule.name }),
+        _ => Ok(()),
+    }
+}
+
+/// Receiver addressing (ADR-0003 rev 4.2, H6-6): a Cell-addressed type carries the receiving Cell's token in the frame
+/// header and no other type does. Whether this node holds that token **now** is checked where its Cells live (the cell
+/// worker drops a frame for another lease, silently, and counts it); the bus refuses only the malformed combinations.
+pub fn check_addressed(rule: &Rule, has_to: bool) -> Result<(), Denial> {
+    match (rule.addressed, has_to) {
+        (true, false) => Err(Denial::MissingAddress { ty: rule.name }),
+        (false, true) => Err(Denial::UnexpectedAddress { ty: rule.name }),
         _ => Ok(()),
     }
 }

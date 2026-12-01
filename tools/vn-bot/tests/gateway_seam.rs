@@ -61,11 +61,23 @@ struct World {
     frame: u64,
     host: GatewayHost,
     gw_io: MemIo,
+    net: MemNet,
+    rng: StdRng,
     bots: Vec<Bot>,
 }
 
 impl World {
+    /// A gateway with spawn points for `n` bots and all `n` connected at virtual time 0.
     fn new(n: u16) -> World {
+        let mut w = World::empty(n, 60.0);
+        for i in 0..n {
+            w.connect(i, 0);
+        }
+        w
+    }
+
+    /// A gateway with spawn points for `n` bots, sized for `duration_s`, and no bot yet.
+    fn empty(n: u16, duration_s: f64) -> World {
         let net = MemNet::with_capacity(1 << 16);
         let gw_io = net.endpoint(gw_addr());
         let host = GatewayHost::new(GatewayHostConfig {
@@ -76,40 +88,44 @@ impl World {
             first_session: FIRST_SESSION,
             npcs: NPCS,
             seed: 7,
-            duration_s: 60.0,
+            duration_s,
         })
         .unwrap();
-        let mut rng = StdRng::seed_from_u64(7);
-        let bots = (0..n)
-            .map(|i| {
-                let session = FIRST_SESSION + u64::from(i);
-                let token = host.mint_token(session, &mut rng).unwrap();
-                let mut core = ClientCore::new(CoreConfig {
-                    client_build: "1".into(),
-                    rng_seed: Some(u64::from(i) + 1),
-                    ..CoreConfig::default()
-                });
-                core.connect_token(
-                    &token,
-                    session,
-                    Box::new(net.endpoint(bot_addr(i))) as Box<dyn DatagramIo>,
-                )
-                .unwrap();
-                Bot {
-                    core,
-                    adapter: HeadlessAdapter::default(),
-                    connected: false,
-                    anchor: None,
-                }
-            })
-            .collect();
         World {
             now_us: 0,
             frame: 0,
             host,
             gw_io,
-            bots,
+            net,
+            rng: StdRng::seed_from_u64(7),
+            bots: Vec::new(),
         }
+    }
+
+    /// Bot `i` connects now with a token minted at the virtual time `minted_at_us`.
+    fn connect(&mut self, i: u16, minted_at_us: u64) {
+        let session = FIRST_SESSION + u64::from(i);
+        let token = self
+            .host
+            .mint_token(session, minted_at_us, &mut self.rng)
+            .unwrap();
+        let mut core = ClientCore::new(CoreConfig {
+            client_build: "1".into(),
+            rng_seed: Some(u64::from(i) + 1),
+            ..CoreConfig::default()
+        });
+        core.connect_token(
+            &token,
+            session,
+            Box::new(self.net.endpoint(bot_addr(i))) as Box<dyn DatagramIo>,
+        )
+        .unwrap();
+        self.bots.push(Bot {
+            core,
+            adapter: HeadlessAdapter::default(),
+            connected: false,
+            anchor: None,
+        });
     }
 
     fn step(&mut self) {
@@ -251,6 +267,64 @@ fn a_fleet_of_bots_shares_one_gateway() {
         let others = b.core.entities().filter(|e| !e.own_avatar).count();
         assert_eq!(others, 23 + usize::try_from(NPCS).unwrap());
     }
+}
+
+/// The host runs on a virtual clock, so the gateway must read token expiry on it (`WallClock::Simulated`): a token
+/// minted at virtual 0 is expired 45 virtual seconds later even though almost no real time has passed. With the
+/// default `Detect`, the real start reading resolved to the system clock and this stale token was accepted.
+#[test]
+fn the_gateway_reads_token_expiry_on_the_virtual_clock() {
+    let mut w = World::empty(2, 120.0);
+    assert_eq!(w.host.wall_source(), vn_net::WallSource::Simulated);
+    w.connect(0, 0);
+    w.run(45.0);
+    let before = w.host.net_stats().dropped_expired;
+    // Bot 1 arrives at virtual 45 s holding a token created at the start second (expired at virtual 31 s).
+    w.connect(1, 0);
+    w.run(3.0);
+    let late = &w.bots[1];
+    assert!(!late.connected, "a token expired in virtual time connected");
+    assert_ne!(late.core.state(), ConnState::InSession);
+    assert!(
+        w.host.net_stats().dropped_expired > before,
+        "{:?}",
+        w.host.net_stats()
+    );
+    assert_eq!(w.host.stats().binds, 1, "{:?}", w.host.stats());
+}
+
+/// A bot that connects 45 virtual seconds after the gateway started gets a token minted at its own connect time
+/// and joins like the first one (gwsim used to mint every token at its start second, which the virtual clock
+/// refuses 30 s later).
+#[test]
+fn a_bot_connecting_after_30_virtual_seconds_joins_with_a_fresh_token() {
+    let mut w = World::empty(2, 120.0);
+    w.connect(0, 0);
+    w.run(45.0);
+    let now = w.now_us;
+    w.connect(1, now);
+    w.run(4.0);
+    assert_eq!(w.host.stats().binds, 2, "{:?}", w.host.stats());
+    assert_eq!(w.host.net_stats().dropped_expired, 0);
+    assert_eq!(w.host.net_stats().dropped_token_time, 0);
+    assert_eq!(w.bots.len(), 2);
+    for (i, b) in w.bots.iter().enumerate() {
+        let s = b.core.stats();
+        assert!(b.connected, "bot {i}: Connected event");
+        assert_eq!(b.core.state(), ConnState::InSession, "bot {i}");
+        assert_eq!(s.decode_errors, 0, "bot {i}: {s:?}");
+        assert!(s.snapshots_in > 20, "bot {i}: {s:?}");
+        assert_eq!(
+            b.core
+                .entities()
+                .filter(|e| e.own_avatar && e.owned)
+                .count(),
+            1,
+            "bot {i}"
+        );
+    }
+    assert!(w.host.owner_items_of(FIRST_SESSION + 1) >= 20);
+    assert_eq!(w.host.ids_exhausted(), 0);
 }
 
 /// The archetype reading is a seam the protocol has not fixed yet: a Cell archetype without the kind byte (as the

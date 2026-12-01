@@ -104,6 +104,48 @@ function Prelude.dispatch(token: number, ...: any): ...any
 	return fn(...)
 end
 
+-- A resource type handed to handlers (`own<R>` / `borrow<R>` parameters of a dispatch function): returns the
+-- constructor of the script's object for a handle representation. Each method (script name -> WIT name) calls
+-- `host["<iface>#<resource>.<method>"](rep, ...)` and returns nothing; the host ignores calls once the handle is
+-- no longer live. `close()` / `dispose()` do nothing: the handle is borrowed for the handler's duration.
+function Prelude.resource(host: any, path: string, methods: { [string]: string }): (any) -> any
+	local bound: { [string]: any } = {}
+	for name, wit in methods do
+		bound[name] = host[path .. "." .. wit] or false
+	end
+	local function noop(_self: any) end
+	return function(rep: any): any
+		if type(rep) ~= "number" then
+			return nil
+		end
+		local obj: { [string]: any } = { close = noop, dispose = noop }
+		for name, raw in bound do
+			if raw then
+				obj[name] = function(_self: any, ...: any)
+					raw(rep, ...)
+				end
+			else
+				obj[name] = noop
+			end
+		end
+		return table.freeze(obj)
+	end
+end
+
+-- Wraps a handler so the positional arguments listed in `make` (position -> constructor) arrive as objects.
+function Prelude.wrapHandler(fn: any, make: { [number]: (any) -> any }): any
+	if type(fn) ~= "function" then
+		return fn
+	end
+	return function(...: any): ...any
+		local args = table.pack(...)
+		for i, ctor in make do
+			args[i] = ctor(args[i])
+		end
+		return fn(table.unpack(args, 1, args.n))
+	end
+end
+
 -- `on(name, fn, filter?)` over a map of hook name -> raw registration function.
 function Prelude.hooks(map: { [string]: any }): any
 	return function(name: string, fn: any, filter: any): any

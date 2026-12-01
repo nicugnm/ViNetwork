@@ -72,6 +72,8 @@ pub struct CellEntry {
     pub holder: Option<NodeId>,
     /// Current lease epoch.
     pub lease_epoch: LeaseEpoch,
+    /// The lease epoch since which the Cell's state is continuous (ADR-0003 §D3 rev 4.2).
+    pub continuity_epoch: LeaseEpoch,
     /// Logged lease state.
     pub state: LeaseState,
 }

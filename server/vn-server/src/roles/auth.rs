@@ -760,6 +760,8 @@ pub struct AuthState {
     persist: std::sync::OnceLock<std::path::PathBuf>,
     /// Gateway lanes (connect-token key updates go to each).
     gateway_lanes: Mutex<Vec<(NodeId, crate::lane::LaneTx)>>,
+    /// The P6 receipt key set `auth` signs under the attestation root (`crate::receipts`), once installed.
+    receipts: Mutex<Option<crate::receipts::KeySetAuthority>>,
 }
 
 impl AuthState {
@@ -797,6 +799,23 @@ impl AuthState {
     pub fn set_front_api(&self, api: Arc<vn_auth::FrontApi>) {
         self.set_join(api.service().clone());
         let _ = self.api.set(api);
+    }
+
+    /// Signs and broadcasts the receipt key set from now on (P6).
+    pub fn set_receipts(&self, ks: crate::receipts::KeySetAuthority) {
+        *self.receipts.lock().unwrap_or_else(PoisonError::into_inner) = Some(ks);
+    }
+
+    /// Runs `f` on the receipt key set, if installed.
+    pub fn with_receipts<R>(
+        &self,
+        f: impl FnOnce(&mut crate::receipts::KeySetAuthority) -> R,
+    ) -> Option<R> {
+        self.receipts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .map(f)
     }
 
     /// The join service, if `front` runs.
@@ -890,6 +909,37 @@ fn broadcast(bus: &Bus, records: &[SessionRecord]) {
             for r in records {
                 let _ = l.try_send(r, SendMeta::default());
             }
+        }
+    }
+}
+
+fn receives_keyset(roles: vn_types::RoleSet) -> bool {
+    [
+        Role::Gateway,
+        Role::CellWorker,
+        Role::Services,
+        Role::PluginHost,
+    ]
+    .iter()
+    .any(|r| roles.contains(*r))
+}
+
+/// P6: one pass of the signed receipt key set (bus `ReceiptKeySet`, a monotonic type) over ONE snapshot of the
+/// links, `links` ([`crate::receipts::KeySetAuthority::pass`]): every verifier link gets each version at most once.
+/// P4 (wave 5): the tick used to take a snapshot for pruning and enumerate the links again to broadcast, so a link
+/// that connected in between (an `auth` restart: every verifier connects at once) got one version twice.
+fn send_keysets(links: &[vn_bus::Link], state: &AuthState, now: Instant) {
+    let verifiers: Vec<&vn_bus::Link> = links
+        .iter()
+        .filter(|l| receives_keyset(l.peer().roles()))
+        .collect();
+    let ids: Vec<LinkId> = verifiers.iter().map(|l| l.id()).collect();
+    let out = state
+        .with_receipts(|ks| ks.pass(&ids, now))
+        .unwrap_or_default();
+    for (id, m) in &out {
+        if let Some(l) = verifiers.iter().find(|l| l.id() == *id) {
+            let _ = l.try_send(m, SendMeta::default());
         }
     }
 }
@@ -1058,6 +1108,9 @@ pub async fn run(
                 // New links (a restarted child) learn every live session; a replay never places an avatar.
                 let links = bus.links();
                 let live: HashSet<LinkId> = links.iter().map(vn_bus::Link::id).collect();
+                // P6: the receipt key set on every change and at least every `BROADCAST_EVERY`; new verifier links get
+                // the current set at once.
+                send_keysets(&links, &state, now);
                 let mut replay: Option<Vec<SessionRecord>> = None;
                 for l in &links {
                     if known_links.contains(&l.id()) || !receives_records(l.peer().roles()) {
@@ -1249,6 +1302,18 @@ pub async fn answer_front(
     call: crate::lane::FrontCall,
 ) -> crate::lane::FrontAnswer {
     use crate::lane::{FrontAnswer, FrontCall};
+    if matches!(call, FrontCall::ReceiptKeys) {
+        // P6: owner backends fetch the signed key set over the front's HTTPS.
+        return match state
+            .with_receipts(crate::receipts::KeySetAuthority::current_bytes)
+            .flatten()
+        {
+            Some(signed) => FrontAnswer::ReceiptKeys { signed },
+            None => FrontAnswer::Unavailable {
+                why: "no receipt key set".into(),
+            },
+        };
+    }
     let Some(api) = state.api() else {
         return FrontAnswer::Unavailable {
             why: "no front configured".into(),
@@ -1258,6 +1323,8 @@ pub async fn answer_front(
         why: "malformed request".into(),
     };
     match &call {
+        // Answered above.
+        FrontCall::ReceiptKeys => bad(),
         FrontCall::Nonce { resume, .. } => {
             let r = if *resume {
                 api.resume_nonce()
@@ -1337,6 +1404,20 @@ fn on_inbound(spec: &AuthSpec, bus: &Bus, state: &AuthState, mut inb: Inbound) {
                 );
             }
             broadcast(bus, &lingering);
+            return;
+        }
+        BusMessage::ReceiptKeyAnnounce(a) if peer.has_role(Role::Gateway) => {
+            // P6: the gateway is the authenticated sender; it announces keys for itself only.
+            match state.with_receipts(|ks| ks.announce(peer.node(), a)) {
+                Some(Ok(true)) => {
+                    tracing::info!(gateway = %peer.node(), "auth: gateway receipt key added to the key set")
+                }
+                Some(Ok(false)) | None => {}
+                Some(Err(e)) => {
+                    tracing::warn!(target: "vn::security", r#type = "val.attest_invalid", action = "reject", rule = "P6.keyset", node = peer.node().get(), detail = %e, "auth: gateway receipt key refused")
+                }
+            }
+            send_keysets(&bus.links(), state, Instant::now());
             return;
         }
         BusMessage::SessionBind(_) => {}

@@ -29,11 +29,16 @@ jobs:
   tier0-linux:
     name: tier-0 (Linux x86_64)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # 60 min for the gate, plus the deployment validation and the M2 mirrors below.
+    timeout-minutes: 75
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       # Build exactly the committed Cargo.lock (run-all.sh adds --locked).
       VN_CI_LOCKED: "1"
+      # deploy/check.sh --strict must run here: a missing validator fails the gate instead of skipping.
+      VN_CI_REQUIRE_DEPLOY: "1"
+      # The sdk/receipt Node verifier tests (run-all.sh step receipt-ts) must run here too (Node from the step below).
+      VN_CI_REQUIRE_NODE: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,11 +58,33 @@ jobs:
           restore-keys: |
             tier0-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
 
+      # The pinned deploy validators go to ~/.local/bin, ahead of the image's own docker on PATH.
+      - name: Put the pinned validators first on PATH
+        run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
       - name: Install pinned toolchain and CI tools
-        run: sh tools/ci/install-tools.sh toolchain cargo-deny cargo-nextest
+        run: sh tools/ci/install-tools.sh toolchain cargo-deny cargo-nextest deploy-validators
+
+      # vn-tsc needs Node >= 22 and sdk/receipt Node >= 22.18 (package.json engines); the exact version the M2
+      # suites ran with.
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.21.1"
 
       - name: Tier-0 gate
         run: sh tools/ci/run-all.sh
+
+      # Mirrors of tests/ci/exit-suites.sh m2 steps that need no vn-server (they run even when the gate failed).
+      - name: m2-service-turns
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vn-runtime-luau --test ts_runtime --test embedding
+
+      - name: m2-ts-fixtures
+        if: ${{ !cancelled() }}
+        run: |
+          node tools/vn-tsc/scripts/build.mjs --quiet
+          node runtime/vn-runtime-luau/tests/ts/build.mjs --check
 
   windows-client:
     # TODO(M1): Windows x86_64 job for the client FFI spike (ADR-0001 rev 4 follow-up 4):

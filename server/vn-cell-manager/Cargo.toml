@@ -39,6 +39,9 @@ vn-spatial = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }
 tempfile = { workspace = true }
+# tests/fence.rs: the P4 authority (vn-services, script domain) hosted through `fence::FenceAuthority` with the
+# reference adapters of tests/common/fence_bridge.rs. Dev-only: B2 forbids the normal edge (vn-server composes it).
+vn-services = { workspace = true }
 
 [[bench]]
 name = "cell_manager"

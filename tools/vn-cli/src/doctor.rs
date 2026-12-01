@@ -8,21 +8,24 @@
 //! | `perm.secrets`, `perm.data`, `perm.run` | an entry is a symlink, not owned by this user, or open to group/others |
 //! | `root-key` | the offline root CA key (`offline/root-ca.key.pem`) or another private key lies in the world directory outside `secrets/` (production: fail; dev: warning) |
 //! | `exposure.bind` | (warnings only) the edge listens beyond loopback, `public` disagrees with the bind, or a dev world is reachable beyond loopback (`vn dev --lan` has no barrier, W3secu-8) |
-//! | `env.secrets` | an environment variable carries key material (contracts §5.7: never in config, environment or argv) |
+//! | `env.secrets` | an environment variable carries key material (contracts §5.7: never in config, environment or argv; rules in [`secrets`]) |
+//! | `config.secrets` | a TOML or `.env` file of the world directory (outside `secrets/`, `data/`, `run/`, `offline/`) carries key material ([`secrets`]) |
+//! | `argv.secrets` | (Linux) a running `vn-server` of this world carries key material on its command line ([`secrets`]) |
 //! | `ca.expiry` | the intermediate (`secrets/ca/`) or root CA certificate has expired (warning 30 / 180 days ahead) ([`cert`]) |
 //! | `sandbox.landlock` | (Linux) no Landlock, or an ABI below 3, on a public world (vn-server refuses its public exposure); a warning otherwise and below ABI 6 |
 //! | `sandbox.self-test` | `vn-server self-test` refuses public exposure on a public world (warning on a loopback world) |
 //! | `hosting.*` | `--hosting`: uid, groups, other tenants, filesystem, secret modes, Yama, seccomp, cgroup ([`hosting`]) |
 //! | `exposure.*` | `--exposure`: front, live listeners, relay pools, direct egress, DNS and CAA from `deploy.toml` ([`exposure`]) |
 //!
-//! Exit status 1 when any check fails. Values of environment variables are never printed. The host facts come from
-//! [`host::Host`], which tests point at fixture trees.
+//! Exit status 1 when any check fails. Values of environment variables, config keys and arguments are never printed.
+//! The host facts come from [`host::Host`], which tests point at fixture trees.
 
 mod cert;
 mod dns;
 mod exposure;
 pub mod host;
 mod hosting;
+pub mod secrets;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -436,25 +439,16 @@ fn bind_check(view: &WorldView) -> Check {
     }
 }
 
-/// Environment variables that look like key material (names only, lossy UTF-8). Takes `OsString`s because the
-/// environment is not ours: `std::env::vars()` panics on a name or value that is not UTF-8, so `run` passes
-/// `std::env::vars_os()`.
+/// Environment variables that look like key material (names only, lossy UTF-8), by the same rules as config files
+/// and command lines ([`secrets::classify`]). Takes `OsString`s because the environment is not ours:
+/// `std::env::vars()` panics on a name or value that is not UTF-8, so `run` passes `std::env::vars_os()`.
 pub fn secret_env_names(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     for (k, v) in vars {
         let k = k.to_string_lossy().into_owned();
-        let v = v.to_string_lossy();
-        let up = k.to_ascii_uppercase();
-        let pointer = ["_FILE", "_PATH", "_DIR", "_SOCKET", "_HOME", "_BIN"]
-            .iter()
-            .any(|s| up.ends_with(s));
-        let named = ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSPHRASE"]
-            .iter()
-            .any(|s| up.contains(s));
-        let pem = v.contains("-----BEGIN");
-        if pem || (named && !pointer && v.len() >= 16 && !v.contains('/')) {
+        if secrets::classify(&k, &v.to_string_lossy()).is_some() {
             out.push(k);
         }
     }
@@ -724,6 +718,8 @@ pub fn run_with(o: &Options, host: &Host) -> Vec<Check> {
             ),
         ));
     }
+    out.push(secrets::config_check(w));
+    out.push(secrets::argv_check(host, w));
     out.push(cert::expiry_check(w, unix_now()));
     out.push(landlock_check(host, public));
     let self_test = self_test_check(o, public);
@@ -878,6 +874,7 @@ mod tests {
             "perm.data",
             "perm.run",
             "exposure.bind",
+            "config.secrets",
         ] {
             let c = checks.iter().find(|c| c.name == name).unwrap();
             assert_eq!(c.status, Status::Ok, "{c:?}");
@@ -995,6 +992,115 @@ mod tests {
         v.edge_public = false;
         v.front_bind = None;
         assert_eq!(bind_check(&v).status, Status::Ok);
+    }
+
+    /// contracts §5.7: secrets are never inline in config or argv, and `vn doctor` refuses them. Before wave 5 only
+    /// the environment was checked: this world passed `vn doctor` with a database password in `world.toml`, an ACME
+    /// account key in `deploy.toml`, an API key in a resource's `.env` and a token key on vn-server's command line.
+    #[cfg(unix)]
+    #[test]
+    fn inline_secrets_in_config_files_and_on_the_command_line_fail_and_are_never_printed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("w");
+        world::init(&world::InitOptions {
+            world_dir: dir.clone(),
+            name: "doc".into(),
+            partitions: world::DEFAULT_PARTITIONS,
+            profile: world::Profile::Dev,
+            root_key: world::RootKeyOut::Stdout,
+            world_id: Some(vn_types::WorldId::new(11)),
+            now: vn_types::UnixMillis::new(1_900_000_000_000),
+        })
+        .unwrap();
+        let config = std::fs::read_to_string(dir.join(world::CONFIG_FILE)).unwrap();
+        std::fs::write(
+            dir.join(world::CONFIG_FILE),
+            format!(
+                "{config}\n[plugins.acme-garage]\nsecrets = [\"db\"]\ndb_password_file = \"secrets/plugins/acme-garage/db\"\n\
+                 db_password = \"hunter2\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("deploy.toml"),
+            "[front]\nacme_account_key = \"\"\"\n-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEIBb\n-----END EC PRIVATE KEY-----\n\"\"\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("resources/acme-shop")).unwrap();
+        std::fs::write(
+            dir.join("resources/acme-shop/shop.env"),
+            "SHOP_LOG=info\nSHOP_API_KEY=sk_live_0123456789abcdef\n",
+        )
+        .unwrap();
+        // A fixture host where the world's supervisor got its token key on the command line.
+        let root = tmp.path().join("host");
+        let proc_dir = |pid: u32, argv: &[&str]| {
+            let d = root.join(format!("proc/{pid}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("status"), "PPid:\t1\nUid:\t1000\t1000\t1000\t1000\n").unwrap();
+            std::fs::write(d.join("comm"), "vn-server\n").unwrap();
+            std::fs::write(d.join("cmdline"), argv.join("\0") + "\0").unwrap();
+        };
+        let w = dir.display().to_string();
+        let hex = "00112233445566778899aabbccddeeff";
+        let flag = format!("--token-key={hex}");
+        proc_dir(77, &["vn-server", "run", "--data-dir", &w, &flag]);
+        proc_dir(
+            78,
+            &["vn-server", "child", "--world-dir", &w, "--role", "edge"],
+        );
+        let host = Host::fixture(&root, 1000, vec![1000], Some(6));
+        let opts = Options {
+            world: dir.clone(),
+            self_test: false,
+            ..Options::default()
+        };
+        let checks = run_with(&opts, &host);
+        assert!(failed(&checks));
+        let c = checks.iter().find(|c| c.name == "config.secrets").unwrap();
+        assert_eq!(c.status, Status::Fail, "{c:?}");
+        for at in [
+            "world.toml: plugins.acme-garage.db_password (",
+            "deploy.toml: front.acme_account_key (a PEM private key)",
+            "resources/acme-shop/shop.env: SHOP_API_KEY (line 2)",
+        ] {
+            assert!(c.detail.contains(at), "{at} missing: {}", c.detail);
+        }
+        let a = checks.iter().find(|c| c.name == "argv.secrets").unwrap();
+        assert_eq!(a.status, Status::Fail, "{a:?}");
+        assert!(
+            a.detail.contains("pid 77 (vn-server): --token-key"),
+            "{a:?}"
+        );
+        assert!(!a.detail.contains("pid 78"), "{a:?}");
+        let all = render(&checks);
+        for value in ["hunter2", "MHcCAQEEIBb", "sk_live_0123456789abcdef", hex] {
+            assert!(!all.contains(value), "a secret value was printed: {value}");
+        }
+        // Moved into secrets/ and named by path: clean.
+        std::fs::write(
+            dir.join(world::CONFIG_FILE),
+            format!(
+                "{config}\n[plugins.acme-garage]\nsecrets = [\"db\"]\ndb_password_file = \"secrets/plugins/acme-garage/db\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("deploy.toml"),
+            "[front]\nacme_account_key_file = \"secrets/front/acme.key\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("resources/acme-shop/shop.env"),
+            "SHOP_LOG=info\nSHOP_API_KEY_FILE=/run/secrets/shop\n",
+        )
+        .unwrap();
+        proc_dir(77, &["vn-server", "run", "--data-dir", &w]);
+        let checks = run_with(&opts, &host);
+        for name in ["config.secrets", "argv.secrets"] {
+            let c = checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(c.status, Status::Ok, "{c:?}");
+        }
     }
 
     #[test]

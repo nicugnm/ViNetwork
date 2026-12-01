@@ -44,7 +44,9 @@ async fn scenario(mode: Mode) -> Vec<String> {
     let cm_a = cm.bus.link_to(NodeId::new(10)).unwrap();
 
     let mut t = Vec::new();
-    let lease_a = SendMeta::at(Tick::new(100)).with_lease(sample_token(1, 2));
+    let lease_a = SendMeta::at(Tick::new(100))
+        .with_lease(sample_token(1, 2))
+        .with_to(sample_token(2, 1));
 
     // 1. Per-link FIFO.
     for i in 1..=100u64 {
@@ -52,7 +54,7 @@ async fn scenario(mode: Mode) -> Vec<String> {
             &Accept {
                 entity: EntityId::new(i).unwrap(),
                 epoch: AuthorityEpoch::new(1),
-                to: CellId::new(9),
+                attempt: 1,
             },
             lease_a,
         )
@@ -119,11 +121,15 @@ async fn scenario(mode: Mode) -> Vec<String> {
     let acc = Accept {
         entity: EntityId::new(1).unwrap(),
         epoch: AuthorityEpoch::new(1),
-        to: CellId::new(9),
+        attempt: 1,
     };
-    let stale = SendMeta::at(Tick::new(100)).with_lease(sample_token(1, 1));
+    let stale = SendMeta::at(Tick::new(100))
+        .with_lease(sample_token(1, 1))
+        .with_to(sample_token(9, 1));
     a_b.send(&acc, stale).await.unwrap();
-    let foreign = SendMeta::at(Tick::new(100)).with_lease(sample_token(2, 3));
+    let foreign = SendMeta::at(Tick::new(100))
+        .with_lease(sample_token(2, 3))
+        .with_to(sample_token(9, 1));
     a_b.send(&acc, foreign).await.unwrap();
     eventually("lease denials", || b.bus.stats().denied == 3).await;
     t.push(format!("stale/foreign lease: events {:?}", kinds(&b)));

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use vn_repl::{
     AuthorityFetch, AuthorityRecord, CellDelta, CheckpointBatch, Keyframe, Kinematics, LiveReport,
-    SignedOffer,
+    Signature64, SignedOffer,
 };
 use vn_types::{
     AuthorityEpoch, CellId, CellLeaseToken, CheckpointStamp, EntityId, EntityIdBlock, LeaseEpoch,
@@ -93,6 +93,8 @@ pub struct LeaseGrant {
     pub lease_epoch: LeaseEpoch,
     /// The holder node (this worker).
     pub holder: NodeId,
+    /// The lease epoch since which the Cell's state is continuous (ADR-0003 §D3 rev 4.2).
+    pub continuity_epoch: LeaseEpoch,
     /// Grant mode.
     pub mode: GrantMode,
 }
@@ -175,33 +177,77 @@ pub enum Message {
     // --- Cell ↔ Cell (transfer machine, ghosts) ------------------------------------------------------------
     /// An Offer.
     Offer(Box<OfferMsg>),
-    /// The target accepted at *k* + 1.
+    /// The target accepted attempt `attempt` at *k* + 1 (repeated every `accept_repeat` while ARRIVING).
+    ///
+    /// Every transfer answer names the Offer's attempt (ADR-0003 rev 4.2, H6-1) and the receiving Cell's token `to`
+    /// (H6-6): a Cell drops one addressed to another lease of itself (a replacement never answers for its
+    /// predecessor).
     Accept {
         /// The entity.
         entity: EntityId,
         /// *k* + 1.
         epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        attempt: u32,
+        /// The receiving Cell's token.
+        to: CellLeaseToken,
     },
-    /// The target already has the entity at *k* + 1 (answer to `Query`).
+    /// The target already has the entity at *k* + 1 for that attempt (answer to `Query`).
     Have {
         /// The entity.
         entity: EntityId,
         /// *k* + 1.
         epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        attempt: u32,
+        /// The receiving Cell's token.
+        to: CellLeaseToken,
     },
-    /// The target refuses the Offer at *k*.
+    /// The target refuses attempt `attempt` at *k* (final for that attempt).
     Refused {
         /// The entity.
         entity: EntityId,
         /// *k*.
         epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        attempt: u32,
+        /// The receiving Cell's token.
+        to: CellLeaseToken,
     },
-    /// The source asks about an unanswered Offer at *k*.
+    /// The source asks about an unanswered attempt at *k* (every `offer_query_after` while OFFERING).
     Query {
         /// The entity.
         entity: EntityId,
         /// *k*.
         epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        attempt: u32,
+        /// The receiving Cell's token (the Offer's target).
+        to: CellLeaseToken,
+    },
+    /// The source's Commit of attempt `attempt` (H6-2): the target leaves ARRIVING with it.
+    Commit {
+        /// The entity.
+        entity: EntityId,
+        /// *k*.
+        epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        attempt: u32,
+        /// The Commit signature over the Offer header's commit digest.
+        commit: Signature64,
+        /// The receiving Cell's token (the Offer's target).
+        to: CellLeaseToken,
+    },
+    /// The source holds the entity and will never commit attempt `attempt` (H6-2): an ARRIVING target discards it.
+    Cancelled {
+        /// The entity.
+        entity: EntityId,
+        /// *k*.
+        epoch: AuthorityEpoch,
+        /// The Offer's attempt id.
+        attempt: u32,
+        /// The receiving Cell's token (the Offer's target).
+        to: CellLeaseToken,
     },
     /// An owner update the OFFERING source forwards on the same ordered link, with the tick the source received it
     /// (validation runs on the original server receive tick, so the extra hop is not mistaken for slow motion).
@@ -258,6 +304,9 @@ pub enum Message {
         lease_epoch: LeaseEpoch,
         /// A planned release after a drain (`ReleaseReason::Released`), not a fault.
         planned: bool,
+        /// The drain settled every transfer before its final checkpoint (`ReleaseReason::Migrated`): the successor
+        /// restores it at the same continuity, with no sweep (ADR-0003 §D3 rev 4.2).
+        settled: bool,
     },
     /// Ask for a new EntityId block.
     IdBlockRequest {
@@ -285,6 +334,8 @@ pub enum Message {
         cell: CellId,
         /// Its lease.
         lease: Option<vn_spatial::CellLease>,
+        /// Its `continuity_epoch` (ADR-0003 §D3 rev 4.2), when known.
+        continuity: Option<LeaseEpoch>,
     },
     /// `CellFenced{X, lease_epoch}`: return RTJ entries naming X within 500 ms (C4).
     ///

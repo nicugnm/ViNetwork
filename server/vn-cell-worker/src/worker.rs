@@ -316,19 +316,23 @@ impl CellWorker {
                 let answer = match &h.state {
                     crate::cell::EntityState::Offering(of) => AnswerKind::Offering {
                         epoch: h.record.authority_epoch,
-                        to: of.offer.header.target,
+                        to: of.offer.header.target.cell,
                         link: of.offer,
                     },
-                    crate::cell::EntityState::Active => match h.inbound {
-                        // The evidence it arrived by, so a chain broken at a fenced Cell can still be corroborated.
-                        vn_repl::InboundLink::Offer(link) => AnswerKind::HolderVia {
-                            epoch: h.record.authority_epoch,
-                            link,
-                        },
-                        _ => AnswerKind::Holder {
-                            epoch: h.record.authority_epoch,
-                        },
-                    },
+                    // An ARRIVING entity answers like a holder, with its (uncommitted) Offer as the evidence (rev 4.2
+                    // §3.2 item 1; the walk's proof rules are step 4).
+                    crate::cell::EntityState::Active | crate::cell::EntityState::Arriving(_) => {
+                        match h.inbound {
+                            // The evidence it arrived by, so a chain broken at a fenced Cell can still be corroborated.
+                            vn_repl::InboundLink::Offer(link) => AnswerKind::HolderVia {
+                                epoch: h.record.authority_epoch,
+                                link,
+                            },
+                            _ => AnswerKind::Holder {
+                                epoch: h.record.authority_epoch,
+                            },
+                        }
+                    }
                 };
                 return Some((c.token(), answer));
             }
@@ -352,7 +356,7 @@ impl CellWorker {
                     c.token(),
                     AnswerKind::Moved {
                         epoch: next,
-                        to: o.offer.header.target,
+                        to: o.offer.header.target.cell,
                         link: o.offer,
                     },
                 ));
@@ -371,8 +375,13 @@ impl CellWorker {
             return Some(env);
         }
         match env.body {
-            Message::LeaseInfo { cell, lease } => {
+            Message::LeaseInfo {
+                cell,
+                lease,
+                continuity,
+            } => {
                 self.view.set_lease(cell, lease);
+                self.view.set_continuity(cell, continuity);
                 None
             }
             Message::HeartbeatAck { node } if node == self.node => {
@@ -392,6 +401,7 @@ impl CellWorker {
                         lease_epoch: g.lease_epoch,
                     }),
                 );
+                self.view.set_continuity(g.cell, Some(g.continuity_epoch));
                 let auth = self.view.map().cell(g.cell).map(|c| c.key.space);
                 let auth = auth?;
                 match g.mode {
@@ -429,6 +439,21 @@ impl CellWorker {
                         self.cells.insert(g.cell, c);
                         out.push(recover(g.cell, g.lease_epoch));
                     }
+                    GrantMode::Migrate => {
+                        // ADR-0003 §D3 rev 4.2: a settled planned migration. The predecessor's final checkpoint is
+                        // restored as it is (no sweep); until it arrives the Cell is RECOVERING (writes nothing).
+                        let mut c = Cell::new(
+                            g.cell,
+                            g.lease_epoch,
+                            auth,
+                            CellPhase::Recovering,
+                            &self.cfg,
+                            now,
+                        );
+                        c.begin_migrating_in(now);
+                        self.cells.insert(g.cell, c);
+                        out.push(recover(g.cell, g.lease_epoch));
+                    }
                 }
                 tracing::info!(node = %self.node, cell = %g.cell, lease = %g.lease_epoch, mode = ?g.mode, "lease granted");
                 None
@@ -447,10 +472,10 @@ impl CellWorker {
                     // manager re-grants the Cell (Recover) to the target. TODO(M3): ship a snapshot and queued input
                     // directly to the target (ADR-0003 §D3) instead of through the store.
                     if let Some(c) = self.cells.get_mut(&cell) {
-                        c.begin_drain();
+                        c.begin_drain(now);
                     }
-                } else if current {
-                    self.cells.remove(&cell);
+                } else if current && let Some(c) = self.cells.remove(&cell) {
+                    tracing::info!(cell = %cell, lease = %lease_epoch, entities = c.entities().len(), "lease revoked: Cell dropped");
                 }
                 None
             }
@@ -463,8 +488,15 @@ impl CellWorker {
                     .cells
                     .get(&cell)
                     .is_some_and(|c| c.token().lease_epoch <= lease_epoch)
+                    && let Some(c) = self.cells.remove(&cell)
                 {
-                    self.cells.remove(&cell);
+                    tracing::info!(cell = %cell, lease = %lease_epoch, entities = c.entities().len(), "own Cell fenced: dropped");
+                }
+                // H6-11: the fenced lease's signatures are dead from now on (continuity above it), at once.
+                self.view.fence(cell, lease_epoch);
+                let fenced = vn_types::CellLeaseToken { cell, lease_epoch };
+                for c in self.cells.values_mut() {
+                    c.source_fenced(fenced, now);
                 }
                 let named: BTreeSet<EntityId> = named.into_iter().collect();
                 let reports = self
@@ -595,6 +627,7 @@ impl CellWorker {
                                 cell: id,
                                 lease_epoch: token.lease_epoch,
                                 planned: true,
+                                settled: cell.drain_settled,
                             },
                         });
                     } else {
@@ -648,6 +681,7 @@ impl CellWorker {
                             cell: id,
                             lease_epoch: token.lease_epoch,
                             planned: false,
+                            settled: false,
                         },
                     });
                 }

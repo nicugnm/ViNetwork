@@ -1,7 +1,11 @@
 # ViNetwork contracts sheet: canonical vocabulary and cross-ADR contracts
 
-- Status: **Proposed** (rev 3, revision 4.1). Owner: chief-architect. Date: 2026-11-29. Written against the human
+- Status: **Proposed** (rev 3, revision 4.3). Owner: chief-architect. Date: 2026-11-29. Written against the human
   decisions D1-D11 and the orchestrator's binding reading of D11 (`instruction/decisions.md`; D6 is superseded by D9).
+- Revision 4.2 (2026-12-01) rewrites the authority rules (§2.6, B1, B7, A3, A4, C3-C6) after the TLA+ findings
+  H6-1…H6-12; the ruling is ADR-0003 "Revision 4.2", the changelog entry is at the end.
+- Revision 4.3 (2026-12-01) amends A3, A4, C3, C5 and C6 after the second model round (N1-1…N1-5) and the arrival
+  promotion found in the implementation; the ruling is ADR-0003 "Revision 4.3", the changelog entry is at the end.
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
   `../adr/reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end); a T4 spot check remains.
 - Answers review r3 (`../adr/reviews/2026-11-29-review-r3.md`, findings RED-n, SEC-n); the mapping is "Revision 4" at
@@ -244,7 +248,9 @@ to subscribing executors, and ADR-0004 caps `space` state size.
 | Epoch | Width | Issued by | Changes when |
 |---|---|---|---|
 | `lease_epoch` | u32 per lease (each Cell and partition has its own) | cell manager | every grant of that cell or partition lease |
-| `authority_epoch` | u32 per entity | accepting Cell of a transfer pair, or `Resolve` (A3) | every authority transfer: +1 per linked transfer, +2 per Resolve over verified epochs, never a bare claim (A3); ≥13 years at a sustained 10 transfers/s per entity [computed] |
+| `continuity_epoch` | u32 per Cell lease (rev 4.2) | cell manager | the lease epoch since which the Cell's state is continuous: every grant after a fence; unchanged by planned migration and intact resume. Signatures under an older lease epoch are dead (A4) |
+| `authority_epoch` | u32 per entity | accepting Cell of a transfer pair, or `Resolve` (A3) | every authority transfer: +1 per committed transfer, +2 per Resolve over verified epochs, never a bare claim (A3); ≥13 years at a sustained 10 transfers/s per entity [computed] |
+| Offer `attempt` | u32 per (source cell, lease_epoch) (rev 4.2) | source Cell | every Offer it signs; never reused under one lease |
 | `ownership_epoch` | u16 per entity | authority Cell | OwnershipGrant/Revoke only |
 | fenced-lease `epoch` | u64 per key | lease authority | every grant of the key |
 
@@ -325,7 +331,8 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
 
 ### 3.3 Bus rules
 
-- **B1** Messages are `vn-proto` schemas (`type u16, ver u8`); readers accept N and N−1. **B2** Role crates depend only
+- **B1** Messages are `vn-proto` schemas (`type u16, ver u8`); readers accept N and N−1 (until the first release a
+  recorded clean break may drop N−1: revision 4.2 does so for the authority messages). **B2** Role crates depend only
   on `core/*`, `runtime/*` and `vn-bus`; only `vn-server` depends on all roles (CI lint). **B3** Both buses give
   per-link FIFO, at-most-once on link failure and bounded queues with RESYNC.
 - **B4** Receiver-side authorization by role, domain, assignment (TD5), session and lease in both buses; the in-process
@@ -334,7 +341,9 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
 - **B6** mTLS on every link, UDS included: offline per-world root CA, short-lived certificates from `ca`; VPNs are
   optional extras. Data plane TCP/UDS (or a same-world shared-memory accelerator after a verified handshake); control
   plane gRPC.
-- **B7** Messages carry trace context; authority-bearing ones carry (cell, lease_epoch).
+- **B7** Messages carry trace context; authority-bearing ones carry the sender's (cell, lease_epoch), and every
+  Cell-to-Cell frame also names the receiver's (cell, lease_epoch): a node that does not hold exactly that lease
+  drops the frame, without a security event (rev 4.2).
 - **B8** Leases use local monotonic time with rate drift ≤1,000 ppm [INVENTED]; tick alignment uses a measured per-node
   offset (warn at 5 ms; refuse leases only on drift). One world is one site.
 - **B9** Different operators' worlds never share a process, cell manager, CA or bus.
@@ -353,38 +362,91 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
 
 - **A1** Each entity has exactly one authority Cell. **A2** Relays and gateways hold no authority; recovery takes only
   validated kinematic fields from gateway mirrors, gameplay fields only from checkpoints.
-- **A3 Epoch rules.** A receiver accepts an authority-bearing message only if its (cell, lease_epoch) is current, and:
+- **A3 Epoch rules** (rewritten in revision 4.2; mechanism ADR-0003 §D7). A receiver accepts an authority-bearing
+  message only if its (cell, lease_epoch) is current, a Cell-to-Cell frame only if it names the receiver's own
+  current lease (B7), and:
   - **Pair continuity:** an Offer carries the entity's epoch *k* and the source's signature (its certificate key) over
-    the Offer digest (entity, *k*, source cell and lease_epoch, target cell, decision id); the target issues exactly
-    *k* + 1; the source accepts only an acknowledgement for *k* + 1.
+    the Offer digest (entity, *k*, source cell and lease_epoch, **target cell and lease_epoch**, decision id,
+    **attempt**). `attempt` is a counter per source lease, new for every Offer; Accept, Have, Refused, Defer, Query,
+    Commit and Cancelled name (entity, *k*, attempt), and a receiver acts only on its own outstanding or recorded
+    attempt. The target issues exactly *k* + 1; a refusal is final for that attempt.
+  - **Commit:** authority moves when the source, on Accept or Have for its outstanding attempt, signs the **Commit**
+    (a second signature over the Offer digest): at most one per (entity, *k*, lease), always for its highest attempt.
+    The **committed link** is (Offer header, signer, Commit signature). Until the target holds it the entity is
+    **ARRIVING** there: provisional, not a holder of record — no announcement, no publishing, no script, no onward
+    Offer — and discarded on the source's `Cancelled` or a sweep result. An arrival becomes ACTIVE only by the
+    Commit or by a sweep's Resolve; the fencing of its source alone never promotes it (rev 4.3).
+  - **Proof:** every Cell holds, per entity, the proof of its epoch: a fresh id from its node's block (epoch 0), or
+    a committed link or a Resolve naming its lease. Wherever a link or a Resolve must name a holder's lease, an
+    earlier lease of the same continuity (§2.6: planned migration, intact resume) serves as well; a lease from
+    before a fence never does. A receiver's verified record follows its holder to a later lease of the same
+    continuity as its partition map shows it, without a gap (rev 4.3).
   - **Third parties** (gateways, neighbour Cells) accept `AuthorityChanged{entity, epoch, holder, previous, link}`
     (RESYNC keyframe entries carry the same fields) without a fetch only if epoch = last_known + 1, `previous` = the
     last known holder and **both** hold: (i) **bounds and reachability:** the sender's current cell-lease bounds,
     dilated as in ADR-0002 §D9 (hysteresis H; 300 m in approach strips), contain the claimed position, and it is
-    reachable from the last known position (≤ v_max × elapsed × 1.1 + H); (ii) a **decision link** to the transferring
-    pair: `link` is the previous holder's signed Offer digest naming the sender, or, for discontinuous moves (Space
-    changes, teleports, interior and Instance transitions; (i) then checks bounds only), a cell-manager decision id
-    (PlaceDecision, teleport epoch) from its signed decision stream.
-  - Anything else is a **gap** (a larger epoch, an unseen entity, an unknown `previous`, a failed check, or no update
-    for > 2 s [INVENTED]): the receiver keeps its last verified record, treats the entity as unknown and **fetches the
-    authority record from the cell manager**, which corroborates it with the transferring pair (ADR-0003 §D7) and
-    answers with a signed `AuthorityRecord{entity, epoch, holder, holder lease_epoch, decision id}`, accepted like a
-    Resolve. A bare claim is never accepted on a gap, so no sender can inflate a receiver's epoch.
-  - Offer, Ghost and DamageIntent count only from the entity's current authority in the receiver's verified view.
+    reachable from the last known position (≤ v_max × elapsed × 1.1 + H); (ii) `link` is a **committed link** signed
+    by the last known holder under the lease the receiver knows, for epoch last_known, naming the sender's
+    (cell, lease_epoch), and not dead (A4). For discontinuous moves (Space changes, teleports, interior and Instance
+    transitions; (i) then checks bounds only) the same link carries a cell-manager **decision id**, and the decision
+    record in the signed decision stream must bind exactly that entity, *k*, source lease and target cell. A
+    decision id alone is never a link.
+  - Anything else is a **gap** (a larger epoch, an unseen entity, an unknown `previous`, a failed check, a dead link,
+    or no update for > 2 s [INVENTED]): the receiver keeps its last verified record, treats the entity as unknown and
+    **fetches the authority record from the cell manager**, sending the claim that caused the gap (holder, epoch,
+    link) with it. The cell manager walks the chain of committed links (ADR-0003 §D7): it counts a `Holder` answer
+    only with the proof of its epoch, treats it as refuted by a Commit that Cell signed at that epoch or later or by
+    a newer Resolve, and never certifies below its own latest Resolve. It answers with a signed
+    `AuthorityRecord{entity, epoch, holder, holder lease_epoch, decision id}`, accepted like a Resolve. A bare claim
+    is never accepted on a gap, by a receiver or by the cell manager, so no sender can inflate a receiver's epoch.
+  - Offer, Ghost and DamageIntent count only from the entity's current authority in the receiver's verified view; an
+    Offer also carries the source's proof for *k*, which must verify and not be dead.
   - **Unseen Spawn/Ghost** need an id from a block granted to the sender's node within that block's issue window + 2 s
     (§2.5) and the position inside the sender's bounds.
   - **Resolve** (`{entity, epoch, winner, winner lease_epoch, decision id}`, signed by the cell manager, carried with the
     winner's next `AuthorityChanged`) is accepted only if the entity matches, winner = sender, winner lease_epoch = the
     sender's current lease epoch, epoch > last_known and the decision id is unseen. An `AuthorityRecord` is accepted
     only as the answer to the receiver's own fetch, with the holder's lease_epoch current.
-  - Security events only for pair-rule violations, invalid links, claims an `AuthorityRecord` refutes and failed
-    Resolves; gaps and fetches never raise one. "Highest epoch wins" is never a rule. **Bound:** a single Byzantine
-    holder cannot capture, in an honest receiver's view, an entity it never held; colluding holders move entities only
-    between themselves, inside their dilated bounds and reachability (RES-18).
-- **A4** The cell manager arbitrates disputed transfers via the sweep, picks one winner and sends `Resolve{epoch = max
-  verified + 2}` (verified: committed checkpoints, signed Offer digests or its own records, never a bare report);
-  replacement Cells keep entities RECOVERING until Resolve. After a cell-manager restart a holder whose fenced Cell
-  state is intact is re-granted at lease_epoch + 1 and resumes without rehydration (ADR-0003).
+  - Security events only for pair-rule violations, invalid links, claims an `AuthorityRecord` refutes, failed
+    Resolves and equivocation proofs; gaps, fetches, stale answers and frames for another lease never raise one.
+    "Highest epoch wins" is never a rule. **Bound:** a single Byzantine holder cannot capture, in an honest
+    receiver's view, an entity it never held; colluding holders move entities only between themselves, inside their
+    dilated bounds and reachability (RES-18).
+- **A4** (rewritten in revision 4.2) The cell manager arbitrates disputed transfers via the sweep, picks one winner
+  and sends `Resolve{epoch = max verified + 2}`; replacement Cells keep entities RECOVERING until their result.
+  - **Verified evidence only:** committed checkpoint batches, the cell manager's own records, and live reports whose
+    every link verifies as C6 demands of a batch; never a bare report. The sweep decides once every live worker has
+    reported; a silent worker is fenced into it.
+  - **Commit decides.** A holder at *k* + 1 supersedes its source's record, Offer copy or state at *k* only with the
+    Commit. An uncommitted arrival counts only if one end of the pair is fenced and the source's own evidence shows
+    exactly that attempt outstanding; otherwise the source's own record or ACTIVE state at *k* wins. Missing
+    evidence never counts for an arrival, and a "passed on" report counts only with its link's Commit (rev 4.3).
+  - **Live pairs are not swept.** A transfer in flight between two live Cells is settled by its source; the cell
+    manager relays what the two sides sign or state and never takes an entity from a live Cell on the strength of an
+    uncommitted arrival.
+  - **Fencing kills the lease's signatures.** From `CellFenced` on, a link signed under the fenced lease is **dead**
+    (§2.6 `continuity_epoch`) at a target's admission, on the +1 path, in a walk and for an entity new to a batch.
+    Every holder whose proof or lineage names the fenced lease reports the entity, and the sweep re-certifies its
+    winner with a Resolve.
+  - **Compare-and-set.** A Cell applies a sweep action only if the entity is still as it reported, else the cell
+    manager decides that entity again; a winner activates only after every live loser dropped it or was fenced.
+    Results are re-sent until acknowledged; a Cell that does not acknowledge is fenced into the sweep, and so is,
+    from M3 on, one that makes the cell manager decide an entity again more than 3 times [INVENTED] in one sweep
+    (a warning before M3) (rev 4.3).
+  - **Settled before closed** (rev 4.3). A decision is settled for an entity only when the store shows it in a
+    committed batch of a current lease at or above the decided epoch: a record with a complete proof (never an
+    ARRIVING record), that Cell's own Offer copy, or a tombstone. Until then the store keeps every fenced-lease
+    batch the decision read that names the entity, and the next sweep — a cold start included — decides the
+    entity again with those batches;
+    the cell manager logs the fenced leases it has not closed and sweeps them again after a restart.
+  - **Equivocation.** A proof is P1 two Commits for one (entity, *k*, source lease) with different Offer digests, P2
+    a Commit plus a signed Offer of the same (entity, *k*, source lease) with a higher attempt, or P3 two signed
+    Offers or Commits with one (source lease, attempt) and different digests; two bare Offers for one (entity, *k*)
+    are not one. On a verified proof the cell manager logs `repl.equivocation`, deny-lists the signer's certificate
+    (B11), fences and sweeps its Cells from their committed batches and gives the entity to one honest claimant by
+    Resolve. Receivers never fence: they fetch with the claim.
+  - After a cell-manager restart a holder whose fenced Cell state is intact is re-granted at lease_epoch + 1 with
+    the same `continuity_epoch` and resumes without rehydration (ADR-0003).
 - **A5** Only the cell manager issues cell, partition and fenced leases and id blocks; only the authority Cell issues
   OwnershipGrant/Revoke.
 - **A6 Executor-scoped VMs.** Cells own their entity, component and timer state, so a faulted Cell is discarded and
@@ -399,23 +461,45 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
   store. **C2** Planning load ≤4 KB per player per interval: ≤10,000 records/s and ≤40 MB/s at 50k; ≤1.6 MB/s for a
   2,000-player cluster of one; whether the engine carries this is [ASSUMED] until N0/N1 measure it. Checkpoints have
   their own write path ahead of KV (P9).
-- **C3** RTJ retention ≥ C + TTL + sweep + margin = **12 s** [INVENTED]; a source keeps an Offer copy until the target's
-  checkpoint acknowledges the entity and at least the retention. Offer copies also ride in the source's checkpoint
-  batches until its first checkpoint ≥ C after the target's acknowledging checkpoint committed, and despawn tombstones
-  `{EntityId, authority_epoch}` for 3C, so every checkpointed entity survives a whole-world crash (ADR-0008 §D4).
-  **C4** When Cell X is fenced, every worker returns its RTJ entries naming X with their Offer copies.
-- **C5 Safety** (TLA+, loom, chaos): no duplicate authority, no lost entity. The model includes a Byzantine holder
-  (also "+1 with correct previous" and epoch inflation), partial observers, message loss and a whole-world crash with a
-  Byzantine checkpoint writer; chaos kills X at 0.5C and 0.9C after an arrival. An entity created < C before a crash
-  and never transferred may be lost.
-- **C6 Checkpoint validation and cold start.** `store` accepts a batch only from the current lease holder (fence floor)
-  and only if every record passes A3: positions inside the writer's dilated leased bounds; an entity new to that Cell
-  carries its inbound link (signed Offer digest, decision id or Resolve) at exactly *k* + 1, or a fresh id from the
-  writer node's block; tombstones only for entities the same Cell's previous batch held. A failing batch is refused
-  with a `repl` security event. A cold start (any whole-world restart, crash or restore) recovers authority from the
-  Raft-committed lease table plus each committed lease's latest validated batch; an EntityId in several batches is
-  decided by pair evidence (the target's record at *k* + 1 linked to the source's Offer copy at *k* wins), else by a
-  cell-manager Resolve. Highest epoch never wins.
+- **C3** RTJ retention ≥ C + TTL + sweep + margin = **12 s** [INVENTED]; a source keeps an Offer copy, with its
+  Commit once signed, until the target's checkpoint acknowledges the **committed** entity and at least the retention
+  (an ARRIVING target sends no acknowledgement). Offer copies also ride in the source's checkpoint batches until its
+  first checkpoint ≥ C after the target's acknowledging checkpoint committed, and despawn tombstones `{EntityId,
+  authority_epoch}` for 3C, so every checkpointed entity survives a whole-world crash (ADR-0008 §D4). A source
+  believes a Refused only within 8 s [INVENTED] of its Offer, below this retention (rev 4.2); the limit applies to
+  the target's own Refused and Defer frames, not to what the cell manager relays (rev 4.3). A Cell that despawns an
+  entity no committed batch of it holds writes the entity's record once more in its next batch and the tombstone
+  in the one after, so every entity a Cell held ACTIVE is in one of its batches before it disappears (rev 4.3).
+  **C4** When Cell X is fenced, every worker returns its RTJ entries naming X with their Offer copies, and every
+  entity it holds — ARRIVING, ACTIVE or OFFERING — that X's last batch names or whose proof or lineage names the
+  fenced lease (rev 4.2).
+- **C5 Safety** (TLA+, loom, chaos), restated in revision 4.2: **at most one honest Cell is ACTIVE for an entity,
+  unless its holder equivocated — then a proof P1-P3 (A4) exists, the signer is fenced and the entity is swept — and
+  no entity is lost.** A source that lets two targets accept without committing to both leaves at most one announced
+  holder; the others are ARRIVING and are discarded (RES-20). The model includes a Byzantine holder (also "+1 with
+  correct previous" and epoch inflation; as replacement and as reporter among ≥3 Cells), partial observers, message
+  loss and a whole-world crash with a Byzantine checkpoint writer; chaos kills X at 0.5C and 0.9C after an arrival.
+  An entity created < C before a crash and never transferred may be lost (RES-16); a handoff whose source dies
+  within the Commit round trip may roll back to the source's last batch, and an entity whose holders die before
+  any of them checkpointed it rolls back to the newest committed batch that holds it (RES-19; rev 4.3: A4
+  "settled before closed" keeps that batch).
+- **C6 Checkpoint validation and cold start.** `store` accepts a batch only from the current lease holder (fence
+  floor), **only after the cell manager delivered that lease's sweep result** (rev 4.2), and only if every record
+  passes A3: positions inside the writer's dilated leased bounds; an entity new to that Cell carries its proof at
+  exactly *k* + 1 — a signed Offer naming the writer's lease or an earlier one of the same continuity, with its
+  Commit once received and with a binding decision record if it carries a decision id; or a Resolve — or a fresh id
+  from the writer node's block; an Offer copy carries its source's own proof; tombstones only for entities the
+  same Cell's previous batch held. A failing batch is refused with a `repl` security event. **A new proof is not
+  dead** (rev 4.3): a record or Offer copy new to the batch whose proof verifies but is dead is not a failure — the
+  store leaves it out, commits the rest and names the skipped entities in its answer (a counter, no security
+  event, no fencing); the Cell keeps the entity, reports it (C4) and writes it again under the sweep's Resolve.
+  The store keeps a fenced lease's last batch until the cell manager closes it, which it does only when every
+  entity that batch names is settled (A4). A cold start (any whole-world
+  restart, crash or restore) recovers authority from the Raft-committed lease table plus each committed lease's
+  latest validated batch and every fenced-lease batch still kept for an unsettled entity (rev 4.3); an EntityId in several batches is decided by pair evidence under A4's rules — a record at
+  *k* + 1 wins over its source's record or copy at *k* with the Commit, or without it if the source's batch carries
+  that very Offer copy; an uncommitted Offer never beats the source's own record — else by a cell-manager Resolve.
+  Highest epoch never wins.
 
 ### 3.6 Framework-internal state (D11)
 
@@ -863,9 +947,9 @@ service turn, A6).
 | Milestone | Scope | Exit criteria (ADRs refine) |
 |---|---|---|
 | **M0** Foundations (Phase 0) | skeleton, CI tier 0, licence files, SPDX, `deny.toml`, dynamic-dependency check; this sheet accepted | CI green; seeded D3DX9-include, architecture and licence violations fail |
-| **M1** Cluster of one + mock client (Phase 1, N0) | minimal supervisor; core children (one-voter cell manager, `ca`, store, auth, local-socket mgmt); edge child; ≥2 cell workers, services; checkpoints and RTJ; static Cells with layer groups (base Space only); A3 rules; attributed quarantine; `vn-mock-client`, `vn-bot`, `SECURITY.md` | 200 bots at tick p99 < 15 ms; seeded Cell panic quarantines only the attributed session; child abort recovered with ring attribution; cell-manager, store and auth child kills recover within RTO, and a supervisor kill leaves no orphans; serialize-always green; RTJ chaos: 0 duplicate, 0 lost; an entity with ≥3 transfers outside a gateway's subscription routes correctly on return without a security event; a "+1 with correct previous" claim without a link and a poisoned checkpoint batch capture nothing, and a whole-world power cut loses no checkpointed entity (C6); store latency measured |
+| **M1** Cluster of one + mock client (Phase 1, N0) | minimal supervisor; core children (one-voter cell manager, `ca`, store, auth, local-socket mgmt); edge child; ≥2 cell workers, services; checkpoints and RTJ; static Cells with layer groups (base Space only); A3 rules; attributed quarantine; `vn-mock-client`, `vn-bot`, `SECURITY.md` | 200 bots at tick p99 < 15 ms; seeded Cell panic quarantines only the attributed session; child abort recovered with ring attribution; cell-manager, store and auth child kills recover within RTO, and a supervisor kill leaves no orphans; serialize-always green; RTJ chaos: 0 duplicate, 0 lost; an entity with ≥3 transfers outside a gateway's subscription routes correctly on return without a security event; a "+1 with correct previous" claim without a link and a poisoned checkpoint batch capture nothing, and a whole-world power cut loses no checkpointed entity (C6); the trace-replay tests of H6-1…H6-12 green (ADR-0003 rev 4.2; decision binding with M2); store latency measured |
 | **M2** Scripting and primitives (Phase 2) | Luau and TS both sides; IDL codegen; hot reload; P1-P7, P9; `device-key`, `oidc`, J3/J4 hooks; `front`, `egress`, `assets`; production layout with the fail-closed self-test; deterministic `vn-tsc`, `vn verify`, attestations; Luau fuzzing; TS differential suite; backup/restore | example gamemode in both languages on both sides; reload < 1 s; hostile-client fuzz clean; A6 test; primitives conformance (P4 split holder, stale copy, P9 hostile resource, replayed/expired, substituted-argument, cross-audience and foreign-gateway receipts); resume-proof negative test; I5 escape tests incl. sibling probes on Linux and Windows, "no Landlock, single uid" refuses public exposure; I5 overhead ≤10% tick p99 [INVENTED] |
-| **M3** Distributed (Phase 3, N1-N3) | multi-host bus, role-bound enrollment, child-certificate revocation; store replication; off-site relays, web pool, DNS-01/CAA checks; T9; plugin hosts and P8; tenant separation, `vn doctor --hosting/--exposure`; runbooks, tested restore; Raft-adapter chaos; TLA+ (partial observers, loss, Byzantine holder) | 2,000 bots per box; 10k on a small cluster; 0 duplicate and 0 lost entities in 10^6 transfers under chaos; Attacks C, E′, F pass in both modes; ADR-0007 accepted before any public world |
+| **M3** Distributed (Phase 3, N1-N3) | multi-host bus, role-bound enrollment, child-certificate revocation; store replication; off-site relays, web pool, DNS-01/CAA checks; T9; plugin hosts and P8; tenant separation, `vn doctor --hosting/--exposure`; runbooks, tested restore; Raft-adapter chaos; TLA+ (partial observers, loss, Byzantine holder, also as replacement and as reporter among ≥3 Cells; rev 4.2 and rev 4.3 rules on by default; liveness of the relay and of sweep results) | 2,000 bots per box; 10k on a small cluster; 0 duplicate and 0 lost entities in 10^6 transfers under chaos; Attacks C, E′, F pass in both modes; ADR-0007 accepted before any public world |
 | **M4** Layers and 50k (N4-N6) | placer, layers, drain, group-edge attachment, deferred admission, predictive approach placement, split/merge, 3-voter HA | 2k/5k crowds layered with no queue; L10 within budget for the worst crosser class; L13 within V7(c) budgets; 50k bots in one world: design target, benchmark-gated (no GTA platform has exceeded 2,048 slots) |
 | **M5** Platform (Phase 4) | network management API (ADR-0007), `vn-list` delisting, launcher + TUF updater + SDK channel, voice ADR | launcher → browser → join with `vn-mock-client` |
 | Hold (Phase 5) | GTA VI adapter, shell, overlay, UI | only after Q-002 (D1) |
@@ -919,6 +1003,23 @@ Round 4:
 - **W9** Predictive approach placement and authored venues, not more group splits (G4). LP's dynamic-bubble fallback
   is **rejected**: bubbles put copy seams wherever crowds form, i.e. through dense streets (S-WOWS).
 
+Revision 4.2 (2026-12-01):
+- **W10** Authority moves at the source's signed Commit; the target is provisional until it holds it; every answer
+  names the Offer attempt; frames and links are bound to the receiving lease; fencing kills a lease's signatures and
+  only the sweep's Resolve carries its entities on; the cell manager certifies and sweeps proofs, never claims, and
+  relays live pairs instead of deciding them; C5 holds "unless the holder equivocated", proved by P1-P3 (ADR-0003
+  rev 4.2). Rejected: the bare Offer as link, a random nonce, a decision id as link, fencing on two Offers, a
+  durable Commit log before every handoff.
+
+Revision 4.3 (2026-12-01):
+- **W11** Durability is handed over, never assumed: a sweep decision stays open, with the fenced batches it read,
+  until the store shows the entity in a committed batch again (A4 "settled before closed"); the store leaves a
+  dead-proof record out instead of refusing an honest batch (C6); an arrival is provisional until its Commit or a
+  Resolve whatever happens to its source (A3). Rejected: promoting an arrival when its source is fenced (two honest
+  ACTIVE Cells without a proof P1-P3 once the source signed two bare Offers); counting an uncommitted arrival
+  because its fenced source left no evidence (a source that committed the entity elsewhere leaves none either);
+  closing a sweep when its Activates are acknowledged or by a timer (both lose the entity in the model).
+
 ## 9. Open items
 
 **Human:** (1) Q-015, pending, default C++23 mode with C++20 idioms. (2) Q-025 SLA owners, pending. (3) Confirm the
@@ -964,7 +1065,9 @@ AppContainer and restricted tokens with inherited pipes); tooling-engineer (lice
 | RES-15 | Network management RBAC/step-up/audit unwritten (ADR-0007) | local socket only until accepted | server-engineer + security-engineer | before any public M3 world |
 | RES-16 | Entity created < C before a crash, never transferred, may be lost | ≤5 s | network-architect | M1 |
 | RES-17 | `rp_city` value, dialect list, Q-015, Q-025 | defaults kept | gameplay-designer, human | M4, acceptance |
-| RES-18 | Colluding Byzantine holders move entities between themselves inside their dilated bounds (H ≤125 m at a 250 m/s planning speed [INVENTED]; +300 m in approach strips) | A3 bounds, reachability and links; cm fetch | network-architect | FZ-7 M1; TLA+ before M3 |
+| RES-18 | Colluding Byzantine holders move entities between themselves inside their dilated bounds (H ≤125 m at a 250 m/s planning speed [INVENTED]; +300 m in approach strips) | A3 bounds, reachability and committed links; cm fetch; not modelled (one Byzantine node in `spec/tla`) | network-architect | FZ-7 M1; TLA+ before M3 |
+| RES-19 | A handoff whose source dies after the target accepted and before the target holds the Commit, with a last batch older than the Offer, rolls back to that batch; the target's newer state is dropped. Rev 4.3: the same when a sweep's winner, or every Cell of a handoff chain, dies before any batch of it holds the entity (rollback to the newest committed batch that does), and when an arrival whose proof died with its source lease loses its Cell before the sweep's Resolve is checkpointed | never a duplicate or a loss; ≈2 ticks of exposure per handoff, so about one entity per worker crash [computed from ADR-0003 §D12]; the rev 4.3 cases need a second crash before the next checkpoint (≤C + sweep time after the first) and roll back ≤2C + sweep time [computed]; same class as the ≤C rollback of the crashed Cell | network-architect | M1 chaos |
+| RES-20 | A Byzantine holder can let two honest targets accept one entity (equivocation) or hide it from a sweep | with a proof P1-P3: fenced and swept; without: at most one announced holder, the others ARRIVING and discarded ≤1 s + relay; a hidden copy carries a dead proof no honest Cell admits | network-architect + security-engineer | M1 tests; TLA+ before M3 |
 | TMR-1, TMR-2 | Positional ESP inside the interest set; D4 owner-reported damage | interest caps; damage-deficit review | network-architect | M4; M2 |
 | TMR-3 | On-path REBIND move | availability only (AEAD) | network-architect | M3 |
 | TMR-4, TMR-5 | Hostile world vs player PC; operator sees player IPs and granted claims | §5.17 caps, ceiling, SLA, floor; launcher privacy note | security-engineer + scripting-engineer; tooling-engineer | M2 fuzz, M5 floor; M5 |
@@ -1005,3 +1108,41 @@ findings: status" tables record every outcome.
 | SEC4-3 (major) per-kind sandbox identities | TD4 per-child separation, non-dumpable children, sibling probes; §5.7 per-child secrets; M2 exit |
 | SEC4-4 / RED4-4 cold start "highest epoch wins" | C3 Offer copies and tombstones in batches; new C6 write-time validation and cold start from the lease table, pair evidence, else Resolve |
 | Minors in the same paragraphs | TD4 "public" = reachable by any path (SEC4-11); `--no-supervisor` only for core/edge roles (SEC4-16, W6); nested-call and `client->service` receipts (RED4-6, F-5); P4 admission requested by the receiving host (RED4-7, SEC4-8 part 2); §3.1 per-gateway receipt key, P8 `ctx.attested`, F6 amounts never from resource arguments; §2.6 `authority_epoch` headroom (SEC4-2 part 4); ADR-0008 hand-off 1 (RED4-14: `vn-storage`, admin subcommands, PlayerId note, per-lease `lease_epoch`, P3 "deduplicated or refused"); §5.8 retention as operator-extendable defaults; S2 "session metadata (keys live in the secrets directory)"; register gains RES-18, TMR-1..8, R8-1..6 and F-gates (RED4-5); remaining minors listed under §9 Hand-offs |
+
+## Revision 4.2 — 2026-12-01 (authority rules after the TLA+ model; ruling in ADR-0003 "Revision 4.2")
+
+No new design round: the chief-architect ruling on the model findings H6-1…H6-9 (`spec/tla/README.md`) and on
+H6-10…H6-12 found while ruling. Clean protocol break; no world is deployed.
+
+| Finding | Change |
+|---|---|
+| H6-1 stale Refused re-activates the source (duplicate between honest Cells) | A3 pair continuity: `attempt` in the signed Offer digest, named by every answer; refusal final; §2.6 `attempt` row; C3 8 s Refused window |
+| H6-2 bare Offer as "+1" link | A3 Commit, committed link, ARRIVING; C3 acknowledgement only for committed arrivals |
+| H6-3 decision link bound to (entity, holder) only | A3 third parties: the decision record binds (entity, k, source lease, target cell) and rides on the committed link; C6 loses the bare decision link |
+| H6-4 cm certifies a bare `Holder` | A3 gap rule: proofs in walk answers; never below the cm's own Resolve |
+| H6-5 stale proven Holder certified | A3 gap rule: the fetch carries the claim; refutation by Commit or Resolve |
+| H6-6 frames routed by CellId | B7 receiver token in Cell-to-Cell frames; A3 target lease in the Offer digest |
+| H6-7 bare Offer beats the source's record | A4 "Commit decides"; C6 cold-start pair evidence |
+| H6-8 equivocation | C5 restated; A4 proofs P1-P3, deny-list, fence, sweep; `repl.equivocation`; RES-20 |
+| H6-9 live reports not validated; H6-10 a report goes stale | A4 verified evidence, one-end-fenced rule, live pairs not swept, compare-and-set |
+| H6-11 omitted report, then laundering | §2.6 `continuity_epoch`; A4 dead links and re-certification; C4 scope |
+| H6-12 Byzantine replacement | A3 links bound to the target lease; C6 no batch before the sweep result, fenced batch kept |
+| Bookkeeping | B1 clean-break note; §6 M1 and M3 rows; W10; RES-18 wording, RES-19, RES-20 |
+
+## Revision 4.3 — 2026-12-01 (second model round; ruling in ADR-0003 "Revision 4.3")
+
+No new design round: the chief-architect ruling on N1-1…N1-5 (`spec/tla/README.md`, wave 5) and on the arrival
+promotion found in the implementation (`spec/net.md` N-A10). No wire type changes except the store's write answer,
+which names skipped entities.
+
+| Finding | Change |
+|---|---|
+| N1-1 C6 refuses an honest batch whose new proof died | C6: a dead-proof record or Offer copy new to the batch is left out and named in the answer; no security event, no fencing |
+| N1-2 a sweep's winner dies before a batch of it holds the entity; N1-3 chained handoff, lost Commit, two crashes | A4 "settled before closed"; C6 fenced batches kept until every entity they name is settled; C5 and RES-19 wording; C3 deferred tombstone (so a despawn cannot leave a decision open) |
+| N1-3 alternative (count an arrival whose fenced source left no evidence) | rejected: A4 "missing evidence never counts" |
+| Arrival promoted when its source is fenced (implementation) | rejected: A3 "the fencing of its source alone never promotes it"; A4 "passed on" only with the Commit |
+| N1-4 the 8 s Refused window against the relay | C3: the window applies to the target's own frames only |
+| N1-5 a loser that never acknowledges, a Cell that nacks for ever | A4: results re-sent until acknowledged; silent or endlessly nacking Cells fenced into the sweep |
+| Re-binding found in the implementation (`spec/net.md` N-A10) | accepted: A3 "a receiver's verified record follows its holder to a later lease of the same continuity" |
+| Found while ruling: a whole-world crash with an open decision | C6: a cold start also reads the kept fenced-lease batches |
+| Bookkeeping | W11; RES-19 |

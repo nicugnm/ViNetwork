@@ -121,6 +121,9 @@ fn teardown(h: &Host) {
 #[test]
 fn version_and_status_names() {
     assert_eq!(vn_core_abi_version() >> 16, VN_CORE_ABI_MAJOR);
+    // Minor 3: `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS` (W3secu-2).
+    assert_eq!(vn_core_abi_version(), 0x1_0003);
+    assert_eq!(VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS, 1);
     let n = vn_core_status_name(VN_E_PANIC);
     // SAFETY: static string.
     assert_eq!(unsafe { n.as_str() }, Some("VN_E_PANIC"));
@@ -472,9 +475,20 @@ fn scripts_enable_validates_its_config_and_runs_a_resource_through_the_pump() {
     let mut no_world = scripts_config(&key, &pem);
     no_world.world_id = 0;
     assert_eq!(enable(&no_world), VN_E_INVALID_ARGUMENT, "world 0");
-    let mut flags = scripts_config(&key, &pem);
-    flags.flags = 1;
-    assert_eq!(enable(&flags), VN_E_INVALID_ARGUMENT, "unknown flags");
+    for unknown in [
+        0x2,
+        0x8000_0000,
+        !VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS,
+        u32::MAX,
+    ] {
+        let mut flags = scripts_config(&key, &pem);
+        flags.flags = unknown;
+        assert_eq!(
+            enable(&flags),
+            VN_E_INVALID_ARGUMENT,
+            "unknown flags {unknown:#x}"
+        );
+    }
     let bad_utf8 = [0xFFu8, 0xFE];
     let mut bad_dir = scripts_config(&key, &pem);
     bad_dir.cache_dir = vn_str {
@@ -495,13 +509,11 @@ fn scripts_enable_validates_its_config_and_runs_a_resource_through_the_pump() {
         "bad trust anchors: {}",
         last_error()
     );
-    assert_eq!(
-        enable(&scripts_config(&key, &pem)),
-        VN_OK,
-        "{}",
-        last_error()
-    );
-    assert_eq!(enable(&scripts_config(&key, &pem)), VN_E_STATE, "only once");
+    // A development host: the double's CA and the explicit dev flag (its assets origin is on loopback, W3secu-2).
+    let mut dev_host = scripts_config(&key, &pem);
+    dev_host.flags = VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS;
+    assert_eq!(enable(&dev_host), VN_OK, "{}", last_error());
+    assert_eq!(enable(&dev_host), VN_E_STATE, "only once");
 
     let (token, session) = server.mint_token().unwrap();
     // SAFETY: live core; token borrowed for the call.
@@ -549,5 +561,84 @@ fn scripts_enable_validates_its_config_and_runs_a_resource_through_the_pump() {
     assert_eq!(big.s.struct_size, 208);
     assert_eq!(big.sentinel, 0xA5A5_A5A5_A5A5_A5A5);
     assert_eq!(big.s.resources_running, 1);
+    teardown(&h);
+}
+
+/// W3secu-2 regression through the C ABI (ABI 1.3): a host that pins the assets CA but leaves `flags` at zero (the
+/// ABI 1.2 layout, so every 1.2 host) never dials a private assets origin, although the server announces `dev`.
+/// Before the fix the pinned CA alone let the core fetch and run the resource from the loopback origin.
+#[test]
+fn scripts_abi_zero_flags_never_dial_a_private_origin_even_with_pinned_roots() {
+    use vn_client_core::devassets::{AssetsDouble, DevResource, ManifestSigner};
+    use vn_client_core::devserver::DevScripts;
+    use vn_client_core::scriptwire::ResourceList;
+
+    let signer = ManifestSigner::from_seed([0x34; 32]);
+    let toml = "[resource]\nname = \"abi-private\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\n[sides.client]\nentry = \"client/main.luau\"\n";
+    let res = DevResource::new(
+        "abi-private",
+        "1.0.0",
+        &[
+            ("vn-resource.toml", toml.as_bytes()),
+            ("client/main.luau", b"local vn = require('@vn/client')\n"),
+        ],
+    )
+    .unwrap();
+    let signed = signer.sign(&res).unwrap();
+    let assets = AssetsDouble::spawn().unwrap();
+    assets.publish(&signed);
+    let server = UdpDevServer::spawn(DevServerConfig {
+        scripts: DevScripts {
+            list: Some(ResourceList {
+                origin: assets.origin(),
+                resources: vec![signed.entry(&[])],
+            }),
+            greet: Vec::new(),
+        },
+        ..DevServerConfig::default()
+    })
+    .unwrap();
+    let h = host(0, "scenario=idle");
+    let key = signer.public_key();
+    let pem = String::from_utf8(assets.ca_pem()).unwrap();
+    let cfg = scripts_config(&key, &pem);
+    assert_eq!(cfg.flags, 0);
+    // SAFETY: live core; the config, its keys and strings are borrowed for the call.
+    let s = unsafe { vn_core_scripts_enable(h.core, &raw const cfg) };
+    assert_eq!(s, VN_OK, "{}", last_error());
+    let (token, session) = server.mint_token().unwrap();
+    // SAFETY: live core; token borrowed for the call.
+    let status = unsafe { vn_core_connect_token(h.core, token.as_ptr(), token.len(), session) };
+    assert_eq!(status, VN_OK, "{}", last_error());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        step(&h);
+        assert_eq!(h.last_pump, VN_OK, "{}", last_error());
+        let (s, st) = script_stats(&h);
+        assert_eq!(s, VN_OK);
+        if st.resources_failed == 1 {
+            assert_eq!(
+                (
+                    st.resources_running,
+                    st.integrity_failures,
+                    st.bytes_downloaded
+                ),
+                (0, 0, 0),
+                "{st:?}"
+            );
+            break;
+        }
+        assert_eq!(
+            st.resources_running, 0,
+            "the private origin was used: {st:?}"
+        );
+        assert!(Instant::now() < deadline, "no refusal: {st:?}");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert_eq!(
+        (assets.requests(), assets.connections()),
+        (0, 0),
+        "nothing ever dialled the private origin"
+    );
     teardown(&h);
 }

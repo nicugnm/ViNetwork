@@ -218,8 +218,9 @@ pub fn sample_signed_offer(entity: u64, source: CellLeaseToken, target: CellId) 
             entity: eid(entity),
             epoch: AuthorityEpoch::new(4),
             source,
-            target,
+            target: sample_token(target.get(), 1),
             decision: Some(DecisionId::new(77)),
+            attempt: 1,
         },
         signer: NodeId::new(10),
         signature: sig(0xa1),
@@ -243,8 +244,9 @@ pub fn sample_offer(entity: u64, source: CellLeaseToken, target: CellId) -> Offe
                 entity: eid(entity),
                 epoch: AuthorityEpoch::new(3),
                 source: sample_token(source.cell.get().wrapping_add(7), 1),
-                target: source.cell,
+                target: source,
                 decision: None,
+                attempt: 3,
             },
             signer: NodeId::new(11),
             signature: sig(0xa0),
@@ -273,16 +275,17 @@ pub fn sample_authority_changed(
         previous: Some(previous),
         position: Vec3::new(1.0, 2.0, 3.0),
         tick: Tick::new(1235),
-        link: AuthorityLink::Offer(SignedOffer {
+        link: AuthorityLink::Committed(vn_repl::CommittedLink {
             header: OfferHeader {
                 entity: eid(entity),
                 epoch: AuthorityEpoch::new(4),
                 source: sample_token(previous.get(), 2),
-                target: holder.cell,
+                target: holder,
                 decision: None,
+                attempt: 1,
             },
             signer: NodeId::new(11),
-            signature: sig(0xa1),
+            commit: sig(0xa1),
         }),
     }
 }
@@ -335,6 +338,7 @@ pub fn sample_batch(cell: CellLeaseToken) -> CheckpointBatch {
             record: sample_record(70, 4),
             inbound: InboundLink::Fresh,
             lineage: Lineage::empty(),
+            commit: Some(vn_repl::Signature64([0x5c; 64])),
         }]),
         tombstones: bvec(vec![Tombstone {
             entity: eid(80),
@@ -427,33 +431,46 @@ pub fn sample_messages() -> Vec<BusMessage> {
         Accept {
             entity: eid(42),
             epoch: AuthorityEpoch::new(5),
-            to: cell2,
+            attempt: 2,
         }
         .into(),
         Have {
             entity: eid(42),
             epoch: AuthorityEpoch::new(5),
-            to: cell2,
+            attempt: 2,
         }
         .into(),
         Refused {
             entity: eid(42),
             epoch: AuthorityEpoch::new(4),
+            attempt: 2,
             reason: RefuseReason::PairCheck,
-            to: cell2,
         }
         .into(),
         Query {
             entity: eid(42),
             epoch: AuthorityEpoch::new(4),
-            to: cell2,
+            attempt: 2,
         }
         .into(),
         Defer {
             entity: eid(42),
             epoch: AuthorityEpoch::new(4),
+            attempt: 2,
             retry_after_ms: 250,
-            to: cell2,
+        }
+        .into(),
+        Commit {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(4),
+            attempt: 2,
+            commit: sig(0xc0),
+        }
+        .into(),
+        Cancelled {
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(4),
+            attempt: 2,
         }
         .into(),
         sample_authority_changed(42, token, cell2).into(),
@@ -547,13 +564,11 @@ pub fn sample_messages() -> Vec<BusMessage> {
             owner_seq: 18,
             kin: sample_kin(),
             received: Tick::new(1236),
-            to: cell2,
         }
         .into(),
         ArrivalCheckpointed {
             entity: eid(42),
             epoch: AuthorityEpoch::new(5),
-            to: cell2,
         }
         .into(),
         Spawn {
@@ -571,14 +586,9 @@ pub fn sample_messages() -> Vec<BusMessage> {
             kin: sample_kin(),
             speed: 2.0,
             changed: Some(sample_authority_changed(91, token, cell2)),
-            to: cell2,
         }
         .into(),
-        GhostDrop {
-            entity: eid(91),
-            to: cell2,
-        }
-        .into(),
+        GhostDrop { entity: eid(91) }.into(),
         Despawn {
             entity: eid(92),
             epoch: AuthorityEpoch::new(3),
@@ -617,7 +627,7 @@ pub fn sample_messages() -> Vec<BusMessage> {
                     entity: eid(45),
                     epoch: AuthorityEpoch::new(1),
                     previous: None,
-                    link: Some(AuthorityLink::Decision(DecisionId::new(5))),
+                    link: None,
                     kin: vn_repl::QuantKin::default(),
                     components: BoundedVec::empty(),
                 },
@@ -776,6 +786,8 @@ pub fn sample_messages() -> Vec<BusMessage> {
             attested_record: Some(bytes(30, 1)),
             fence: Some(lease.clone()),
             args: bytes(200, 2),
+            key: Some(bytes(8, 3)),
+            attempt: 1,
         }
         .into(),
         ServiceReply {
@@ -816,6 +828,7 @@ pub fn sample_messages() -> Vec<BusMessage> {
             bounds: aabb(),
             holder: node,
             lease_epoch: LeaseEpoch::new(2),
+            continuity_epoch: LeaseEpoch::new(2),
             map_version: 40,
             mode: GrantMode::Recover,
         }
@@ -850,6 +863,7 @@ pub fn sample_messages() -> Vec<BusMessage> {
                     bounds: aabb(),
                     holder: node,
                     lease_epoch: LeaseEpoch::new(2),
+                    continuity_epoch: LeaseEpoch::new(1),
                 },
                 MapChange::CellRemoved { cell: cell2 },
                 MapChange::Partition {
@@ -889,17 +903,16 @@ pub fn sample_messages() -> Vec<BusMessage> {
         .into(),
         FenceCheck {
             lease: lease.clone(),
-            actor: Actor::Entity(eid(42)),
-            space: SpaceId::BASE,
+            actor: eid(42),
+            space: SpaceRef::BASE,
         }
         .into(),
         FenceCheckResult {
-            admitted: false,
-            current: Some(FenceEpoch::new(13)),
+            verdict: FenceVerdict::WrongSpace,
         }
         .into(),
         FencedLeaseRecord {
-            lease,
+            lease: lease.clone(),
             holder: eid(42),
             active_space: SpaceId::BASE,
             expires: UnixMillis::new(1_800_000_060_000),
@@ -926,6 +939,58 @@ pub fn sample_messages() -> Vec<BusMessage> {
         CertDenyList {
             version: 5,
             nodes: bvec(vec![NodeId::new(66), NodeId::new(67)]),
+        }
+        .into(),
+        LeaseMutate {
+            call: CallId::from_parts(1_800_000_000_000, [3; 10]),
+            key: ScopedLeaseKey {
+                resource: resource("shop"),
+                key: lease_key("vault:1"),
+            },
+            actor: eid(42),
+            space: SpaceRef::BASE,
+            op: LeaseOp::Acquire {
+                holder: HolderComponent::Entity {
+                    anchor: eid(42),
+                    group: bvec(vec![eid(42), eid(43)]),
+                },
+                ttl_ms: 30_000,
+                cooldown_ms: 0,
+            },
+        }
+        .into(),
+        LeaseAnswer {
+            call: CallId::from_parts(1_800_000_000_000, [3; 10]),
+            outcome: LeaseOutcome::Granted {
+                lease: lease.clone(),
+            },
+        }
+        .into(),
+        LeaseLookup {
+            key: ScopedLeaseKey {
+                resource: resource("shop"),
+                key: lease_key("vault:1"),
+            },
+        }
+        .into(),
+        LeaseLookupResult {
+            outcome: LeaseLookupOutcome::Held {
+                lease: lease.clone(),
+                active_space: SpaceRef::BASE,
+                expires_in_ms: 29_000,
+                holder: HolderComponent::Scene {
+                    members: bvec(vec![eid(42), eid(44)]),
+                },
+            },
+        }
+        .into(),
+        LeaseHolderCheck {
+            entity: eid(42),
+            space: SpaceRef::BASE,
+        }
+        .into(),
+        LeaseHolderCheckResult {
+            verdict: HolderVerdict::Live,
         }
         .into(),
         SessionBind {
@@ -966,6 +1031,12 @@ pub fn sample_messages() -> Vec<BusMessage> {
                 not_after: UnixMillis::new(1_800_086_400_000),
             }]),
             sig: sig(0xee),
+        }
+        .into(),
+        ReceiptKeyAnnounce {
+            public_key: [7; 32],
+            not_before: UnixMillis::new(1_800_000_000_000),
+            not_after: UnixMillis::new(1_800_090_000_000),
         }
         .into(),
         CertRenewRequest {

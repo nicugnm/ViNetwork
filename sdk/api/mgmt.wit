@@ -4,13 +4,16 @@
 /// clients, gated by world-config permissions (RBAC with ADR-0007). The management API itself
 /// (`mgmt.*`) is not generated until ADR-0007 is accepted (RES-15); start, stop and reload by
 /// `vn admin` arrive as the `resource.*` lifecycle hooks (`vn:runtime/lifecycle`).
-package vn:mgmt@0.1.0;
+package vn:mgmt@0.1.1;
 
 /// Command registration on every side (`commands.register(name, { side, permission, args })`).
+/// Deprecated: commands move to `vn:runtime/commands` at train 0.2.0 (ADR-0006 revision 4.2 §11).
+/// @vn replaced-by=vn:runtime/commands
 @since(version = 0.1.0)
+@deprecated(version = 0.1.1)
 interface commands {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{handler, subscription};
+  use vn:types/core@0.1.1.{handler, subscription};
 
   /// @vn max-len=32
   @since(version = 0.1.0)
@@ -35,10 +38,13 @@ interface commands {
 }
 
 /// Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).
+/// Deprecated: moves to `vn:runtime/commands-dispatch` at train 0.2.0 (ADR-0006 revision 4.2 §11).
+/// @vn replaced-by=vn:runtime/commands-dispatch
 @since(version = 0.1.0)
+@deprecated(version = 0.1.1)
 interface commands-dispatch {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{player-id};
+  use vn:types/core@0.1.1.{player-id};
 
   @since(version = 0.1.0)
   record invocation {

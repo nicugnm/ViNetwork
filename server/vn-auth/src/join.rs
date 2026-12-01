@@ -756,11 +756,13 @@ impl JoinService {
         if let Err(l) = lock(&self.issuance).check_account(&linked.account, self.clock.now()) {
             return self.limited(l, Some(player));
         }
-        // 3. Capacity (J4).
-        let reservation = match self.reserve(player, &progress).await {
+        // 3. Capacity (J4). `since` is kept: an accept after a deferral re-enters with it (J3).
+        let since = self.clock.now();
+        let reservation = match self.reserve(player, &progress, since).await {
             Ok(r) => r,
             Err(d) => return self.deny(d, Some(player)),
         };
+        let mut held = Some(reservation);
         // 4. Owner hook (J3), with the F-1 rule for `fail = open`.
         if let Some(hook) = &self.hook {
             let hreq = HookRequest {
@@ -774,8 +776,27 @@ impl JoinService {
                 ip: self.cfg.grants.ip.then_some(req.peer),
                 build: req.build.clone(),
             };
-            let outcome =
-                run_connection_hook(hook.as_ref(), hreq, self.cfg.hook, progress.clone()).await;
+            // J3 (ADR-0004 rev 4.2 §d.4.1): a deferral releases the capacity reservation at once (a deferred join
+            // may wait 5 min and must not hold a slot); an accept then re-runs capacity with the original `since`.
+            let mut rx = progress.subscribe();
+            let run = run_connection_hook(hook.as_ref(), hreq, self.cfg.hook, progress.clone());
+            tokio::pin!(run);
+            let mut watching = true;
+            let outcome = loop {
+                tokio::select! {
+                    o = &mut run => break o,
+                    changed = rx.changed(), if watching && held.is_some() => {
+                        if changed.is_err() {
+                            watching = false;
+                        } else if matches!(*rx.borrow(), JoinProgress::Deferred(_))
+                            && let Some(r) = held.take()
+                        {
+                            lock(&self.capacity).release(r, self.clock.now());
+                            tracing::info!(player = player.get(), "deferred join: capacity reservation released (J3)");
+                        }
+                    }
+                }
+            };
             let now = self.clock.now();
             let denial = match outcome {
                 HookOutcome::Accepted => {
@@ -799,12 +820,24 @@ impl JoinService {
                 }
                 HookOutcome::Denied(m) => Some(Denial::Owner(m)),
                 HookOutcome::FailedClosed(_, m) => Some(Denial::HookFailed(m)),
+                // No hook configured (J3): as without a hook; nothing recorded for F-1.
+                HookOutcome::NotConfigured => None,
             };
             if let Some(d) = denial {
-                lock(&self.capacity).release(reservation, self.clock.now());
+                if let Some(r) = held.take() {
+                    lock(&self.capacity).release(r, self.clock.now());
+                }
                 return self.deny(d, Some(player));
             }
         }
+        // An accepted deferral re-runs capacity with the original `since` (wait-list re-entry or `world_full`).
+        let reservation = match held {
+            Some(r) => r,
+            None => match self.reserve(player, &progress, since).await {
+                Ok(r) => r,
+                Err(d) => return self.deny(d, Some(player)),
+            },
+        };
         // 5. Token and resume ticket.
         match self.issue(&req, &linked, reservation) {
             Ok(grant) => JoinOutcome::Admitted(Box::new(grant)),
@@ -829,10 +862,13 @@ impl JoinService {
         }
     }
 
+    /// Asks for capacity; in a full world with a wait-list hook, waits in the list ranked with `since` (the join's
+    /// first capacity request, also when an accepted deferral re-enters, J3).
     async fn reserve(
         &self,
         player: PlayerId,
         progress: &Arc<watch::Sender<JoinProgress>>,
+        since: UnixMillis,
     ) -> Result<crate::capacity::ReservationId, Denial> {
         let first = lock(&self.capacity).request(player, None, self.clock.now());
         let retry_after = match first {
@@ -843,8 +879,12 @@ impl JoinService {
         let Some(wl) = &self.waitlist_hook else {
             return Err(Denial::WorldFull { retry_after });
         };
-        let since = self.clock.now();
-        let rank = rank_with_hook(wl.as_ref(), player, since, self.cfg.hook.decision_timeout).await;
+        // A hook that answers "not configured" (no handler can exist, J4) is no hook: `world_full`.
+        let Some(rank) =
+            rank_with_hook(wl.as_ref(), player, since, self.cfg.hook.decision_timeout).await
+        else {
+            return Err(Denial::WorldFull { retry_after });
+        };
         let second = lock(&self.capacity).request(player, Some(rank), self.clock.now());
         match second {
             Admission::Reserved { id, .. } => Ok(id),

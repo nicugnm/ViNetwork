@@ -377,7 +377,7 @@ fn supersedes(a: &Cand<'_>, b: &Cand<'_>) -> bool {
         // (2) B gave it to S at an epoch below j and S gave it on at j: B's copy or Offer is history
         //     (pass-through between S's checkpoints).
         if matches!(b.kind, Kind::Copy | Kind::Offering)
-            && b.offer.is_some_and(|bo| bo.header.target == src)
+            && b.offer.is_some_and(|bo| bo.header.target.cell == src)
             && b.epoch < j
         {
             return true;
@@ -463,7 +463,9 @@ fn decide<'a>(
         _ => {
             let into = match (best.kind, &best.offer) {
                 // A copy restores into its fenced target (rule b), else into its source.
-                (Kind::Copy, Some(o)) if fenced.contains(&o.header.target) => o.header.target,
+                (Kind::Copy, Some(o)) if fenced.contains(&o.header.target.cell) => {
+                    o.header.target.cell
+                }
                 _ => best.holder,
             };
             match best.record {
@@ -525,7 +527,8 @@ fn releasable_copies(
 }
 
 fn targets_fenced(c: &Cand<'_>, fenced: &BTreeSet<CellId>) -> bool {
-    c.offer.is_some_and(|o| fenced.contains(&o.header.target))
+    c.offer
+        .is_some_and(|o| fenced.contains(&o.header.target.cell))
 }
 
 /// Candidates whose holder must drop the entity (or release its Offer copy) when it does not win: live holders, live
@@ -700,8 +703,12 @@ mod tests {
                 cell: c(from),
                 lease_epoch: LeaseEpoch::new(1),
             },
-            target: c(to),
+            target: CellLeaseToken {
+                cell: c(to),
+                lease_epoch: LeaseEpoch::new(1),
+            },
             decision: None,
+            attempt: 1,
         }
         .sign(&S)
     }
@@ -750,6 +757,7 @@ mod tests {
             record: rec(3),
             inbound: InboundLink::Fresh,
             lineage: BoundedVec::empty(),
+            commit: None,
         };
         let live = [LiveReport {
             cell: c(2),
@@ -850,6 +858,7 @@ mod tests {
                 record: rec(3),
                 inbound: InboundLink::Fresh,
                 lineage: BoundedVec::empty(),
+                commit: None,
             }],
         );
         let d = &sweep(
@@ -885,6 +894,7 @@ mod tests {
                     record: rec(5),
                     inbound: InboundLink::Fresh,
                     lineage: BoundedVec::empty(),
+                    commit: None,
                 }),
             },
             LiveReport {
@@ -914,6 +924,7 @@ mod tests {
                 record: rec(2),
                 inbound: InboundLink::Offer(offer(1, 1, 2)),
                 lineage: BoundedVec::new(vec![offer(1, 1, 2)]).unwrap(),
+                commit: None,
             }),
         }];
         let b = batch(1, vec![ce(rec(1), InboundLink::Fresh)], vec![]);
@@ -948,6 +959,7 @@ mod tests {
                     record: rec(4),
                     inbound: InboundLink::Fresh,
                     lineage: BoundedVec::empty(),
+                    commit: None,
                 }),
             },
             LiveReport {

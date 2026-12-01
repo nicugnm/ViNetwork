@@ -23,18 +23,17 @@ pub mod cpp;
 pub mod fuzz;
 pub mod rust;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use std::collections::BTreeSet;
 
 use crate::IdlError;
-use crate::ir::{Api, FnKind, Function, Index, Interface, Ty, TypeDef, TypeKind, TypeRef};
+use crate::ir::{Api, Function, Index, Interface, Ty, TypeDef, TypeKind, TypeRef};
 
 /// The interfaces of the framework that a plugin may implement (contracts §5.20 J1, J3): identity providers and the
 /// connection hooks. `vn_plugin.h` carries exactly these.
 pub const FRAMEWORK_PLUGIN_IFACES: &[&str] = &["vn:connect/identity-provider", "vn:connect/hooks"];
 
 /// Upper bound on named types reachable from one unit [INVENTED]; deeper IRs are refused.
-pub const MAX_UNIT_TYPES: usize = 4096;
+pub use vn_idl_ir::plugin::MAX_UNIT_TYPES;
 
 /// The plugin ABI version the generators target (`vn_plugin::abi::ABI_VERSION`).
 pub const ABI_MAJOR: u32 = 1;
@@ -88,11 +87,7 @@ impl<'a> Unit<'a> {
 
     /// The service's functions in table order (free functions only; resource methods are host calls).
     pub fn functions(iface: &'a Interface) -> Vec<&'a Function> {
-        iface
-            .functions
-            .iter()
-            .filter(|f| matches!(f.kind, FnKind::Free))
-            .collect()
+        vn_idl_ir::plugin::service_functions(iface)
     }
 
     /// True if the unit emits the named type itself (false for types `vn_plugin.h` already defines).
@@ -244,222 +239,25 @@ fn build_unit<'a>(
     })
 }
 
-/// Depth-first collection of the named types `ty` reaches, dependencies before dependents.
+/// Depth-first collection of the named types `ty` reaches, dependencies before dependents (the runtime crate's
+/// traversal, so generated headers and the schema hash see the same types).
 fn collect(
     index: &Index<'_>,
     ty: &Ty,
     seen: &mut BTreeSet<TypeRef>,
     order: &mut Vec<TypeRef>,
-    mut host: Option<&mut Vec<TypeRef>>,
+    host: Option<&mut Vec<TypeRef>>,
 ) -> Result<(), IdlError> {
-    let mut stack: Vec<&Ty> = vec![ty];
-    let mut pending: Vec<TypeRef> = Vec::new();
-    while let Some(t) = stack.pop() {
-        match t {
-            Ty::List { elem } => stack.push(elem),
-            Ty::Option { inner } => stack.push(inner),
-            Ty::Result { ok, err } => {
-                if let Some(o) = ok {
-                    stack.push(o);
-                }
-                if let Some(e) = err {
-                    stack.push(e);
-                }
-            }
-            Ty::Tuple { items } => stack.extend(items.iter()),
-            Ty::Own { r#ref } | Ty::Borrow { r#ref } => {
-                if let Some(h) = host.as_deref_mut()
-                    && !h.contains(r#ref)
-                {
-                    h.push(r#ref.clone());
-                }
-                pending.push(r#ref.clone());
-            }
-            Ty::Named { r#ref } => pending.push(r#ref.clone()),
-            Ty::Unsupported { what } => {
-                return Err(IdlError::Resolve(format!(
-                    "`{what}` is outside the plugin profile"
-                )));
-            }
-            _ => {}
-        }
-    }
-    for r in pending {
-        visit(index, &r, seen, order, 0)?;
-    }
-    Ok(())
-}
-
-fn visit(
-    index: &Index<'_>,
-    r: &TypeRef,
-    seen: &mut BTreeSet<TypeRef>,
-    order: &mut Vec<TypeRef>,
-    depth: usize,
-) -> Result<(), IdlError> {
-    if seen.contains(r) {
-        return Ok(());
-    }
-    if depth > 64 || seen.len() >= MAX_UNIT_TYPES {
-        return Err(IdlError::Limit(format!(
-            "type graph of {} is deeper than 64 or larger than {MAX_UNIT_TYPES}",
-            r.path()
-        )));
-    }
-    let def = index
-        .ty(r)
-        .ok_or_else(|| IdlError::Resolve(format!("unknown type {}", r.path())))?;
-    seen.insert(r.clone());
-    let mut deps: Vec<TypeRef> = Vec::new();
-    let mut push = |t: &Ty| refs(t, &mut deps);
-    match &def.kind {
-        TypeKind::Alias { target } => push(target),
-        TypeKind::Record { fields } => fields.iter().for_each(|f| push(&f.ty)),
-        TypeKind::Variant { cases } => cases.iter().filter_map(|c| c.ty.as_ref()).for_each(push),
-        // A resource's methods (host calls) come before it, so C++ can define them inside the resource's struct.
-        TypeKind::Resource { methods } => {
-            for m in methods {
-                m.params.iter().for_each(|p| push(&p.ty));
-                if let Some(r) = &m.result {
-                    push(r);
-                }
-            }
-        }
-        TypeKind::Enum { .. } | TypeKind::Flags { .. } => {}
-    }
-    for d in deps {
-        visit(index, &d, seen, order, depth.saturating_add(1))?;
-    }
-    order.push(r.clone());
-    Ok(())
-}
-
-fn refs(t: &Ty, out: &mut Vec<TypeRef>) {
-    t.walk(&mut |x| {
-        if let Ty::Named { r#ref } | Ty::Own { r#ref } | Ty::Borrow { r#ref } = x {
-            out.push(r#ref.clone());
-        }
-    });
+    Ok(vn_idl_ir::plugin::collect(index, ty, seen, order, host)?)
 }
 
 /// The schema hash of one plugin service (`sha256:<hex>`): the interface's functions and resource methods (names,
 /// async, parameters, results, tags) and every named type they reach (shape and tags), in a canonical text form.
 /// Docs and gates are not part of it. The plugin reports it in `vn_service_v1.schema_hash`; the plugin host
-/// recomputes it from the operator's pinned IR and refuses a mismatch.
+/// recomputes it from the operator's pinned IR (`vn_idl_ir::plugin::interface_hash`, the one implementation) and
+/// refuses a mismatch.
 pub fn interface_hash(api: &Api, iface: &str) -> Result<String, IdlError> {
-    let index = Index::new(api);
-    let i = index
-        .iface(iface)
-        .ok_or_else(|| IdlError::Resolve(format!("unknown interface {iface}")))?;
-    let mut lines: Vec<String> = vec![format!("vn-plugin-schema 1 {}", i.path)];
-    let mut seen = BTreeSet::new();
-    let mut order = Vec::new();
-    for f in &i.functions {
-        lines.push(fn_line("fn", f));
-        for p in &f.params {
-            collect(&index, &p.ty, &mut seen, &mut order, None)?;
-        }
-        if let Some(r) = &f.result {
-            collect(&index, r, &mut seen, &mut order, None)?;
-        }
-    }
-    // Types the interface itself defines are part of its contract even when no function reaches them yet, and so
-    // are the types its resource methods reach.
-    for t in &i.types {
-        let r = TypeRef {
-            iface: i.path.clone(),
-            name: t.name.clone(),
-        };
-        visit(&index, &r, &mut seen, &mut order, 0)?;
-        if let TypeKind::Resource { methods } = &t.kind {
-            for m in methods {
-                for p in &m.params {
-                    collect(&index, &p.ty, &mut seen, &mut order, None)?;
-                }
-                if let Some(t) = &m.result {
-                    collect(&index, t, &mut seen, &mut order, None)?;
-                }
-            }
-        }
-    }
-    let mut sorted: BTreeMap<String, String> = BTreeMap::new();
-    for r in &order {
-        if let Some(def) = index.ty(r) {
-            sorted.insert(r.path(), type_line(&r.path(), def));
-        }
-    }
-    lines.extend(sorted.into_values());
-    let mut text = lines.join("\n");
-    text.push('\n');
-    Ok(crate::diff::sha256_tag(text.as_bytes()))
-}
-
-fn fn_line(word: &str, f: &Function) -> String {
-    let mut s = format!(
-        "{word} {} kind={:?} async={} tags=[{}] (",
-        f.name,
-        f.kind,
-        f.is_async,
-        f.tags.canonical_sorted()
-    );
-    for (n, p) in f.params.iter().enumerate() {
-        if n > 0 {
-            s.push_str(", ");
-        }
-        let _ = write!(
-            s,
-            "{}: {} [{}]",
-            p.name,
-            p.ty.canonical(),
-            p.tags.canonical_sorted()
-        );
-    }
-    s.push(')');
-    if let Some(r) = &f.result {
-        let _ = write!(s, " -> {}", r.canonical());
-    }
-    s
-}
-
-fn type_line(path: &str, def: &TypeDef) -> String {
-    let mut s = format!(
-        "type {path} {} tags=[{}]",
-        def.kind.word(),
-        def.tags.canonical_sorted()
-    );
-    match &def.kind {
-        TypeKind::Alias { target } => {
-            let _ = write!(s, " = {}", target.canonical());
-        }
-        TypeKind::Record { fields } => {
-            for f in fields {
-                let _ = write!(
-                    s,
-                    "; {}: {} [{}]",
-                    f.name,
-                    f.ty.canonical(),
-                    f.tags.canonical_sorted()
-                );
-            }
-        }
-        TypeKind::Variant { cases } => {
-            for c in cases {
-                let t = c.ty.as_ref().map_or("_".to_string(), Ty::canonical);
-                let _ = write!(s, "; {}({t})", c.name);
-            }
-        }
-        TypeKind::Enum { cases } | TypeKind::Flags { flags: cases } => {
-            for c in cases {
-                let _ = write!(s, "; {}", c.name);
-            }
-        }
-        TypeKind::Resource { methods } => {
-            for m in methods {
-                let _ = write!(s, "; {}", fn_line("method", m));
-            }
-        }
-    }
-    s
+    Ok(vn_idl_ir::plugin::interface_hash(api, iface)?)
 }
 
 /// Every generated plugin artifact for `api`: `vn_plugin.h` / `vn_plugin.hpp` and the SDK's framework bindings

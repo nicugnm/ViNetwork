@@ -32,10 +32,12 @@ use vn_runtime_core::executor::LogLevel;
 /// ABI major of `vn_client_core.h`.
 pub const VN_CORE_ABI_MAJOR: u32 = 1;
 /// ABI minor of `vn_client_core.h`.
-pub const VN_CORE_ABI_MINOR: u32 = 2;
+pub const VN_CORE_ABI_MINOR: u32 = 3;
 /// `major << 16 | minor`. Minor 1 (wave 2): `vn_core_connect_token`, disconnect reasons 7-9; `vn_core_connect` (the
 /// plaintext dev wire) is withdrawn and always fails with `VN_E_UNSUPPORTED`. Minor 2 (wave 3, additive): client
-/// scripting, `vn_core_scripts_enable` and `vn_core_get_script_stats`.
+/// scripting, `vn_core_scripts_enable` and `vn_core_get_script_stats`. Minor 3 (wave 5, W3secu-2): the scripts flag
+/// `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS` (same struct size); pinned `tls_roots_pem` no longer let a dev
+/// world fetch assets from a private origin, only that flag does.
 pub const VN_CORE_ABI_VERSION: u32 = (VN_CORE_ABI_MAJOR << 16) | VN_CORE_ABI_MINOR;
 
 /// Connection states (`vn_core_get_state`, `vn_core_pump_out.state`).
@@ -235,7 +237,7 @@ pub struct vn_core_entity {
 pub struct vn_core_scripts_config {
     /// `sizeof(vn_core_scripts_config)` of the caller.
     pub struct_size: u32,
-    /// 0 (no flags are defined).
+    /// `VN_CORE_SCRIPTS_FLAG_*` (ABI 1.3); 0 = none, the default. Undefined bits are refused.
     pub flags: u32,
     /// The world (consent records are kept per world, resource and capability).
     pub world_id: u64,
@@ -249,12 +251,22 @@ pub struct vn_core_scripts_config {
     pub reserved: u32,
     /// Local asset cache directory (UTF-8 path); empty = no cache.
     pub cache_dir: vn_str,
-    /// PEM trust anchors for the assets origin; empty = the web PKI roots.
+    /// PEM trust anchors for the assets origin; empty = the web PKI roots. They decide which certificates are
+    /// trusted, never which addresses may be dialled (see `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS`).
     pub tls_roots_pem: vn_str,
 }
 
 /// Most trusted manifest keys in `vn_core_scripts_config` [INVENTED].
 pub const VN_CORE_SCRIPTS_MAX_KEYS: u32 = 16;
+
+/// `vn_core_scripts_config.flags` (ABI 1.3, W3secu-2): this host is a development host, so a world whose Welcome
+/// announces the dev profile may serve its assets from a loopback, private or link-local origin. Without it (the
+/// zero default) the core never dials a non-public assets origin, whatever the server claims and whatever
+/// `tls_roots_pem` pins. Set it only in development tools pointed at a dev world, never from anything a server sends.
+/// A 1.2 core refuses the bit (`VN_E_INVALID_ARGUMENT`); check `vn_core_abi_version()` first.
+pub const VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS: u32 = 0x1;
+/// Every `VN_CORE_SCRIPTS_FLAG_*` bit this core knows.
+const SCRIPTS_FLAGS_KNOWN: u32 = VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS;
 
 /// Client scripting counters (output; ABI 1.2).
 #[repr(C)]
@@ -333,7 +345,9 @@ const _: () = {
     assert!(size_of::<vn_core_stats>() == V1_SIZE_STATS as usize);
     assert!(size_of::<vn_core_event>() == 24);
     assert!(size_of::<vn_core_entity>() == 24);
+    // ABI 1.3 adds a flag bit, not a field: the 1.2 size is still the whole struct.
     assert!(size_of::<vn_core_scripts_config>() == V1_2_SIZE_SCRIPTS_CONFIG as usize);
+    assert!(core::mem::offset_of!(vn_core_scripts_config, flags) == 4);
     assert!(size_of::<vn_core_script_stats>() == V1_2_SIZE_SCRIPT_STATS as usize);
 };
 
@@ -785,11 +799,13 @@ unsafe fn config_str<'a>(s: vn_str, what: &str) -> Result<&'a str, vn_status> {
 /// Enable client scripting (ABI 1.2): from now on `vn_core_pump` also runs the client script host at the same safe
 /// point. The server's resource list names the resources; their files come from its HTTPS assets origin, are
 /// verified against a manifest signed by one of `trusted_keys` and run in sandboxed Luau VMs under the client
-/// budgets and capability ceiling (contracts sec. 5.10, 5.12). Once per core, in any state.
+/// budgets and capability ceiling (contracts sec. 5.10, 5.12). The assets origin is dialled on public addresses only,
+/// unless the world announces the dev profile and the host set `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS`
+/// (ABI 1.3). Once per core, in any state.
 ///
 /// Errors: `VN_E_STATE` if already enabled; `VN_E_INVALID_ARGUMENT` for a bad config (no or too many keys, a key that
-/// is not an Ed25519 point, non-UTF-8 strings, bad trust anchors); `VN_E_IO` if the cache directory or the asset
-/// worker cannot be set up.
+/// is not an Ed25519 point, non-UTF-8 strings, bad trust anchors, undefined flag bits); `VN_E_IO` if the cache
+/// directory or the asset worker cannot be set up.
 ///
 /// # Safety
 /// `core` as for [`vn_core_destroy`]; `config` points to a readable `vn_core_scripts_config` with `struct_size` set,
@@ -816,7 +832,7 @@ pub unsafe extern "C" fn vn_core_scripts_enable(
         }
         // SAFETY: at least the 1.2 struct is present.
         let cfg = unsafe { config.read() };
-        if cfg.flags != 0 || cfg.reserved != 0 {
+        if cfg.flags & !SCRIPTS_FLAGS_KNOWN != 0 || cfg.reserved != 0 {
             return fail(VN_E_INVALID_ARGUMENT, "unknown scripts flags");
         }
         if cfg.trusted_key_count == 0
@@ -851,6 +867,9 @@ pub unsafe extern "C" fn vn_core_scripts_enable(
         let scripts = ClientScripts::new(ScriptsConfig {
             trusted_manifest_keys: keys,
             tls_roots_pem: (!roots.is_empty()).then(|| roots.as_bytes().to_vec()),
+            // The host's explicit dev flag; the zero default denies private origins (W3secu-2).
+            allow_private_dev_origins: cfg.flags & VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS
+                != 0,
             cache_dir: (!cache_dir.is_empty()).then(|| std::path::PathBuf::from(cache_dir)),
             world_id: vn_types::WorldId::new(cfg.world_id),
             world_name: world_name.to_owned(),

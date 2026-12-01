@@ -38,11 +38,38 @@ wire_struct! {
         pub fence: Option<FencedLease>,
         /// Arguments (IDL-encoded, validated by the callee's generated validators).
         pub args: BoundedBytes<SERVICE_PAYLOAD_MAX>,
+        /// The activation key of a `placement = "keyed"` service (`services.call` `target.key`, ≤256 B; `None` for a
+        /// singleton). Schema version 2 (wave 5); a version-1 body reads as `None`.
+        pub key: Option<BoundedBytes<SERVICE_KEY_MAX>>,
+        /// The caller's attempt under this CallId (0: the first send). A callee refuses a retry (≥1) of a CallId it
+        /// does not know (P3 "never twice" across restarts and handoffs, no wall clock). Version 2; v1 reads as 0.
+        pub attempt: u32,
     }
 }
-bus_message!(ServiceCall {
+
+/// Activation key cap (`vn:services/services.service-target.key` `@vn max-len=256`).
+pub const SERVICE_KEY_MAX: usize = 256;
+
+/// Decodes a version-1 [`ServiceCall`] body (B1 N−1 window: no activation key, attempt 0).
+fn service_call_v1(r: &mut Reader<'_>) -> Result<ServiceCall, DecodeError> {
+    Ok(ServiceCall {
+        call_id: CallId::decode(r)?,
+        target: ResourceId::decode(r)?,
+        service: BoundedString::decode(r)?,
+        method: BoundedString::decode(r)?,
+        ctx: CallerContext::decode(r)?,
+        receipt: Option::<Receipt>::decode(r)?,
+        attested_record: Option::<BoundedBytes<16384>>::decode(r)?,
+        fence: Option::<FencedLease>::decode(r)?,
+        args: BoundedBytes::decode(r)?,
+        key: None,
+        attempt: 0,
+    })
+}
+
+bus_message!(ServiceCall v2(service_call_v1) {
     ty: 0x1401,
-    max: SERVICE_PAYLOAD_MAX + 16384 + 2048,
+    max: SERVICE_PAYLOAD_MAX + 16384 + 2048 + SERVICE_KEY_MAX + 8,
     plane: Data,
     kind: request(ServiceReply),
     from: RoleSet::of(&[
@@ -130,3 +157,58 @@ bus_message!(ServiceReply {
     delivery: Rpc,
     clause: "contracts §5.2",
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msg::BusMessage;
+    use vn_types::{SchemaVersion, Versioned};
+
+    /// Wave 5: `ServiceCall` v2 adds the activation key and the attempt number; a version-1 body (B1 N−1 window)
+    /// still decodes, as a first attempt without a key.
+    #[test]
+    fn a_version_1_service_call_decodes_as_a_first_attempt_without_a_key() {
+        assert_eq!(ServiceCall::VERSION, SchemaVersion::new(2));
+        let v2 = ServiceCall {
+            call_id: CallId::from_parts(1_800_000_000_000, [1; 10]),
+            target: ResourceId::new("shop").unwrap(),
+            service: BoundedString::from_str_bounded("orders").unwrap(),
+            method: BoundedString::from_str_bounded("place").unwrap(),
+            ctx: CallerContext {
+                resource: Some(ResourceId::new("shop").unwrap()),
+                side: super::super::common::ScriptSide::Sim,
+                actor: None,
+                space: None,
+            },
+            receipt: None,
+            attested_record: None,
+            fence: None,
+            args: BoundedBytes::from_slice(b"x").unwrap(),
+            key: Some(BoundedBytes::from_slice(b"k").unwrap()),
+            attempt: 3,
+        };
+        // The v1 body: every field of v2 but the two new trailing ones.
+        let mut w = Writer::new(4096);
+        v2.call_id.encode(&mut w).unwrap();
+        v2.target.encode(&mut w).unwrap();
+        v2.service.encode(&mut w).unwrap();
+        v2.method.encode(&mut w).unwrap();
+        v2.ctx.encode(&mut w).unwrap();
+        v2.receipt.encode(&mut w).unwrap();
+        v2.attested_record.encode(&mut w).unwrap();
+        v2.fence.encode(&mut w).unwrap();
+        v2.args.encode(&mut w).unwrap();
+        let body = w.into_vec();
+        let decoded = BusMessage::decode(ServiceCall::TYPE, SchemaVersion::new(1), &body).unwrap();
+        let BusMessage::ServiceCall(v1) = decoded else {
+            panic!("not a ServiceCall");
+        };
+        assert_eq!(v1.key, None);
+        assert_eq!(v1.attempt, 0);
+        assert_eq!(v1.args, v2.args);
+        // The v2 body round-trips with both fields.
+        let body2 = BusMessage::ServiceCall(v2.clone()).encode_body().unwrap();
+        let back = BusMessage::decode(ServiceCall::TYPE, ServiceCall::VERSION, &body2).unwrap();
+        assert_eq!(back, BusMessage::ServiceCall(v2));
+    }
+}

@@ -105,7 +105,12 @@ impl core::fmt::Debug for OwnerHooks {
 pub struct AuthAdapter {
     /// `auth`'s front API.
     pub api: Arc<FrontApi>,
+    /// The signed receipt key set (P6, `GET /v1/receipt-keys`), if `auth` signs one.
+    pub receipt_keys: Option<ReceiptKeys>,
 }
+
+/// Where the front reads the current signed receipt key set from (the one-process layout: `auth`'s state).
+pub type ReceiptKeys = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
 
 fn admission(
     session: u64,
@@ -181,6 +186,15 @@ pub fn map_resume(r: ResumeOutcome) -> ResumeReply {
 }
 
 impl AuthUpstream for AuthAdapter {
+    fn receipt_keys(&self) -> BoxFuture<'_, Result<Vec<u8>, UpstreamError>> {
+        let r = self
+            .receipt_keys
+            .as_ref()
+            .and_then(|f| f())
+            .ok_or_else(|| unavailable("no receipt key set"));
+        Box::pin(async move { r })
+    }
+
     fn nonce(
         &self,
         _meta: ForwardMeta,
@@ -432,6 +446,15 @@ fn join_reply(a: FrontAnswer) -> Result<JoinReply, UpstreamError> {
 }
 
 impl AuthUpstream for LaneUpstream {
+    fn receipt_keys(&self) -> BoxFuture<'_, Result<Vec<u8>, UpstreamError>> {
+        Box::pin(async move {
+            match self.call(FrontCall::ReceiptKeys, Duration::ZERO).await? {
+                FrontAnswer::ReceiptKeys { signed } => Ok(signed),
+                _ => Err(unavailable("unexpected answer from auth")),
+            }
+        })
+    }
+
     fn nonce(
         &self,
         meta: ForwardMeta,
@@ -591,6 +614,7 @@ fn token_key_file(boot: u64) -> String {
 pub fn child_api(
     world_dir: &Path,
     spec: &crate::child::ChildSpec,
+    hooks: OwnerHooks,
 ) -> anyhow::Result<Option<Arc<FrontApi>>> {
     let Some(f) = &spec.front else {
         return Ok(None);
@@ -627,7 +651,7 @@ pub fn child_api(
         identity: &f.identity,
         key_sets: &secrets,
         edge,
-        hooks: OwnerHooks::default(),
+        hooks,
         token_key: Some(token_key),
         session_floor: crate::backup::session_floor(world_dir),
     })?;
@@ -761,6 +785,8 @@ pub struct FrontStart<'a> {
     pub edge: SocketAddr,
     /// The owner's J3/J4 handlers.
     pub hooks: OwnerHooks,
+    /// The signed receipt key set served on `GET /v1/receipt-keys` (P6).
+    pub receipt_keys: Option<ReceiptKeys>,
     /// Stop.
     pub stop: watch::Receiver<bool>,
 }
@@ -785,7 +811,10 @@ pub async fn start(s: FrontStart<'_>) -> anyhow::Result<RunningFront> {
         s.world_dir,
         s.dev,
         listener,
-        Arc::new(AuthAdapter { api: api.clone() }),
+        Arc::new(AuthAdapter {
+            api: api.clone(),
+            receipt_keys: s.receipt_keys.clone(),
+        }),
         s.stop.clone(),
     )?;
     if let Some(ca) = &served.dev_ca_pem {

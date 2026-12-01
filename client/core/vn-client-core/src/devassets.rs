@@ -239,6 +239,7 @@ pub struct AssetsDouble {
     ca_pem: String,
     objects: Objects,
     requests: Arc<AtomicU64>,
+    connections: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -248,6 +249,7 @@ impl core::fmt::Debug for AssetsDouble {
         f.debug_struct("AssetsDouble")
             .field("addr", &self.addr)
             .field("requests", &self.requests.load(Ordering::Relaxed))
+            .field("connections", &self.connections.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -295,16 +297,22 @@ impl AssetsDouble {
         let addr = listener.local_addr()?;
         let objects: Objects = Arc::new(Mutex::new(BTreeMap::new()));
         let requests = Arc::new(AtomicU64::new(0));
+        let connections = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (o2, r2, s2) = (objects.clone(), requests.clone(), stop.clone());
+        let counters = Counters {
+            requests: requests.clone(),
+            connections: connections.clone(),
+        };
+        let (o2, s2) = (objects.clone(), stop.clone());
         let thread = std::thread::Builder::new()
             .name("vn-assets-double".into())
-            .spawn(move || accept_loop(&listener, &cfg, &o2, &r2, &s2))?;
+            .spawn(move || accept_loop(&listener, &cfg, &o2, &counters, &s2))?;
         Ok(AssetsDouble {
             addr,
             ca_pem,
             objects,
             requests,
+            connections,
             stop,
             thread: Some(thread),
         })
@@ -323,6 +331,12 @@ impl AssetsDouble {
     /// Requests served so far (any status).
     pub fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
+    }
+
+    /// TCP connections accepted so far, whether or not a request followed (the private-origin tests assert that
+    /// nothing ever dialled the double).
+    pub fn connections(&self) -> u64 {
+        self.connections.load(Ordering::Relaxed)
     }
 
     /// Serve `bytes` at `path` (replacing what was there).
@@ -356,18 +370,25 @@ impl Drop for AssetsDouble {
     }
 }
 
+/// The double's counters, shared with its accept thread.
+struct Counters {
+    requests: Arc<AtomicU64>,
+    connections: Arc<AtomicU64>,
+}
+
 fn accept_loop(
     listener: &TcpListener,
     cfg: &Arc<ServerConfig>,
     objects: &Objects,
-    requests: &AtomicU64,
+    counters: &Counters,
     stop: &AtomicBool,
 ) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((tcp, _)) => {
+                counters.connections.fetch_add(1, Ordering::Relaxed);
                 // The client's asset worker makes one request at a time, so connections are served in turn.
-                let _ = serve_conn(tcp, cfg, objects, requests);
+                let _ = serve_conn(tcp, cfg, objects, &counters.requests);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(2));
@@ -443,7 +464,7 @@ fn serve_conn(
 mod tests {
     use super::*;
     use crate::assets::verify::{TrustedKeys, VerifyLimits, verify_envelope};
-    use crate::assets::{Fetch, HttpsFetch};
+    use crate::assets::{Fetch, HttpsFetch, PrivateOrigins};
 
     #[test]
     fn signed_manifests_verify_and_the_double_serves_them_over_tls() {
@@ -473,7 +494,10 @@ mod tests {
 
         let double = AssetsDouble::spawn().unwrap();
         double.publish(&signed);
-        let fetch = HttpsFetch::new(Some(&double.ca_pem())).unwrap();
+        // A development host: pinned anchors plus the explicit dev flag (the double is on loopback).
+        let fetch = HttpsFetch::new(Some(&double.ca_pem()))
+            .unwrap()
+            .with_private_origins(PrivateOrigins::DevJobs);
         let cancel = AtomicBool::new(false);
         let path = format!("/v1/manifests/sha256/{}", hex(&signed.digest));
         let got = fetch
@@ -491,7 +515,9 @@ mod tests {
             Err(crate::assets::https::FetchError::NotFound)
         ));
         // Without the double's CA the origin is not trusted (web PKI roots only).
-        let untrusted = HttpsFetch::new(None).unwrap();
+        let untrusted = HttpsFetch::new(None)
+            .unwrap()
+            .with_private_origins(PrivateOrigins::DevJobs);
         assert!(
             untrusted
                 .get(&double.origin(), &path, 1 << 20, true, &cancel)

@@ -827,6 +827,10 @@ mod bpf {
         for k in ChildKind::START_ORDER {
             let p = program(k);
             for (name, c) in always_refused() {
+                // The plugin host's one exception: `AF_UNIX` stream pairs for its workers' IPC (its own test below).
+                if k == ChildKind::Plugins && name == "socketpair" {
+                    continue;
+                }
                 assert_eq!(run(&p, &c), EPERM, "{k:?}: {name}");
                 #[cfg(target_arch = "x86_64")]
                 assert_eq!(run(&p, &x32(c)), EPERM, "{k:?}: x32 {name}");
@@ -912,6 +916,93 @@ mod bpf {
         for (name, c) in refused {
             assert_eq!(run(&p, &c), EPERM, "sim: {name}");
         }
+    }
+
+    /// The plugin host gets `AF_UNIX` stream pairs and memfds (sealed images) and nothing else a sim child lacks;
+    /// a plugin worker gets executable mappings (`dlopen`) and nothing else: no socket, pair or process.
+    #[test]
+    fn plugin_host_and_worker_get_only_their_own_exceptions() {
+        let host = program(ChildKind::Plugins);
+        let pair =
+            |fam: i32, ty: i32| call(libc::SYS_socketpair, &[fam as u64, ty as u64, 0, 0x1000]);
+        assert_eq!(
+            run(
+                &host,
+                &pair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC)
+            ),
+            ALLOW
+        );
+        for (name, c) in [
+            ("dgram pair", pair(libc::AF_UNIX, libc::SOCK_DGRAM)),
+            ("seqpacket pair", pair(libc::AF_UNIX, libc::SOCK_SEQPACKET)),
+            ("inet pair", pair(libc::AF_INET, libc::SOCK_STREAM)),
+            (
+                "socket unix",
+                call(
+                    libc::SYS_socket,
+                    &[libc::AF_UNIX as u64, libc::SOCK_STREAM as u64],
+                ),
+            ),
+            (
+                "mmap exec",
+                call(
+                    libc::SYS_mmap,
+                    &[0, 4096, (libc::PROT_READ | libc::PROT_EXEC) as u64, 0x22],
+                ),
+            ),
+            ("connect", call(libc::SYS_connect, &[9, 0x1000, 16])),
+            (
+                "setsockopt rcvbuf",
+                call(
+                    libc::SYS_setsockopt,
+                    &[9, libc::SOL_SOCKET as u64, libc::SO_RCVBUF as u64],
+                ),
+            ),
+        ] {
+            assert_eq!(run(&host, &c), EPERM, "plugins: {name}");
+        }
+        assert_eq!(
+            run(&host, &call(libc::SYS_memfd_create, &[0x1000, 0])),
+            ALLOW
+        );
+        let worker = program(ChildKind::PluginWorker);
+        assert_eq!(
+            run(
+                &worker,
+                &call(
+                    libc::SYS_mmap,
+                    &[0, 4096, (libc::PROT_READ | libc::PROT_EXEC) as u64, 0x2],
+                ),
+            ),
+            ALLOW,
+            "dlopen maps its segments executable"
+        );
+        for (name, c) in [
+            ("socketpair", pair(libc::AF_UNIX, libc::SOCK_STREAM)),
+            (
+                "socket unix",
+                call(
+                    libc::SYS_socket,
+                    &[libc::AF_UNIX as u64, libc::SOCK_STREAM as u64],
+                ),
+            ),
+            ("memfd_create", call(libc::SYS_memfd_create, &[0x1000, 0])),
+            ("connect", call(libc::SYS_connect, &[9, 0x1000, 16])),
+        ] {
+            assert_eq!(run(&worker, &c), EPERM, "plugin worker: {name}");
+        }
+        // Every other script child keeps W^X.
+        let sim = program(ChildKind::Sim);
+        assert_eq!(
+            run(
+                &sim,
+                &call(
+                    libc::SYS_mmap,
+                    &[0, 4096, (libc::PROT_READ | libc::PROT_EXEC) as u64, 0x2],
+                ),
+            ),
+            EPERM
+        );
     }
 
     #[test]

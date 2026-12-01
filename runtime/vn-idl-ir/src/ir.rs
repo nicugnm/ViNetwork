@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The language-neutral IR (`api.json`, ADR-0006 §5 "versioned `api.json`"). Every generator reads
-//! only this model; the WIT front end ([`crate::front`]) is the only code that knows wit-parser, so a
+//! only this model; the WIT front end (`vn-idl` `front`) is the only code that knows wit-parser, so a
 //! KDL front end could replace it (ADR-0006 Decision, §9 fail path) without touching generators.
 
 use std::collections::{BTreeMap, BTreeSet};

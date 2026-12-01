@@ -96,8 +96,9 @@ fn signed_bodies_reproduce_vn_repl_digests_from_the_registered_domains() {
             entity,
             epoch: AuthorityEpoch::new(3),
             source: tok(1, 2),
-            target: CellId::new(4),
+            target: tok(4, 1),
             decision,
+            attempt: 2,
         };
         assert_eq!(sha(OFFER_DIGEST_DOMAIN, &terms), terms.digest().0);
     }

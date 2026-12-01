@@ -23,11 +23,11 @@
 pub mod codegen;
 pub mod diff;
 pub mod front;
-pub mod ir;
 pub mod lint;
-pub mod names;
-pub mod tags;
-pub mod validate;
+
+// The IR, the tag model, the case rules and the run-time validator live in the runtime crate `vn-idl-ir` (so the
+// plugin host role and vn-plugin do not link this toolchain, contracts §3.3 B2); they keep their `vn_idl::` paths.
+pub use vn_idl_ir::{bundle, ir, names, tags, validate};
 
 use std::path::Path;
 
@@ -59,6 +59,15 @@ pub enum IdlError {
     Json(String),
 }
 
+impl From<vn_idl_ir::IrError> for IdlError {
+    fn from(e: vn_idl_ir::IrError) -> Self {
+        match e {
+            vn_idl_ir::IrError::Resolve(s) => IdlError::Resolve(s),
+            vn_idl_ir::IrError::Limit(s) => IdlError::Limit(s),
+        }
+    }
+}
+
 /// Load the WIT files of `dirs` (each `(dir, label, external)`) into the IR.
 pub fn load_dirs(dirs: &[(&Path, &str, bool)]) -> Result<front::Loaded, IdlError> {
     let mut sources = Vec::new();
@@ -66,4 +75,22 @@ pub fn load_dirs(dirs: &[(&Path, &str, bool)]) -> Result<front::Loaded, IdlError
         sources.extend(front::read_dir(dir, label, *external)?);
     }
     front::load(&sources)
+}
+
+/// The bundle `schema.json` of `package` (ADR-0006 revision 4.2): its IR fragment ([`bundle::fragment`]) plus the
+/// package's lock entry (schema hash and record ordinals) built from that fragment.
+pub fn schema_file(api: &ir::Api, package: &str) -> Result<bundle::SchemaFile, IdlError> {
+    let fragment = bundle::fragment(api, package)?;
+    let lock = diff::Lock::build(&fragment, None);
+    let entry = lock
+        .packages
+        .get(package)
+        .ok_or_else(|| IdlError::Resolve(format!("package {package} is not loaded")))?;
+    Ok(bundle::SchemaFile {
+        format: bundle::FORMAT.to_string(),
+        package: package.to_string(),
+        schema_hash: entry.schema_hash.clone(),
+        ordinals: entry.ordinals.clone(),
+        api: fragment,
+    })
 }

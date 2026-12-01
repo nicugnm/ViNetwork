@@ -38,24 +38,32 @@ pub const QUEUE: usize = 64;
 /// enough.** A world's `dev` profile comes from the server's `Welcome`, so a hostile public world could announce it
 /// and name an origin that resolves into the player's own machine or LAN (host and port probing from player PCs).
 /// The job's [`FetchJob::allow_private`] is therefore only honoured when the host, on the player's side, decided so
-/// too.
+/// too, with an explicit flag: `VN_CORE_SCRIPTS_FLAG_ALLOW_PRIVATE_DEV_ORIGINS` in `vn_core_scripts_config.flags`
+/// (C ABI 1.3), [`crate::script::ScriptsConfig::allow_private_dev_origins`] in Rust. Nothing else implies it: not
+/// pinned trust anchors (a host that pins the roots of the worlds it joins is not thereby a development host), not
+/// the game server's address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivateOrigins {
-    /// Only public addresses are dialled, whatever the job says (players joining worlds with the web PKI roots).
+    /// Only public addresses are dialled, whatever the job says. The default of every [`HttpsFetch`], with the web
+    /// PKI roots or pinned anchors alike.
     Never,
-    /// Jobs that ask for a private origin (a dev world) may dial one: the host pinned the origin's trust anchors
-    /// (`vn_core_scripts_config.tls_roots_pem`, `vn-mock-client --assets-ca`), or set an explicit dev flag, or
-    /// connected to a game server on a loopback or private address ([`private_origin_allowed`]).
+    /// Jobs that ask for a private origin ([`private_origin_allowed`]) may dial one: the host set its explicit dev
+    /// flag (development hosts pointed at a dev world, e.g. `vn-mock-client --dev-server` or `--server`).
     DevJobs,
 }
 
 /// The client-side rule for [`FetchJob::allow_private`] (W3secu-2): a private assets origin only for a dev world
-/// (`world_dev`, from `Welcome`) **and** when either the host set an explicit dev flag (`host_dev`) or the game server
-/// the client is connected to is itself on the player's own machine or local network (`game_server`,
+/// (`world_dev`, from `Welcome`) **and** when either the host set its explicit dev flag (`host_dev`) or the game
+/// server the client is connected to is itself on the player's own machine or local network (`game_server`,
 /// [`is_local_network`]: then the world already runs inside that network). A dev profile from any other server
 /// address is refused, including a public IPv4 address seen through a dual-stack socket (`::ffff:a.b.c.d`) or a
 /// NAT64 prefix, and shared (CGNAT), documentation or reserved space, which are not public but not the player's
 /// network either.
+///
+/// This decides what a job **asks** for; the transport adds its own gate. [`HttpsFetch`] honours the request only
+/// under [`PrivateOrigins::DevJobs`], i.e. with the same host flag, so over HTTPS a private origin needs a dev world
+/// and the host flag; a local game server alone does not unlock it (a hostile peer on a LAN or overlay network could
+/// otherwise make the client probe the rest of that network).
 pub fn private_origin_allowed(
     world_dev: bool,
     host_dev: bool,
@@ -98,22 +106,18 @@ pub struct HttpsFetch {
 }
 
 impl HttpsFetch {
-    /// With the web PKI roots (`None`) or the given PEM trust anchors. Private origins
-    /// ([`HttpsFetch::private_origins`]): [`PrivateOrigins::Never`] with the web PKI roots, so a client joining public
-    /// worlds never dials into its own network whatever a server announces; [`PrivateOrigins::DevJobs`] with pinned
-    /// anchors, which a host passes only for a deployment it was pointed at (dev worlds use their own CA).
+    /// With the web PKI roots (`None`) or the given PEM trust anchors, and [`PrivateOrigins::Never`] in both cases: a
+    /// client never dials into its own machine or network whatever a server announces, until its host sets the dev
+    /// flag ([`HttpsFetch::with_private_origins`]). Pinned anchors decide which certificates are trusted, not which
+    /// addresses may be dialled (W3secu-2).
     pub fn new(roots_pem: Option<&[u8]>) -> Result<HttpsFetch, FetchError> {
         Ok(HttpsFetch {
             cfg: https::client_config(roots_pem)?,
-            private: if roots_pem.is_some() {
-                PrivateOrigins::DevJobs
-            } else {
-                PrivateOrigins::Never
-            },
+            private: PrivateOrigins::Never,
         })
     }
 
-    /// Overrides the private-origin decision (the host's, never the server's).
+    /// Sets the private-origin decision: the host's explicit dev flag, never anything the server sent.
     #[must_use]
     pub fn with_private_origins(mut self, private: PrivateOrigins) -> HttpsFetch {
         self.private = private;
@@ -666,36 +670,43 @@ mod tests {
         }
     }
 
-    /// The host's pinned trust anchors keep dev worlds on private origins working; the job still has to ask, and the
-    /// host can still refuse.
+    /// W3secu-2 regression (wave 5): pinned trust anchors alone never let a dev job dial a private origin; only the
+    /// host's explicit dev flag ([`PrivateOrigins::DevJobs`]) does, and then only for jobs that ask. Before the fix
+    /// `HttpsFetch::new(Some(roots))` inferred `DevJobs`, so a host that pinned its roots dialled whatever origin a
+    /// server claiming `dev` named.
     #[cfg(feature = "dev-server")]
     #[test]
-    fn pinned_roots_keep_dev_worlds_on_private_origins_working() {
+    fn pinned_roots_alone_never_dial_a_private_origin_only_the_host_flag_does() {
         let double = crate::devassets::AssetsDouble::spawn().unwrap();
         let cancel = AtomicBool::new(false);
         let path = "/v1/blobs/sha256/00";
-        let fetch = HttpsFetch::new(Some(&double.ca_pem())).unwrap();
-        assert_eq!(fetch.private_origins(), PrivateOrigins::DevJobs);
-        // A dev job reaches the loopback double (its 404 is an answer).
+        // Pinned anchors, no host flag: a dev job is refused before connecting.
+        let pinned = HttpsFetch::new(Some(&double.ca_pem())).unwrap();
+        assert_eq!(pinned.private_origins(), PrivateOrigins::Never);
+        let r = pinned.get(&double.origin(), path, 1 << 20, true, &cancel);
+        assert!(
+            matches!(&r, Err(FetchError::Origin(m)) if m.contains("non-public")),
+            "{r:?}"
+        );
+        assert_eq!(double.connections(), 0, "nothing dialled the origin");
+        // The host's dev flag: a dev job reaches the loopback double (its 404 is an answer).
+        let dev = HttpsFetch::new(Some(&double.ca_pem()))
+            .unwrap()
+            .with_private_origins(PrivateOrigins::DevJobs);
         assert_eq!(
-            fetch.get(&double.origin(), path, 1 << 20, true, &cancel),
+            dev.get(&double.origin(), path, 1 << 20, true, &cancel),
             Err(FetchError::NotFound)
         );
-        let reached = double.requests();
-        assert!(reached >= 1);
-        // A production job: refused before connecting.
+        let (reached, dialled) = (double.requests(), double.connections());
+        assert!(reached >= 1 && dialled >= 1);
+        // A production job under the host flag: refused before connecting.
         assert!(matches!(
-            fetch.get(&double.origin(), path, 1 << 20, false, &cancel),
+            dev.get(&double.origin(), path, 1 << 20, false, &cancel),
             Err(FetchError::Origin(_))
         ));
-        // The host says never: refused even for a dev job.
-        let never = HttpsFetch::new(Some(&double.ca_pem()))
-            .unwrap()
-            .with_private_origins(PrivateOrigins::Never);
-        assert!(matches!(
-            never.get(&double.origin(), path, 1 << 20, true, &cancel),
-            Err(FetchError::Origin(_))
-        ));
-        assert_eq!(double.requests(), reached);
+        assert_eq!(
+            (double.requests(), double.connections()),
+            (reached, dialled)
+        );
     }
 }

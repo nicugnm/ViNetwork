@@ -75,6 +75,36 @@ fn arb_cmd() -> impl Strategy<Value = CmCommand> {
             node,
             expect: LeaseEpoch::new(e)
         }),
+        // The fenced-lease journal (P4): grants (all or one, sometimes a wrong P), conditional appends, trims, restores.
+        (
+            prop_oneof![Just(4u16), Just(5u16)],
+            proptest::option::of(0u16..6)
+        )
+            .prop_map(|(partitions, only)| CmCommand::FenceGrant { partitions, only }),
+        (
+            0u16..5,
+            0u32..6,
+            proptest::collection::vec(any::<u8>(), 0..40)
+        )
+            .prop_map(|(partition, e, record)| CmCommand::FenceAppend {
+                partition,
+                lease_epoch: LeaseEpoch::new(e),
+                record,
+            }),
+        (0u16..5, 0u32..6, proptest::collection::vec(0u64..20, 0..6)).prop_map(
+            |(partition, e, drop)| CmCommand::FenceTrim {
+                partition,
+                lease_epoch: LeaseEpoch::new(e),
+                drop,
+            }
+        ),
+        (0u16..5, proptest::collection::vec(any::<u8>(), 0..40)).prop_map(|(partition, record)| {
+            CmCommand::FenceRestore {
+                partitions: 4,
+                partition,
+                record,
+            }
+        }),
     ]
 }
 
@@ -94,6 +124,7 @@ proptest! {
         let mut last_decision = 0u64;
         let mut last_node = 0u32;
         let mut map_version = s.map_version();
+        let mut fence_epochs: BTreeMap<usize, LeaseEpoch> = BTreeMap::new();
         for (i, cmd) in cmds.iter().enumerate() {
             let resp = s.apply(&log_id(i as u64 + 2), cmd);
             match resp {
@@ -120,6 +151,16 @@ proptest! {
                     let h = l.holder.unwrap();
                     prop_assert!(s.node(h).is_some_and(|r| !r.denied));
                 }
+            }
+            // Authority partition epochs never go back; an append commits only at the current epoch.
+            for (p, fp) in s.fence_partitions().enumerate() {
+                if let Some(prev) = fence_epochs.insert(p, fp.lease_epoch) {
+                    prop_assert!(fp.lease_epoch >= prev, "fence partition {p} epoch went back");
+                }
+            }
+            if let (CmCommand::FenceAppend { partition, lease_epoch, .. }, CmResponse::FenceSeq(_)) = (cmd, &resp) {
+                prop_assert_eq!(s.fence_partition(*partition).map(|p| p.lease_epoch), Some(*lease_epoch));
+                prop_assert!(*lease_epoch > LeaseEpoch::ZERO);
             }
             prop_assert!(s.map_version() >= map_version);
             map_version = s.map_version();

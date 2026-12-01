@@ -3,7 +3,7 @@
 # vn-plugin: what the plugin host and the plugin SDK share (ADR-0001 rev 4 §2, ADR-0006 §5 M3, contracts §4.2):
 # the #[repr(C)] mirror of abi/vn_plugin.h, the canonical argument/result encoding, the IPC frames between the
 # plugin host and its plugin-host child, and (feature `schema`, host side only) the schema-driven codec that runs
-# the IR validators of vn-idl on every argument and result.
+# the IR validators of vn-idl-ir on every argument and result.
 [package]
 name = "vn-plugin"
 description = "ViNetwork native plugins: C ABI mirror, canonical wire encoding, plugin-host IPC frames and the schema codec (ADR-0001 §2, ADR-0006 §5)"
@@ -16,17 +16,20 @@ publish.workspace = true
 
 [features]
 default = []
-# Host side: decode, validate and encode values against a plugin's pinned schema (the vn-idl IR). Plugins built
+# Host side: decode, validate and encode values against a plugin's pinned schema (the vn-idl-ir IR). Plugins built
 # with vn-plugin-sdk never enable it, so a plugin cdylib links no dependency at all.
-schema = ["dep:vn-idl", "dep:serde_json"]
+schema = ["dep:vn-idl-ir", "dep:serde_json"]
 
 [dependencies]
 # Only with `schema`: the IR, the IR-driven validator (ADR-0006 §8) and the plugin schema hash (MIT OR Apache-2.0).
-vn-idl = { workspace = true, optional = true }
+# The runtime crate, not the vn-idl toolchain (no WIT parser in the host; contracts §3.3 B2).
+vn-idl-ir = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# Tests only: the WIT front end turns test schemas into the IR.
+vn-idl = { workspace = true }
 
 [lints]
 workspace = true

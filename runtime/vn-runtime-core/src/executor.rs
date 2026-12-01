@@ -59,6 +59,7 @@ use crate::host::{
 };
 use crate::idem::{CallId, CallIdGen, TokenBucket};
 use crate::idl::{self, ApiHosts, Deliver, HostFuture, Registration, Val, val_bytes, value_to_val};
+use crate::join::{JoinAction, JoinAnswer, JoinMethod, JoinTable, PendingJoinHost};
 use crate::limits::LOG_LINE_MAX_BYTES;
 use crate::manifest::{ApiVersion, ConfigValue, Manifest};
 use crate::monitor::{MonitorRow, ResourceMonitor};
@@ -416,6 +417,16 @@ pub trait ExecutorServices {
     fn log(&self, resource: &ResourceId, level: LogLevel, message: &str);
     /// Counts one host call.
     fn count_host_call(&self, resource: &ResourceId);
+    /// `join.defer(m)` / `join.update(m)` by `resource`'s script on `pending-join` handle `rep` (J3,
+    /// [`crate::join`]): reaches the embedder's [`PendingJoinHost`] while the handle is live, else is ignored and
+    /// reported once.
+    fn pending_join(
+        &self,
+        resource: &ResourceId,
+        rep: u32,
+        method: JoinMethod,
+        message: Option<crate::join::Message>,
+    );
 }
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -614,6 +625,8 @@ struct Core {
     depth: Cell<u32>,
     on_escalation: RefCell<Option<EscalationHook>>,
     lease_recheck: RefCell<Option<Rc<dyn LeaseRecheck>>>,
+    /// Live `pending-join` handles (J3, [`crate::join`]).
+    joins: RefCell<JoinTable>,
     me: Weak<Core>,
 }
 
@@ -713,6 +726,7 @@ impl Executor {
             depth: Cell::new(0),
             on_escalation: RefCell::new(None),
             lease_recheck: RefCell::new(None),
+            joins: RefCell::new(JoinTable::default()),
             me: me.clone(),
         });
         Self { core }
@@ -974,6 +988,43 @@ impl Executor {
             deadline: None,
             sync: false,
         }
+    }
+
+    /// Asks the world's connection hook about a join (contracts §5.20 J3; ADR-0004 rev 4.2 §d.4.1): delivers
+    /// `vn:connect/hooks#on-request` with a live `pending-join` handle backed by `join`, as one hook entry per join
+    /// (its own task on the hook resource's service VM, not a service activation). The future resolves with the
+    /// handler's decision, or `None` when no handler answered, the handler failed, its VM restarted, or
+    /// [`crate::join::MAX_LIVE_JOINS`] handles are live. The handle stops being live when the future resolves or is
+    /// dropped: drop it at the 20 s / 5 min deadline and the hook's task is never resumed again. Call on the
+    /// executor's thread; the future itself may be awaited anywhere.
+    pub fn deliver_join_request(
+        &self,
+        player: vn_types::PlayerId,
+        claims: Vec<(String, String)>,
+        build: String,
+        join: Arc<dyn PendingJoinHost>,
+    ) -> HostFuture<Option<crate::join::Decision>> {
+        use vn_api::connect::hooks::{Dispatch as _, PendingJoin};
+        use vn_api::connect::identity_provider::Claim;
+        let Some((rep, live)) = self.core.joins.borrow_mut().open(join) else {
+            return crate::calls::ready(None);
+        };
+        let claims = claims
+            .into_iter()
+            .map(|(key, value)| Claim { key, value })
+            .collect();
+        let inner = self.deliver().on_request(
+            vcore::PlayerId(player.get()),
+            claims,
+            build,
+            &PendingJoin { rep },
+        );
+        Box::pin(JoinAnswer { inner, live })
+    }
+
+    /// Live `pending-join` handles (J3).
+    pub fn live_joins(&self) -> usize {
+        self.core.joins.borrow().live()
     }
 
     /// Fires a lifecycle hook (contracts §5.5) on every VM whose side it fires on, in load order. `payload` is the
@@ -1733,6 +1784,18 @@ impl Core {
                 let r = st.monitor.row(&id);
                 r.kills = r.kills.saturating_add(1);
                 drop(st);
+                // A kill drops the entry's task, so the rest of that handler never runs; say so in the resource's log
+                // (a single kill was silent until the third suspended the resource).
+                self.log(
+                    &id,
+                    LogLevel::Warn,
+                    &format!(
+                        "budget: an entry was killed after {:.2} ms of CPU against its {:.2} ms deadline; the rest of \
+                         that handler did not run",
+                        out.cpu.as_secs_f64() * 1000.0,
+                        limits.deadline.as_secs_f64() * 1000.0
+                    ),
+                );
                 self.strike(&id, now);
                 return out;
             }
@@ -2494,6 +2557,55 @@ impl ExecutorServices for Core {
         let mut st = self.state.borrow_mut();
         let r = st.monitor.row(resource);
         r.host_calls = r.host_calls.saturating_add(1);
+    }
+    fn pending_join(
+        &self,
+        resource: &ResourceId,
+        rep: u32,
+        method: JoinMethod,
+        message: Option<crate::join::Message>,
+    ) {
+        // The table borrow ends before the host runs.
+        let action = self.joins.borrow_mut().call(rep);
+        match action {
+            JoinAction::Live(host) => {
+                if message.is_none() {
+                    self.log(
+                        resource,
+                        LogLevel::Warn,
+                        &format!(
+                            "join.{}: the argument is not a message (text or card): the default text is shown (J3)",
+                            method.as_str()
+                        ),
+                    );
+                }
+                match method {
+                    JoinMethod::Defer => host.defer(message),
+                    JoinMethod::Update => host.update(message),
+                }
+            }
+            JoinAction::Dead(first) => {
+                if let Some(host) = first {
+                    host.ignored(method);
+                    self.log(
+                        resource,
+                        LogLevel::Warn,
+                        &format!(
+                            "join.{} after the decision, the deadline or a VM restart: ignored (J3)",
+                            method.as_str()
+                        ),
+                    );
+                }
+            }
+            JoinAction::Unknown => self.log(
+                resource,
+                LogLevel::Warn,
+                &format!(
+                    "join.{}: not a live pending-join handle: ignored (J3)",
+                    method.as_str()
+                ),
+            ),
+        }
     }
 }
 

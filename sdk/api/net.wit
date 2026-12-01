@@ -2,7 +2,7 @@
 // ViNetwork v0 API: network events between clients and servers (P1, P2, P6; ADR-0004 §d.1).
 /// Typed network events. Schemas are resource records tagged `@vn net-event dir=...`; client->*
 /// events carry rate, burst, size and value limits that gateways enforce before routing (C§5.13).
-package vn:net@0.1.0;
+package vn:net@0.1.1;
 
 /// Client side: send events to the server, receive server events. Client->server delivery is
 /// at-most-once (reliable within a session); server->client is reliable within a session (C§5.2).
@@ -10,7 +10,7 @@ package vn:net@0.1.0;
 @since(version = 0.1.0)
 interface client {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{schema-id, handler, subscription};
+  use vn:types/core@0.1.1.{schema-id, handler, subscription};
 
   /// Send a `client->sim` or `client->service` event; dropped locally above its `rate`/`burst`.
   /// @vn typed=schema payload=payload
@@ -38,9 +38,9 @@ interface client-dispatch {
 @since(version = 0.1.0)
 interface server {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{entity-id, player-id, schema-id, handler, subscription, tick, session-id, receipt};
+  use vn:types/core@0.1.1.{entity-id, player-id, schema-id, handler, subscription, tick, session-id, receipt};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.0.{space-ref, area-set};
+  use vn:types/server@0.1.1.{space-ref, area-set};
 
   /// What the host knows about one accepted client event.
   @since(version = 0.1.0)
@@ -90,7 +90,7 @@ interface server {
 @since(version = 0.1.0)
 interface server-dispatch {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.0.{player-id};
+  use vn:types/core@0.1.1.{player-id};
   @since(version = 0.1.0)
   use server.{event-context};
 
