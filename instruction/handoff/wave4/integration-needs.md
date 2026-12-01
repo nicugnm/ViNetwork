@@ -297,3 +297,14 @@ the review/CI follow-ups take their tasks from here. Status: open unless marked.
 - chief-architect: sweep + cold-start ranking rule for tombstones (vs records, copies, arrivals, kept batches,
   Resolves) so despawn/deferred tombstones can be modelled; note mutant m17 survives.
 - security-engineer: sc1 trace as the concrete attack for "missing evidence counted for an arrival" (T-31/T-44).
+
+## Added from F1-gatefix (wave 5)
+
+- DONE: P1 (hook "configured" only with a resource approved for `connection.hook`; `HookError::NotConfigured`), P3
+  (`Server::planned_children()`), P4 (auth tick sent the key set twice per pass), P5 (fairness window after limits),
+  run-all `--no-fail-fast` + doctests step. vn-auth API: `WaitlistHook` → `Result<i32, HookError>`,
+  `rank_with_hook` → `Option<i32>`, `HookOutcome::NotConfigured`.
+- runtime-architect: write "configured hook" into ADR-0004 §d.4.1 / contracts J3/J4.
+- chief-architect decision: child layout while the services child is down — auth can't tell "no hook" from "hook
+  down" → joins get `retry`; options: supervisor passes the last answer in auth's spec, or auth keeps it per boot.
+- tooling-engineer: nextest override `threads-required = "num-test-threads"` for wall-clock latency tests.
