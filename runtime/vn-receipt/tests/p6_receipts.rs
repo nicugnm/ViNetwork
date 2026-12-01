@@ -482,6 +482,38 @@ fn a_session_that_returns_to_the_same_gateway_never_repeats_an_attest_seq() {
     assert_eq!(w.gw_a.last_seq(), seqs.1 + 1);
 }
 
+/// A gateway process that restarts under the same NodeId and key (a crash and supervisor restart, the session
+/// resuming on it) must not issue `attest_seq` values its previous incarnation already issued: `Minter::new` would
+/// start at 1 again and the verifier, which spent `(gateway, session, 1)` seconds ago, refuses the honest receipt
+/// as a replay. `Minter::resuming` continues after the previous incarnation's high-water mark.
+#[test]
+fn a_restarted_gateway_process_resumes_its_attest_seq() {
+    let mut w = world();
+    let mut v = verifier(&w, AUD);
+    let before = mint(&mut w.gw_a, 7, 70, AUD, b"x", T0 + 60_000);
+    v.verify(&before, &expect(10), at(&w, 60, T0 + 60_000))
+        .unwrap();
+    let high_water = w.gw_a.last_seq();
+    // Restarted from scratch: the same (gateway, session, attest_seq) again, refused although the player is honest.
+    let mut naive = Minter::new(WORLD, NodeId::new(10), &[10; 32]);
+    let repeated = mint(&mut naive, 7, 70, AUD, b"y", T0 + 61_000);
+    assert_eq!(
+        v.verify(&repeated, &expect(10), at(&w, 61, T0 + 61_000)),
+        Err(ReceiptError::Replayed)
+    );
+    // Resumed after the high-water mark: accepted, and the counter keeps growing.
+    let mut resumed = Minter::resuming(WORLD, NodeId::new(10), &[10; 32], high_water);
+    let after = mint(&mut resumed, 7, 70, AUD, b"z", T0 + 61_000);
+    assert_eq!(
+        ReceiptEnvelope::decode(&after).unwrap().receipt.attest_seq,
+        high_water + 1
+    );
+    assert!(
+        v.verify(&after, &expect(10), at(&w, 61, T0 + 61_000))
+            .is_ok()
+    );
+}
+
 #[test]
 fn the_minter_and_the_bus_agree_on_the_signed_bytes() {
     // The gateway mints over vn_bus::msg::Receipt::signing_input; a verifier with only the public key accepts it.

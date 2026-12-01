@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use vn_types::{LeaseEpoch, NodeId, Role};
 
-use crate::call::{CallId, CallResult, Completion, ServiceCall, ServiceError};
+use crate::call::{CallId, CallResult, Completion, Dedupe, ServiceCall, ServiceError};
 use crate::lease::{LeaseError, LeaseTable, PartitionLease};
 use crate::partition::{MAX_KEY, PartitionId, ServiceName, partition_of};
 use crate::registry::{Activation, ServiceRegistry, TurnContext};
@@ -104,8 +104,7 @@ pub struct ServiceHost {
     leases: LeaseTable,
     slots: HashMap<(ServiceName, Vec<u8>), Slot>,
     ready: VecDeque<(ServiceName, Vec<u8>)>,
-    dedupe: HashMap<CallId, (CallResult, Instant)>,
-    dedupe_order: VecDeque<(CallId, Instant)>,
+    dedupe: Dedupe,
     inflight: HashSet<CallId>,
     queued: usize,
     completions: Vec<Completion>,
@@ -132,8 +131,7 @@ impl ServiceHost {
             registry,
             slots: HashMap::new(),
             ready: VecDeque::new(),
-            dedupe: HashMap::new(),
-            dedupe_order: VecDeque::new(),
+            dedupe: Dedupe::new(cfg.dedupe_capacity, cfg.dedupe_ttl),
             inflight: HashSet::new(),
             queued: 0,
             completions: Vec::new(),
@@ -212,15 +210,14 @@ impl ServiceHost {
     fn complete(&mut self, call_id: CallId, result: CallResult, now: Instant, cache: bool) {
         self.inflight.remove(&call_id);
         if cache {
-            if self.dedupe.len() >= self.cfg.dedupe_capacity
-                && let Some((old, _)) = self.dedupe_order.pop_front()
-            {
-                self.dedupe.remove(&old);
-            }
-            self.dedupe.insert(call_id, (result.clone(), now));
-            self.dedupe_order.push_back((call_id, now));
+            self.dedupe.insert(call_id, result.clone(), now);
         }
         self.completions.push(Completion { call_id, result });
+    }
+
+    /// Remembered completed calls and the dedupe eviction watermark (UUIDv7 ms).
+    pub fn dedupe_state(&self) -> (usize, u64) {
+        self.dedupe.state()
     }
 
     fn drop_partition(&mut self, service: &ServiceName, partition: PartitionId) {
@@ -249,13 +246,18 @@ impl ServiceHost {
 
     /// Submits a call (from the bus, already role- and domain-checked by `vn-bus`, B4).
     pub fn submit(&mut self, call: ServiceCall, now: Instant) -> Submitted {
-        if let Some((r, _)) = self.dedupe.get(&call.call_id) {
+        if let Some(r) = self.dedupe.get(&call.call_id) {
             self.stats.dedupe_hits = self.stats.dedupe_hits.saturating_add(1);
             return Submitted::Done(r.clone());
         }
         if self.inflight.contains(&call.call_id) {
             self.stats.dedupe_hits = self.stats.dedupe_hits.saturating_add(1);
             return Submitted::InFlight;
+        }
+        if self.dedupe.behind(&call.call_id) {
+            // Possibly ran and was evicted from the table: refused, never applied twice (P3).
+            self.stats.refused = self.stats.refused.saturating_add(1);
+            return Submitted::Done(Err(ServiceError::BehindDedupeWatermark));
         }
         match self.check(&call, now) {
             Ok(partition) => self.enqueue(call, partition, now),
@@ -447,14 +449,7 @@ impl ServiceHost {
             self.drop_partition(&service, partition);
         }
         self.evict_idle(now, false);
-        let ttl = self.cfg.dedupe_ttl;
-        while let Some((id, at)) = self.dedupe_order.front().copied() {
-            if now.saturating_duration_since(at) < ttl {
-                break;
-            }
-            self.dedupe_order.pop_front();
-            self.dedupe.remove(&id);
-        }
+        self.dedupe.expire(now);
     }
 }
 

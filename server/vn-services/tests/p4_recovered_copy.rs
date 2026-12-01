@@ -175,3 +175,79 @@ fn without_a_recheck_host_a_recovered_arrival_is_delivered() {
     );
     assert_eq!(arrivals(&exec, e).len(), 1, "{:?}", exec.logs());
 }
+
+/// Regression (wave 4b): while the authority did not serve the partition holding an entity's lease (a failover:
+/// the partition lost and not yet re-granted), the re-check answered "no lease" and the runtime ran
+/// `entity.arrived{recovered}` on a stale copy, so it could act. The re-check now fails closed: no handler runs
+/// (`Unavailable`, the embedder keeps the copy recovering), and once the partition is re-granted and rebuilt from
+/// the journal the same copy is found stale.
+#[test]
+fn p4_a_recovered_copy_runs_nothing_while_the_authority_cannot_see_every_lease() {
+    let exec = executor();
+    let journal = Arc::new(MemJournal::new());
+    let authority = Arc::new(LocalAuthority::new(
+        LeaseAuthority::new(AuthorityConfig {
+            partitions: 2,
+            ..AuthorityConfig::default()
+        }),
+        journal.clone(),
+        Arc::new(MonotonicClock::new(1_000)),
+    ));
+    for p in 0..2 {
+        journal.set_holder(PartitionId(p), LeaseEpoch::new(1));
+        assert!(authority.grant_partition(PartitionId(p), LeaseEpoch::new(1)));
+    }
+    let ped = EntityId::new(31).unwrap();
+    let live = SpaceRef::new(SpaceId::new(2).unwrap(), SpaceKind::Instance).unwrap();
+    let elsewhere = SpaceRef::new(SpaceId::new(5).unwrap(), SpaceKind::Instance).unwrap();
+    let key = ScopedKey {
+        resource: ResourceId::new("acme-heist").unwrap(),
+        key: LeaseKey::new("courier/route-4").unwrap(),
+    };
+    let granted = authority.mutate_now(Mutation {
+        call: [1; 16],
+        key: key.clone(),
+        actor: Actor {
+            entity: ped,
+            space: live,
+        },
+        op: Op::Acquire {
+            holder: Holder::Entity {
+                anchor: ped,
+                group: vec![ped],
+            },
+            ttl: Duration::from_secs(60),
+            cooldown: Duration::ZERO,
+        },
+    });
+    assert!(matches!(granted, Answer::Granted(_)), "{granted:?}");
+    exec.set_lease_recheck(Rc::new(AuthorityRecheck(authority.clone())));
+
+    // The authority loses the lease's partition (revoked, or this node self-fenced) before a Cell crash restores an
+    // older copy of the ped into Space 5.
+    let p = authority.with(|a, _| a.partition_of(&key));
+    authority.with(|a, _| a.on_partition_lost(p));
+    assert_eq!(
+        run(exec.arrive_recovered(ped, elsewhere)),
+        RecoveredArrival::Unavailable
+    );
+    assert!(
+        arrivals(&exec, ped).is_empty(),
+        "a handler ran on a copy the authority could not vouch for: {:?}",
+        exec.logs()
+    );
+    // The cell manager re-grants the partition at the next epoch; the authority rebuilds it from the journal and
+    // the restored copy is now known to be stale.
+    journal.set_holder(p, LeaseEpoch::new(2));
+    assert!(authority.grant_partition(p, LeaseEpoch::new(2)));
+    assert_eq!(
+        run(exec.arrive_recovered(ped, elsewhere)),
+        RecoveredArrival::Stale
+    );
+    assert!(arrivals(&exec, ped).is_empty(), "{:?}", exec.logs());
+    assert_eq!(
+        run(exec.arrive_recovered(ped, live)),
+        RecoveredArrival::Delivered
+    );
+    assert_eq!(arrivals(&exec, ped).len(), 1);
+}

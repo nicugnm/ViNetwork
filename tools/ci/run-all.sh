@@ -21,7 +21,8 @@
 # the committed Cargo.lock (ADR-0001 rev 4 §5 reproducible builds). Local runs leave it unset.
 
 # Functions below run through step(); shellcheck cannot see that.
-# shellcheck disable=SC2329
+# (SC2317 is the shellcheck < 0.10 code for the same check.)
+# shellcheck disable=SC2329,SC2317
 set -u
 
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)

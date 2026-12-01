@@ -7,7 +7,9 @@
 use core::ffi::c_void;
 use std::sync::OnceLock;
 
-use vn_plugin::abi::{ABI_VERSION, QueryFn, VnCallCtx, VnCompletion, VnHostV1, VnPluginV1, VnSink, VnStr};
+use vn_plugin::abi::{
+    ABI_VERSION, QueryFn, VnCallCtx, VnCompletion, VnHostV1, VnPluginV1, VnSink, VnStr,
+};
 
 use crate::rt::Ctx;
 
@@ -29,7 +31,13 @@ unsafe extern "C" fn fuzz_call(
     vn_plugin::abi::Status::DENIED.0
 }
 
-unsafe extern "C" fn fuzz_complete(_: *mut c_void, _: u64, status: i32, data: *const u8, len: usize) {
+unsafe extern "C" fn fuzz_complete(
+    _: *mut c_void,
+    _: u64,
+    status: i32,
+    data: *const u8,
+    len: usize,
+) {
     if status > 0 {
         std::process::abort();
     }
@@ -86,7 +94,13 @@ fn find(p: &VnPluginV1, iface: &str, func: &str) -> Option<(usize, u32)> {
 /// Runs one fuzz input against `iface#func` of the plugin whose exported query is `query`; `check` decides whether
 /// a successful result's bytes decode as the declared result type. Aborts the process on a contract violation
 /// (that is the finding), and if the plugin does not implement the entry point.
-pub fn run(query: QueryFn, iface: &str, func: &str, data: &[u8], check: impl Fn(&[u8]) -> bool + Send + Sync + 'static) {
+pub fn run(
+    query: QueryFn,
+    iface: &str,
+    func: &str,
+    data: &[u8],
+    check: impl Fn(&[u8]) -> bool + Send + Sync + 'static,
+) {
     let _ = CHECK.set(Box::new(check));
     let target = *TARGET.get_or_init(|| {
         static HOST: OnceLock<HostBox> = OnceLock::new();

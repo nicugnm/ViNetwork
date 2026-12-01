@@ -150,6 +150,39 @@ impl Census {
             (n == name).then(|| rest.split_once('/')?.1.parse().ok())?
         })
     }
+    /// Entities worker `name` hosts on this line, if it reported.
+    pub fn entities_of(&self, name: &str) -> Option<u64> {
+        self.per_worker.split(',').find_map(|w| {
+            let (n, rest) = w.split_once(':')?;
+            (n == name).then(|| rest.split_once('/')?.0.parse().ok())?
+        })
+    }
+    /// The reporting worker hosting the most entities, and how many (W3code-6: a kill of a worker that hosts
+    /// nothing tests nothing).
+    pub fn busiest(&self) -> Option<(String, u64)> {
+        self.per_worker
+            .split(',')
+            .filter_map(|w| {
+                let (n, rest) = w.split_once(':')?;
+                Some((n.to_owned(), rest.split_once('/')?.0.parse().ok()?))
+            })
+            .max_by_key(|(_, e)| *e)
+    }
+}
+
+/// Security-event lines of a log slice (threat model §9): the `vn::security` / `security` targets and the Cells'
+/// events (`ty="…"`), without the audit records every child restart writes by design (the `node.*` family:
+/// enrollment, certificate issue and revocation, child exit) and the management socket's login audit (an operator).
+/// What remains are refusals and violations against clients or nodes.
+pub fn security_lines(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|l| {
+            (l.contains("vn::security") || l.contains(" security:") || l.contains(" ty=\""))
+                && !l.contains("mgmt.login")
+                && !l.contains("type=\"node.")
+                && !l.contains("type=\\\"node.")
+        })
+        .collect()
 }
 
 fn field(line: &str, key: &str) -> Option<String> {
@@ -509,6 +542,10 @@ pub fn issuance_records(dir: &Path) -> Vec<serde_json::Value> {
     let mut v = Vec::new();
     for f in files {
         let text = std::fs::read_to_string(&f).unwrap();
+        // W3code-9: every record's hash is recomputed (an edited record breaks the chain), not only linked.
+        if let Err(e) = vn_ca::log::verify_chain(text.lines()) {
+            panic!("{}: the hash chain does not verify: {e}", f.display());
+        }
         let mut prev = "0".repeat(64);
         for line in text.lines() {
             let r: serde_json::Value = serde_json::from_str(line)

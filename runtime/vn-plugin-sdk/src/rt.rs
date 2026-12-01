@@ -12,12 +12,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;
 
 use vn_plugin::abi::{
-    ABI_MAJOR, ABI_VERSION, VnBytes, VnCallCtx, VnCompletion, VnHostV1, VnLease, VnPluginV1, VnServiceV1, VnSink,
-    VnStr, abi_major, log_level,
+    ABI_MAJOR, ABI_VERSION, VnBytes, VnCallCtx, VnCompletion, VnHostV1, VnLease, VnPluginV1,
+    VnServiceV1, VnSink, VnStr, abi_major, log_level,
 };
 
 pub use vn_plugin::abi::Status;
-pub use vn_plugin::wire::{Handle, MAX_MESSAGE, Reader, Wire, WireError, Writer, from_bytes, to_bytes};
+pub use vn_plugin::wire::{
+    Handle, MAX_MESSAGE, Reader, Wire, WireError, Writer, from_bytes, to_bytes,
+};
 
 /// The sum of `parts`, saturating (the `MIN` of generated records).
 pub const fn min_sum(parts: &[usize]) -> usize {
@@ -122,7 +124,11 @@ pub struct Ctx {
 }
 
 fn owned_str(s: VnStr) -> Option<String> {
-    owned_bytes(VnBytes { ptr: s.ptr, len: s.len }).and_then(|b| String::from_utf8(b).ok())
+    owned_bytes(VnBytes {
+        ptr: s.ptr,
+        len: s.len,
+    })
+    .and_then(|b| String::from_utf8(b).ok())
 }
 
 fn owned_bytes(b: VnBytes) -> Option<Vec<u8>> {
@@ -314,7 +320,11 @@ impl<T: Wire> Reply<T> {
 
     /// Completes with an error status (OK and positive codes become `VN_E_INTERNAL`).
     pub fn fail(self, status: Status) {
-        let s = if status.0 < 0 { status } else { Status::INTERNAL };
+        let s = if status.0 < 0 {
+            status
+        } else {
+            Status::INTERNAL
+        };
         self.done.complete(s, &[]);
     }
 }
@@ -419,7 +429,16 @@ impl Host {
         let go = |c: *const VnCallCtx| {
             // SAFETY: the host's call function; every pointer is valid for the duration of the call and the sink
             // cookie is `out`, which outlives it.
-            unsafe { f(self.raw.host, c, VnStr::borrow(func), args.as_ptr(), args.len(), sink) }
+            unsafe {
+                f(
+                    self.raw.host,
+                    c,
+                    VnStr::borrow(func),
+                    args.as_ptr(),
+                    args.len(),
+                    sink,
+                )
+            }
         };
         let st = match ctx {
             Some(c) => c.with_raw(|raw| go(raw)),
@@ -526,7 +545,8 @@ unsafe extern "C" fn invoke_trampoline(
         let Some(ctx) = (unsafe { Ctx::from_raw(ctx) }) else {
             return Status::INVALID;
         };
-        svc.dispatch.invoke(fn_index, ctx, args, Completion::new(done))
+        svc.dispatch
+            .invoke(fn_index, ctx, args, Completion::new(done))
     }));
     r.unwrap_or(Status::PANIC).0
 }
@@ -570,7 +590,11 @@ fn build(id: &'static str, version: &'static str, services: Vec<Service>) -> Opt
 
 /// The body of the exported `vn_plugin_query_v1` (see [`crate::export_plugin!`]): builds the table once and
 /// returns it, or null for an unsupported host ABI major, a null host or a panicking `init`.
-pub fn query<F>(
+///
+/// # Safety
+/// `host` is null or points to a `vn_host_v1` that is readable for at least its `struct_size` bytes and stays valid
+/// until the plugin is unloaded (the `vn_plugin.h` query contract).
+pub unsafe fn query<F>(
     host_abi_version: u32,
     host: *const VnHostV1,
     id: &'static str,
@@ -584,14 +608,15 @@ where
         return core::ptr::null();
     }
     let r = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: non-null; the host table is valid until the plugin is unloaded. `struct_size`, a `u32`, is its first
-        // field (offset 0) and is read first.
+        // SAFETY: non-null; the host table is valid until the plugin is unloaded (this function's contract).
+        // `struct_size`, a `u32`, is its first field (offset 0) and is read first.
         let size = unsafe { host.cast::<u32>().read() };
         if usize::try_from(size).unwrap_or(0) < core::mem::size_of::<VnHostV1>() {
             return core::ptr::null();
         }
         // SAFETY: as above, and the host's table is at least our v1 size.
-        let h = Host { raw: unsafe { *host } };
+        let raw = unsafe { *host };
+        let h = Host { raw };
         let h = *HOST.get_or_init(|| h);
         let table = TABLE.get_or_init(|| build(id, version, init(&h)));
         match table {
@@ -650,7 +675,10 @@ mod tests {
 
     #[test]
     fn detached_host_refuses_calls() {
-        assert_eq!(Host::detached().call(None, "x#y", &[]), Err(Status::UNSUPPORTED));
+        assert_eq!(
+            Host::detached().call(None, "x#y", &[]),
+            Err(Status::UNSUPPORTED)
+        );
         Host::detached().log(Level::Info, "nowhere");
     }
 }

@@ -388,7 +388,8 @@ pub struct VnPluginV1 {
 }
 
 /// `vn_plugin_query_fn`.
-pub type QueryFn = unsafe extern "C" fn(host_abi_version: u32, host: *const VnHostV1) -> *const VnPluginV1;
+pub type QueryFn =
+    unsafe extern "C" fn(host_abi_version: u32, host: *const VnHostV1) -> *const VnPluginV1;
 
 #[cfg(all(test, target_pointer_width = "64"))]
 mod tests {
@@ -431,6 +432,9 @@ mod tests {
     fn abi_version_packs_major_and_minor() {
         assert_eq!(abi_major(ABI_VERSION), ABI_MAJOR);
         assert_eq!(ABI_VERSION & 0xFFFF, ABI_MINOR);
-        assert_eq!(&QUERY_SYMBOL[..QUERY_SYMBOL.len() - 1], QUERY_SYMBOL_NAME.as_bytes());
+        assert_eq!(
+            &QUERY_SYMBOL[..QUERY_SYMBOL.len() - 1],
+            QUERY_SYMBOL_NAME.as_bytes()
+        );
     }
 }

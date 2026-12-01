@@ -312,6 +312,8 @@ struct Cluster {
     clock: TickClock,
     /// The cell manager's injected clock.
     cm_clock: Arc<SteppedWall>,
+    /// The cell manager's ConsensusLog engine (fault injection: `fail_next_sync`).
+    cm_log: Arc<MemEngine>,
     /// The cell manager's published cluster epoch (what the supervisor hands every child).
     published: u64,
     /// Checkpoint interval of workers added from now on (`None`: the default).
@@ -352,7 +354,7 @@ impl Cluster {
         // The cell manager's key is its certificate key: generate it first (it signs decisions from open).
         let cm_key = NodeKey::generate().unwrap();
         let cm_seed = *cm_key.ed25519_seed().unwrap();
-        let log = Arc::new(MemEngine::new());
+        let mut log = Arc::new(MemEngine::new());
         let sm = Arc::new(MemEngine::new());
         let mut opts = CellManagerOptions::new(WORLD);
         opts.service_partitions = 16;
@@ -385,8 +387,9 @@ impl Cluster {
                 .await
                 .unwrap();
             drop(cm);
+            log = Arc::new(log.crash());
             cm = CellManager::open_engines(
-                Arc::new(log.crash()),
+                log.clone(),
                 Arc::new(sm.crash()),
                 TagKey::insecure_test_key(),
                 DecisionSigner::from_secret(&cm_seed, WORLD),
@@ -542,6 +545,7 @@ impl Cluster {
             workers: BTreeMap::new(),
             clock,
             cm_clock,
+            cm_log: log,
             published,
             checkpoint_interval: None,
             stop,
@@ -2130,4 +2134,147 @@ async fn inproc_handoff_and_target_crash_recover_without_dup_or_loss() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uds_mtls_handoff_and_target_crash_recover_without_dup_or_loss() {
     handoff_then_target_crash(Mode::Uds).await;
+}
+
+/// ADR-0012 D5 / F1 (test S1 over the bus): the cell manager's ConsensusLog stops appending (fsync fails, the engine
+/// fail-stops) while a worker holds a Cell and checkpoints. No clock mark commits any more, so:
+///
+/// - the cell manager withholds every lease renewal once its horizon (the last committed mark) leads by less than
+///   `MIN_HORIZON_LEAD`, and the holder self-fences seconds before the horizon (it no longer keeps renewing);
+/// - the worker learned the horizon from heartbeat answers (`HeartbeatAck` v2) and is HELD there: neither it nor the
+///   cell manager ever reads, and so never stamps, a tick at or beyond the horizon (the store service clamps the same
+///   way: `service::tests::the_store_reads_below_its_horizon_and_the_horizon_only_rises`);
+/// - the store learned the horizon from its own probes and refuses a batch stamped at it (counted, no security event).
+///
+/// Before F1 the cell manager kept renewing and every process ticked and checkpointed past the mark, so a world
+/// restarted after such an outage resumed below ticks already stamped. Runs in real time (≈ the horizon lead, 30-60 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_a_cm_log_that_cannot_append_fences_every_holder_and_holds_every_clock_below_the_horizon()
+ {
+    use vn_bus::msg::{CheckpointWrite, WriteOutcome};
+    use vn_cell_manager::manager::MIN_HORIZON_LEAD;
+    let mut c = Cluster::build(Mode::InProc, false, 0).await;
+    c.checkpoint_interval = Some(FAST_CHECKPOINTS);
+    let a = c.add_worker().await;
+    wait_live(&mut c, &[a]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await
+    );
+    c.spawn_clients(C1, 3, 40.0, 0.0).await;
+    let ids: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| checkpointed_by(
+            c, C1, a, &ids
+        ))
+        .await,
+        "never checkpointed"
+    );
+
+    // The log fails; whatever mark committed before is the horizon from now on.
+    c.cm_log.fail_next_sync();
+    c.run_until(Duration::from_millis(300), false, |_| false)
+        .await;
+    let horizon = c.cm.horizon();
+    let lead = c.cm.horizon_lead();
+    assert!(lead > MIN_HORIZON_LEAD, "lead {lead:?}");
+    // Both the worker and the store know it (heartbeat answers, store probes).
+    assert!(
+        c.run_until(Duration::from_secs(3), false, |c| {
+            c.workers[&a].clock.horizon() == Some(horizon)
+                && c.store_stats.horizon() == Some(horizon)
+        })
+        .await,
+        "the horizon never reached the worker and the store"
+    );
+
+    let mut fenced_at = None;
+    let mut worst = vn_types::Tick::ZERO;
+    let held = c
+        .run_until(lead + Duration::from_secs(8), false, |c| {
+            let w = &c.workers[&a];
+            let now = w.clock.now();
+            worst = worst.max(now).max(c.cm.now_tick());
+            if fenced_at.is_none() && w.w.cell(C1).is_none() {
+                fenced_at = Some(now);
+            }
+            w.clock.held()
+        })
+        .await;
+    assert!(held, "the worker never reached its horizon");
+    assert!(
+        worst < horizon,
+        "a tick at or beyond the horizon was read: {worst} ≥ {horizon}"
+    );
+    assert!(c.workers[&a].clock.cluster_clock().unwrap().high_water() < horizon);
+    assert!(c.cm.now_tick() < horizon);
+    let fenced_at = fenced_at.expect("the holder never self-fenced");
+    assert!(
+        horizon.get() - fenced_at.get() >= 3 * 30,
+        "self-fenced at {fenced_at}, only {} ticks before the horizon {horizon}",
+        horizon.get() - fenced_at.get()
+    );
+    assert!(
+        c.cm_bus
+            .stats()
+            .renewals_withheld
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0,
+        "renewals were never withheld"
+    );
+    // HELD, the worker's tick-driven heartbeat cadence is frozen; the binding keeps asking for a higher horizon once a
+    // second (`HELD_PROBE_EVERY`), so it is released as soon as a mark commits again. Here every probe is refused.
+    let withheld = |c: &Cluster| {
+        c.cm_bus
+            .stats()
+            .renewals_withheld
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = (withheld(&c), c.workers[&a].b.stats().sent);
+    c.run_until(Duration::from_millis(2_500), false, |_| false)
+        .await;
+    let after = (withheld(&c), c.workers[&a].b.stats().sent);
+    assert!(
+        after.0 >= before.0 + 2,
+        "renewals are still being asked for and withheld"
+    );
+    assert!(
+        after.1 >= before.1 + 2,
+        "a HELD worker stopped asking for the horizon"
+    );
+    assert!(c.workers[&a].clock.now() < horizon);
+    // Nothing checkpointed at or beyond the horizon.
+    let latest = c.store.latest(C1).1.expect("C1 checkpointed");
+    assert!(latest.tick < horizon);
+
+    // Belt and braces: the store refuses a batch stamped at the horizon (as unavailable; no security event).
+    let mut batch = (*latest).clone();
+    batch.tick = horizon;
+    let token = vn_types::CellLeaseToken {
+        cell: C1,
+        lease_epoch: batch.lease_epoch,
+    };
+    let link = c.nodes[&a].bus.link_to(c.store_node).unwrap();
+    let meta = vn_bus::SendMeta {
+        lease: Some(token),
+        ..vn_bus::SendMeta::at(horizon.saturating_sub(vn_types::TickSpan::from_ticks(1)))
+    };
+    let r = link
+        .request(&CheckpointWrite { batch }, meta, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(r.outcome, WriteOutcome::Unavailable);
+    assert_eq!(
+        c.store_stats
+            .beyond_horizon
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    c.shutdown().await;
 }

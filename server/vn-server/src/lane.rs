@@ -305,7 +305,10 @@ pub struct Lane {
 pub fn mem_pair() -> (Lane, Lane) {
     let (a_tx, b_rx) = mpsc::channel(LANE_QUEUE);
     let (b_tx, a_rx) = mpsc::channel(LANE_QUEUE);
-    let (sa, sb) = (Arc::new(LaneStats::default()), Arc::new(LaneStats::default()));
+    let (sa, sb) = (
+        Arc::new(LaneStats::default()),
+        Arc::new(LaneStats::default()),
+    );
     (
         Lane {
             tx: LaneTx {
@@ -453,7 +456,8 @@ impl AdmissionWire {
         }
     }
     fn to_front(&self) -> Option<vn_front::Admission> {
-        (self.connect_token.len() <= MAX_BLOB && self.resume_ticket.len() <= MAX_BLOB).then_some(())?;
+        (self.connect_token.len() <= MAX_BLOB && self.resume_ticket.len() <= MAX_BLOB)
+            .then_some(())?;
         Some(vn_front::Admission {
             session: self.session,
             player: self.player,
@@ -862,7 +866,13 @@ mod tests {
             ticket_expires_ms: 99,
         });
         let w = FrontAnswer::from_join(&a);
-        assert!(encode(&LaneMsg::Reply { id: 1, reply: w.clone() }).is_ok());
+        assert!(
+            encode(&LaneMsg::Reply {
+                id: 1,
+                reply: w.clone()
+            })
+            .is_ok()
+        );
         assert_eq!(w.to_join(), Some(a));
         assert_eq!(w.to_resume(), None);
         let p = vn_front::JoinReply::Pending {
@@ -878,7 +888,10 @@ mod tests {
         for i in 0..LANE_QUEUE {
             a.tx.send(&LaneMsg::Ended { session: i as u64 }).unwrap();
         }
-        assert_eq!(a.tx.send(&LaneMsg::Ended { session: 0 }), Err(LaneError::Full));
+        assert_eq!(
+            a.tx.send(&LaneMsg::Ended { session: 0 }),
+            Err(LaneError::Full)
+        );
         assert_eq!(a.stats.dropped.load(Ordering::Relaxed), 1);
         assert_eq!(b.rx.recv().await, Some(LaneMsg::Ended { session: 0 }));
         drop(b);
@@ -900,7 +913,9 @@ mod tests {
             .unwrap();
         assert_eq!(got, Some(LaneMsg::Ended { session: 42 }));
         // Raw garbage on the socket: dropped and counted; after MAX_MALFORMED the reader stops.
-        let Tx::Uds(fd) = &a.tx.tx else { unreachable!() };
+        let Tx::Uds(fd) = &a.tx.tx else {
+            unreachable!()
+        };
         for _ in 0..MAX_MALFORMED {
             rustix::net::send(fd, b"not json", rustix::net::SendFlags::NOSIGNAL).unwrap();
         }

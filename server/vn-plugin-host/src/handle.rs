@@ -115,7 +115,9 @@ pub struct CallHandle {
 
 impl core::fmt::Debug for CallHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("CallHandle").field("ready", &lock(&self.cell).value.is_some()).finish()
+        f.debug_struct("CallHandle")
+            .field("ready", &lock(&self.cell).value.is_some())
+            .finish()
     }
 }
 
@@ -190,7 +192,12 @@ impl CallHandle {
             if left.is_zero() {
                 return None;
             }
-            s = self.cell.cv.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+            s = self
+                .cell
+                .cv
+                .wait_timeout(s, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 

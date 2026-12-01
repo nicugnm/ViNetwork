@@ -610,7 +610,8 @@ impl FrameBuf {
         };
         let mut n = [0u8; 4];
         n.copy_from_slice(head);
-        let n = usize::try_from(u32::from_le_bytes(n)).map_err(|_| FrameError::Length(usize::MAX))?;
+        let n =
+            usize::try_from(u32::from_le_bytes(n)).map_err(|_| FrameError::Length(usize::MAX))?;
         if n == 0 || n > MAX_FRAME {
             return Err(FrameError::Length(n));
         }
@@ -744,7 +745,10 @@ mod tests {
         w.u32(1);
         w.str(&"x".repeat(MAX_LOG + 1));
         let body = w.finish().unwrap();
-        assert_eq!(FromWorker::decode(&body), Err(FrameError::Cap("log message")));
+        assert_eq!(
+            FromWorker::decode(&body),
+            Err(FrameError::Cap("log message"))
+        );
         assert_eq!(FromWorker::decode(&[0x42]), Err(FrameError::Kind(0x42)));
     }
 

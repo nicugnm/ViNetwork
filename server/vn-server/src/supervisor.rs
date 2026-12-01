@@ -279,7 +279,26 @@ struct Supervisor {
     reloads: Vec<PendingReload>,
     /// This run of the world (a boot): `auth` keeps its connect-token key per boot (`crate::front::child_api`).
     boot: u64,
+    /// The gateway's bound sessions as the edge last reported them (relayed to `mgmt`, W3code-10).
+    edge_sessions: Option<u32>,
+    /// `vn admin backup`s in flight (child layout, `crate::backup`), by the supervisor's request id.
+    backups: HashMap<u32, PendingBackup>,
+    next_backup: u32,
 }
+
+/// A backup the supervisor relays between mgmt, cm and store.
+#[derive(Debug, Clone, Copy)]
+struct PendingBackup {
+    mgmt: ChildId,
+    mgmt_req: u32,
+    attempts: u32,
+    at: Instant,
+}
+
+/// Backups in flight at once `[INVENTED]`.
+const MAX_BACKUPS: usize = 2;
+/// A backup not answered within this is failed `[INVENTED]` (mgmt's own wait is longer).
+const BACKUP_WAIT: Duration = Duration::from_secs(25);
 
 /// Most reloads relayed at once `[INVENTED]` (the mgmt child allows 8 in flight).
 const MAX_RELOADS: usize = 8;
@@ -468,7 +487,9 @@ fn relay_output(name: String, r: impl std::io::Read + Send + 'static) {
                             continue;
                         };
                         if dropped > 0 {
-                            eprintln!("[{name}] log.dropped: {dropped} lines over {MAX_LINES_PER_SEC}/s");
+                            eprintln!(
+                                "[{name}] log.dropped: {dropped} lines over {MAX_LINES_PER_SEC}/s"
+                            );
                         }
                         let line = String::from_utf8_lossy(&buf);
                         let tail = if cut { "…" } else { "" };
@@ -549,6 +570,9 @@ impl Supervisor {
             last_census_log: Instant::now(),
             reloads: Vec::new(),
             boot: rand::random::<u64>() | 1,
+            edge_sessions: None,
+            backups: HashMap::new(),
+            next_backup: 1,
         })
     }
 
@@ -611,13 +635,10 @@ impl Supervisor {
             up_hz: 30,
             denied: self.denied.clone(),
             resources: self.cfg.resources.clone(),
-            front: self
-                .cfg
-                .front_bind
-                .map(|b| crate::front::FrontChildSpec {
-                    bind: b.to_string(),
-                    identity: self.cfg.identity.clone(),
-                }),
+            front: self.cfg.front_bind.map(|b| crate::front::FrontChildSpec {
+                bind: b.to_string(),
+                identity: self.cfg.identity.clone(),
+            }),
             boot: self.boot,
         }
     }
@@ -1027,16 +1048,19 @@ impl Supervisor {
             }
             Msg::Listening { ok } if kind.has_auth_lane() => {
                 let bind = if kind == ChildKind::Front {
-                    self.cfg.front_bind.map(|b| b.to_string()).unwrap_or_default()
+                    self.cfg
+                        .front_bind
+                        .map(|b| b.to_string())
+                        .unwrap_or_default()
                 } else {
                     self.cfg.edge_bind.to_string()
                 };
                 if let Some(p) = self.procs.get_mut(&id) {
                     p.listening = ok;
                     if ok {
-                        tracing::info!(child = %p.name, %bind, "listening");
+                        tracing::info!(child = %p.name, %bind, "{} listening", kind.name());
                     } else {
-                        tracing::error!(child = %p.name, %bind, "could not bind its listener");
+                        tracing::error!(child = %p.name, %bind, "{} could not bind its listener", kind.name());
                     }
                 }
             }
@@ -1075,8 +1099,158 @@ impl Supervisor {
             Msg::Reloaded { req, outcome } if matches!(kind, ChildKind::Sim | ChildKind::Edge) => {
                 self.on_reloaded(id, req, &outcome);
             }
+            Msg::Backup { req, step, body } if ready => self.on_backup(id, kind, req, step, &body),
+            Msg::Load { sessions } if kind == ChildKind::Edge && ready => {
+                // W3code-10: `vn admin status` shows the gateway's bound sessions (relayed when they change).
+                if self.edge_sessions != Some(sessions) {
+                    self.edge_sessions = Some(sessions);
+                    if let Some(mgmt) = self.ready_id(ChildKind::Mgmt) {
+                        self.send(mgmt, &Msg::Load { sessions }, &[]);
+                    }
+                }
+            }
             other => {
                 tracing::debug!(child = id, msg = ?other, "unexpected control message");
+            }
+        }
+    }
+
+    /// `vn admin backup` relay (child layout, `crate::backup`): mgmt → cm (its image) → store (cut and write) → mgmt.
+    fn on_backup(&mut self, id: ChildId, kind: ChildKind, req: u32, step: u8, body: &[u8]) {
+        use crate::control::{
+            BACKUP_CM_IMAGE, BACKUP_CM_PART, BACKUP_FAILED, BACKUP_REQUEST, BACKUP_RESULT,
+            BACKUP_WRITE,
+        };
+        let fail = |s: &mut Self, mgmt: ChildId, mgmt_req: u32, why: &str| {
+            let r = crate::backup::Reply::failed(why);
+            s.send(
+                mgmt,
+                &Msg::Backup {
+                    req: mgmt_req,
+                    step: BACKUP_RESULT,
+                    body: r.to_bytes(),
+                },
+                &[],
+            );
+        };
+        match (kind, step) {
+            (ChildKind::Mgmt, BACKUP_REQUEST) => {
+                if self.backups.len() >= MAX_BACKUPS {
+                    return fail(self, id, req, "a backup is already running");
+                }
+                let Some(cm) = self.ready_id(ChildKind::Cm) else {
+                    return fail(self, id, req, "the cell manager is not ready");
+                };
+                let ours = self.next_backup;
+                self.next_backup = self.next_backup.wrapping_add(1).max(1);
+                self.backups.insert(
+                    ours,
+                    PendingBackup {
+                        mgmt: id,
+                        mgmt_req: req,
+                        attempts: 1,
+                        at: Instant::now(),
+                    },
+                );
+                self.send(
+                    cm,
+                    &Msg::Backup {
+                        req: ours,
+                        step: BACKUP_CM_IMAGE,
+                        body: Vec::new(),
+                    },
+                    &[],
+                );
+            }
+            (ChildKind::Cm, BACKUP_CM_PART) => {
+                let Some(p) = self.backups.get(&req).copied() else {
+                    return;
+                };
+                match self.ready_id(ChildKind::Store) {
+                    Some(store) => {
+                        self.send(
+                            store,
+                            &Msg::Backup {
+                                req,
+                                step: BACKUP_WRITE,
+                                body: body.to_vec(),
+                            },
+                            &[],
+                        );
+                    }
+                    None => {
+                        self.backups.remove(&req);
+                        fail(self, p.mgmt, p.mgmt_req, "the store is not ready");
+                    }
+                }
+            }
+            (ChildKind::Cm, BACKUP_FAILED) => {
+                if let Some(p) = self.backups.remove(&req) {
+                    let why = crate::lane::short_text(&String::from_utf8_lossy(body));
+                    fail(self, p.mgmt, p.mgmt_req, &why);
+                }
+            }
+            (ChildKind::Store, BACKUP_RESULT) => {
+                let Some(p) = self.backups.get(&req).copied() else {
+                    return;
+                };
+                let reply = crate::backup::Reply::from_bytes(body);
+                if reply.as_ref().is_some_and(|r| r.skew)
+                    && p.attempts < crate::backup::MAX_ATTEMPTS
+                    && let Some(cm) = self.ready_id(ChildKind::Cm)
+                {
+                    if let Some(x) = self.backups.get_mut(&req) {
+                        x.attempts += 1;
+                    }
+                    self.send(
+                        cm,
+                        &Msg::Backup {
+                            req,
+                            step: BACKUP_CM_IMAGE,
+                            body: Vec::new(),
+                        },
+                        &[],
+                    );
+                    return;
+                }
+                self.backups.remove(&req);
+                let r = reply.unwrap_or_else(|| {
+                    crate::backup::Reply::failed("unreadable answer from the store")
+                });
+                self.send(
+                    p.mgmt,
+                    &Msg::Backup {
+                        req: p.mgmt_req,
+                        step: BACKUP_RESULT,
+                        body: r.to_bytes(),
+                    },
+                    &[],
+                );
+            }
+            _ => tracing::debug!(child = id, step, "unexpected backup step"),
+        }
+    }
+
+    /// Backups not answered within [`BACKUP_WAIT`] fail.
+    fn expire_backups(&mut self, now: Instant) {
+        let late: Vec<u32> = self
+            .backups
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.at) >= BACKUP_WAIT)
+            .map(|(r, _)| *r)
+            .collect();
+        for r in late {
+            if let Some(p) = self.backups.remove(&r) {
+                let reply = crate::backup::Reply::failed("the backup timed out");
+                self.send(
+                    p.mgmt,
+                    &Msg::Backup {
+                        req: p.mgmt_req,
+                        step: crate::control::BACKUP_RESULT,
+                        body: reply.to_bytes(),
+                    },
+                    &[],
+                );
             }
         }
     }
@@ -1541,7 +1715,9 @@ impl Supervisor {
         if edges.is_empty() {
             return;
         }
-        self.pump(STOP_GRACE, |s| edges.iter().all(|i| !s.procs.contains_key(i)));
+        self.pump(STOP_GRACE, |s| {
+            edges.iter().all(|i| !s.procs.contains_key(i))
+        });
         for i in &edges {
             if let Some(p) = self.procs.get(i) {
                 tracing::warn!(child = %p.name, pid = p.pid, "public listener did not close on Stop; killing the child");
@@ -1552,7 +1728,10 @@ impl Supervisor {
             edges.iter().all(|i| !s.procs.contains_key(i))
         });
         if closed {
-            tracing::info!(children = edges.len(), "public listeners closed (their children exited)");
+            tracing::info!(
+                children = edges.len(),
+                "public listeners closed (their children exited)"
+            );
         } else {
             tracing::error!("a public listener's child did not exit after SIGKILL");
         }
@@ -1766,6 +1945,10 @@ impl Supervisor {
             .collect();
         if self.send(mgmt, &Msg::Children(rows), &[]) {
             self.rows_dirty = false;
+            // A restarted mgmt learns the load too.
+            if let Some(sessions) = self.edge_sessions {
+                self.send(mgmt, &Msg::Load { sessions }, &[]);
+            }
         }
     }
 
@@ -1835,6 +2018,7 @@ impl Supervisor {
         self.pending_issue
             .retain(|_, (_, t)| now.saturating_duration_since(*t) < ISSUE_TTL);
         self.expire_reloads(now);
+        self.expire_backups(now);
         self.push_rows();
         if now.saturating_duration_since(self.last_census_log) >= Duration::from_secs(1) {
             self.last_census_log = now;
@@ -2143,6 +2327,49 @@ mod tests {
         assert!(s.len() <= MAX_LINE + '…'.len_utf8());
     }
 
+    #[test]
+    fn an_endless_line_is_read_in_bounded_memory_and_floods_are_dropped() {
+        // W3secu-3: a child writing 4 MiB without a newline never grows the supervisor beyond MAX_LINE per line.
+        let mut input = vec![b'x'; 4 << 20];
+        input.extend_from_slice(b"\nshort\n");
+        let mut r = std::io::BufReader::with_capacity(8192, input.as_slice());
+        let mut out = Vec::new();
+        assert_eq!(
+            read_line_bounded(&mut r, &mut out, MAX_LINE).unwrap(),
+            Some(true)
+        );
+        assert_eq!(out.len(), MAX_LINE);
+        assert!(out.capacity() < 2 * MAX_LINE + 8192, "{}", out.capacity());
+        assert_eq!(
+            read_line_bounded(&mut r, &mut out, MAX_LINE).unwrap(),
+            Some(false)
+        );
+        assert_eq!(out, b"short");
+        assert_eq!(read_line_bounded(&mut r, &mut out, MAX_LINE).unwrap(), None);
+        // At most MAX_LINES_PER_SEC lines a second are relayed; the next relayed line reports the dropped count.
+        let mut b = LineBudget::new();
+        let t = Instant::now();
+        for _ in 0..MAX_LINES_PER_SEC {
+            assert_eq!(b.take(t), Some(0));
+        }
+        assert_eq!(b.take(t), None);
+        assert_eq!(b.take(t), None);
+        assert_eq!(b.take(t + Duration::from_millis(1001)), Some(2));
+    }
+
+    #[test]
+    fn a_child_sending_unreadable_control_messages_is_killed() {
+        // W3secu-3: malformed control messages count; at MAX_MALFORMED_CTL the child is killed (a crash).
+        let (mut s, _d) = sup(false);
+        let mut sim = fake(&mut s, ChildKind::Sim, 6);
+        s.handle(Event::Malformed(sim.id));
+        assert!(sim.killed(), "the child was not killed");
+        assert!(
+            s.procs.get(&sim.id).is_some_and(|p| !p.expected_exit),
+            "its exit counts as a crash"
+        );
+    }
+
     /// A child the supervisor believes it spawned: a real process (so a SIGKILL is observable) and the child's end of
     /// its control channel (non-blocking, so a test can see what the supervisor sent).
     struct Fake {
@@ -2406,7 +2633,7 @@ mod tests {
             ]),
             Ok(())
         );
-        let edge = fake(&mut s, ChildKind::Edge, 4);
+        let mut edge = fake(&mut s, ChildKind::Edge, 4);
         {
             let p = s.procs.get_mut(&edge.id).unwrap();
             p.ready = true;
@@ -2428,6 +2655,9 @@ mod tests {
             edge.sent().iter().any(|m| matches!(m, Msg::Stop)),
             "the public edge is told to stop"
         );
+        // W3secu-4: this edge ignores Stop (a wedged or compromised child): after the grace it is killed, so its
+        // public listener really closes.
+        assert!(edge.killed(), "an edge ignoring Stop was left running");
         assert!(s.procs.get(&edge.id).is_some_and(|p| p.expected_exit));
         // The edge's exit while the world is refused: not restarted, its row failed.
         let p = s.procs.remove(&edge.id).unwrap();

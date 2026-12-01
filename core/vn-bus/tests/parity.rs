@@ -99,6 +99,9 @@ async fn scenario(mode: Mode) -> Vec<String> {
                 seq: h.seq,
                 tick: Tick::new(101),
                 renewed: 1,
+                world_rx_us: 3_366_000,
+                world_tx_us: 3_366_010,
+                horizon: Tick::new(1_901),
             };
             m.respond(&ack, SendMeta::at(Tick::new(101))).unwrap();
         }

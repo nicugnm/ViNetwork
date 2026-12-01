@@ -29,6 +29,10 @@ ARG CARGO_FLAGS=""
 ARG SOURCE_DATE_EPOCH=0
 ARG VN_UID=10001
 # g++: Luau is C++ (mlua's luau0-src); binutils: readelf for the dependency check; python3: tools/ci/dyn-deps.py.
+# Build tools of the build stage only; none of them reaches the image. Not version-pinned: Debian replaces versions
+# with security updates, so exact pins break builds. They follow the archive at build time, so the compiler that
+# builds Luau can differ between builds (a reproducible release would fetch from snapshot.debian.org; not done yet).
+# hadolint ignore=DL3008
 RUN apt-get update \
  && apt-get install -y --no-install-recommends g++ binutils python3 \
  && rm -rf /var/lib/apt/lists/*

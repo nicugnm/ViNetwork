@@ -42,6 +42,20 @@ pub const MAX_DENY: usize = 4096;
 pub const MAX_RELOAD_ONLY: usize = 64;
 /// Largest reload outcome (JSON, [`crate::scripts::ReloadReport`] or `vn_mgmt::backend::ReloadOutcome`).
 pub const MAX_RELOAD_OUTCOME: usize = 16 * 1024;
+/// Largest [`Msg::Backup`] body (the cell manager's part, `crate::backup::MAX_CM_PART`, plus its header).
+pub const MAX_BACKUP_BODY: usize = 248 * 1024;
+/// [`Msg::Backup`] step: mgmt asks for a backup.
+pub const BACKUP_REQUEST: u8 = 1;
+/// [`Msg::Backup`] step: the supervisor asks cm for its image.
+pub const BACKUP_CM_IMAGE: u8 = 2;
+/// [`Msg::Backup`] step: cm's part.
+pub const BACKUP_CM_PART: u8 = 3;
+/// [`Msg::Backup`] step: the supervisor asks store to cut and write.
+pub const BACKUP_WRITE: u8 = 4;
+/// [`Msg::Backup`] step: the outcome.
+pub const BACKUP_RESULT: u8 = 5;
+/// [`Msg::Backup`] step: cm could not take its image (body: message).
+pub const BACKUP_FAILED: u8 = 6;
 
 /// One row of the supervisor's child table, as the `mgmt` child receives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +195,24 @@ pub enum Msg {
         peer: u32,
         /// The peer's kind ([`crate::plan::ChildKind`] code).
         peer_kind: u8,
+    },
+    /// (from the edge, every second; relayed by the supervisor to `mgmt`) the sessions bound at the gateway now, for
+    /// `vn admin status` in the child layout (W3code-10).
+    Load {
+        /// Bound sessions.
+        sessions: u32,
+    },
+    /// `vn admin backup` in the child layout (`crate::backup`): `step` [`BACKUP_REQUEST`] (mgmt → supervisor, a
+    /// JSON `BackupRequest`), [`BACKUP_CM_IMAGE`] (supervisor → cm), [`BACKUP_CM_PART`] (cm → supervisor, the
+    /// encoded part or [`BACKUP_FAILED`] with a message), [`BACKUP_WRITE`] (supervisor → store, the part),
+    /// [`BACKUP_RESULT`] (store → supervisor → mgmt, a JSON `crate::backup::Reply`).
+    Backup {
+        /// Request id (the supervisor's between it and cm/store; mgmt's between mgmt and the supervisor).
+        req: u32,
+        /// The step.
+        step: u8,
+        /// The step's body (≤ [`MAX_BACKUP_BODY`] bytes).
+        body: Vec<u8>,
     },
     /// (to `mgmt`) the answer to its [`Msg::ReloadRequest`]: a `vn_mgmt::backend::ReloadOutcome` (JSON).
     ReloadResult {
@@ -496,6 +528,20 @@ impl Msg {
                 u32le(&mut o, *peer);
                 o.push(*peer_kind);
             }
+            Msg::Load { sessions } => {
+                o.push(29);
+                u32le(&mut o, *sessions);
+            }
+            Msg::Backup { req, step, body } => {
+                o.push(30);
+                u32le(&mut o, *req);
+                o.push(*step);
+                put_bytes(
+                    &mut o,
+                    body.get(..body.len().min(MAX_BACKUP_BODY))
+                        .unwrap_or_default(),
+                );
+            }
             Msg::ReloadResult { req, outcome } => {
                 o.push(15);
                 u32le(&mut o, *req);
@@ -768,6 +814,12 @@ impl Msg {
                 peer: r.u32()?,
                 peer_kind: r.u8()?,
             },
+            29 => Msg::Load { sessions: r.u32()? },
+            30 => Msg::Backup {
+                req: r.u32()?,
+                step: r.u8()?,
+                body: r.bytes(MAX_BACKUP_BODY)?,
+            },
             25 => Msg::ReloadRequest {
                 req: r.u32()?,
                 only: r.bytes(MAX_RELOAD_ONLY)?,
@@ -929,6 +981,12 @@ mod tests {
             Msg::Lane {
                 peer: 9,
                 peer_kind: 6,
+            },
+            Msg::Load { sessions: 12 },
+            Msg::Backup {
+                req: 4,
+                step: BACKUP_WRITE,
+                body: vec![7; 300],
             },
             Msg::Stop,
             Msg::AllocNode { req: 3, kind: 2 },

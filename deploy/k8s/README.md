@@ -36,6 +36,10 @@ vn --data-dir <world dir> deploy render k8s --out overlay --image <registry>/vn-
 vn deploy lint overlay/
 ```
 
+`--uid` other than 10001 needs an image built with `--build-arg VN_UID=<uid>`. Without it, the image's
+`/etc/group` does not name the pod's group, and `hosting.fs` cannot tell that the group-writable volume root belongs
+to the world alone. The render prints a warning.
+
 ## Creating the world
 
 Create the world once, inside the claim, before the first start. The StatefulSet mounts the volume at
@@ -70,7 +74,9 @@ kubectl exec <world>-vn-world-0 -- /usr/local/bin/vn doctor --hosting --exposure
   `vn doctor` (`perm.secrets`, `hosting.secrets`) would fail. The world lives in `world/` (0700), not in the volume
   root. `hosting.fs` accepts the group-writable volume root only when group 10001 belongs to the world user alone.
 - **pids limit.** Kubernetes has no per-container pids field. The kubelet's `podPidsLimit` on the node bounds the pod
-  (contracts B10); `vn doctor --hosting` (`hosting.cgroup`) reports the effective limit.
+  (contracts B10). That limit sits on the pod's cgroup, the parent of the container's, which a container in its own
+  cgroup namespace cannot see. So `vn doctor --hosting` (`hosting.cgroup`) inside the pod reports the memory limit
+  and `pids.max max` even when the node sets `podPidsLimit`. Check that setting on the node.
 - **Yama and Landlock** are node settings (`kernel.yama.ptrace_scope ≥ 1`, Landlock ABI ≥ 3). The self-test Job
   reports Landlock; `vn doctor --hosting` reports Yama.
 - **NetworkPolicy** is enforced only when the cluster's network plugin implements it. Drop its second egress rule if
@@ -78,11 +84,15 @@ kubectl exec <world>-vn-world-0 -- /usr/local/bin/vn doctor --hosting --exposure
 - **Source addresses.** `externalTrafficPolicy: Local` keeps the client's address, which the edge needs for per-IP
   limits and path validation (contracts T8-T10). Off-site relays (M3) will sit in front of this Service.
 
-## Verification status (2026-11-30)
+## Verification status (2026-12-01)
 
-- `kubectl kustomize deploy/k8s` (kubectl v1.35.11, kustomize v5.7.1) builds the base, and
-  `kubectl create --dry-run=client` accepts `statefulset.yaml` and `selftest-job.yaml`.
+- `kustomize build deploy/k8s` (kustomize v5.8.3) builds the base. `kubeconform -strict` (v0.8.0, default schemas)
+  accepts its 4 resources and `selftest-job.yaml`.
+- The overlay that `vn deploy render k8s` writes was built with kustomize and accepted by `kubeconform -strict`
+  (5 resources). The rendered world used edge port 47123, a front on 47443, `--uid 20001`, `--memory 2G` and an image
+  digest. The output has every name prefixed (`<world>-vn-world`, `-game`, `-front`), `serviceName` following the
+  prefix, the ports, uid, fsGroup, memory request and limit, and the digest patched in.
 - Nothing has been applied to a cluster: the Job, the StatefulSet and the world-creation pod have **not been run**.
-- The overlay that `vn deploy render k8s` writes (name prefix, JSON 6902 patches) has been checked only by vn-cli
-  unit tests, not by `kubectl kustomize`. The wave-4 run could not run kubectl: the build host's disk was read-only.
-- `vn deploy lint deploy/` checks these files' security settings (vn-cli test `the_repository_deploy_tree_lints_clean`).
+  Whether `RuntimeDefault` on containerd or CRI-O lets the children sandbox themselves is therefore [ASSUMED] until
+  the self-test Job passes on a real node.
+- `vn deploy lint` and `../check.sh` check these files (vn-cli test `the_repository_deploy_tree_lints_clean`).

@@ -309,6 +309,18 @@ pub struct Overrides {
     pub single_process: Option<bool>,
 }
 
+/// True for an address `--lan` may bind in one process: loopback, IPv4 private (RFC 1918) or link-local, IPv6
+/// unique-local (fc00::/7) or link-local (fe80::/10). Unspecified and public addresses are not.
+pub fn lan_address(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private() || v.is_link_local(),
+        std::net::IpAddr::V6(v) => {
+            let s = v.segments()[0];
+            v.is_loopback() || (s & 0xfe00) == 0xfc00 || (s & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// The WorldId of a dev world without `world.toml`: read from [`DEV_WORLD_FILE`], or chosen at random and written
 /// there (exclusively, 0600, synced) on the first run, so the data directory stays this world's (T4code-11).
 pub fn dev_world_id(world_dir: &Path) -> Result<WorldId, ConfigError> {
@@ -442,6 +454,24 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
         (Profile::Production, _) => false,
         (Profile::Dev, s) => s.unwrap_or(true),
     };
+    // W3secu-8 (interim until the chief-architect rules on `--lan`, contracts §3.2 / TD4): one process has no
+    // sandbox barrier and runs no self-test, so `--lan` there may only bind a private, link-local or loopback
+    // address (a LAN party), never an unspecified or public one; the child layout (`--children`) is the way to
+    // listen beyond that.
+    if single_process && o.lan {
+        for (what, addr) in
+            std::iter::once(("edge", edge_bind)).chain(front_bind.map(|f| ("front", f)))
+        {
+            if !lan_address(addr.ip()) {
+                return Err(ConfigError::Invalid(format!(
+                    "--lan in one process binds private (LAN) addresses only, not {what} {addr}: one process has \
+                     no sandbox barrier; use --children to listen on {}",
+                    addr.ip()
+                )));
+            }
+        }
+        tracing::warn!(edge = %edge_bind, front = ?front_bind, "--lan in one process: no sandbox barrier and no self-test protect this world; keep it on a trusted LAN");
+    }
     Ok(RunConfig {
         world_dir: world_dir.to_path_buf(),
         world,
@@ -499,8 +529,35 @@ public = false
             ..Overrides::default()
         };
         assert!(resolve(d.path(), &dev).is_err());
-        let lan = Overrides { lan: true, ..dev };
-        assert!(resolve(d.path(), &lan).is_ok());
+        // W3secu-8: `--lan` in one process (no sandbox, no self-test) binds private addresses only; the child
+        // layout may listen on every interface.
+        let lan = Overrides {
+            lan: true,
+            ..dev.clone()
+        };
+        assert!(resolve(d.path(), &lan).is_err(), "0.0.0.0 in one process");
+        let lan_private = Overrides {
+            lan: true,
+            bind: Some("192.168.1.20:47000".parse().unwrap()),
+            ..dev.clone()
+        };
+        assert!(resolve(d.path(), &lan_private).is_ok());
+        let lan_public = Overrides {
+            lan: true,
+            bind: Some("203.0.113.9:47000".parse().unwrap()),
+            ..dev.clone()
+        };
+        assert!(resolve(d.path(), &lan_public).is_err());
+        let lan_children = Overrides {
+            lan: true,
+            single_process: Some(false),
+            ..dev.clone()
+        };
+        assert!(resolve(d.path(), &lan_children).is_ok());
+        assert!(super::lan_address("fd12::1".parse().unwrap()));
+        assert!(super::lan_address("fe80::1".parse().unwrap()));
+        assert!(!super::lan_address("2001:db8::1".parse().unwrap()));
+        assert!(!super::lan_address("::".parse().unwrap()));
         std::fs::write(d.path().join("world.toml"), WORLD_TOML).unwrap();
         let p = Overrides {
             profile: Some(Profile::Production),

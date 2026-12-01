@@ -84,6 +84,8 @@ pub enum Command {
         /// Only this resource (validated name); `None` = every changed resource.
         resource: Option<vn_types::ResourceId>,
     },
+    /// Write a backup archive of the running world (`vnbak/1`, ADR-0008 §D6; audited).
+    Backup(crate::backend::BackupRequest),
 }
 
 impl Command {
@@ -97,12 +99,16 @@ impl Command {
             Command::Leases { .. } => "leases",
             Command::Partitions => "partitions",
             Command::Reload { .. } => "reload",
+            Command::Backup(_) => "backup",
         }
     }
 
     /// True if the command changes state (audited).
     pub const fn is_mutating(&self) -> bool {
-        matches!(self, Command::Kick { .. } | Command::Reload { .. })
+        matches!(
+            self,
+            Command::Kick { .. } | Command::Reload { .. } | Command::Backup(_)
+        )
     }
 }
 
@@ -365,6 +371,7 @@ pub fn parse_request(line: &str) -> Result<(u64, Command), ParseError> {
             };
             Command::Reload { resource }
         }
+        "backup" => Command::Backup(args::<crate::backend::BackupRequest>(id, req.args)?),
         _ => return Err(perr(ErrorCode::UnknownCommand, id, "unknown command")),
     };
     Ok((id, cmd))
@@ -436,6 +443,28 @@ mod tests {
             parse_request(r#"{"v":1,"id":10,"cmd":"reload","args":{"resource":"../x"}}"#)
                 .unwrap_err()
                 .code,
+            ErrorCode::BadArgs
+        );
+        // `vn backup`'s request shape; audited; unknown fields refused.
+        let (_, b) = parse_request(
+            r#"{"v":1,"id":11,"cmd":"backup","args":{"secrets":false,"plugin_data":false,"plaintext":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            b,
+            Command::Backup(crate::backend::BackupRequest {
+                secrets: false,
+                plugin_data: false,
+                plaintext: true
+            })
+        );
+        assert!(b.is_mutating(), "backups are audited");
+        assert_eq!(
+            parse_request(
+                r#"{"v":1,"id":12,"cmd":"backup","args":{"plaintext":true,"to":"/tmp"}}"#
+            )
+            .unwrap_err()
+            .code,
             ErrorCode::BadArgs
         );
         assert_eq!(

@@ -16,8 +16,20 @@
 //! The bindings are generated from the WIT at build time (`build.rs`); edit `wit/acme-garage.wit` and rebuild.
 
 /// Bindings of `acme:garage` generated from `wit/` by `build.rs`: types, the `Garage` trait and its dispatcher.
-#[allow(dead_code, unused_imports, unused_mut, unused_variables, non_camel_case_types, missing_docs)]
-#[allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::arithmetic_side_effects)]
+#[allow(
+    dead_code,
+    unused_imports,
+    unused_mut,
+    unused_variables,
+    non_camel_case_types,
+    missing_docs
+)]
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::arithmetic_side_effects
+)]
 pub mod bindings {
     include!(concat!(env!("OUT_DIR"), "/acme_garage.rs"));
 }
@@ -125,7 +137,13 @@ impl<D: Driver> Garage<D> {
     }
 
     /// Runs `act` once per `(player, method, key)`; a repeat gets the recorded outcome. An empty key is not deduped.
-    fn once(&self, player: u64, method: &'static str, key: &str, act: impl FnOnce() -> Outcome) -> Outcome {
+    fn once(
+        &self,
+        player: u64,
+        method: &'static str,
+        key: &str,
+        act: impl FnOnce() -> Outcome,
+    ) -> Outcome {
         if key.is_empty() {
             return act();
         }
@@ -151,7 +169,9 @@ impl<D: Driver> bindings::garage::Garage for Garage<D> {
         let Some(player) = acting_player(&ctx) else {
             return reply.send(Err(GarageError::NoPlayer));
         };
-        match self.once(player, "park", &ctx.idem, || Outcome::Park(self.db.insert(player, &v))) {
+        match self.once(player, "park", &ctx.idem, || {
+            Outcome::Park(self.db.insert(player, &v))
+        }) {
             Outcome::Park(r) => reply.send(r),
             Outcome::Take(_) => reply.send(Err(GarageError::Other)),
         }
@@ -168,7 +188,9 @@ impl<D: Driver> bindings::garage::Garage for Garage<D> {
         let Some(player) = acting_player(&ctx) else {
             return reply.send(Err(GarageError::NoPlayer));
         };
-        match self.once(player, "take", &ctx.idem, || Outcome::Take(self.db.delete(player, &plate))) {
+        match self.once(player, "take", &ctx.idem, || {
+            Outcome::Take(self.db.delete(player, &plate))
+        }) {
             Outcome::Take(r) => reply.send(r),
             Outcome::Park(_) => reply.send(Err(GarageError::Other)),
         }
@@ -205,7 +227,13 @@ mod tests {
         call: None,
     });
 
-    unsafe extern "C" fn done(_: *mut core::ffi::c_void, token: u64, status: i32, data: *const u8, len: usize) {
+    unsafe extern "C" fn done(
+        _: *mut core::ffi::c_void,
+        token: u64,
+        status: i32,
+        data: *const u8,
+        len: usize,
+    ) {
         let bytes = if len == 0 {
             Vec::new()
         } else {
@@ -216,7 +244,8 @@ mod tests {
     }
 
     fn service() -> &'static VnServiceV1 {
-        let p: *const VnPluginV1 = vn_plugin_query_v1(ABI_VERSION, &raw const HOST.0);
+        // SAFETY: a static host table, valid for the life of the process.
+        let p: *const VnPluginV1 = unsafe { vn_plugin_query_v1(ABI_VERSION, &raw const HOST.0) };
         assert!(!p.is_null());
         // SAFETY: the table is static for the plugin's lifetime; it has exactly one service.
         unsafe {
@@ -246,7 +275,10 @@ mod tests {
         });
         assert_eq!(st, 0);
         let mut r = RESULTS.lock().unwrap();
-        let i = r.iter().position(|(t, _, _)| *t == token).expect("completed");
+        let i = r
+            .iter()
+            .position(|(t, _, _)| *t == token)
+            .expect("completed");
         let (_, s, b) = r.remove(i);
         (s, b)
     }
@@ -278,27 +310,66 @@ mod tests {
         let (_, b) = call(2, FN_PARK, &ctx(42, "k1"), &to_bytes(&car("AB12")).unwrap());
         assert_eq!(from_bytes::<Result<(), GarageError>>(&b).unwrap(), Ok(()));
         let (_, b) = call(3, FN_PARK, &ctx(42, "k2"), &to_bytes(&car("AB12")).unwrap());
-        assert_eq!(from_bytes::<Result<(), GarageError>>(&b).unwrap(), Err(GarageError::Duplicate));
+        assert_eq!(
+            from_bytes::<Result<(), GarageError>>(&b).unwrap(),
+            Err(GarageError::Duplicate)
+        );
         // Another player sees nothing of player 42's garage.
         let (_, b) = call(4, FN_VEHICLES, &ctx(7, ""), &[]);
-        assert_eq!(from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(), Ok(vec![]));
+        assert_eq!(
+            from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(),
+            Ok(vec![])
+        );
         let (_, b) = call(5, FN_VEHICLES, &ctx(42, ""), &[]);
-        assert_eq!(from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(), Ok(vec![car("AB12")]));
+        assert_eq!(
+            from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(),
+            Ok(vec![car("AB12")])
+        );
         // Another player reusing player 42's key does not replay 42's answer: keys are scoped per player.
         let (_, b) = call(6, FN_PARK, &ctx(7, "k1"), &to_bytes(&car("ZZ99")).unwrap());
         assert_eq!(from_bytes::<Result<(), GarageError>>(&b).unwrap(), Ok(()));
         let (_, b) = call(7, FN_VEHICLES, &ctx(7, ""), &[]);
-        assert_eq!(from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(), Ok(vec![car("ZZ99")]));
-        let (_, b) = call(8, FN_TAKE, &ctx(42, "k3"), &to_bytes(&"AB12".to_string()).unwrap());
-        assert_eq!(from_bytes::<Result<Vehicle, GarageError>>(&b).unwrap(), Ok(car("AB12")));
+        assert_eq!(
+            from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(),
+            Ok(vec![car("ZZ99")])
+        );
+        let (_, b) = call(
+            8,
+            FN_TAKE,
+            &ctx(42, "k3"),
+            &to_bytes(&"AB12".to_string()).unwrap(),
+        );
+        assert_eq!(
+            from_bytes::<Result<Vehicle, GarageError>>(&b).unwrap(),
+            Ok(car("AB12"))
+        );
         // A retried take answers the vehicle again instead of NotFound.
-        let (_, b) = call(9, FN_TAKE, &ctx(42, "k3"), &to_bytes(&"AB12".to_string()).unwrap());
-        assert_eq!(from_bytes::<Result<Vehicle, GarageError>>(&b).unwrap(), Ok(car("AB12")));
-        let (_, b) = call(10, FN_TAKE, &ctx(42, "k4"), &to_bytes(&"AB12".to_string()).unwrap());
-        assert_eq!(from_bytes::<Result<Vehicle, GarageError>>(&b).unwrap(), Err(GarageError::NotFound));
+        let (_, b) = call(
+            9,
+            FN_TAKE,
+            &ctx(42, "k3"),
+            &to_bytes(&"AB12".to_string()).unwrap(),
+        );
+        assert_eq!(
+            from_bytes::<Result<Vehicle, GarageError>>(&b).unwrap(),
+            Ok(car("AB12"))
+        );
+        let (_, b) = call(
+            10,
+            FN_TAKE,
+            &ctx(42, "k4"),
+            &to_bytes(&"AB12".to_string()).unwrap(),
+        );
+        assert_eq!(
+            from_bytes::<Result<Vehicle, GarageError>>(&b).unwrap(),
+            Err(GarageError::NotFound)
+        );
         // No acting player, no access.
         let (_, b) = call(11, FN_VEHICLES, &Ctx::default(), &[]);
-        assert_eq!(from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(), Err(GarageError::NoPlayer));
+        assert_eq!(
+            from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(),
+            Err(GarageError::NoPlayer)
+        );
     }
 
     #[test]

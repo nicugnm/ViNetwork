@@ -76,7 +76,7 @@ pub async fn run(
     mirror: Arc<MapMirror>,
     clock: TickClock,
     stop: watch::Receiver<bool>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<std::sync::Weak<Store>> {
     let replica =
         replica_id(data_dir, node).map_err(|e| anyhow::anyhow!("store replica id: {e}"))?;
     tracing::info!(%node, %replica, "store: bus node and stable Raft replica id");
@@ -102,6 +102,8 @@ pub async fn run(
     let inbox = bus
         .take_inbox()
         .ok_or_else(|| anyhow::anyhow!("store: bus inbox already taken"))?;
+    // A weak handle for backups (`crate::backup`): the store still closes its files at a graceful stop.
+    let handle = Arc::downgrade(&store);
     tokio::spawn(async move {
         svc.run(inbox, stop).await;
         // Release the partitions' files on a graceful stop (a restarted world, or the dev profile reopening the
@@ -117,7 +119,7 @@ pub async fn run(
             }
         }
     });
-    Ok(())
+    Ok(handle)
 }
 
 #[cfg(test)]

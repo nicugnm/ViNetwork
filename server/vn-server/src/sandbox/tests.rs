@@ -48,8 +48,14 @@ fn canaries_of_edge_kinds_that_never_ran_are_not_probed_but_core_canaries_always
     assert!(c.iter().any(|(p, _)| p.ends_with("secrets/auth/canary")));
     std::fs::create_dir_all(w.join("secrets/front")).unwrap();
     let c = foreign_canaries(ChildKind::Sim, w);
-    assert!(c.iter().any(|(p, s)| *s && p.ends_with("secrets/front/canary")));
-    assert!(c.iter().any(|(p, s)| !*s && p.ends_with("run/front/canary")));
+    assert!(
+        c.iter()
+            .any(|(p, s)| *s && p.ends_with("secrets/front/canary"))
+    );
+    assert!(
+        c.iter()
+            .any(|(p, s)| !*s && p.ends_with("run/front/canary"))
+    );
     // The front probes the edge only once the edge has run in this world.
     assert!(
         !foreign_canaries(ChildKind::Front, w)

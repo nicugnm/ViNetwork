@@ -127,6 +127,10 @@ pub struct EdgeSpec {
 /// How long the edge waits for `auth`'s connect-token keys before it serves dev tokens only `[INVENTED]`.
 pub const JOIN_KEYS_WAIT: Duration = Duration::from_secs(10);
 
+/// A bind finding no link to `auth` waits up to this many 100 ms steps for a restarting `auth` (its RTO is 2 s)
+/// before it is refused `[INVENTED]` (W3code-3: an `auth` restart must not refuse the clients joining meanwhile).
+const AUTH_WAIT_STEPS: u32 = 30;
+
 /// Most connection requests remembered for MAC recovery `[INVENTED]` (≈ 4.4 MB).
 const MAX_CONN_REQUESTS: usize = 4096;
 
@@ -216,6 +220,18 @@ pub struct EdgeCounters {
     pub live_reports: AtomicU64,
     /// Lane messages to `auth` that could not be sent (no lane, full).
     pub lane_drops: AtomicU64,
+    /// The transport's counters (vn-net drop reasons, wall-clock steps), refreshed every second.
+    pub transport: std::sync::Mutex<vn_net::ServerStats>,
+}
+
+impl EdgeCounters {
+    /// The transport's counters as of the last refresh.
+    pub fn transport(&self) -> vn_net::ServerStats {
+        *self
+            .transport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 fn bump(a: &AtomicU64) {
@@ -331,7 +347,10 @@ async fn first_keys(
         }
         None
     };
-    tokio::time::timeout(JOIN_KEYS_WAIT, wait).await.ok().flatten()
+    tokio::time::timeout(JOIN_KEYS_WAIT, wait)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Runs the edge on `socket` until `stop`; lanes to `auth` arrive on `lanes` (a new one after an `auth` restart).
@@ -359,11 +378,16 @@ pub async fn run(
                     spec.token_keys.push(*k);
                     spec.recover_token_mac = true;
                 }
-                tracing::info!(join_keys = keys.len(), "edge: auth's connect-token keys received");
+                tracing::info!(
+                    join_keys = keys.len(),
+                    "edge: auth's connect-token keys received"
+                );
                 lane = Some(l);
             }
             None => {
-                tracing::warn!("edge: no connect-token keys from auth in time; serving dev tokens only");
+                tracing::warn!(
+                    "edge: no connect-token keys from auth in time; serving dev tokens only"
+                );
             }
         }
     }
@@ -391,6 +415,9 @@ pub async fn run(
     let mut scfg = ServerConfig::new(vn_proto::PROTOCOL_ID, token_keys.clone(), vec![local]);
     scfg.max_clients = spec.max_clients;
     scfg.rng_seed = Some(rand::random());
+    // W3code-2: token expiry is a wall-clock contract with `auth`; the gateway reads the system clock at every check
+    // (never a start reading advanced by monotonic time, which drifts from auth's on a host whose wall clock steps).
+    scfg.wall_clock = vn_net::WallClock::System;
     scfg.route = Some(RouteConfig {
         key: Key::from_bytes(rand::random()),
         world_id: spec.world.get(),
@@ -500,7 +527,8 @@ pub async fn run(
     }
     node.edge.gateway_mut().shutdown(Instant::now());
     node.pump(&socket);
-    tracing::info!(stats = ?node.edge.gateway().stats(), stream = ?node.decoder.stats(), "edge stopped");
+    let transport = crate::summary::TransportSummary::of(&node.edge.transport().stats());
+    tracing::info!(stats = ?node.edge.gateway().stats(), stream = ?node.decoder.stats(), ?transport, "edge stopped");
     Ok(())
 }
 
@@ -521,6 +549,11 @@ impl EdgeNode {
             self.next_housekeeping = now + Duration::from_secs(1);
             self.expire_presubscriptions(now);
             self.refresh_peers();
+            *self
+                .counters
+                .transport
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = self.edge.transport().stats();
         }
         if now >= self.next_live {
             self.next_live = now + crate::roles::auth::LIVE_REPORT_EVERY;
@@ -600,7 +633,10 @@ impl EdgeNode {
                     // vn-net cannot take new keys at run time (NEEDS network-architect): `/join` tokens sealed with
                     // a key the transport does not hold are dropped until the edge restarts.
                     self.key_warned = true;
-                    tracing::warn!(keys = keys.len(), "edge: auth sent connect-token keys the transport cannot adopt at run time; new /join tokens under them are refused until the edge restarts");
+                    tracing::warn!(
+                        keys = keys.len(),
+                        "edge: auth sent connect-token keys the transport cannot adopt at run time; new /join tokens under them are refused until the edge restarts"
+                    );
                 }
             }
             other => tracing::debug!(msg = ?other, "edge: unexpected lane message"),
@@ -820,13 +856,15 @@ impl EdgeNode {
         {
             dst.copy_from_slice(&mac);
         }
-        let Some(link) = self.link_to(self.auth) else {
+        // A restarted `auth` may be linked before the next periodic refresh noticed it: look again at once.
+        if self.link_to(self.auth).is_none() {
+            self.refresh_peers();
+        }
+        let link = self.link_to(self.auth);
+        if link.is_none() {
             bump(&self.counters.unroutable);
-            let _ = self
-                .done_tx
-                .try_send(Done::Bind(session, BindResult::Refused));
-            return;
-        };
+        }
+        let (bus, auth0) = (self.bus.clone(), self.auth);
         let req = SessionBind {
             session,
             token_hmac,
@@ -841,6 +879,25 @@ impl EdgeNode {
         let tx = self.done_tx.clone();
         let meta = SendMeta::at(self.tick());
         tokio::spawn(async move {
+            // No link to `auth` (it is restarting: RTO 2 s): wait for the new node, bounded, before refusing.
+            let link = match link {
+                Some(l) => Some(l),
+                None => {
+                    let mut found = None;
+                    for _ in 0..AUTH_WAIT_STEPS {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if let Some(l) = bus.link_to(peer_with(&bus, vn_types::Role::Auth, auth0)) {
+                            found = Some(l);
+                            break;
+                        }
+                    }
+                    found
+                }
+            };
+            let Some(link) = link else {
+                let _ = tx.send(Done::Bind(session, BindResult::Refused)).await;
+                return;
+            };
             let r = match link.request(&req, meta, RPC_TIMEOUT).await {
                 Ok(res) => match res.outcome {
                     BindOutcome::Bound { player } => BindResult::Bound {
@@ -937,6 +994,9 @@ impl EdgeNode {
     }
 
     fn fetch(&mut self, req: FetchRequest) {
+        if self.link_to(self.cm).is_none() {
+            self.refresh_peers();
+        }
         let Some(link) = self.link_to(self.cm) else {
             bump(&self.counters.unroutable);
             return;

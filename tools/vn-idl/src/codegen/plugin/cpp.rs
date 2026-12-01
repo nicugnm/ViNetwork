@@ -21,30 +21,124 @@ use crate::ir::{Api, FnKind, Function, Interface, Ty, TypeDef, TypeKind, TypeRef
 use crate::names;
 
 const CPP_KEYWORDS: &[&str] = &[
-    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch",
-    "char", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return", "co_yield", "compl", "concept",
-    "const", "const_cast", "consteval", "constexpr", "constinit", "continue", "decltype", "default", "delete", "do",
-    "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend",
-    "goto", "if", "import", "inline", "int", "long", "module", "mutable", "namespace", "new", "noexcept", "not",
-    "not_eq", "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
-    "reinterpret_cast", "requires", "return", "short", "signed", "sizeof", "static", "static_assert",
-    "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef",
-    "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor",
+    "alignas",
+    "alignof",
+    "and",
+    "and_eq",
+    "asm",
+    "auto",
+    "bitand",
+    "bitor",
+    "bool",
+    "break",
+    "case",
+    "catch",
+    "char",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "class",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "compl",
+    "concept",
+    "const",
+    "const_cast",
+    "consteval",
+    "constexpr",
+    "constinit",
+    "continue",
+    "decltype",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "dynamic_cast",
+    "else",
+    "enum",
+    "explicit",
+    "export",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "import",
+    "inline",
+    "int",
+    "long",
+    "module",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "not",
+    "not_eq",
+    "nullptr",
+    "operator",
+    "or",
+    "or_eq",
+    "private",
+    "protected",
+    "public",
+    "register",
+    "reinterpret_cast",
+    "requires",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "static_assert",
+    "static_cast",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "thread_local",
+    "throw",
+    "true",
+    "try",
+    "typedef",
+    "typeid",
+    "typename",
+    "union",
+    "unsigned",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "wchar_t",
+    "while",
+    "xor",
     "xor_eq",
 ];
 
 /// Identifiers the generated code uses itself (parameters, locals, namespaces it names).
-const OWN_NAMES: &[&str] = &["std", "vn", "ctx", "reply", "host", "self", "impl", "done", "args", "r", "w"];
+const OWN_NAMES: &[&str] = &[
+    "std", "vn", "ctx", "reply", "host", "self", "impl", "done", "args", "r", "w",
+];
 
 fn ident(kebab: &str) -> String {
     let s = names::snake(kebab);
-    if CPP_KEYWORDS.contains(&s.as_str()) || OWN_NAMES.contains(&s.as_str()) { format!("{s}_") } else { s }
+    if CPP_KEYWORDS.contains(&s.as_str()) || OWN_NAMES.contains(&s.as_str()) {
+        format!("{s}_")
+    } else {
+        s
+    }
 }
 
 /// A namespace segment (only real keywords are escaped, so `vn:connect` stays `vn::connect`).
 fn ns_ident(kebab: &str) -> String {
     let s = names::snake(kebab);
-    if CPP_KEYWORDS.contains(&s.as_str()) { format!("{s}_") } else { s }
+    if CPP_KEYWORDS.contains(&s.as_str()) {
+        format!("{s}_")
+    } else {
+        s
+    }
 }
 
 /// The C++ namespace of an interface: `acme:garage/types` -> `acme::garage::types`.
@@ -127,9 +221,15 @@ fn type_def(o: &mut String, unit: &Unit<'_>, iface: &Interface, t: &TypeDef) {
                 docs(o, "    ", &f.docs);
                 let _ = writeln!(o, "    {} {}{{}};", cty(&f.ty), ident(&f.name));
             }
-            let _ = writeln!(o, "    friend bool operator==(const {name}&, const {name}&) = default;");
+            let _ = writeln!(
+                o,
+                "    friend bool operator==(const {name}&, const {name}&) = default;"
+            );
             let _ = writeln!(o, "}};");
-            let mins: Vec<String> = fields.iter().map(|f| format!("Codec<{}>::min", cty(&f.ty))).collect();
+            let mins: Vec<String> = fields
+                .iter()
+                .map(|f| format!("Codec<{}>::min", cty(&f.ty)))
+                .collect();
             let _ = writeln!(codec, "template <>\nstruct Codec<{q}> {{");
             let _ = writeln!(
                 codec,
@@ -138,7 +238,12 @@ fn type_def(o: &mut String, unit: &Unit<'_>, iface: &Interface, t: &TypeDef) {
             );
             let _ = writeln!(codec, "    static void enc(Writer& w, const {q}& v) {{");
             for f in fields {
-                let _ = writeln!(codec, "        Codec<{}>::enc(w, v.{});", cty(&f.ty), ident(&f.name));
+                let _ = writeln!(
+                    codec,
+                    "        Codec<{}>::enc(w, v.{});",
+                    cty(&f.ty),
+                    ident(&f.name)
+                );
             }
             if fields.is_empty() {
                 let _ = writeln!(codec, "        (void)w;\n        (void)v;");
@@ -146,13 +251,20 @@ fn type_def(o: &mut String, unit: &Unit<'_>, iface: &Interface, t: &TypeDef) {
             let _ = writeln!(codec, "    }}");
             let _ = writeln!(codec, "    static bool dec(Reader& r, {q}& v) {{");
             if fields.is_empty() {
-                let _ = writeln!(codec, "        (void)r;\n        (void)v;\n        return true;");
+                let _ = writeln!(
+                    codec,
+                    "        (void)r;\n        (void)v;\n        return true;"
+                );
             } else {
                 let parts: Vec<String> = fields
                     .iter()
                     .map(|f| format!("Codec<{}>::dec(r, v.{})", cty(&f.ty), ident(&f.name)))
                     .collect();
-                let _ = writeln!(codec, "        return {};", parts.join(" &&\n               "));
+                let _ = writeln!(
+                    codec,
+                    "        return {};",
+                    parts.join(" &&\n               ")
+                );
             }
             let _ = writeln!(codec, "    }}\n}};");
         }
@@ -174,24 +286,44 @@ fn type_def(o: &mut String, unit: &Unit<'_>, iface: &Interface, t: &TypeDef) {
                         );
                     }
                     None => {
-                        let _ = writeln!(o, "struct {cn} {{\n    friend bool operator==(const {cn}&, const {cn}&) = default;\n}};");
+                        let _ = writeln!(
+                            o,
+                            "struct {cn} {{\n    friend bool operator==(const {cn}&, const {cn}&) = default;\n}};"
+                        );
                     }
                 }
                 alts.push(format!("::{ns}::{cases_ns}::{cn}"));
             }
             let _ = writeln!(o, "}} // namespace {cases_ns}");
             let _ = writeln!(o, "using {name} = std::variant<{}>;", alts.join(", "));
-            let _ = writeln!(codec, "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 4;");
+            let _ = writeln!(
+                codec,
+                "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 4;"
+            );
             let _ = writeln!(codec, "    static void enc(Writer& w, const {q}& v) {{");
-            let _ = writeln!(codec, "        w.u32(static_cast<std::uint32_t>(v.index()));\n        switch (v.index()) {{");
+            let _ = writeln!(
+                codec,
+                "        w.u32(static_cast<std::uint32_t>(v.index()));\n        switch (v.index()) {{"
+            );
             for (n, c) in cases.iter().enumerate() {
                 if let Some(ty) = &c.ty {
-                    let _ = writeln!(codec, "        case {n}:\n            Codec<{}>::enc(w, std::get<{n}>(v).value);\n            break;", cty(ty));
+                    let _ = writeln!(
+                        codec,
+                        "        case {n}:\n            Codec<{}>::enc(w, std::get<{n}>(v).value);\n            break;",
+                        cty(ty)
+                    );
                 }
             }
-            let _ = writeln!(codec, "        default:\n            break;\n        }}\n    }}");
+            let _ = writeln!(
+                codec,
+                "        default:\n            break;\n        }}\n    }}"
+            );
             let _ = writeln!(codec, "    static bool dec(Reader& r, {q}& v) {{");
-            let _ = writeln!(codec, "        const std::uint32_t t = r.tag32({});\n        if (!r.ok()) return false;\n        switch (t) {{", cases.len());
+            let _ = writeln!(
+                codec,
+                "        const std::uint32_t t = r.tag32({});\n        if (!r.ok()) return false;\n        switch (t) {{",
+                cases.len()
+            );
             for (n, c) in cases.iter().enumerate() {
                 let alt = alts.get(n).cloned().unwrap_or_default();
                 match &c.ty {
@@ -203,11 +335,17 @@ fn type_def(o: &mut String, unit: &Unit<'_>, iface: &Interface, t: &TypeDef) {
                         );
                     }
                     None => {
-                        let _ = writeln!(codec, "        case {n}:\n            v = {alt}{{}};\n            return true;");
+                        let _ = writeln!(
+                            codec,
+                            "        case {n}:\n            v = {alt}{{}};\n            return true;"
+                        );
                     }
                 }
             }
-            let _ = writeln!(codec, "        default:\n            return false;\n        }}\n    }}\n}};");
+            let _ = writeln!(
+                codec,
+                "        default:\n            return false;\n        }}\n    }}\n}};"
+            );
         }
         TypeKind::Enum { cases } => {
             let _ = writeln!(o, "enum class {name} : std::uint32_t {{");
@@ -216,43 +354,85 @@ fn type_def(o: &mut String, unit: &Unit<'_>, iface: &Interface, t: &TypeDef) {
                 let _ = writeln!(o, "    {} = {n},", type_name(&c.name));
             }
             let _ = writeln!(o, "}};");
-            let _ = writeln!(codec, "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 4;");
-            let _ = writeln!(codec, "    static void enc(Writer& w, const {q}& v) {{\n        if (static_cast<std::uint32_t>(v) >= {}u) w.fail();\n        w.u32(static_cast<std::uint32_t>(v));\n    }}", cases.len());
-            let _ = writeln!(codec, "    static bool dec(Reader& r, {q}& v) {{\n        const std::uint32_t t = r.tag32({});\n        v = static_cast<{q}>(t);\n        return r.ok();\n    }}\n}};", cases.len());
+            let _ = writeln!(
+                codec,
+                "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 4;"
+            );
+            let _ = writeln!(
+                codec,
+                "    static void enc(Writer& w, const {q}& v) {{\n        if (static_cast<std::uint32_t>(v) >= {}u) w.fail();\n        w.u32(static_cast<std::uint32_t>(v));\n    }}",
+                cases.len()
+            );
+            let _ = writeln!(
+                codec,
+                "    static bool dec(Reader& r, {q}& v) {{\n        const std::uint32_t t = r.tag32({});\n        v = static_cast<{q}>(t);\n        return r.ok();\n    }}\n}};",
+                cases.len()
+            );
         }
         TypeKind::Flags { flags } => {
             let mut all: u64 = 0;
             let _ = writeln!(o, "struct {name} {{\n    std::uint64_t bits = 0;");
             for (n, f) in flags.iter().enumerate().take(64) {
                 docs(o, "    ", &f.docs);
-                let _ = writeln!(o, "    static constexpr std::uint64_t k{} = std::uint64_t{{1}} << {n};", type_name(&f.name));
+                let _ = writeln!(
+                    o,
+                    "    static constexpr std::uint64_t k{} = std::uint64_t{{1}} << {n};",
+                    type_name(&f.name)
+                );
                 all |= 1u64 << n;
             }
             let _ = writeln!(o, "    static constexpr std::uint64_t kAll = {all:#x}u;");
-            let _ = writeln!(o, "    friend bool operator==({name}, {name}) = default;\n}};");
-            let _ = writeln!(codec, "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 8;");
-            let _ = writeln!(codec, "    static void enc(Writer& w, const {q}& v) {{\n        if ((v.bits & ~{q}::kAll) != 0) w.fail();\n        w.u64(v.bits);\n    }}");
-            let _ = writeln!(codec, "    static bool dec(Reader& r, {q}& v) {{\n        v.bits = r.u64();\n        return r.ok() && (v.bits & ~{q}::kAll) == 0;\n    }}\n}};");
+            let _ = writeln!(
+                o,
+                "    friend bool operator==({name}, {name}) = default;\n}};"
+            );
+            let _ = writeln!(
+                codec,
+                "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 8;"
+            );
+            let _ = writeln!(
+                codec,
+                "    static void enc(Writer& w, const {q}& v) {{\n        if ((v.bits & ~{q}::kAll) != 0) w.fail();\n        w.u64(v.bits);\n    }}"
+            );
+            let _ = writeln!(
+                codec,
+                "    static bool dec(Reader& r, {q}& v) {{\n        v.bits = r.u64();\n        return r.ok() && (v.bits & ~{q}::kAll) == 0;\n    }}\n}};"
+            );
         }
         TypeKind::Resource { methods } => {
             let host = unit.is_host_resource(&TypeRef {
                 iface: iface.path.clone(),
                 name: t.name.clone(),
             });
-            let _ = writeln!(o, "struct {name} {{\n    ::vn::Handle handle{{}};\n    friend bool operator==({name}, {name}) = default;");
+            let _ = writeln!(
+                o,
+                "struct {name} {{\n    ::vn::Handle handle{{}};\n    friend bool operator==({name}, {name}) = default;"
+            );
             if host {
                 for m in methods.iter().filter(|m| matches!(m.kind, FnKind::Method)) {
                     host_method_decl(o, iface, t, m);
                 }
             }
             let _ = writeln!(o, "}};");
-            let _ = writeln!(codec, "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 4;");
-            let _ = writeln!(codec, "    static void enc(Writer& w, const {q}& v) {{ w.u32(v.handle.value); }}");
-            let _ = writeln!(codec, "    static bool dec(Reader& r, {q}& v) {{\n        v.handle.value = r.u32();\n        return r.ok();\n    }}\n}};");
+            let _ = writeln!(
+                codec,
+                "template <>\nstruct Codec<{q}> {{\n    static constexpr std::size_t min = 4;"
+            );
+            let _ = writeln!(
+                codec,
+                "    static void enc(Writer& w, const {q}& v) {{ w.u32(v.handle.value); }}"
+            );
+            let _ = writeln!(
+                codec,
+                "    static bool dec(Reader& r, {q}& v) {{\n        v.handle.value = r.u32();\n        return r.ok();\n    }}\n}};"
+            );
         }
     }
     let _ = writeln!(o, "}} // namespace {ns}");
-    let _ = writeln!(o, "\nnamespace vn::wire {{\n{codec}}} // namespace vn::wire");
+    let _ = writeln!(
+        o,
+        "\nnamespace vn::wire {{\n{codec}}} // namespace vn::wire"
+    );
 }
 
 fn host_method_decl(o: &mut String, iface: &Interface, t: &TypeDef, m: &Function) {
@@ -263,22 +443,52 @@ fn host_method_decl(o: &mut String, iface: &Interface, t: &TypeDef, m: &Function
     }
     let ret = m.result.as_ref().map_or("void".to_string(), cty);
     docs(o, "    ", &m.docs);
-    let _ = writeln!(o, "    // Host call `{func}` (VN_E_DENIED unless the manifest declares `{}`).", iface.path);
-    let _ = writeln!(o, "    ::vn::Result<{ret}, ::vn::Status> {}({params}) const {{", ident(&m.name));
+    let _ = writeln!(
+        o,
+        "    // Host call `{func}` (VN_E_DENIED unless the manifest declares `{}`).",
+        iface.path
+    );
+    let _ = writeln!(
+        o,
+        "    ::vn::Result<{ret}, ::vn::Status> {}({params}) const {{",
+        ident(&m.name)
+    );
     let _ = writeln!(o, "        ::vn::Writer w;\n        w.u32(handle.value);");
     for p in &m.params {
-        let _ = writeln!(o, "        ::vn::wire::Codec<{}>::enc(w, {});", cty(&p.ty), ident(&p.name));
+        let _ = writeln!(
+            o,
+            "        ::vn::wire::Codec<{}>::enc(w, {});",
+            cty(&p.ty),
+            ident(&p.name)
+        );
     }
-    let _ = writeln!(o, "        if (!w.ok()) return std::unexpected(::vn::Status{{VN_E_LIMIT}});");
-    let _ = writeln!(o, "        auto out = host.call(ctx, \"{func}\", w.bytes());");
+    let _ = writeln!(
+        o,
+        "        if (!w.ok()) return std::unexpected(::vn::Status{{VN_E_LIMIT}});"
+    );
+    let _ = writeln!(
+        o,
+        "        auto out = host.call(ctx, \"{func}\", w.bytes());"
+    );
     let _ = writeln!(o, "        if (!out) return std::unexpected(out.error());");
     match &m.result {
         None => {
-            let _ = writeln!(o, "        if (!out->empty()) return std::unexpected(::vn::Status{{VN_E_INVALID_ARGUMENT}});\n        return {{}};");
+            let _ = writeln!(
+                o,
+                "        if (!out->empty()) return std::unexpected(::vn::Status{{VN_E_INVALID_ARGUMENT}});\n        return {{}};"
+            );
         }
         Some(r) => {
-            let _ = writeln!(o, "        ::vn::Reader rd(out->data(), out->size());\n        {} v{{}};", cty(r));
-            let _ = writeln!(o, "        if (!::vn::wire::Codec<{}>::dec(rd, v) || !rd.end()) return std::unexpected(::vn::Status{{VN_E_INVALID_ARGUMENT}});\n        return v;", cty(r));
+            let _ = writeln!(
+                o,
+                "        ::vn::Reader rd(out->data(), out->size());\n        {} v{{}};",
+                cty(r)
+            );
+            let _ = writeln!(
+                o,
+                "        if (!::vn::wire::Codec<{}>::dec(rd, v) || !rd.end()) return std::unexpected(::vn::Status{{VN_E_INVALID_ARGUMENT}});\n        return v;",
+                cty(r)
+            );
         }
     }
     let _ = writeln!(o, "    }}");
@@ -288,20 +498,40 @@ fn service(o: &mut String, api: &Api, iface: &Interface) -> Result<(), IdlError>
     let ns = ns_of(&iface.path);
     let hash = interface_hash(api, &iface.path)?;
     let funcs = Unit::functions(iface);
-    let _ = writeln!(o, "\n// -------------------------------------------------------------------------------------------------------------");
+    let _ = writeln!(
+        o,
+        "\n// -------------------------------------------------------------------------------------------------------------"
+    );
     let _ = writeln!(o, "// Service `{}`", iface.path);
-    let _ = writeln!(o, "// -------------------------------------------------------------------------------------------------------------");
+    let _ = writeln!(
+        o,
+        "// -------------------------------------------------------------------------------------------------------------"
+    );
     let _ = writeln!(o, "namespace {ns} {{");
     let _ = writeln!(o, "inline constexpr char kIface[] = \"{}\";", iface.path);
     let _ = writeln!(o, "inline constexpr char kSchemaHash[] = \"{hash}\";");
     for (n, f) in funcs.iter().enumerate() {
-        let _ = writeln!(o, "inline constexpr std::uint32_t kFn{} = {n};", type_name(&f.name));
+        let _ = writeln!(
+            o,
+            "inline constexpr std::uint32_t kFn{} = {n};",
+            type_name(&f.name)
+        );
     }
-    let _ = writeln!(o, "inline constexpr std::uint32_t kFnCount = {};", funcs.len());
+    let _ = writeln!(
+        o,
+        "inline constexpr std::uint32_t kFnCount = {};",
+        funcs.len()
+    );
     let _ = writeln!(o);
     docs(o, "", &iface.docs);
-    let _ = writeln!(o, "// Implement every method; complete each `reply` exactly once (now or later, from any thread).");
-    let _ = writeln!(o, "class Service {{\npublic:\n    virtual ~Service() = default;");
+    let _ = writeln!(
+        o,
+        "// Implement every method; complete each `reply` exactly once (now or later, from any thread)."
+    );
+    let _ = writeln!(
+        o,
+        "class Service {{\npublic:\n    virtual ~Service() = default;"
+    );
     for f in &funcs {
         docs(o, "    ", &f.docs);
         let tags = f.tags.canonical_sorted();
@@ -313,37 +543,86 @@ fn service(o: &mut String, api: &Api, iface: &Interface) -> Result<(), IdlError>
             let _ = write!(params, ", {} {}", cty(&p.ty), ident(&p.name));
         }
         let ret = f.result.as_ref().map_or("void".to_string(), cty);
-        let _ = writeln!(o, "    virtual void {}({params}, ::vn::Reply<{ret}> reply) = 0;", ident(&f.name));
+        let _ = writeln!(
+            o,
+            "    virtual void {}({params}, ::vn::Reply<{ret}> reply) = 0;",
+            ident(&f.name)
+        );
     }
     let _ = writeln!(o, "}};");
-    let _ = writeln!(o, "\n// The generated dispatcher: decodes the arguments of `fn_index` and calls the implementation.");
-    let _ = writeln!(o, "inline vn_status invoke(void* self, std::uint32_t fn_index, const vn_call_ctx* ctx, const std::uint8_t* args, std::size_t args_len, vn_completion done) noexcept {{");
-    let _ = writeln!(o, "    auto* impl = static_cast<Service*>(self);\n    if (impl == nullptr) return VN_E_INVALID_ARGUMENT;\n    try {{\n        ::vn::Reader r(args, args_len);\n        switch (fn_index) {{");
+    let _ = writeln!(
+        o,
+        "\n// The generated dispatcher: decodes the arguments of `fn_index` and calls the implementation."
+    );
+    let _ = writeln!(
+        o,
+        "inline vn_status invoke(void* self, std::uint32_t fn_index, const vn_call_ctx* ctx, const std::uint8_t* args, std::size_t args_len, vn_completion done) noexcept {{"
+    );
+    let _ = writeln!(
+        o,
+        "    auto* impl = static_cast<Service*>(self);\n    if (impl == nullptr) return VN_E_INVALID_ARGUMENT;\n    try {{\n        ::vn::Reader r(args, args_len);\n        switch (fn_index) {{"
+    );
     for (n, f) in funcs.iter().enumerate() {
         let _ = writeln!(o, "        case {n}: {{");
         let mut pass = String::from("::vn::CallCtx::from(ctx)");
         for p in &f.params {
             let local = format!("p_{}", ident(&p.name));
             let _ = writeln!(o, "            {} {local}{{}};", cty(&p.ty));
-            let _ = writeln!(o, "            if (!::vn::wire::Codec<{}>::dec(r, {local})) return VN_E_INVALID_ARGUMENT;", cty(&p.ty));
+            let _ = writeln!(
+                o,
+                "            if (!::vn::wire::Codec<{}>::dec(r, {local})) return VN_E_INVALID_ARGUMENT;",
+                cty(&p.ty)
+            );
             let _ = write!(pass, ", std::move({local})");
         }
         let ret = f.result.as_ref().map_or("void".to_string(), cty);
         let _ = writeln!(o, "            if (!r.end()) return VN_E_INVALID_ARGUMENT;");
-        let _ = writeln!(o, "            impl->{}({pass}, ::vn::Reply<{ret}>(done));\n            return VN_OK;\n        }}", ident(&f.name));
+        let _ = writeln!(
+            o,
+            "            impl->{}({pass}, ::vn::Reply<{ret}>(done));\n            return VN_OK;\n        }}",
+            ident(&f.name)
+        );
     }
-    let _ = writeln!(o, "        default:\n            return VN_E_NOT_FOUND;\n        }}\n    }} catch (...) {{\n        return VN_E_PANIC;\n    }}\n}}");
-    let _ = writeln!(o, "\n// The table entry for `impl` (which must outlive the plugin).");
-    let _ = writeln!(o, "inline vn_service_v1 make_service(Service& impl) noexcept {{");
-    let names_list: Vec<String> = funcs.iter().map(|f| format!("vn_str{{\"{}\", {}}}", f.name, f.name.len())).collect();
+    let _ = writeln!(
+        o,
+        "        default:\n            return VN_E_NOT_FOUND;\n        }}\n    }} catch (...) {{\n        return VN_E_PANIC;\n    }}\n}}"
+    );
+    let _ = writeln!(
+        o,
+        "\n// The table entry for `impl` (which must outlive the plugin)."
+    );
+    let _ = writeln!(
+        o,
+        "inline vn_service_v1 make_service(Service& impl) noexcept {{"
+    );
+    let names_list: Vec<String> = funcs
+        .iter()
+        .map(|f| format!("vn_str{{\"{}\", {}}}", f.name, f.name.len()))
+        .collect();
     if names_list.is_empty() {
-        let _ = writeln!(o, "    static const vn_str names[] = {{vn_str{{\"\", 0}}}};");
+        let _ = writeln!(
+            o,
+            "    static const vn_str names[] = {{vn_str{{\"\", 0}}}};"
+        );
     } else {
-        let _ = writeln!(o, "    static const vn_str names[] = {{{}}};", names_list.join(", "));
+        let _ = writeln!(
+            o,
+            "    static const vn_str names[] = {{{}}};",
+            names_list.join(", ")
+        );
     }
-    let _ = writeln!(o, "    vn_service_v1 s{{}};\n    s.struct_size = static_cast<std::uint32_t>(sizeof(vn_service_v1));\n    s.fn_count = kFnCount;");
-    let _ = writeln!(o, "    s.iface = vn_str{{kIface, sizeof(kIface) - 1}};\n    s.schema_hash = vn_str{{kSchemaHash, sizeof(kSchemaHash) - 1}};");
-    let _ = writeln!(o, "    s.fn_names = names;\n    s.self = &impl;\n    s.invoke = &invoke;\n    return s;\n}}");
+    let _ = writeln!(
+        o,
+        "    vn_service_v1 s{{}};\n    s.struct_size = static_cast<std::uint32_t>(sizeof(vn_service_v1));\n    s.fn_count = kFnCount;"
+    );
+    let _ = writeln!(
+        o,
+        "    s.iface = vn_str{{kIface, sizeof(kIface) - 1}};\n    s.schema_hash = vn_str{{kSchemaHash, sizeof(kSchemaHash) - 1}};"
+    );
+    let _ = writeln!(
+        o,
+        "    s.fn_names = names;\n    s.self = &impl;\n    s.invoke = &invoke;\n    return s;\n}}"
+    );
     let _ = writeln!(o, "}} // namespace {ns}");
     Ok(())
 }
@@ -356,7 +635,10 @@ pub fn header(unit: &Unit<'_>, api: &Api) -> Result<String, IdlError> {
     for l in header_lines(&format!(
         "C++23 plugin bindings (ABI {ABI_MAJOR}.{ABI_MINOR}) for `{}{}`.",
         unit.package,
-        unit.version.as_deref().map(|v| format!("@{v}")).unwrap_or_default()
+        unit.version
+            .as_deref()
+            .map(|v| format!("@{v}"))
+            .unwrap_or_default()
     )) {
         let _ = writeln!(o, "// {l}");
     }
@@ -366,7 +648,11 @@ pub fn header(unit: &Unit<'_>, api: &Api) -> Result<String, IdlError> {
         let _ = writeln!(o, "#pragma once\n\n#include \"vn_plugin.h\"\n");
         o.push_str(RUNTIME);
     } else {
-        let _ = writeln!(o, "// Plugin bindings of the owner package `{}`: types, codecs and one abstract class per service.", unit.package);
+        let _ = writeln!(
+            o,
+            "// Plugin bindings of the owner package `{}`: types, codecs and one abstract class per service.",
+            unit.package
+        );
         let _ = writeln!(o, "#pragma once\n\n#include \"vn_plugin.hpp\"");
     }
     for (i, t) in &unit.types {
@@ -379,8 +665,12 @@ pub fn header(unit: &Unit<'_>, api: &Api) -> Result<String, IdlError> {
     for s in &unit.services {
         service(&mut o, api, s)?;
     }
-    if o.bytes().any(|b| !(b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b))) {
-        return Err(IdlError::Limit(format!("{stem}.hpp would contain non-ASCII bytes")));
+    if o.bytes()
+        .any(|b| !(b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b)))
+    {
+        return Err(IdlError::Limit(format!(
+            "{stem}.hpp would contain non-ASCII bytes"
+        )));
     }
     Ok(o)
 }

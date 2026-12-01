@@ -162,11 +162,7 @@ const RELOAD_CLIENT: u64 = 10;
 
 /// Copies `example`, optionally replaces `edit.0` by `edit.1` in its sim entry (a behaviour change for a reload), and
 /// builds it into `out` with the real `vn build`. `Err` if the text to replace is not in the source.
-fn build_variant(
-    example: &str,
-    out: &Path,
-    edit: Option<(&str, &str)>,
-) -> Result<String, String> {
+fn build_variant(example: &str, out: &Path, edit: Option<(&str, &str)>) -> Result<String, String> {
     let vn = vn_binary().unwrap_or_else(|e| panic!("BLOCKED: {e}"));
     let src = tempfile::tempdir().unwrap();
     let dst = src.path().join(example);
@@ -368,7 +364,10 @@ fn binary_examples_run_on_both_sides_in_vn_server_and_reload_under_one_second() 
             if out.code == Some(0) {
                 Ok(out.output)
             } else {
-                Err(format!("vn-mock-client after the reload exit {:?}", out.code))
+                Err(format!(
+                    "vn-mock-client after the reload exit {:?}",
+                    out.code
+                ))
             }
         }
     };

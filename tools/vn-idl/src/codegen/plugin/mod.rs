@@ -118,8 +118,17 @@ pub fn framework_unit(api: &Api) -> Result<Unit<'_>, IdlError> {
             .ok_or_else(|| IdlError::Resolve(format!("{path} is not in the API")))?;
         services.push(i);
     }
-    let version = index.package_of(FRAMEWORK_PLUGIN_IFACES[0]).and_then(|p| p.version.clone());
-    build_unit(index, "vn_plugin".to_string(), "vn:connect".to_string(), version, services)
+    let version = FRAMEWORK_PLUGIN_IFACES
+        .first()
+        .and_then(|path| index.package_of(path))
+        .and_then(|p| p.version.clone());
+    build_unit(
+        index,
+        "vn_plugin".to_string(),
+        "vn:connect".to_string(),
+        version,
+        services,
+    )
 }
 
 /// The unit of an owner plugin package: every `@vn plugin-service` interface of `package`.
@@ -139,7 +148,13 @@ pub fn package_unit<'a>(api: &'a Api, package: &str) -> Result<Unit<'a>, IdlErro
     }
     let name = crate::names::package_module_id(package);
     let version = p.version.clone();
-    let mut unit = build_unit(Index::new(api), name, package.to_string(), version, services)?;
+    let mut unit = build_unit(
+        Index::new(api),
+        name,
+        package.to_string(),
+        version,
+        services,
+    )?;
     if let Ok(fw) = framework_unit(api) {
         unit.framework_types = fw
             .types
@@ -210,7 +225,10 @@ fn build_unit<'a>(
     }
     let mut host_resources = Vec::new();
     for r in &host {
-        if let Some((i, t)) = types.iter().find(|(i, t)| i.path == r.iface && t.name == r.name) {
+        if let Some((i, t)) = types
+            .iter()
+            .find(|(i, t)| i.path == r.iface && t.name == r.name)
+        {
             host_resources.push((*i, *t));
         }
     }
@@ -388,7 +406,13 @@ fn fn_line(word: &str, f: &Function) -> String {
         if n > 0 {
             s.push_str(", ");
         }
-        let _ = write!(s, "{}: {} [{}]", p.name, p.ty.canonical(), p.tags.canonical_sorted());
+        let _ = write!(
+            s,
+            "{}: {} [{}]",
+            p.name,
+            p.ty.canonical(),
+            p.tags.canonical_sorted()
+        );
     }
     s.push(')');
     if let Some(r) = &f.result {
@@ -457,7 +481,10 @@ pub fn generate_with(
         let unit = framework_unit(api)?;
         files.push(("c/vn_plugin.h".to_string(), c::header(&unit, api)?));
         files.push(("cpp/vn_plugin.hpp".to_string(), cpp::header(&unit, api)?));
-        files.push(("rust/vn_connect.rs".to_string(), rust::module(&unit, api, rt_path)?));
+        files.push((
+            "rust/vn_connect.rs".to_string(),
+            rust::module(&unit, api, rt_path)?,
+        ));
         let krate = rust_crate.unwrap_or("plugin");
         files.extend(
             fuzz::harnesses(&unit, api, krate)?
@@ -468,10 +495,22 @@ pub fn generate_with(
     for pkg in plugin_packages(api) {
         let unit = package_unit(api, &pkg)?;
         let id = unit.name.clone();
-        files.push((format!("c/{}.h", c::file_stem(&unit)), c::header(&unit, api)?));
-        files.push((format!("cpp/{}.hpp", c::file_stem(&unit)), cpp::header(&unit, api)?));
-        files.push((format!("rust/{}.rs", c::file_stem(&unit)), rust::module(&unit, api, rt_path)?));
-        let krate = rust_crate.map_or_else(|| format!("{}_plugin", crate::names::snake(&id)), str::to_string);
+        files.push((
+            format!("c/{}.h", c::file_stem(&unit)),
+            c::header(&unit, api)?,
+        ));
+        files.push((
+            format!("cpp/{}.hpp", c::file_stem(&unit)),
+            cpp::header(&unit, api)?,
+        ));
+        files.push((
+            format!("rust/{}.rs", c::file_stem(&unit)),
+            rust::module(&unit, api, rt_path)?,
+        ));
+        let krate = rust_crate.map_or_else(
+            || format!("{}_plugin", crate::names::snake(&id)),
+            str::to_string,
+        );
         files.extend(
             fuzz::harnesses(&unit, api, &krate)?
                 .into_iter()
@@ -489,7 +528,10 @@ pub fn checked_in(api: &Api) -> Result<Vec<(String, String)>, IdlError> {
     Ok(vec![
         ("abi/vn_plugin.h".to_string(), c::header(&unit, api)?),
         ("abi/vn_plugin.hpp".to_string(), cpp::header(&unit, api)?),
-        ("runtime/vn-plugin-sdk/src/connect.rs".to_string(), rust::module(&unit, api, "crate::rt")?),
+        (
+            "runtime/vn-plugin-sdk/src/connect.rs".to_string(),
+            rust::module(&unit, api, "crate::rt")?,
+        ),
     ])
 }
 
@@ -550,44 +592,61 @@ interface svc {
             .api;
         for (rel, text) in checked_in(&api).unwrap() {
             let disk = std::fs::read_to_string(root.join(&rel)).unwrap();
-            assert!(disk == text, "{rel} is stale: run `vn-idl plugin sdk/api --abi-root .`");
+            assert!(
+                disk == text,
+                "{rel} is stale: run `vn-idl plugin sdk/api --abi-root .`"
+            );
         }
     }
 
     /// The plugin templates' checked-in generated files (C/C++ bindings, fuzz harnesses and corpus) match their WIT
     /// (see their README.md). The Rust template's bindings are generated by its build.rs and are not checked in.
     #[test]
-    #[ignore = "pending: the template files were not generated yet (no shell when written, wave 4); generate them per \
-                the templates' README.md, then remove this attribute"]
     fn plugin_templates_are_fresh() {
         let root = repo();
         let sdk = root.join("sdk/api");
         for tpl in ["plugin-rust", "plugin-cpp"] {
             let base = format!("sdk/templates/{tpl}");
             let wit = root.join(&base).join("wit");
-            let api = crate::load_dirs(&[(sdk.as_path(), "sdk/api", true), (wit.as_path(), "wit", false)])
-                .unwrap()
-                .api;
+            let api = crate::load_dirs(&[
+                (sdk.as_path(), "sdk/api", true),
+                (wit.as_path(), "wit", false),
+            ])
+            .unwrap()
+            .api;
             let files = generate(&api, "::vn_plugin_sdk::rt").unwrap();
             let mut checked = 0;
             for (rel, text) in &files {
                 let dest = match (tpl, rel.as_str()) {
                     ("plugin-rust", r) => r
                         .strip_prefix("fuzz/acme-garage/rust/")
+                        .or_else(|| r.strip_prefix("fuzz/acme-garage/"))
+                        .filter(|f| !f.starts_with("cpp/"))
                         .map(|f| format!("{base}/fuzz/{f}")),
-                    ("plugin-cpp", "c/acme_garage.h" | "cpp/acme_garage.hpp") => Some(format!("{base}/gen/{rel}")),
-                    ("plugin-cpp", r) if r.starts_with("fuzz/acme-garage/cpp/") || r.starts_with("fuzz/acme-garage/corpus/") => {
+                    ("plugin-cpp", "c/acme_garage.h" | "cpp/acme_garage.hpp") => {
+                        Some(format!("{base}/gen/{rel}"))
+                    }
+                    ("plugin-cpp", r)
+                        if r.starts_with("fuzz/acme-garage/cpp/")
+                            || r.starts_with("fuzz/acme-garage/corpus/") =>
+                    {
                         Some(format!("{base}/gen/{r}"))
                     }
                     _ => None,
                 };
                 if let Some(dest) = dest {
                     let disk = std::fs::read_to_string(root.join(&dest)).unwrap_or_default();
-                    assert!(disk == *text, "{dest} is stale: regenerate it (see {base}/README.md)");
+                    assert!(
+                        disk == *text,
+                        "{dest} is stale: regenerate it (see {base}/README.md)"
+                    );
                     checked += 1;
                 }
             }
-            assert!(checked >= 3, "{tpl}: only {checked} generated files checked");
+            assert!(
+                checked >= 3,
+                "{tpl}: only {checked} generated files checked"
+            );
         }
     }
 

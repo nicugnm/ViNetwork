@@ -6,7 +6,7 @@
 //! |---|---|---|
 //! | `hostile_client_fuzz_smoke_is_clean` | "hostile-client fuzz clean": every parser a hostile client reaches (FZ-1 VNP payloads, FZ-2 the netcode handshake, FZ-3 REBIND and path validation, FZ-4 relay admission) | `fuzz/run-smoke.sh` (cargo-fuzz, nightly; the security engineer's targets) |
 //! | `hostile_world_fuzz_smoke_is_clean` | the client's side of TMR-4 (a hostile world against the player's PC): FZ-22 client stream decoders | the same |
-//! | `every_target_fuzz_smoke_is_clean_and_every_committed_reproducer_replays` | the M1 fuzz smoke: all 13 targets, every committed reproducer replayed first (W3secu-7) | the same |
+//! | `every_target_fuzz_smoke_is_clean_and_every_committed_reproducer_replays` | the M1 fuzz smoke: all 14 targets, every committed reproducer replayed first (W3secu-7) | the same |
 //!
 //! Every fuzz test also asserts that `run-smoke.sh` replayed the committed reproducers of its targets and that none
 //! regressed.
@@ -159,6 +159,7 @@ const ALL_FUZZ_TARGETS: &[&str] = &[
     "fz13_crash_ring",
     "fz21_client_assets",
     "fz22_client_stream",
+    "fz24_backup_archive",
     "fz25_control_pipe",
     "fz26_mgmt",
     "fz27_checkpoint",

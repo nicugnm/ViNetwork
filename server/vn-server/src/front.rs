@@ -373,7 +373,11 @@ impl LaneUpstream {
     }
 
     /// One request; waits at most `wait` plus a slack for `auth`'s answer.
-    pub async fn call(&self, call: FrontCall, wait: Duration) -> Result<FrontAnswer, UpstreamError> {
+    pub async fn call(
+        &self,
+        call: FrontCall,
+        wait: Duration,
+    ) -> Result<FrontAnswer, UpstreamError> {
         let Some((generation, tx)) = self
             .s
             .tx
@@ -386,7 +390,11 @@ impl LaneUpstream {
         let id = self.s.next_id.fetch_add(1, Ordering::Relaxed);
         let (w, r) = oneshot::channel();
         {
-            let mut p = self.s.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut p = self
+                .s
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if p.len() >= MAX_LANE_CALLS {
                 return Err(unavailable("auth busy"));
             }
@@ -453,7 +461,10 @@ impl AuthUpstream for LaneUpstream {
     ) -> BoxFuture<'_, Result<JoinReply, UpstreamError>> {
         Box::pin(async move {
             let wait = wait.min(crate::lane::MAX_WAIT);
-            join_reply(self.call(FrontCall::join(meta.peer, &req, wait), wait).await?)
+            join_reply(
+                self.call(FrontCall::join(meta.peer, &req, wait), wait)
+                    .await?,
+            )
         })
     }
 
@@ -506,6 +517,8 @@ pub struct JoinBuild<'a> {
     pub hooks: OwnerHooks,
     /// The connect-token key kept for this world boot (see [`child_api`]); `None`: a fresh one.
     pub token_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    /// SessionIds start above this (a restore's floor, `crate::backup::session_floor`; 0: none).
+    pub session_floor: u64,
 }
 
 /// Builds `auth`'s `JoinService` with the world's providers and its `FrontApi`.
@@ -552,7 +565,7 @@ pub fn join_service(b: JoinBuild<'_>) -> anyhow::Result<(Arc<JoinService>, Arc<F
         addresses: Arc::new(vn_auth::join::StaticAddresses(vec![(b.edge, b.edge)])),
         hook: b.hooks.request,
         waitlist_hook: b.hooks.waitlist,
-        session_floor: SESSION_FLOOR,
+        session_floor: SESSION_FLOOR.max(b.session_floor),
     };
     let cfg = JoinConfig::new(b.world, profile);
     let join = match &b.token_key {
@@ -575,7 +588,10 @@ fn token_key_file(boot: u64) -> String {
 /// the key the running edge accepts (vn-net cannot change keys at run time) while every world start still gets a
 /// fresh key (contracts §5.7).
 #[cfg(unix)]
-pub fn child_api(world_dir: &Path, spec: &crate::child::ChildSpec) -> anyhow::Result<Option<Arc<FrontApi>>> {
+pub fn child_api(
+    world_dir: &Path,
+    spec: &crate::child::ChildSpec,
+) -> anyhow::Result<Option<Arc<FrontApi>>> {
     let Some(f) = &spec.front else {
         return Ok(None);
     };
@@ -613,6 +629,7 @@ pub fn child_api(world_dir: &Path, spec: &crate::child::ChildSpec) -> anyhow::Re
         edge,
         hooks: OwnerHooks::default(),
         token_key: Some(token_key),
+        session_floor: crate::backup::session_floor(world_dir),
     })?;
     tracing::info!(providers = ?f.identity, "auth: join service ready for the front child");
     Ok(Some(api))
@@ -761,6 +778,7 @@ pub async fn start(s: FrontStart<'_>) -> anyhow::Result<RunningFront> {
         edge: s.edge,
         hooks: s.hooks,
         token_key: None,
+        session_floor: crate::backup::session_floor(s.world_dir),
     })?;
     let listener = tokio::net::TcpListener::bind(s.bind).await?;
     let served = serve(
@@ -807,13 +825,22 @@ mod tests {
         let up = LaneUpstream::new();
         let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         // No lane: unavailable at once.
-        assert!(up.call(FrontCall::Nonce { peer, resume: false }, Duration::ZERO).await.is_err());
+        assert!(
+            up.call(
+                FrontCall::Nonce {
+                    peer,
+                    resume: false
+                },
+                Duration::ZERO
+            )
+            .await
+            .is_err()
+        );
         let (front_end, mut auth_end) = crate::lane::mem_pair();
         up.attach(front_end);
         let u2 = up.clone();
-        let task = tokio::spawn(async move {
-            u2.nonce(ForwardMeta { peer }, NonceKind::Join).await
-        });
+        let task =
+            tokio::spawn(async move { u2.nonce(ForwardMeta { peer }, NonceKind::Join).await });
         let Some(LaneMsg::Call { id, call }) = auth_end.rx.recv().await else {
             panic!("no call");
         };
@@ -841,9 +868,8 @@ mod tests {
         assert_eq!(up.pending(), 0);
         // A request whose lane closes fails (no 25 s wait).
         let u3 = up.clone();
-        let task = tokio::spawn(async move {
-            u3.nonce(ForwardMeta { peer }, NonceKind::Resume).await
-        });
+        let task =
+            tokio::spawn(async move { u3.nonce(ForwardMeta { peer }, NonceKind::Resume).await });
         let _ = auth_end.rx.recv().await;
         drop(auth_end);
         let r = tokio::time::timeout(Duration::from_secs(2), task)
@@ -853,6 +879,12 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(up.pending(), 0);
         // Wrong answer kinds are refused, never mis-mapped.
-        assert!(join_reply(FrontAnswer::Nonce { value: vec![], expires_ms: 0 }).is_err());
+        assert!(
+            join_reply(FrontAnswer::Nonce {
+                value: vec![],
+                expires_ms: 0
+            })
+            .is_err()
+        );
     }
 }

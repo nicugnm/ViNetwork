@@ -29,53 +29,88 @@
 //!   [`PluginHost::reset`]. Deadlines are enforced by the host on the monotonic clock.
 //! - **In-process** ([`Isolation::InProcess`]): an explicit per-plugin opt-in, refused for plugins that declare
 //!   secrets, egress or `net.direct`, logged as a warning and labelled "full trust" in [`PluginInfo`].
+//! - **Never blocks a caller on a plugin process**: frames to a worker go through a byte-bounded outbox and one writer
+//!   thread; a worker that stops reading gets its calls refused (`VN_E_LIMIT`) and is killed by the watchdog.
+//! - **Caller context**: a CallId and idempotency key are filled in when missing (retries keep them), a resource's
+//!   side must be `sim` or `service`, context strings are capped, and resources never reach `vn:*` interfaces.
 //!
 //! ## Role API (for vn-server)
 //!
-//! ```ignore
+//! ```text
 //! let host = PluginHost::builder(pinned_ir)                    // vn_idl::ir::Api: plugin WIT + sdk/api
 //!     .spawner(Arc::new(sandboxed_spawner))                     // impl Spawner: the I5-hardened `plugin-N` child
 //!     .host_functions(Arc::new(host_fns))                       // impl HostFunctions: declared host calls
 //!     .gatekeeper(Arc::new(gate))                               // impl Gatekeeper: P4 fences, P6 receipts
 //!     .grants(grants)                                           // Grants::grant_all(resource, world caps)
+//!     .limits(Limits::default())                                // timers and caps, all [INVENTED], tunable
 //!     .plugin(PluginSpec { manifest, path, sha256, deps, isolation, group })
 //!     .build()?;                                                // ConfigError on a bad configuration
-//! let states = host.start();                                    // [(id, PluginStatus)]
+//! let states = host.start();                                    // [(id, PluginStatus)], final for this start
 //! let handle = host.call(CallRequest { caller: Caller::Resource("shop".into()), plugin: "acme-bank".into(),
 //!     iface: "acme:bank/shop".into(), func: "buy".into(), ctx, args, receipt, deadline: None });
 //! let result: Result<Vec<u8>, CallError> = handle.await;        // or handle.wait() on a thread
+//! host.set_grants(new_grants);                                  // world config reload
 //! host.plugins();                                               // monitor rows (`vn admin top`)
 //! host.reset("acme-bank");                                      // after a crash loop
 //! host.shutdown();                                              // also on drop
 //! ```
 //!
+//! `start` may be called from any thread (also one that exits right after): every worker is spawned from its group's
+//! long-lived supervisor thread, because the worker's `PR_SET_PDEATHSIG` follows the spawning *thread*. `call`
+//! never blocks on an isolated plugin; an in-process plugin's `invoke` runs on the calling thread.
+//!
 //! The worker child is the `vn-plugin-worker` binary of this crate, or any process that calls
 //! [`worker::run`] with the socket (vn-server's child mode). [`CommandSpawner`] starts the binary without a
-//! sandbox (development and tests); production passes a [`Spawner`] that applies the child sandbox.
+//! sandbox (development and tests); production passes a [`Spawner`] that applies the child sandbox. The sandbox must
+//! leave the child `/proc/self/fd` (the loader opens the sealed images through it) and the socket descriptor.
+//!
+//! ## Platforms
+//!
+//! The plugin host is **Linux only** (the server target, ADR-0001): it needs `memfd_create` with seals,
+//! `SCM_RIGHTS`, `PR_SET_PDEATHSIG` and `dlopen` through `/proc/self/fd`. On other targets the crate still compiles
+//! (so the workspace builds everywhere) but exports only the portable configuration and call-result types
+//! ([`config`], [`handle`]) and [`SUPPORTED`] = `false`; the worker binary exits with an error. Windows loading
+//! (ADR-0001 §2: deny-write share mode, hash through the handle, `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR`) is not built.
 //!
 //! ## Not here yet
 //!
 //! Windows loading, manifest signature (DSSE) and SBOM checks, `LoadConfig` delivery of the data and secrets
-//! directories, a real receipt verifier and lease admission behind [`Gatekeeper`], and vn-server wiring.
+//! directories, a real receipt verifier and lease admission behind `Gatekeeper`, and vn-server wiring.
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
 )]
 #![warn(missing_docs)]
+// Off Linux only the portable types are built; the host-side helpers they carry for the host go unused there.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+/// True where the plugin host is implemented (Linux).
+pub const SUPPORTED: bool = cfg!(target_os = "linux");
+
+#[cfg(target_os = "linux")]
 pub mod chan;
 pub mod config;
 pub mod handle;
+#[cfg(target_os = "linux")]
 pub mod host;
+#[cfg(target_os = "linux")]
 pub mod image;
+#[cfg(target_os = "linux")]
 pub mod table;
+#[cfg(target_os = "linux")]
 pub mod worker;
 
 pub use config::{ConfigError, Dependency, Grant, Grants, Isolation, Limits, Manifest, PluginSpec};
 pub use handle::{CallError, CallHandle, CallResult, Failure};
+#[cfg(target_os = "linux")]
 pub use host::{
-    Builder, CallRequest, Caller, CommandSpawner, FailClosed, Gatekeeper, HostFunctions, NoHostFunctions, PluginHost,
-    PluginInfo, PluginStatus, Spawner, WorkerProcess,
+    Builder, CallRequest, Caller, CommandSpawner, FailClosed, Gatekeeper, HostFunctions,
+    NoHostFunctions, PluginHost, PluginInfo, PluginStatus, Spawner, WorkerProcess,
 };
 pub use vn_plugin::abi::Status;
 pub use vn_plugin::ipc::{AttestedWire, CallCtxWire};

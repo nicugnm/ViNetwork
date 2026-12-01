@@ -248,6 +248,8 @@ pub struct GatewayStats {
     pub inputs_buffered: u64,
     /// Buffered inputs that expired.
     pub inputs_expired: u64,
+    /// Buffered owner records superseded by a newer one of the same entity during a gap.
+    pub owner_superseded: u64,
     /// Frames built.
     pub frames: u64,
     /// Panics contained.
@@ -1368,6 +1370,22 @@ impl Gateway {
             None => {
                 // Authority unknown (gap): buffer ≤2 s while the fetch resolves it.
                 self.stats.inputs_buffered = self.stats.inputs_buffered.saturating_add(1);
+                // An owner record is the entity's whole state: a newer one supersedes a buffered older one. Only the
+                // newest is kept, so the end of a gap (e.g. Cells recovered after a cell-manager or store restart)
+                // delivers one record per entity, not a 2 s burst that the recovered entity's fresh send clock
+                // counts as a flood (`D8.rate` against an honest client, W3code-3).
+                if let ItemKind::Owner { entity: e, .. } = &kind {
+                    let e = *e;
+                    let before = s.pending.len();
+                    s.pending.retain(
+                        |p| !matches!(&p.kind, ItemKind::Owner { entity, .. } if *entity == e),
+                    );
+                    let superseded = before.saturating_sub(s.pending.len());
+                    self.stats.owner_superseded = self
+                        .stats
+                        .owner_superseded
+                        .saturating_add(u64::try_from(superseded).unwrap_or(u64::MAX));
+                }
                 if s.pending.len() >= self.cfg.pending_max {
                     let _ = s.pending.pop_front();
                     self.stats.inputs_expired = self.stats.inputs_expired.saturating_add(1);

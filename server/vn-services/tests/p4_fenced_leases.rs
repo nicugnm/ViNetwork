@@ -226,8 +226,12 @@ fn granted(a: Answer) -> FencedLease {
 // ---- conformance --------------------------------------------------------------------------------------------------
 
 /// Contracts P4 conformance: a holder forced across two Spaces attempts the same fenced operation from both under
-/// chaos (lost replies and retries, late journal writes, authority failovers, partial placer moves), and exactly one
-/// succeeds: the copy in the active Space.
+/// chaos, and exactly one succeeds: the copy in the active Space. The chaos per seed: lost replies and retries under
+/// one idempotency key, authority failovers (a fresh incarnation rebuilt from the journal at the next partition
+/// epoch), time passing, a partial placer move, and the half left behind trying to take the lease over (a fresh
+/// acquire) or to present a forged next epoch. Journal timing (writes in flight, refused, lost) is covered by
+/// `p4_mutations_of_one_key_are_linearized_behind_the_journal`, `p4_a_refused_journal_write_stops_the_partition` and
+/// `p4_epochs_never_repeat_across_failovers_and_a_stale_authority_cannot_commit`.
 #[test]
 fn p4_split_holder_exactly_one_fenced_operation_succeeds_under_chaos() {
     let mut successes_by_space = HashMap::new();
@@ -267,6 +271,39 @@ fn p4_split_holder_exactly_one_fenced_operation_succeeds_under_chaos() {
             }
             if rng.chance(20) {
                 w.advance(rng.next() % 2_000);
+            }
+            if rng.chance(15) {
+                // The half left behind tries to take the lease over with a fresh acquire: never a second lease.
+                let takeover = w.acquire(
+                    &k,
+                    Actor {
+                        entity: p2,
+                        space: b,
+                    },
+                    Holder::Scene { members: vec![p2] },
+                    call(2, rng.next() % 1_000_000),
+                );
+                assert!(
+                    matches!(takeover, Answer::Denied { .. }),
+                    "seed {seed}: the other half got {takeover:?}"
+                );
+            }
+            if rng.chance(15) {
+                // ... or presents a forged next epoch: refused, no effect.
+                let forged = FencedLease {
+                    epoch: FenceEpoch::new(lease.epoch.get() + 1),
+                    ..lease.clone()
+                };
+                let r = rx.fenced_op(
+                    &mut w,
+                    &forged,
+                    Actor {
+                        entity: p2,
+                        space: b,
+                    },
+                    "collect",
+                );
+                assert_eq!(r, Err(Admission::Stale), "seed {seed}");
             }
             let r = rx.fenced_op(
                 &mut w,

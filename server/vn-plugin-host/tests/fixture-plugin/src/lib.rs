@@ -30,9 +30,60 @@ fn decode_one<T: Wire>(args: &[u8]) -> Option<T> {
     Some(v)
 }
 
+/// `ctx-view` (a record encodes as its fields in order: the tuple form).
+type CtxView = (String, String, u32, u32, u32);
+
+fn view(ctx: &Ctx) -> CtxView {
+    let side = match ctx.side {
+        rt::Side::Client => 0,
+        rt::Side::Sim => 1,
+        rt::Side::Service => 2,
+        rt::Side::Framework => vn_plugin_sdk::abi::side::FRAMEWORK,
+        rt::Side::Other(v) => v,
+    };
+    (
+        ctx.call_id.clone(),
+        ctx.idem.clone(),
+        side,
+        ctx.deadline_ms,
+        ctx.attempt,
+    )
+}
+
+/// Writes bytes that are not a frame on the worker's IPC socket (a hostile worker).
+#[cfg(unix)]
+fn garbage() {
+    let junk = [
+        0x10u8, 0, 0, 0, 0xEE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    let fd = std::env::var("VN_PLUGIN_WORKER_FD")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .unwrap_or(3);
+    // SAFETY: a test plugin deliberately writing to its worker's socket descriptor; `junk` is valid for reads of its
+    // length.
+    let _ = unsafe { libc::write(fd, junk.as_ptr().cast(), junk.len()) };
+}
+
+#[cfg(not(unix))]
+fn garbage() {}
+
+/// Stops the whole process; it continues only on SIGCONT (the host kills it instead).
+#[cfg(unix)]
+fn freeze() {
+    // SAFETY: raise only signals this process.
+    let _ = unsafe { libc::raise(libc::SIGSTOP) };
+}
+
+#[cfg(not(unix))]
+fn freeze() {}
+
 impl rt::Dispatch for Probe {
     fn invoke(&self, fn_index: u32, ctx: Ctx, args: &[u8], done: Completion) -> Status {
-        let Some(name) = FUNCTIONS.get(usize::try_from(fn_index).unwrap_or(usize::MAX)).copied() else {
+        let Some(name) = FUNCTIONS
+            .get(usize::try_from(fn_index).unwrap_or(usize::MAX))
+            .copied()
+        else {
             done.cancel();
             return Status::NOT_FOUND;
         };
@@ -68,17 +119,32 @@ impl rt::Dispatch for Probe {
                 Reply::<i32>::new(done).send(st);
             }
             "garbage" => {
-                let junk = [0x10u8, 0, 0, 0, 0xEE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-                let fd = std::env::var("VN_PLUGIN_WORKER_FD")
-                    .ok()
-                    .and_then(|v| v.parse::<i32>().ok())
-                    .unwrap_or(3);
-                // SAFETY: a test plugin deliberately writing to its worker's socket descriptor; `junk` is valid
-                // for reads of its length.
-                let _ = unsafe { libc::write(fd, junk.as_ptr().cast(), junk.len()) };
+                garbage();
                 Reply::<u32>::new(done).send(1);
             }
             "count" => Reply::<u32>::new(done).send(COUNT.load(Ordering::SeqCst)),
+            "ctx-echo" => Reply::<CtxView>::new(done).send(view(&ctx)),
+            "crash-once" => {
+                if ctx.attempt == 0 {
+                    std::process::abort();
+                }
+                Reply::<CtxView>::new(done).send(view(&ctx));
+            }
+            "complete-then-fail" => {
+                Reply::<u32>::new(done).send(7);
+                return Status::INVALID;
+            }
+            "freeze" => {
+                freeze();
+                Reply::<u32>::new(done).send(0);
+            }
+            "sink" => {
+                let Some(data) = decode_one::<Vec<u8>>(args) else {
+                    done.cancel();
+                    return Status::INVALID;
+                };
+                Reply::<u32>::new(done).send(u32::try_from(data.len()).unwrap_or(u32::MAX));
+            }
             _ => {
                 done.cancel();
                 return Status::NOT_FOUND;

@@ -31,8 +31,9 @@ macro_rules! wire_struct {
 
 /// Implements [`vn_types::Versioned`], [`crate::authz::Routed`] and (for requests) [`crate::msg::Request`].
 ///
-/// Every catalogue type is at schema version 1. There was no version 0, so the N−1 window of B1 is empty until a
-/// type's first bump; that bump MUST add an explicit decoder for version 1 and a test for it.
+/// Every catalogue type is at schema version 1 except those declared `Name v2(decode_v1) { .. }` (today
+/// `HeartbeatAck`, ADR-0012). There was no version 0, so the N−1 window of B1 is empty until a type's first bump;
+/// that bump MUST add an explicit decoder for version 1 and a test for it.
 macro_rules! bus_message {
     (
         $name:ident {
@@ -65,6 +66,61 @@ macro_rules! bus_message {
                     });
                 }
                 <Self as vn_types::Decode<'_>>::decode(r)
+            }
+        }
+
+        impl $crate::authz::Routed for $name {
+            const RULE: $crate::authz::Rule = $crate::authz::Rule {
+                ty: vn_types::MessageType::new($ty),
+                name: stringify!($name),
+                plane: $crate::authz::Plane::$plane,
+                kind: bus_message!(@kind $kind $($resp)?),
+                senders: $from,
+                receivers: $to,
+                lease: bus_message!(@lease $lease),
+                stream: $crate::authz::StreamClass::$stream,
+                monotonic: $mono,
+                delivery: $crate::authz::Delivery::$deliv,
+                clause: $clause,
+            };
+        }
+
+        bus_message!(@request $name $kind $($resp)?);
+    };
+    // A type at schema version 2: version-2 bodies are its fields in order, version-1 bodies go to `$v1` (B1: readers
+    // accept N and N−1; the bump's explicit decoder for version 1).
+    (
+        $name:ident v2($v1:path) {
+            ty: $ty:literal,
+            max: $max:expr,
+            plane: $plane:ident,
+            kind: $kind:ident $(($resp:ty))?,
+            from: $from:expr,
+            to: $to:expr,
+            lease: $lease:ident,
+            stream: $stream:ident,
+            monotonic: $mono:literal,
+            delivery: $deliv:ident,
+            clause: $clause:literal $(,)?
+        }
+    ) => {
+        impl vn_types::Versioned for $name {
+            const TYPE: vn_types::MessageType = vn_types::MessageType::new($ty);
+            const VERSION: vn_types::SchemaVersion = vn_types::SchemaVersion::new(2);
+            const MAX_ENCODED_LEN: usize = $max;
+            fn decode_body(
+                version: vn_types::SchemaVersion,
+                r: &mut vn_types::Reader<'_>,
+            ) -> Result<Self, vn_types::DecodeError> {
+                match version.get() {
+                    2 => <Self as vn_types::Decode<'_>>::decode(r),
+                    1 => $v1(r),
+                    got => Err(vn_types::DecodeError::UnsupportedVersion {
+                        ty: $ty,
+                        got,
+                        current: 2,
+                    }),
+                }
             }
         }
 

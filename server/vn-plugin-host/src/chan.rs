@@ -32,7 +32,9 @@ fn cmsg_space(n: usize) -> usize {
     let align = core::mem::size_of::<usize>();
     let data = n.saturating_mul(core::mem::size_of::<RawFd>());
     let padded = data.saturating_add(align.saturating_sub(1)) & !(align.saturating_sub(1));
-    HDR_LEN.saturating_add(padded).min(core::mem::size_of::<Cmsg>())
+    HDR_LEN
+        .saturating_add(padded)
+        .min(core::mem::size_of::<Cmsg>())
 }
 
 fn zeroed_cmsg() -> Cmsg {
@@ -94,7 +96,10 @@ pub fn send(sock: &UnixStream, frame: &[u8], fds: &[BorrowedFd<'_>]) -> io::Resu
         return send_all(raw, frame);
     }
     if fds.len() > MAX_FDS || frame.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad descriptor message"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad descriptor message",
+        ));
     }
     let mut cm = zeroed_cmsg();
     let data_len = fds.len().saturating_mul(core::mem::size_of::<RawFd>());
@@ -178,7 +183,7 @@ impl Receiver {
     }
 
     /// The next whole frame body, or `Ok(None)` at end of stream.
-    pub fn next(&mut self) -> Result<Option<Vec<u8>>, RecvError> {
+    pub fn recv_frame(&mut self) -> Result<Option<Vec<u8>>, RecvError> {
         loop {
             match self.frames.next_frame() {
                 Ok(Some(f)) => return Ok(Some(f)),
@@ -191,7 +196,7 @@ impl Receiver {
         }
     }
 
-    /// Sets (or clears) the receive timeout; a timed-out [`Receiver::next`] fails with `WouldBlock`/`TimedOut`.
+    /// Sets (or clears) the receive timeout; a timed-out [`Receiver::recv_frame`] fails with `WouldBlock`/`TimedOut`.
     pub fn set_timeout(&self, t: Option<std::time::Duration>) -> io::Result<()> {
         self.sock.set_read_timeout(t)
     }
@@ -218,7 +223,9 @@ impl Receiver {
         let n = loop {
             // SAFETY: `iov` points at `self.buf` (writable, its full length) and `msg_control` at `cm` (writable,
             // `size_of::<Cmsg>()` bytes); both outlive the call.
-            let n = unsafe { libc::recvmsg(self.sock.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+            let n = unsafe {
+                libc::recvmsg(self.sock.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC)
+            };
             if n >= 0 {
                 break usize::try_from(n).unwrap_or(0);
             }
@@ -276,31 +283,35 @@ mod tests {
         let (a, b) = pair().unwrap();
         let mut tmp = tempfile::tempfile().unwrap();
         tmp.write_all(b"payload").unwrap();
-        let frame = vn_plugin::ipc::ToWorker::Ping { nonce: 7 }.encode().unwrap();
+        let frame = vn_plugin::ipc::ToWorker::Ping { nonce: 7 }
+            .encode()
+            .unwrap();
         send(&a, &frame, &[tmp.as_fd()]).unwrap();
         send(&a, &frame, &[]).unwrap();
         let mut r = Receiver::new(b, true);
-        assert!(r.next().unwrap().is_some());
+        assert!(r.recv_frame().unwrap().is_some());
         let mut fds = r.take_fds(1).unwrap();
         assert!(r.take_fds(1).is_none());
-        assert!(r.next().unwrap().is_some());
+        assert!(r.recv_frame().unwrap().is_some());
         let mut f = std::fs::File::from(fds.remove(0));
         f.rewind().unwrap();
         let mut s = String::new();
         f.read_to_string(&mut s).unwrap();
         assert_eq!(s, "payload");
         drop(a);
-        assert!(r.next().unwrap().is_none());
+        assert!(r.recv_frame().unwrap().is_none());
     }
 
     #[test]
     fn a_host_side_receiver_refuses_descriptors() {
         let (a, b) = pair().unwrap();
         let tmp = tempfile::tempfile().unwrap();
-        let frame = vn_plugin::ipc::FromWorker::Pong { nonce: 1 }.encode().unwrap();
+        let frame = vn_plugin::ipc::FromWorker::Pong { nonce: 1 }
+            .encode()
+            .unwrap();
         send(&a, &frame, &[tmp.as_fd()]).unwrap();
         let mut r = Receiver::new(b, false);
-        assert!(matches!(r.next(), Err(RecvError::Fds(_))));
+        assert!(matches!(r.recv_frame(), Err(RecvError::Fds(_))));
     }
 
     #[test]
@@ -308,6 +319,6 @@ mod tests {
         let (a, b) = pair().unwrap();
         send(&a, &[0xFF, 0xFF, 0xFF, 0xFF, 0], &[]).unwrap();
         let mut r = Receiver::new(b, false);
-        assert!(matches!(r.next(), Err(RecvError::Frame(_))));
+        assert!(matches!(r.recv_frame(), Err(RecvError::Frame(_))));
     }
 }

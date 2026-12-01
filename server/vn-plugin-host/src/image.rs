@@ -29,7 +29,8 @@ pub const MAX_IMAGE: u64 = 256 * 1024 * 1024;
 const MFD_EXEC: libc::c_uint = 0x0010;
 
 /// The seals every image carries.
-pub const SEALS: libc::c_int = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+pub const SEALS: libc::c_int =
+    libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
 
 /// Why an image was refused.
 #[derive(Debug)]
@@ -130,7 +131,11 @@ fn memfd(name: &str) -> io::Result<OwnedFd> {
 fn seals_of(fd: BorrowedFd<'_>) -> io::Result<libc::c_int> {
     // SAFETY: F_GET_SEALS takes no argument and only queries the descriptor.
     let s = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
-    if s < 0 { Err(io::Error::last_os_error()) } else { Ok(s) }
+    if s < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(s)
+    }
 }
 
 fn hash_fd(file: &File, len: u64) -> io::Result<[u8; 32]> {
@@ -140,7 +145,10 @@ fn hash_fd(file: &File, len: u64) -> io::Result<[u8; 32]> {
     while off < len {
         let n = file.read_at(&mut buf, off)?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "image shorter than its size"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "image shorter than its size",
+            ));
         }
         h.update(buf.get(..n).unwrap_or_default());
         off = off.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
@@ -279,7 +287,12 @@ impl Library {
     /// Loading runs the image's initialisers: the caller accepts the image's code into this process.
     pub unsafe fn load(image: SealedImage, global: bool) -> Result<Library, String> {
         let path = format!("/proc/self/fd/{}\0", image.fd.as_raw_fd());
-        let mode = libc::RTLD_NOW | if global { libc::RTLD_GLOBAL } else { libc::RTLD_LOCAL };
+        let mode = libc::RTLD_NOW
+            | if global {
+                libc::RTLD_GLOBAL
+            } else {
+                libc::RTLD_LOCAL
+            };
         // SAFETY: `path` is NUL-terminated; the caller accepted running the image's initialisers.
         let handle = unsafe { libc::dlopen(path.as_ptr().cast(), mode) };
         if handle.is_null() {
@@ -319,7 +332,10 @@ mod tests {
         let want: [u8; 32] = Sha256::digest(b"not really an ELF").into();
         assert_eq!(img.sha256(), want);
         img.verify(&want).unwrap();
-        assert!(matches!(img.verify(&[0; 32]), Err(ImageError::HashMismatch { .. })));
+        assert!(matches!(
+            img.verify(&[0; 32]),
+            Err(ImageError::HashMismatch { .. })
+        ));
         // The sealed copy refuses writes, and changing the file on disk changes nothing.
         let mut f = File::from(img.dup().unwrap());
         assert!(f.write_all(b"x").is_err());
@@ -332,14 +348,23 @@ mod tests {
     #[test]
     fn unsealed_descriptors_symlinks_and_directories_are_refused() {
         let fd = memfd("x").unwrap();
-        assert!(matches!(SealedImage::from_sealed(fd), Err(ImageError::NotSealed(_))));
+        assert!(matches!(
+            SealedImage::from_sealed(fd),
+            Err(ImageError::NotSealed(_))
+        ));
         let dir = tempfile::tempdir().unwrap();
-        assert!(matches!(SealedImage::open(dir.path(), "d"), Err(ImageError::Io(_) | ImageError::NotRegular)));
+        assert!(matches!(
+            SealedImage::open(dir.path(), "d"),
+            Err(ImageError::Io(_) | ImageError::NotRegular)
+        ));
         let target = dir.path().join("real.so");
         std::fs::write(&target, b"x").unwrap();
         let link = dir.path().join("link.so");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(matches!(SealedImage::open(&link, "l"), Err(ImageError::Io(_))));
+        assert!(matches!(
+            SealedImage::open(&link, "l"),
+            Err(ImageError::Io(_))
+        ));
     }
 
     #[test]

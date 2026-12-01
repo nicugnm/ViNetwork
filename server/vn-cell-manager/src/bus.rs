@@ -202,6 +202,8 @@ pub struct CmBusStats {
     pub heartbeats: AtomicU64,
     /// Heartbeats refused.
     pub heartbeats_refused: AtomicU64,
+    /// Heartbeats refused because the horizon was near (ADR-0012 D5: clock marks are not committing).
+    pub renewals_withheld: AtomicU64,
     /// Id blocks granted.
     pub id_blocks: AtomicU64,
     /// Fetches answered with a record.
@@ -261,6 +263,8 @@ enum ChainFrom {
 }
 /// Most EntityId block grants sent to one new link `[INVENTED]` (the store follows at most 4096; the newest go).
 const MAX_ID_GRANTS_ON_LINK: usize = 4096;
+/// Least time between two "clock mark not committed" errors `[INVENTED]`.
+const MARK_WARN_EVERY: Duration = Duration::from_secs(5);
 /// Delay before a sweep whose batches the store did not return is retried `[INVENTED]`.
 const SWEEP_RETRY_AFTER: Duration = Duration::from_millis(500);
 
@@ -311,6 +315,8 @@ struct State {
     /// Planned migrations: Cell → (target worker, the lease being drained, started).
     migrations: BTreeMap<CellId, (NodeId, LeaseEpoch, Instant)>,
     last_migration: Option<Instant>,
+    /// Last warning that clock marks are not committing (rate-limited, ADR-0012 D5).
+    last_mark_warn: Option<Instant>,
 }
 
 impl State {
@@ -620,16 +626,32 @@ impl CmBus {
         match &inbound.message {
             BusMessage::NodeHeartbeat(hb) => {
                 let (seq, tick, phase) = (hb.seq, hb.tick, hb.tick_offset_us);
+                let world_rx_us = self.cm.world_us(std::time::Instant::now());
                 match self.cm.heartbeat(node, seq) {
                     Ok(ack) => {
                         bump(&self.stats.heartbeats);
-                        self.cm.observe_clock(node, tick, phase);
+                        // B8 measures lease holders (its drift rule refuses them new leases). Other nodes heartbeat
+                        // only for the horizon (the store, ADR-0012 D5) and send no clock phase.
+                        if peer.has_role(Role::CellWorker) || peer.has_role(Role::Services) {
+                            self.cm.observe_clock(node, tick, phase);
+                        }
+                        // v2 (ADR-0012 D5, D6): the reference's world times and the horizon (the committed mark).
                         let msg = HeartbeatAck {
                             seq,
                             tick: now,
                             renewed: u32::try_from(ack.cells.len()).unwrap_or(u32::MAX),
+                            world_rx_us,
+                            world_tx_us: self.cm.world_us(std::time::Instant::now()),
+                            horizon: self.cm.horizon(),
                         };
                         let _ = inbound.respond(&msg, vn_bus::SendMeta::at(now));
+                    }
+                    Err(e @ CmError::HorizonNear { .. }) => {
+                        bump(&self.stats.heartbeats_refused);
+                        bump(&self.stats.renewals_withheld);
+                        tracing::debug!(node = node.get(), error = %e, "ADR-0012 D5: lease renewal withheld near the horizon");
+                        let _ = inbound
+                            .respond_error(BusErrorCode::Refused, "horizon near: not renewed");
                     }
                     Err(e) => {
                         bump(&self.stats.heartbeats_refused);
@@ -1236,8 +1258,24 @@ impl CmBus {
             Err(e) => tracing::error!(error = %e, "session sweep failed"),
         }
         // W3code-1: keep the logged clock mark ahead of the cluster timeline (one append per 30 s).
+        // ADR-0012 D5: if marks stop committing, renewals stop MIN_HORIZON_LEAD before the horizon and every holder
+        // self-fences; the warning says why (at most once per MARK_WARN_EVERY).
         if let Err(e) = self.cm.maintain_clock_mark().await {
-            tracing::error!(error = %e, "cluster clock mark not logged");
+            let now = Instant::now();
+            let mut st = self.st();
+            if st
+                .last_mark_warn
+                .is_none_or(|t| now.saturating_duration_since(t) >= MARK_WARN_EVERY)
+            {
+                st.last_mark_warn = Some(now);
+                drop(st);
+                tracing::error!(
+                    error = %e,
+                    horizon = self.cm.horizon().get(),
+                    lead_ms = u64::try_from(self.cm.horizon_lead().as_millis()).unwrap_or(u64::MAX),
+                    "cluster clock mark not committed: leases stop renewing 10 s before the horizon"
+                );
+            }
         }
         self.retry_sweeps();
         self.finish_sweeps();

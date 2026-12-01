@@ -78,13 +78,26 @@ impl core::fmt::Debug for Minter {
 }
 
 impl Minter {
-    /// A signer for `gateway` in `world` with its Ed25519 receipt key (seed bytes).
+    /// A signer for `gateway` in `world` with its Ed25519 receipt key (seed bytes), issuing `attest_seq` from 1.
+    ///
+    /// Use this only for a gateway NodeId that has never signed before. A gateway **process** that restarts under
+    /// the same NodeId and key must use [`Minter::resuming`]: restarting at 1 repeats `(gateway, session,
+    /// attest_seq)` values verifiers spent in the last 30 s, and a session that resumes on it gets its honest
+    /// receipts refused as replays.
     pub fn new(world: WorldId, gateway: NodeId, seed: &[u8; 32]) -> Self {
+        Self::resuming(world, gateway, seed, 0)
+    }
+
+    /// A signer that continues after `last_seq` (the next receipt carries `last_seq + 1`). The gateway passes a value
+    /// at or above every `attest_seq` its previous incarnation issued: a persisted high-water mark, or a time-derived
+    /// floor such as `wall_ms × 2^20` read at start (≈ a million receipts per millisecond of headroom, far above the
+    /// ≤2/s per-session attest cap; [INVENTED]) when the restart took longer than any backward wall-clock step.
+    pub fn resuming(world: WorldId, gateway: NodeId, seed: &[u8; 32], last_seq: u64) -> Self {
         Self {
             world,
             gateway,
             key: SigningKey::from_bytes(seed),
-            last_seq: 0,
+            last_seq,
         }
     }
 

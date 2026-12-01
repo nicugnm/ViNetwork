@@ -28,34 +28,133 @@ use crate::ir::{Api, FnKind, Function, Interface, Ty, TypeDef, TypeKind, TypeRef
 use crate::names;
 
 const C_KEYWORDS: &[&str] = &[
-    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch",
-    "char", "char8_t", "char16_t", "char32_t", "class", "co_await", "co_return", "co_yield", "compl", "concept",
-    "const", "const_cast", "consteval", "constexpr", "constinit", "continue", "decltype", "default", "delete", "do",
-    "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend",
-    "goto", "if", "import", "inline", "int", "long", "module", "mutable", "namespace", "new", "noexcept", "not",
-    "not_eq", "nullptr", "operator", "or", "or_eq", "private", "protected", "public", "register",
-    "reinterpret_cast", "requires", "restrict", "return", "short", "signed", "sizeof", "static", "static_assert",
-    "static_cast", "struct", "switch", "template", "this", "thread_local", "throw", "true", "try", "typedef",
-    "typeid", "typename", "union", "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor",
-    "xor_eq", "self", "errno", "assert", "offsetof", "max", "min",
+    "alignas",
+    "alignof",
+    "and",
+    "and_eq",
+    "asm",
+    "auto",
+    "bitand",
+    "bitor",
+    "bool",
+    "break",
+    "case",
+    "catch",
+    "char",
+    "char8_t",
+    "char16_t",
+    "char32_t",
+    "class",
+    "co_await",
+    "co_return",
+    "co_yield",
+    "compl",
+    "concept",
+    "const",
+    "const_cast",
+    "consteval",
+    "constexpr",
+    "constinit",
+    "continue",
+    "decltype",
+    "default",
+    "delete",
+    "do",
+    "double",
+    "dynamic_cast",
+    "else",
+    "enum",
+    "explicit",
+    "export",
+    "extern",
+    "false",
+    "float",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "import",
+    "inline",
+    "int",
+    "long",
+    "module",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "not",
+    "not_eq",
+    "nullptr",
+    "operator",
+    "or",
+    "or_eq",
+    "private",
+    "protected",
+    "public",
+    "register",
+    "reinterpret_cast",
+    "requires",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "static_assert",
+    "static_cast",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "thread_local",
+    "throw",
+    "true",
+    "try",
+    "typedef",
+    "typeid",
+    "typename",
+    "union",
+    "unsigned",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "wchar_t",
+    "while",
+    "xor",
+    "xor_eq",
+    "self",
+    "errno",
+    "assert",
+    "offsetof",
+    "max",
+    "min",
 ];
 
 /// Names the generated functions use for their own parameters and locals.
 const RESERVED_PARAMS: &[&str] = &[
-    "ctx", "reply", "host", "handle", "out", "a", "r", "w", "wr", "rd", "res", "sink", "st", "func", "impl", "done",
-    "args", "args_len", "fn_index", "arena", "copy", "result",
+    "ctx", "reply", "host", "handle", "out", "a", "r", "w", "wr", "rd", "res", "sink", "st",
+    "func", "impl", "done", "args", "args_len", "fn_index", "arena", "copy", "result",
 ];
 
 /// A C identifier for a kebab name.
 pub fn ident(kebab: &str) -> String {
     let s = names::snake(kebab);
-    if C_KEYWORDS.contains(&s.as_str()) { format!("{s}_") } else { s }
+    if C_KEYWORDS.contains(&s.as_str()) {
+        format!("{s}_")
+    } else {
+        s
+    }
 }
 
 /// A C identifier for a parameter (also avoids the generated functions' own names).
 pub fn pident(kebab: &str) -> String {
     let s = ident(kebab);
-    if RESERVED_PARAMS.contains(&s.as_str()) { format!("{s}_") } else { s }
+    if RESERVED_PARAMS.contains(&s.as_str()) {
+        format!("{s}_")
+    } else {
+        s
+    }
 }
 
 /// Doc text as ASCII-only comment lines (MSVC C4819 rejects other bytes without /utf-8).
@@ -115,7 +214,9 @@ pub fn min_size(unit: &Unit<'_>, ty: &Ty, depth: usize) -> usize {
         Ty::U32 | Ty::S32 | Ty::F32 | Ty::Char | Ty::String | Ty::List { .. } => 4,
         Ty::U64 | Ty::S64 | Ty::F64 => 8,
         Ty::Option { .. } | Ty::Result { .. } => 1,
-        Ty::Tuple { items } => items.iter().fold(0usize, |a, t| a.saturating_add(min_size(unit, t, d))),
+        Ty::Tuple { items } => items
+            .iter()
+            .fold(0usize, |a, t| a.saturating_add(min_size(unit, t, d))),
         Ty::Own { .. } | Ty::Borrow { .. } => 4,
         Ty::Named { r#ref } => match unit.index.ty(r#ref).map(|t| &t.kind) {
             Some(TypeKind::Alias { target }) => min_size(unit, target, d),
@@ -226,16 +327,37 @@ impl Gen<'_, '_> {
                 let min = min_size(self.unit, elem, 0);
                 let o = &mut self.out;
                 let _ = writeln!(o, "\n// `{}`", ty.canonical());
-                let _ = writeln!(o, "typedef struct {name} {{\n    const {et}* ptr;\n    size_t len;\n}} {name};");
+                let _ = writeln!(
+                    o,
+                    "typedef struct {name} {{\n    const {et}* ptr;\n    size_t len;\n}} {name};"
+                );
                 let enc = self.enc(elem, "&v->ptr[i]");
                 let dec = self.dec(elem, "&items[i]");
                 let o = &mut self.out;
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{");
-                let _ = writeln!(o, "    size_t i;\n    vn_wr_count(w, v->len);\n    for (i = 0; i < v->len && !w->err; ++i) {{\n        {enc}\n    }}\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{");
-                let _ = writeln!(o, "    size_t i;\n    size_t n = vn_rd_count(r, {min}u);\n    {et}* items;\n    out->ptr = NULL;\n    out->len = 0;\n    if (r->err || n == 0) return;");
-                let _ = writeln!(o, "    items = ({et}*)vn_arena_alloc(a, n, sizeof({et}));\n    if (items == NULL) {{ r->err = 1; return; }}");
-                let _ = writeln!(o, "    for (i = 0; i < n && !r->err; ++i) {{\n        {dec}\n    }}\n    out->ptr = items;\n    out->len = n;\n}}");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{"
+                );
+                let _ = writeln!(
+                    o,
+                    "    size_t i;\n    vn_wr_count(w, v->len);\n    for (i = 0; i < v->len && !w->err; ++i) {{\n        {enc}\n    }}\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{"
+                );
+                let _ = writeln!(
+                    o,
+                    "    size_t i;\n    size_t n = vn_rd_count(r, {min}u);\n    {et}* items;\n    out->ptr = NULL;\n    out->len = 0;\n    if (r->err || n == 0) return;"
+                );
+                let _ = writeln!(
+                    o,
+                    "    items = ({et}*)vn_arena_alloc(a, n, sizeof({et}));\n    if (items == NULL) {{ r->err = 1; return; }}"
+                );
+                let _ = writeln!(
+                    o,
+                    "    for (i = 0; i < n && !r->err; ++i) {{\n        {dec}\n    }}\n    out->ptr = items;\n    out->len = n;\n}}"
+                );
             }
             Ty::Option { inner } => {
                 self.ensure(inner);
@@ -248,11 +370,26 @@ impl Gen<'_, '_> {
                 let dec = self.dec(inner, "&out->value");
                 let o = &mut self.out;
                 let _ = writeln!(o, "\n// `{}`", ty.canonical());
-                let _ = writeln!(o, "typedef struct {name} {{\n    uint8_t has;\n    {it} value;\n}} {name};");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{");
-                let _ = writeln!(o, "    vn_wr_u8(w, v->has ? 1u : 0u);\n    if (v->has) {{\n        {enc}\n    }}\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{");
-                let _ = writeln!(o, "    (void)a;\n    memset(out, 0, sizeof(*out));\n    out->has = vn_rd_tag8(r, 2u);\n    if (out->has && !r->err) {{\n        {dec}\n    }}\n}}");
+                let _ = writeln!(
+                    o,
+                    "typedef struct {name} {{\n    uint8_t has;\n    {it} value;\n}} {name};"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{"
+                );
+                let _ = writeln!(
+                    o,
+                    "    vn_wr_u8(w, v->has ? 1u : 0u);\n    if (v->has) {{\n        {enc}\n    }}\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{"
+                );
+                let _ = writeln!(
+                    o,
+                    "    (void)a;\n    memset(out, 0, sizeof(*out));\n    out->has = vn_rd_tag8(r, 2u);\n    if (out->has && !r->err) {{\n        {dec}\n    }}\n}}"
+                );
             }
             Ty::Result { ok, err } => {
                 if let Some(t) = ok {
@@ -267,23 +404,50 @@ impl Gen<'_, '_> {
                 }
                 let mut members = String::new();
                 if let Some(t) = ok {
-                    let _ = write!(members, "        {} ok;\n", self.ctype(t));
+                    let _ = writeln!(members, "        {} ok;", self.ctype(t));
                 }
                 if let Some(t) = err {
-                    let _ = write!(members, "        {} err;\n", self.ctype(t));
+                    let _ = writeln!(members, "        {} err;", self.ctype(t));
                 }
                 members.push_str("        uint8_t vn_none_;\n");
-                let enc_ok = ok.as_ref().map(|t| self.enc(t, "&v->val.ok")).unwrap_or_default();
-                let enc_err = err.as_ref().map(|t| self.enc(t, "&v->val.err")).unwrap_or_default();
-                let dec_ok = ok.as_ref().map(|t| self.dec(t, "&out->val.ok")).unwrap_or_default();
-                let dec_err = err.as_ref().map(|t| self.dec(t, "&out->val.err")).unwrap_or_default();
+                let enc_ok = ok
+                    .as_ref()
+                    .map(|t| self.enc(t, "&v->val.ok"))
+                    .unwrap_or_default();
+                let enc_err = err
+                    .as_ref()
+                    .map(|t| self.enc(t, "&v->val.err"))
+                    .unwrap_or_default();
+                let dec_ok = ok
+                    .as_ref()
+                    .map(|t| self.dec(t, "&out->val.ok"))
+                    .unwrap_or_default();
+                let dec_err = err
+                    .as_ref()
+                    .map(|t| self.dec(t, "&out->val.err"))
+                    .unwrap_or_default();
                 let o = &mut self.out;
                 let _ = writeln!(o, "\n// `{}`", ty.canonical());
-                let _ = writeln!(o, "typedef struct {name} {{\n    uint8_t is_err;\n    union {{\n{members}    }} val;\n}} {name};");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{");
-                let _ = writeln!(o, "    vn_wr_u8(w, v->is_err ? 1u : 0u);\n    if (v->is_err) {{\n        {enc_err}\n    }} else {{\n        {enc_ok}\n    }}\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{");
-                let _ = writeln!(o, "    (void)a;\n    memset(out, 0, sizeof(*out));\n    out->is_err = vn_rd_tag8(r, 2u);\n    if (r->err) return;\n    if (out->is_err) {{\n        {dec_err}\n    }} else {{\n        {dec_ok}\n    }}\n}}");
+                let _ = writeln!(
+                    o,
+                    "typedef struct {name} {{\n    uint8_t is_err;\n    union {{\n{members}    }} val;\n}} {name};"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{"
+                );
+                let _ = writeln!(
+                    o,
+                    "    vn_wr_u8(w, v->is_err ? 1u : 0u);\n    if (v->is_err) {{\n        {enc_err}\n    }} else {{\n        {enc_ok}\n    }}\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{"
+                );
+                let _ = writeln!(
+                    o,
+                    "    (void)a;\n    memset(out, 0, sizeof(*out));\n    out->is_err = vn_rd_tag8(r, 2u);\n    if (r->err) return;\n    if (out->is_err) {{\n        {dec_err}\n    }} else {{\n        {dec_ok}\n    }}\n}}"
+                );
             }
             Ty::Tuple { items } => {
                 for t in items {
@@ -307,8 +471,14 @@ impl Gen<'_, '_> {
                 let o = &mut self.out;
                 let _ = writeln!(o, "\n// `{}`", ty.canonical());
                 let _ = writeln!(o, "typedef struct {name} {{\n{members}}} {name};");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    (void)v;\n{encs}}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    memset(out, 0, sizeof(*out));\n{decs}}}");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    (void)v;\n{encs}}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    memset(out, 0, sizeof(*out));\n{decs}}}"
+                );
             }
             _ => {}
         }
@@ -318,7 +488,10 @@ impl Gen<'_, '_> {
         match &t.kind {
             TypeKind::Alias { target } => self.ensure(target),
             TypeKind::Record { fields } => fields.iter().for_each(|f| self.ensure(&f.ty)),
-            TypeKind::Variant { cases } => cases.iter().filter_map(|c| c.ty.as_ref()).for_each(|ty| self.ensure(ty)),
+            TypeKind::Variant { cases } => cases
+                .iter()
+                .filter_map(|c| c.ty.as_ref())
+                .for_each(|ty| self.ensure(ty)),
             _ => {}
         }
     }
@@ -346,8 +519,14 @@ impl Gen<'_, '_> {
                 let enc = self.enc(target, "v");
                 let dec = self.dec(target, "out");
                 let _ = writeln!(o, "typedef {ct} {name};");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    {enc}\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    {dec}\n}}");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    {enc}\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    {dec}\n}}"
+                );
             }
             TypeKind::Record { fields } => {
                 let _ = writeln!(o, "typedef struct {name} {{");
@@ -361,14 +540,28 @@ impl Gen<'_, '_> {
                     let _ = writeln!(o, "    uint8_t vn_empty_;");
                 }
                 let _ = writeln!(o, "}} {name};");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    (void)v;");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    (void)v;"
+                );
                 for f in fields {
-                    let _ = writeln!(o, "    {}", self.enc(&f.ty, &format!("&v->{}", ident(&f.name))));
+                    let _ = writeln!(
+                        o,
+                        "    {}",
+                        self.enc(&f.ty, &format!("&v->{}", ident(&f.name)))
+                    );
                 }
                 let _ = writeln!(o, "}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    memset(out, 0, sizeof(*out));");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    memset(out, 0, sizeof(*out));"
+                );
                 for f in fields {
-                    let _ = writeln!(o, "    {}", self.dec(&f.ty, &format!("&out->{}", ident(&f.name))));
+                    let _ = writeln!(
+                        o,
+                        "    {}",
+                        self.dec(&f.ty, &format!("&out->{}", ident(&f.name)))
+                    );
                 }
                 let _ = writeln!(o, "}}");
             }
@@ -376,31 +569,55 @@ impl Gen<'_, '_> {
                 for (n, c) in cases.iter().enumerate() {
                     let _ = writeln!(o, "#define {upper}_{} {n}u", names::screaming(&c.name));
                 }
-                let _ = writeln!(o, "typedef struct {name} {{\n    uint32_t tag;\n    union {{");
+                let _ = writeln!(
+                    o,
+                    "typedef struct {name} {{\n    uint32_t tag;\n    union {{"
+                );
                 for c in cases {
                     if let Some(ty) = &c.ty {
                         let _ = writeln!(o, "        {} {};", self.ctype(ty), ident(&c.name));
                     }
                 }
                 let _ = writeln!(o, "        uint8_t vn_none_;\n    }} val;\n}} {name};");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{"
+                );
                 let _ = writeln!(o, "    vn_wr_u32(w, v->tag);\n    switch (v->tag) {{");
                 for (n, c) in cases.iter().enumerate() {
                     match &c.ty {
                         Some(ty) => {
-                            let _ = writeln!(o, "    case {n}u:\n        {}\n        break;", self.enc(ty, &format!("&v->val.{}", ident(&c.name))));
+                            let _ = writeln!(
+                                o,
+                                "    case {n}u:\n        {}\n        break;",
+                                self.enc(ty, &format!("&v->val.{}", ident(&c.name)))
+                            );
                         }
                         None => {
                             let _ = writeln!(o, "    case {n}u:\n        break;");
                         }
                     }
                 }
-                let _ = writeln!(o, "    default:\n        w->err = 1;\n        break;\n    }}\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{");
-                let _ = writeln!(o, "    (void)a;\n    memset(out, 0, sizeof(*out));\n    out->tag = vn_rd_tag32(r, {}u);\n    if (r->err) return;\n    switch (out->tag) {{", cases.len());
+                let _ = writeln!(
+                    o,
+                    "    default:\n        w->err = 1;\n        break;\n    }}\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{"
+                );
+                let _ = writeln!(
+                    o,
+                    "    (void)a;\n    memset(out, 0, sizeof(*out));\n    out->tag = vn_rd_tag32(r, {}u);\n    if (r->err) return;\n    switch (out->tag) {{",
+                    cases.len()
+                );
                 for (n, c) in cases.iter().enumerate() {
                     if let Some(ty) = &c.ty {
-                        let _ = writeln!(o, "    case {n}u:\n        {}\n        break;", self.dec(ty, &format!("&out->val.{}", ident(&c.name))));
+                        let _ = writeln!(
+                            o,
+                            "    case {n}u:\n        {}\n        break;",
+                            self.dec(ty, &format!("&out->val.{}", ident(&c.name)))
+                        );
                     }
                 }
                 let _ = writeln!(o, "    default:\n        break;\n    }}\n}}");
@@ -411,24 +628,46 @@ impl Gen<'_, '_> {
                     let _ = writeln!(o, "#define {upper}_{} {n}u", names::screaming(&c.name));
                 }
                 let _ = writeln!(o, "#define {upper}_COUNT_ {}u", cases.len());
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    if (*v >= {upper}_COUNT_) w->err = 1;\n    vn_wr_u32(w, *v);\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    *out = vn_rd_tag32(r, {upper}_COUNT_);\n}}");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    if (*v >= {upper}_COUNT_) w->err = 1;\n    vn_wr_u32(w, *v);\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    *out = vn_rd_tag32(r, {upper}_COUNT_);\n}}"
+                );
             }
             TypeKind::Flags { flags } => {
                 let _ = writeln!(o, "typedef uint64_t {name};");
                 let mut all: u64 = 0;
                 for (n, f) in flags.iter().enumerate().take(64) {
-                    let _ = writeln!(o, "#define {upper}_{} ((uint64_t)1u << {n})", names::screaming(&f.name));
+                    let _ = writeln!(
+                        o,
+                        "#define {upper}_{} ((uint64_t)1u << {n})",
+                        names::screaming(&f.name)
+                    );
                     all |= 1u64 << n;
                 }
                 let _ = writeln!(o, "#define {upper}_ALL_ ((uint64_t){all:#x}u)");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    if ((*v & ~{upper}_ALL_) != 0u) w->err = 1;\n    vn_wr_u64(w, *v);\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    *out = vn_rd_u64(r);\n    if ((*out & ~{upper}_ALL_) != 0u) r->err = 1;\n}}");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    if ((*v & ~{upper}_ALL_) != 0u) w->err = 1;\n    vn_wr_u64(w, *v);\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    *out = vn_rd_u64(r);\n    if ((*out & ~{upper}_ALL_) != 0u) r->err = 1;\n}}"
+                );
             }
             TypeKind::Resource { .. } => {
                 let _ = writeln!(o, "typedef uint32_t {name};");
-                let _ = writeln!(o, "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    vn_wr_u32(w, *v);\n}}");
-                let _ = writeln!(o, "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    *out = vn_rd_u32(r);\n}}");
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_enc(vn_writer* w, const {name}* v) VN_PLUGIN_NOEXCEPT {{\n    vn_wr_u32(w, *v);\n}}"
+                );
+                let _ = writeln!(
+                    o,
+                    "static inline void {name}_dec(vn_reader* r, vn_arena* a, {name}* out) VN_PLUGIN_NOEXCEPT {{\n    (void)a;\n    *out = vn_rd_u32(r);\n}}"
+                );
             }
         }
         self.out.push_str(&o);
@@ -444,7 +683,11 @@ impl Gen<'_, '_> {
     }
 
     fn param_pass(&self, ty: &Ty, local: &str) -> String {
-        if prim(ty).is_some() { local.to_string() } else { format!("&{local}") }
+        if prim(ty).is_some() {
+            local.to_string()
+        } else {
+            format!("&{local}")
+        }
     }
 
     fn service(&mut self, api: &Api, iface: &Interface) -> Result<(), IdlError> {
@@ -461,12 +704,18 @@ impl Gen<'_, '_> {
         let up = sp.to_uppercase();
         let hash = interface_hash(api, &iface.path)?;
         let mut o = String::new();
-        let _ = writeln!(o, "\n// ---------------------------------------------------------------------------------------------------------------");
+        let _ = writeln!(
+            o,
+            "\n// ---------------------------------------------------------------------------------------------------------------"
+        );
         let _ = writeln!(o, "// Service `{}`", iface.path);
         for l in ascii_docs(&iface.docs) {
             let _ = writeln!(o, "// {l}");
         }
-        let _ = writeln!(o, "// ---------------------------------------------------------------------------------------------------------------");
+        let _ = writeln!(
+            o,
+            "// ---------------------------------------------------------------------------------------------------------------"
+        );
         let _ = writeln!(o, "#define {up}_IFACE \"{}\"", iface.path);
         let _ = writeln!(o, "#define {up}_SCHEMA_HASH \"{hash}\"");
         for (n, f) in funcs.iter().enumerate() {
@@ -476,8 +725,15 @@ impl Gen<'_, '_> {
         for f in &funcs {
             let fname = ident(&f.name);
             let reply = format!("{sp}_{fname}_reply");
-            let _ = writeln!(o, "\n// Completes `{}#{}` exactly once.", iface.path, f.name);
-            let _ = writeln!(o, "typedef struct {reply} {{\n    vn_completion done;\n}} {reply};");
+            let _ = writeln!(
+                o,
+                "\n// Completes `{}#{}` exactly once.",
+                iface.path, f.name
+            );
+            let _ = writeln!(
+                o,
+                "typedef struct {reply} {{\n    vn_completion done;\n}} {reply};"
+            );
             match &f.result {
                 Some(r) => {
                     let decl = self.param_decl(r, "result");
@@ -485,16 +741,31 @@ impl Gen<'_, '_> {
                         Some((_, s)) => format!("vn_wr_{s}(&wr, result);"),
                         None => format!("{}_enc(&wr, result);", self.ctype(r)),
                     };
-                    let _ = writeln!(o, "static inline void {reply}_ok({reply} reply, {decl}) VN_PLUGIN_NOEXCEPT {{\n    vn_writer wr;\n    vn_writer_init(&wr);\n    {enc}\n    vn_complete_writer(reply.done, &wr);\n}}");
+                    let _ = writeln!(
+                        o,
+                        "static inline void {reply}_ok({reply} reply, {decl}) VN_PLUGIN_NOEXCEPT {{\n    vn_writer wr;\n    vn_writer_init(&wr);\n    {enc}\n    vn_complete_writer(reply.done, &wr);\n}}"
+                    );
                 }
                 None => {
-                    let _ = writeln!(o, "static inline void {reply}_ok({reply} reply) VN_PLUGIN_NOEXCEPT {{\n    vn_complete(reply.done, VN_OK, NULL, 0);\n}}");
+                    let _ = writeln!(
+                        o,
+                        "static inline void {reply}_ok({reply} reply) VN_PLUGIN_NOEXCEPT {{\n    vn_complete(reply.done, VN_OK, NULL, 0);\n}}"
+                    );
                 }
             }
-            let _ = writeln!(o, "static inline void {reply}_fail({reply} reply, vn_status status) VN_PLUGIN_NOEXCEPT {{\n    vn_complete(reply.done, status < 0 ? status : VN_E_INTERNAL, NULL, 0);\n}}");
+            let _ = writeln!(
+                o,
+                "static inline void {reply}_fail({reply} reply, vn_status status) VN_PLUGIN_NOEXCEPT {{\n    vn_complete(reply.done, status < 0 ? status : VN_E_INTERNAL, NULL, 0);\n}}"
+            );
         }
-        let _ = writeln!(o, "\n// Fill one per service instance; `self` is passed back to every function. A function returns VN_OK and");
-        let _ = writeln!(o, "// completes its reply exactly once (now or later, from any thread), or returns an error and never completes.");
+        let _ = writeln!(
+            o,
+            "\n// Fill one per service instance; `self` is passed back to every function. A function returns VN_OK and"
+        );
+        let _ = writeln!(
+            o,
+            "// completes its reply exactly once (now or later, from any thread), or returns an error and never completes."
+        );
         let _ = writeln!(o, "typedef struct {sp}_impl {{\n    void* self;");
         for f in &funcs {
             for l in ascii_docs(&f.docs) {
@@ -513,9 +784,18 @@ impl Gen<'_, '_> {
             );
         }
         let _ = writeln!(o, "}} {sp}_impl;");
-        let _ = writeln!(o, "\n// The generated dispatcher: decodes the arguments of `fn_index` and calls the implementation.");
-        let _ = writeln!(o, "static inline vn_status {sp}_invoke(void* self, uint32_t fn_index, const vn_call_ctx* ctx, const uint8_t* args, size_t args_len, vn_completion done) VN_PLUGIN_NOEXCEPT {{");
-        let _ = writeln!(o, "    const {sp}_impl* impl = (const {sp}_impl*)self;\n    vn_reader rd = vn_reader_init(args, args_len);\n    vn_reader* r = &rd;\n    vn_arena arena;\n    vn_arena* a = &arena;\n    vn_status st = VN_E_NOT_FOUND;\n    vn_arena_init(a);\n    (void)r;\n    (void)ctx;\n    switch (fn_index) {{");
+        let _ = writeln!(
+            o,
+            "\n// The generated dispatcher: decodes the arguments of `fn_index` and calls the implementation."
+        );
+        let _ = writeln!(
+            o,
+            "static inline vn_status {sp}_invoke(void* self, uint32_t fn_index, const vn_call_ctx* ctx, const uint8_t* args, size_t args_len, vn_completion done) VN_PLUGIN_NOEXCEPT {{"
+        );
+        let _ = writeln!(
+            o,
+            "    const {sp}_impl* impl = (const {sp}_impl*)self;\n    vn_reader rd = vn_reader_init(args, args_len);\n    vn_reader* r = &rd;\n    vn_arena arena;\n    vn_arena* a = &arena;\n    vn_status st = VN_E_NOT_FOUND;\n    vn_arena_init(a);\n    (void)r;\n    (void)ctx;\n    switch (fn_index) {{"
+        );
         for (n, f) in funcs.iter().enumerate() {
             let fname = ident(&f.name);
             let _ = writeln!(o, "    case {n}u: {{");
@@ -531,13 +811,31 @@ impl Gen<'_, '_> {
                 let local = format!("p_{}", ident(&p.name));
                 let _ = writeln!(o, "        {}", self.dec(&p.ty, &format!("&{local}")));
             }
-            let _ = writeln!(o, "        if (!vn_rd_end(r) || a->err) {{ st = VN_E_INVALID_ARGUMENT; break; }}");
-            let _ = writeln!(o, "        if (impl == NULL || impl->{fname} == NULL) {{ st = VN_E_UNSUPPORTED; break; }}");
-            let _ = writeln!(o, "        {{\n            {sp}_{fname}_reply reply;\n            reply.done = done;\n            st = impl->{fname}(impl->self, ctx{pass}, reply);\n        }}\n        break;\n    }}");
+            let _ = writeln!(
+                o,
+                "        if (!vn_rd_end(r) || a->err) {{ st = VN_E_INVALID_ARGUMENT; break; }}"
+            );
+            let _ = writeln!(
+                o,
+                "        if (impl == NULL || impl->{fname} == NULL) {{ st = VN_E_UNSUPPORTED; break; }}"
+            );
+            let _ = writeln!(
+                o,
+                "        {{\n            {sp}_{fname}_reply reply;\n            reply.done = done;\n            st = impl->{fname}(impl->self, ctx{pass}, reply);\n        }}\n        break;\n    }}"
+            );
         }
-        let _ = writeln!(o, "    default:\n        break;\n    }}\n    vn_arena_free(a);\n    return st;\n}}");
-        let _ = writeln!(o, "\n// The table entry for `impl` (which must outlive the plugin).");
-        let _ = writeln!(o, "static inline vn_service_v1 {sp}_service_v1(const {sp}_impl* impl) VN_PLUGIN_NOEXCEPT {{");
+        let _ = writeln!(
+            o,
+            "    default:\n        break;\n    }}\n    vn_arena_free(a);\n    return st;\n}}"
+        );
+        let _ = writeln!(
+            o,
+            "\n// The table entry for `impl` (which must outlive the plugin)."
+        );
+        let _ = writeln!(
+            o,
+            "static inline vn_service_v1 {sp}_service_v1(const {sp}_impl* impl) VN_PLUGIN_NOEXCEPT {{"
+        );
         let _ = write!(o, "    static const vn_str names[] = {{");
         if funcs.is_empty() {
             let _ = write!(o, "{{\"\", 0}}");
@@ -549,9 +847,18 @@ impl Gen<'_, '_> {
             let _ = write!(o, "{{\"{}\", {}}}", f.name, f.name.len());
         }
         let _ = writeln!(o, "}};");
-        let _ = writeln!(o, "    vn_service_v1 s;\n    memset(&s, 0, sizeof(s));\n    s.struct_size = (uint32_t)sizeof(vn_service_v1);\n    s.fn_count = {up}_FN_COUNT;");
-        let _ = writeln!(o, "    s.iface = vn_str_from({up}_IFACE, sizeof({up}_IFACE) - 1);\n    s.schema_hash = vn_str_from({up}_SCHEMA_HASH, sizeof({up}_SCHEMA_HASH) - 1);");
-        let _ = writeln!(o, "    s.fn_names = names;\n    s.self = (void*)impl;\n    s.invoke = {sp}_invoke;\n    return s;\n}}");
+        let _ = writeln!(
+            o,
+            "    vn_service_v1 s;\n    memset(&s, 0, sizeof(s));\n    s.struct_size = (uint32_t)sizeof(vn_service_v1);\n    s.fn_count = {up}_FN_COUNT;"
+        );
+        let _ = writeln!(
+            o,
+            "    s.iface = vn_str_from({up}_IFACE, sizeof({up}_IFACE) - 1);\n    s.schema_hash = vn_str_from({up}_SCHEMA_HASH, sizeof({up}_SCHEMA_HASH) - 1);"
+        );
+        let _ = writeln!(
+            o,
+            "    s.fn_names = names;\n    s.self = (void*)impl;\n    s.invoke = {sp}_invoke;\n    return s;\n}}"
+        );
         self.out.push_str(&o);
         Ok(())
     }
@@ -589,16 +896,30 @@ impl Gen<'_, '_> {
         if let Some(r) = &m.result {
             let _ = write!(params, ", vn_arena* a, {}* out", self.ctype(r));
         }
-        let _ = writeln!(o, "\n// Host call `{func}`: refused (VN_E_DENIED) unless the plugin's manifest declares `{}`.", iface.path);
+        let _ = writeln!(
+            o,
+            "\n// Host call `{func}`: refused (VN_E_DENIED) unless the plugin's manifest declares `{}`.",
+            iface.path
+        );
         for l in ascii_docs(&m.docs) {
             let _ = writeln!(o, "// {l}");
         }
-        let _ = writeln!(o, "static inline vn_status {rn}_{}({params}) VN_PLUGIN_NOEXCEPT {{", ident(&m.name));
-        let _ = writeln!(o, "    static const char func[] = \"{func}\";\n    vn_writer wr;\n    vn_writer* w = &wr;\n    vn_status st;");
+        let _ = writeln!(
+            o,
+            "static inline vn_status {rn}_{}({params}) VN_PLUGIN_NOEXCEPT {{",
+            ident(&m.name)
+        );
+        let _ = writeln!(
+            o,
+            "    static const char func[] = \"{func}\";\n    vn_writer wr;\n    vn_writer* w = &wr;\n    vn_status st;"
+        );
         if m.result.is_some() {
             let _ = writeln!(o, "    vn_writer res;\n    vn_sink sink;");
         }
-        let _ = writeln!(o, "    if (host == NULL || host->call == NULL) return VN_E_UNSUPPORTED;\n    vn_writer_init(w);\n    vn_wr_u32(w, handle);");
+        let _ = writeln!(
+            o,
+            "    if (host == NULL || host->call == NULL) return VN_E_UNSUPPORTED;\n    vn_writer_init(w);\n    vn_wr_u32(w, handle);"
+        );
         for p in &m.params {
             let name = pident(&p.name);
             let stmt = match prim(&p.ty) {
@@ -607,16 +928,31 @@ impl Gen<'_, '_> {
             };
             let _ = writeln!(o, "    {stmt}");
         }
-        let _ = writeln!(o, "    if (w->err) {{ vn_writer_free(w); return VN_E_LIMIT; }}");
+        let _ = writeln!(
+            o,
+            "    if (w->err) {{ vn_writer_free(w); return VN_E_LIMIT; }}"
+        );
         match &m.result {
             None => {
-                let _ = writeln!(o, "    st = host->call(host->host, ctx, vn_str_from(func, sizeof(func) - 1), w->buf, w->len, vn_sink_discard());\n    vn_writer_free(w);\n    return st;\n}}");
+                let _ = writeln!(
+                    o,
+                    "    st = host->call(host->host, ctx, vn_str_from(func, sizeof(func) - 1), w->buf, w->len, vn_sink_discard());\n    vn_writer_free(w);\n    return st;\n}}"
+                );
             }
             Some(r) => {
                 let dec = self.dec(r, "out");
-                let _ = writeln!(o, "    vn_writer_init(&res);\n    sink.user = &res;\n    sink.write = vn_sink_to_writer;");
-                let _ = writeln!(o, "    st = host->call(host->host, ctx, vn_str_from(func, sizeof(func) - 1), w->buf, w->len, sink);\n    vn_writer_free(w);");
-                let _ = writeln!(o, "    if (st == VN_OK) {{\n        uint8_t* copy = (uint8_t*)vn_arena_alloc(a, res.len ? res.len : 1u, 1u);\n        if (copy == NULL || res.err) {{\n            st = VN_E_LIMIT;\n        }} else {{\n            vn_reader rd;\n            vn_reader* r = &rd;\n            if (res.len) memcpy(copy, res.buf, res.len);\n            rd = vn_reader_init(copy, res.len);\n            {dec}\n            if (!vn_rd_end(r) || a->err) st = VN_E_INVALID_ARGUMENT;\n        }}\n    }}\n    vn_writer_free(&res);\n    return st;\n}}");
+                let _ = writeln!(
+                    o,
+                    "    vn_writer_init(&res);\n    sink.user = &res;\n    sink.write = vn_sink_to_writer;"
+                );
+                let _ = writeln!(
+                    o,
+                    "    st = host->call(host->host, ctx, vn_str_from(func, sizeof(func) - 1), w->buf, w->len, sink);\n    vn_writer_free(w);"
+                );
+                let _ = writeln!(
+                    o,
+                    "    if (st == VN_OK) {{\n        uint8_t* copy = (uint8_t*)vn_arena_alloc(a, res.len ? res.len : 1u, 1u);\n        if (copy == NULL || res.err) {{\n            st = VN_E_LIMIT;\n        }} else {{\n            vn_reader rd;\n            vn_reader* r = &rd;\n            if (res.len) memcpy(copy, res.buf, res.len);\n            rd = vn_reader_init(copy, res.len);\n            {dec}\n            if (!vn_rd_end(r) || a->err) st = VN_E_INVALID_ARGUMENT;\n        }}\n    }}\n    vn_writer_free(&res);\n    return st;\n}}"
+                );
             }
         }
     }
@@ -650,7 +986,10 @@ pub fn header(unit: &Unit<'_>, api: &Api) -> Result<String, IdlError> {
     for l in header_lines(&format!(
         "C plugin ABI {ABI_MAJOR}.{ABI_MINOR} for `{}{}`.",
         unit.package,
-        unit.version.as_deref().map(|v| format!("@{v}")).unwrap_or_default()
+        unit.version
+            .as_deref()
+            .map(|v| format!("@{v}"))
+            .unwrap_or_default()
     )) {
         let _ = writeln!(o, "// {l}");
     }
@@ -658,23 +997,47 @@ pub fn header(unit: &Unit<'_>, api: &Api) -> Result<String, IdlError> {
     if framework {
         o.push_str(INTRO);
     } else {
-        let _ = writeln!(o, "// Plugin bindings of the owner package `{}` (ADR-0006 sec. 5 M3): types, codecs, the service tables.", unit.package);
-        let _ = writeln!(o, "// Generated with `vn-idl plugin`; include after nothing else (it includes vn_plugin.h).");
+        let _ = writeln!(
+            o,
+            "// Plugin bindings of the owner package `{}` (ADR-0006 sec. 5 M3): types, codecs, the service tables.",
+            unit.package
+        );
+        let _ = writeln!(
+            o,
+            "// Generated with `vn-idl plugin`; include after nothing else (it includes vn_plugin.h)."
+        );
     }
     let _ = writeln!(o, "#ifndef {guard}\n#define {guard}\n");
     if framework {
         o.push_str(ABI);
         o.push_str(CODEC);
-        let _ = writeln!(o, "\n// ===============================================================================================================");
-        let _ = writeln!(o, "// Generated from the IDL: the framework interfaces a plugin may implement (contracts sec. 5.20 J1, J3).");
-        let _ = writeln!(o, "// ===============================================================================================================");
+        let _ = writeln!(
+            o,
+            "\n// ==============================================================================================================="
+        );
+        let _ = writeln!(
+            o,
+            "// Generated from the IDL: the framework interfaces a plugin may implement (contracts sec. 5.20 J1, J3)."
+        );
+        let _ = writeln!(
+            o,
+            "// ==============================================================================================================="
+        );
         let _ = writeln!(o, "#ifdef __cplusplus\nextern \"C\" {{\n#endif");
     } else {
-        let _ = writeln!(o, "#include \"vn_plugin.h\"\n\n#ifdef __cplusplus\nextern \"C\" {{\n#endif");
+        let _ = writeln!(
+            o,
+            "#include \"vn_plugin.h\"\n\n#ifdef __cplusplus\nextern \"C\" {{\n#endif"
+        );
     }
     o.push_str(&g.out);
-    let _ = writeln!(o, "\n#ifdef __cplusplus\n}} // extern \"C\"\n#endif\n\n#endif // {guard}");
-    if o.bytes().any(|b| !(b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b))) {
+    let _ = writeln!(
+        o,
+        "\n#ifdef __cplusplus\n}} // extern \"C\"\n#endif\n\n#endif // {guard}"
+    );
+    if o.bytes()
+        .any(|b| !(b == b'\n' || b == b'\t' || (0x20..0x7f).contains(&b)))
+    {
         return Err(IdlError::Limit(format!(
             "{stem}.h would contain non-ASCII bytes (MSVC C4819); fix the WIT docs"
         )));
@@ -1338,6 +1701,12 @@ mod tests {
         assert_eq!(ident("class"), "class_");
         assert_eq!(ident("self"), "self_");
         assert_eq!(ident("on-request"), "on_request");
-        assert_eq!(type_cname(&TypeRef { iface: "vn:connect/hooks".into(), name: "message".into() }), "vn_connect_hooks_message");
+        assert_eq!(
+            type_cname(&TypeRef {
+                iface: "vn:connect/hooks".into(),
+                name: "message".into()
+            }),
+            "vn_connect_hooks_message"
+        );
     }
 }

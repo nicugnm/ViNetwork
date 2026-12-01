@@ -1255,17 +1255,29 @@ pub(crate) mod tests {
             v.heard_from(CellId::new(1), LeaseEpoch::new(1), now);
             v.sweep(now);
         }
-        assert!(v.holder(idle).is_some(), "an idle entity of a live holder is not a gap");
-        assert!(v.holder(other).is_none(), "an entity of a silent holder is a gap");
+        assert!(
+            v.holder(idle).is_some(),
+            "an idle entity of a live holder is not a gap"
+        );
+        assert!(
+            v.holder(other).is_none(),
+            "an entity of a silent holder is a gap"
+        );
         let fetched: Vec<EntityId> = v.take_fetches().iter().map(|f| f.entity).collect();
-        assert!(fetched.contains(&other) && !fetched.contains(&idle), "{fetched:?}");
+        assert!(
+            fetched.contains(&other) && !fetched.contains(&idle),
+            "{fetched:?}"
+        );
         // The same Cell under another lease (re-let after a crash) does not vouch for the old holder's entities.
         for _ in 0..30 {
             now += Duration::from_millis(100);
             v.heard_from(CellId::new(1), LeaseEpoch::new(2), now);
             v.sweep(now);
         }
-        assert!(v.holder(idle).is_none(), "a re-let Cell's frames are no update");
+        assert!(
+            v.holder(idle).is_none(),
+            "a re-let Cell's frames are no update"
+        );
     }
 
     #[test]

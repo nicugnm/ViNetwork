@@ -579,7 +579,11 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
     let (stop_tx, stop) = watch::channel(false);
     match ctx.kind {
         ChildKind::Ca => run_ca(&ctx, &mut rx).await?,
-        ChildKind::Mgmt => run_mgmt(&ctx, &mut rx, backlog, stop.clone()).await?,
+        ChildKind::Mgmt => {
+            // W3code-10: `status` reports the world tick (mgmt starts after the cell manager published its epoch).
+            let clock = (ctx.spec.t0_ms != 0).then_some(clock);
+            run_mgmt(&ctx, clock, &mut rx, backlog, stop.clone()).await?
+        }
         ChildKind::Cm => run_cm(&ctx, world, &mut rx, backlog, stop.clone()).await?,
         ChildKind::Store => {
             let node = NodeId::new(ctx.spec.node);
@@ -593,7 +597,7 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             let (b, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
             let secrets = crate::roles::secrets(&ctx.world_dir)?;
             let tag = crate::roles::key32(&secrets, "store", "tag.key")?;
-            crate::roles::store::run(
+            let store = crate::roles::store::run(
                 &ctx.world_dir.join("data"),
                 tag,
                 node,
@@ -606,7 +610,31 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             )
             .await?;
             ctx.ready(node.get(), 0);
-            control_loop(&ctx, Some(&b), &mut rx, backlog, |_| None).await;
+            let (world_dir, world, sender) = (ctx.world_dir.clone(), ctx.world(), ctx.ctl.clone());
+            control_loop(&ctx, Some(&b), &mut rx, backlog, |m| {
+                // `vn admin backup` (child layout): cut and write with the cell manager's part, off the loop.
+                if let Msg::Backup {
+                    req,
+                    step: crate::control::BACKUP_WRITE,
+                    body,
+                } = m
+                {
+                    let (dir, store, sender) = (world_dir.clone(), store.clone(), sender.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let r = crate::backup::store_step(&dir, world, &store, clock.now(), &body);
+                        let m = Msg::Backup {
+                            req,
+                            step: crate::control::BACKUP_RESULT,
+                            body: r.to_bytes(),
+                        };
+                        if let Err(e) = sender.send(&m, &[]) {
+                            tracing::warn!(error = %e, "store: backup answer not sent");
+                        }
+                    });
+                }
+                None
+            })
+            .await;
         }
         ChildKind::Auth => {
             let node = NodeId::new(ctx.spec.node);
@@ -857,11 +885,14 @@ fn tick_stats(w: &crate::roles::worker::WorkerStats) -> Msg {
 /// peers (contracts §5.18 "no child identity"; T4code-19, T4secu-10).
 async fn run_mgmt(
     ctx: &Ctx,
+    clock: Option<vn_cell_worker::driver::TickClock>,
     rx: &mut CtlRx,
     backlog: Backlog,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let table = crate::roles::mgmt::ChildTable::default();
+    // The gateway's bound sessions, relayed by the supervisor (W3code-10).
+    let load = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let children = table.clone();
     // `reload` goes to the supervisor, which asks every child running resources (edge, sim-N) and answers once
     // they all did (or the wait ended).
@@ -920,6 +951,79 @@ async fn run_mgmt(
             })
         })
     };
+    // `backup` goes to the supervisor, which takes the cell manager's image and has the store cut and write.
+    let backups: ReloadWaiters = Arc::new(std::sync::Mutex::new((1, HashMap::new())));
+    let backup: crate::roles::mgmt::Backuper = {
+        let backups = backups.clone();
+        let sender = ctx.ctl.clone();
+        Arc::new(move |req_args| {
+            use vn_mgmt::backend::BackendError;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let req = {
+                let mut g = backups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.1.len() >= MAX_BACKUP_WAITERS {
+                    None
+                } else {
+                    let req = g.0;
+                    g.0 = g.0.wrapping_add(1).max(1);
+                    g.1.insert(req, tx);
+                    Some(req)
+                }
+            };
+            let body = serde_json::to_vec(&req_args).unwrap_or_default();
+            let sent = req.map(|req| {
+                sender.send(
+                    &Msg::Backup {
+                        req,
+                        step: crate::control::BACKUP_REQUEST,
+                        body,
+                    },
+                    &[],
+                )
+            });
+            let backups = backups.clone();
+            Box::pin(async move {
+                let Some(req) = req else {
+                    return Err(BackendError::Unavailable(
+                        "a backup is already running".into(),
+                    ));
+                };
+                let forget = || {
+                    backups
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .1
+                        .remove(&req);
+                };
+                if let Some(Err(e)) = sent {
+                    forget();
+                    return Err(BackendError::Unavailable(format!(
+                        "supervisor unreachable: {e}"
+                    )));
+                }
+                match tokio::time::timeout(Duration::from_secs(28), rx).await {
+                    Ok(Ok(bytes)) => match crate::backup::Reply::from_bytes(&bytes) {
+                        Some(crate::backup::Reply {
+                            outcome: Some(o), ..
+                        }) => Ok(o),
+                        Some(r) => Err(BackendError::Unavailable(format!(
+                            "backup failed: {}",
+                            r.error.unwrap_or_default()
+                        ))),
+                        None => Err(BackendError::Unavailable("bad backup answer".into())),
+                    },
+                    _ => {
+                        forget();
+                        Err(BackendError::Unavailable(
+                            "no backup answer from the supervisor".into(),
+                        ))
+                    }
+                }
+            })
+        })
+    };
     let backend = Arc::new(crate::roles::mgmt::LocalBackend::new(
         crate::roles::mgmt::LocalView {
             world: ctx.world(),
@@ -927,7 +1031,9 @@ async fn run_mgmt(
                 .unwrap_or(crate::config::Profile::Production),
             public: ctx.spec.public,
             started: std::time::Instant::now(),
-            clock: None,
+            clock,
+            load: Some(load.clone()),
+            backup: Some(backup),
             auth: None,
             workers: Vec::new(),
             edge: None,
@@ -947,6 +1053,23 @@ async fn run_mgmt(
     control_loop(ctx, None, rx, backlog, |m| {
         match m {
             Msg::Children(rows) => table.replace(&rows),
+            Msg::Load { sessions } => {
+                load.store(u64::from(sessions), std::sync::atomic::Ordering::Relaxed)
+            }
+            Msg::Backup {
+                req,
+                step: crate::control::BACKUP_RESULT,
+                body,
+            } => {
+                let w = backups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .1
+                    .remove(&req);
+                if let Some(tx) = w {
+                    let _ = tx.send(body);
+                }
+            }
             Msg::ReloadResult { req, outcome } => {
                 let w = reloads
                     .lock()
@@ -970,6 +1093,8 @@ type ReloadWaiters =
     Arc<std::sync::Mutex<(u32, HashMap<u32, tokio::sync::oneshot::Sender<Vec<u8>>>)>>;
 /// Most `reload`s in flight at once `[INVENTED]`.
 const MAX_RELOAD_WAITERS: usize = 8;
+/// Most `backup`s waiting at once `[INVENTED]` (the supervisor runs at most two).
+const MAX_BACKUP_WAITERS: usize = 2;
 
 /// The commands the cm's bus endpoint task receives, in order.
 enum CmCmd {
@@ -992,12 +1117,12 @@ async fn run_cm(
     let secrets = crate::roles::secrets(&ctx.world_dir)?;
     let tag = crate::roles::key32(&secrets, "cm", "tag.key")?;
     let data = ctx.world_dir.join("data");
-    let cmgr = crate::roles::cm::open(ctx.world(), &data, tag, &seed, 16)
+    // W3code-1 / ADR-0012 F2: the running children's epoch (the supervisor's hand-back in `t0_ms`) is adopted inside
+    // `open`, before anything is logged at a tick; `Ready` publishes the timeline to every child started later.
+    let cmgr = crate::clock::open_cm(ctx.world(), &data, tag, &seed, 16, ctx.spec.t0_ms)
         .await
         .map_err(|e| anyhow::anyhow!("cell manager: {e}"))?;
-    // W3code-1: the cluster timeline is settled (the running children's epoch adopted on a restart) before anything
-    // is logged at a tick; `Ready` publishes it to every child started later.
-    let epoch = crate::clock::cm_epoch(&cmgr, ctx.spec.t0_ms).await?;
+    let epoch = crate::clock::cm_epoch(&cmgr)?;
     crate::roles::cm::define_world(&cmgr, &world)
         .await
         .map_err(|e| anyhow::anyhow!("cells: {e}"))?;
@@ -1056,6 +1181,32 @@ async fn run_cm(
                 {
                     tracing::error!(node, "cm: exit queue full; exit not recorded");
                 }
+            }
+            Some(Some((
+                Msg::Backup {
+                    req,
+                    step: crate::control::BACKUP_CM_IMAGE,
+                    ..
+                },
+                _,
+            ))) => {
+                // `vn admin backup` (child layout): this cell manager's part, through the supervisor to the store.
+                let reply = match crate::backup::cm_part(&cmgr)
+                    .map_err(|e| e.to_string())
+                    .and_then(|p| crate::backup::encode_cm_part(&p))
+                {
+                    Ok(body) => Msg::Backup {
+                        req,
+                        step: crate::control::BACKUP_CM_PART,
+                        body,
+                    },
+                    Err(e) => Msg::Backup {
+                        req,
+                        step: crate::control::BACKUP_FAILED,
+                        body: e.into_bytes(),
+                    },
+                };
+                ctx.send(&reply);
             }
             Some(Some(_)) => {}
         }
@@ -1352,8 +1503,7 @@ async fn run_edge(
             return;
         };
         tokio::spawn(async move {
-            if let Err(e) = crate::edge::run(spec, bus, mirror, sock, counters, lanes, stop).await
-            {
+            if let Err(e) = crate::edge::run(spec, bus, mirror, sock, counters, lanes, stop).await {
                 tracing::error!(error = %e, "edge failed");
             }
         });
@@ -1373,6 +1523,26 @@ async fn run_edge(
         listening = true;
     }
     ctx.ready(node.get(), 0);
+    {
+        // W3code-10: the bound sessions for `vn admin status` (the supervisor relays them to `mgmt`).
+        let (sender, counters, mut stop) = (ctx.ctl.clone(), counters.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(1));
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = every.tick() => {
+                        let sessions = counters.sessions.load(std::sync::atomic::Ordering::Relaxed);
+                        let m = Msg::Load { sessions: u32::try_from(sessions).unwrap_or(u32::MAX) };
+                        if sender.send(&m, &[]).is_err() {
+                            break;
+                        }
+                    }
+                    _ = stop.changed() => break,
+                }
+            }
+        });
+    }
     let mut result = Ok(());
     while let Some((m, fds)) = next(rx, &mut backlog).await {
         match common(Some(&b), m, fds) {

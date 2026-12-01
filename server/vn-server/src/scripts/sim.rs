@@ -369,8 +369,12 @@ impl vn_api::entities::entities::Host<CallerContext> for SimHosts {
                 sim.counters.spawned.fetch_add(1, Ordering::Relaxed);
                 if let Some((session, gateway)) = owner {
                     match w.grant_ownership(cell, e, session, gateway) {
-                        Some(epoch) => tracing::debug!(entity = %e, %session, epoch = epoch.get(), "sim: script-spawned entity owned by its player"),
-                        None => tracing::debug!(entity = %e, %session, "sim: ownership of a script-spawned entity not granted"),
+                        Some(epoch) => {
+                            tracing::debug!(entity = %e, %session, epoch = epoch.get(), "sim: script-spawned entity owned by its player")
+                        }
+                        None => {
+                            tracing::debug!(entity = %e, %session, "sim: ownership of a script-spawned entity not granted")
+                        }
                     }
                 }
                 Ok(api_eid(e))

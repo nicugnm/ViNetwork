@@ -134,6 +134,24 @@ impl TickClock {
             Inner::Cluster(c) => c.observe_reference(tick, sent, received),
         }
     }
+    /// ADR-0012 D5 (F1): the horizon from the cell manager's heartbeat answer (its committed clock mark). A derived
+    /// cluster clock never reads a tick at or beyond it (HELD there); returns true if the horizon rose. The reference
+    /// clock's horizon is the cell manager's own (it sets it when a mark commits); a fixed clock has none.
+    pub fn observe_horizon(&self, horizon: Tick) -> bool {
+        match self.inner {
+            Inner::Fixed { .. } | Inner::Reference(_) => false,
+            Inner::Cluster(c) => c.observe_horizon(horizon),
+        }
+    }
+    /// The horizon this clock reads below, if one is known.
+    pub fn horizon(&self) -> Option<Tick> {
+        self.cluster_clock().and_then(|c| c.horizon())
+    }
+    /// True while the clock is HELD at its horizon (ADR-0012 D5): its reads stay at `horizon − 1` until a higher
+    /// horizon arrives.
+    pub fn held(&self) -> bool {
+        self.cluster_clock().is_some_and(|c| c.held())
+    }
 }
 
 /// Reads the host's shared monotonic clock together with the local [`Instant`] (W3code-1).

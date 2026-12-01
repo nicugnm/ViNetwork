@@ -128,7 +128,22 @@ pub struct LocalView {
     /// `reload`: whatever runs the world's resources (the dev profile's hub, [`hub_reloader`]; the supervisor in
     /// the child layout). `None`: `reload` is unsupported.
     pub reload: Option<Reloader>,
+    /// Bound sessions as the gateway reports them, where `auth`'s table is in another process (the child layout's
+    /// `mgmt`, W3code-10); `None`: count `auth`'s table.
+    pub load: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// `backup`: whatever can cut the store (the dev profile's store handle; the supervisor in the child layout).
+    /// `None`: `backup` is unsupported.
+    pub backup: Option<Backuper>,
 }
+
+/// Runs `vn admin backup` (the request already passed [`crate::backup::check`]).
+pub type Backuper = Arc<
+    dyn Fn(
+            vn_mgmt::backend::BackupRequest,
+        ) -> BoxFuture<'static, Result<vn_mgmt::backend::BackupOutcome, BackendError>>
+        + Send
+        + Sync,
+>;
 
 /// Runs `vn admin reload [resource]` and answers when every executor applied it (or the wait ended).
 pub type Reloader = Arc<
@@ -195,10 +210,12 @@ impl MgmtBackend for LocalBackend {
                 public: v.public,
                 uptime_s: v.started.elapsed().as_secs(),
                 tick: v.clock.map_or(0, |c| c.now().get()),
-                sessions: v
-                    .auth
-                    .as_ref()
-                    .map_or(0, |a| u32::try_from(a.len()).unwrap_or(u32::MAX)),
+                sessions: match (&v.auth, &v.load) {
+                    (Some(a), _) => u32::try_from(a.len()).unwrap_or(u32::MAX),
+                    (None, Some(l)) => u32::try_from(l.load(std::sync::atomic::Ordering::Relaxed))
+                        .unwrap_or(u32::MAX),
+                    (None, None) => 0,
+                },
                 capacity: v.capacity,
                 reservations: 0,
                 waitlist: 0,
@@ -338,6 +355,19 @@ impl MgmtBackend for LocalBackend {
                 return Err(BackendError::Unsupported);
             };
             reload(resource).await.map_err(BackendError::Unavailable)
+        })
+    }
+
+    fn backup(
+        &self,
+        req: vn_mgmt::backend::BackupRequest,
+    ) -> BoxFuture<'_, Result<vn_mgmt::backend::BackupOutcome, BackendError>> {
+        Box::pin(async move {
+            crate::backup::check(&req)?;
+            let Some(backup) = self.view.backup.clone() else {
+                return Err(BackendError::Unsupported);
+            };
+            backup(req).await
         })
     }
 }

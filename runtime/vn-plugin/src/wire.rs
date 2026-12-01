@@ -318,7 +318,11 @@ impl<'a> Reader<'a> {
         if n > MAX_ELEMS {
             return Err(WireError::TooMany);
         }
-        if min_elem > 0 && n > self.remaining() / min_elem {
+        if self
+            .remaining()
+            .checked_div(min_elem)
+            .is_some_and(|max| n > max)
+        {
             return Err(WireError::TooMany);
         }
         Ok(n)
@@ -333,6 +337,25 @@ pub trait Wire: Sized {
     fn encode(&self, w: &mut Writer);
     /// Reads one value.
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError>;
+
+    /// Appends `list<Self>`: a `u32` count, then the elements. `u8` overrides it with the byte form (same bytes).
+    fn encode_list(items: &[Self], w: &mut Writer) {
+        w.len_prefix(items.len());
+        for x in items {
+            x.encode(w);
+        }
+    }
+
+    /// Reads `list<Self>`: at most [`MAX_ELEMS`] elements, never more than the input can hold. `u8` overrides it:
+    /// `list<u8>` is the byte form, bounded by [`MAX_MESSAGE`] like the C, C++ and host codecs.
+    fn decode_list(r: &mut Reader<'_>) -> Result<Vec<Self>, WireError> {
+        let n = r.count(Self::MIN)?;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(Self::decode(r)?);
+        }
+        Ok(v)
+    }
 }
 
 /// Encodes one value.
@@ -365,7 +388,6 @@ macro_rules! prim {
 }
 
 prim!(bool, 1, bool, bool);
-prim!(u8, 1, u8, u8);
 prim!(u16, 2, u16, u16);
 prim!(u32, 4, u32, u32);
 prim!(u64, 8, u64, u64);
@@ -376,6 +398,22 @@ prim!(i64, 8, i64, i64);
 prim!(f32, 4, f32, f32);
 prim!(f64, 8, f64, f64);
 prim!(char, 4, char, char);
+
+impl Wire for u8 {
+    const MIN: usize = 1;
+    fn encode(&self, w: &mut Writer) {
+        w.u8(*self);
+    }
+    fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
+        r.u8()
+    }
+    fn encode_list(items: &[u8], w: &mut Writer) {
+        w.bytes(items);
+    }
+    fn decode_list(r: &mut Reader<'_>) -> Result<Vec<u8>, WireError> {
+        Ok(r.bytes()?.to_vec())
+    }
+}
 
 impl Wire for String {
     const MIN: usize = 4;
@@ -395,22 +433,14 @@ impl Wire for () {
     }
 }
 
-/// `list<T>` (for `list<u8>` the encoding equals the byte form: a `u32` count, then the bytes).
+/// `list<T>` (for `list<u8>` the byte form: a `u32` length, then the bytes, up to [`MAX_MESSAGE`]).
 impl<T: Wire> Wire for Vec<T> {
     const MIN: usize = 4;
     fn encode(&self, w: &mut Writer) {
-        w.len_prefix(self.len());
-        for x in self {
-            x.encode(w);
-        }
+        T::encode_list(self, w);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self, WireError> {
-        let n = r.count(T::MIN)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(T::decode(r)?);
-        }
-        Ok(v)
+        T::decode_list(r)
     }
 }
 
@@ -511,12 +541,18 @@ mod tests {
 
     #[test]
     fn strings_options_and_results_have_the_documented_form() {
-        assert_eq!(to_bytes(&"hé".to_string()).unwrap(), vec![3, 0, 0, 0, b'h', 0xC3, 0xA9]);
+        assert_eq!(
+            to_bytes(&"hé".to_string()).unwrap(),
+            vec![3, 0, 0, 0, b'h', 0xC3, 0xA9]
+        );
         assert_eq!(to_bytes(&Some(7u8)).unwrap(), vec![1, 7]);
         assert_eq!(to_bytes(&None::<u8>).unwrap(), vec![0]);
         assert_eq!(to_bytes(&Ok::<u8, u8>(5)).unwrap(), vec![0, 5]);
         assert_eq!(to_bytes(&Err::<(), u8>(9)).unwrap(), vec![1, 9]);
-        assert_eq!(to_bytes(&vec![1u16, 2]).unwrap(), vec![2, 0, 0, 0, 1, 0, 2, 0]);
+        assert_eq!(
+            to_bytes(&vec![1u16, 2]).unwrap(),
+            vec![2, 0, 0, 0, 1, 0, 2, 0]
+        );
     }
 
     #[test]
@@ -524,13 +560,56 @@ mod tests {
         assert_eq!(from_bytes::<bool>(&[2]), Err(WireError::BadBool));
         assert_eq!(from_bytes::<u8>(&[1, 2]), Err(WireError::Trailing));
         assert_eq!(from_bytes::<u32>(&[1, 2]), Err(WireError::Eof));
-        assert_eq!(from_bytes::<char>(&[0, 0xD8, 0, 0]), Err(WireError::BadChar));
-        assert_eq!(from_bytes::<String>(&[1, 0, 0, 0, 0xFF]), Err(WireError::BadUtf8));
+        assert_eq!(
+            from_bytes::<char>(&[0, 0xD8, 0, 0]),
+            Err(WireError::BadChar)
+        );
+        assert_eq!(
+            from_bytes::<String>(&[1, 0, 0, 0, 0xFF]),
+            Err(WireError::BadUtf8)
+        );
         assert_eq!(from_bytes::<Option<u8>>(&[2, 0]), Err(WireError::BadTag));
         // A count the input cannot hold is refused before any allocation.
-        assert_eq!(from_bytes::<Vec<u64>>(&[0xFF, 0xFF, 0, 0, 1]), Err(WireError::TooMany));
-        assert_eq!(from_bytes::<Vec<()>>(&[0, 0, 2, 0]), Err(WireError::TooMany));
-        assert_eq!(from_bytes::<String>(&[0xFF, 0xFF, 0xFF, 0xFF]), Err(WireError::TooLarge));
+        assert_eq!(
+            from_bytes::<Vec<u64>>(&[0xFF, 0xFF, 0, 0, 1]),
+            Err(WireError::TooMany)
+        );
+        assert_eq!(
+            from_bytes::<Vec<()>>(&[0, 0, 2, 0]),
+            Err(WireError::TooMany)
+        );
+        assert_eq!(
+            from_bytes::<String>(&[0xFF, 0xFF, 0xFF, 0xFF]),
+            Err(WireError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn byte_lists_are_bounded_by_the_message_cap_not_the_element_cap() {
+        // `list<u8>` is the byte form on every side (host schema codec, C, C++): a list longer than MAX_ELEMS
+        // decodes, and its encoding equals `Writer::bytes`.
+        let big = vec![7u8; MAX_ELEMS + 1];
+        let b = to_bytes(&big).unwrap();
+        let mut w = Writer::new();
+        w.bytes(&big);
+        assert_eq!(b, w.finish().unwrap());
+        assert_eq!(from_bytes::<Vec<u8>>(&b).unwrap(), big);
+        // Other element types keep the element cap.
+        let many = vec![0u16; MAX_ELEMS + 1];
+        assert_eq!(
+            from_bytes::<Vec<u16>>(&to_bytes(&many).unwrap()),
+            Err(WireError::TooMany)
+        );
+        // Nested byte lists use the byte form too.
+        let nested = vec![vec![1u8, 2], vec![]];
+        assert_eq!(
+            to_bytes(&nested).unwrap(),
+            vec![2, 0, 0, 0, 2, 0, 0, 0, 1, 2, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            from_bytes::<Vec<Vec<u8>>>(&to_bytes(&nested).unwrap()).unwrap(),
+            nested
+        );
     }
 
     #[test]

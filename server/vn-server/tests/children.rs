@@ -52,30 +52,29 @@ fn wait_recovered(s: &Server, name: &str, from: usize, limit: Duration) {
     assert!(ok.is_some(), "{name} not recovered:\n{}", s.tail(80));
 }
 
-#[test]
-fn worker_kill_restores_the_same_entities_within_rto_and_places_no_new_avatar() {
-    let dir = tempfile::tempdir().unwrap();
-    let s = Server::start(&dir.path().join("w"), free_udp(), 120, &[]);
-    s.wait_ready(READY);
-    let kids = children_of(s.pid);
-    assert_eq!(
-        kids.len(),
-        8,
-        "ca cm store auth mgmt edge sim-0 sim-1: {kids:?}"
+/// One worker kill: `victim` must host entities; the same set must come back within the sim RTO with no avatar
+/// placed by the replacement. Returns the time to the restored census.
+fn kill_worker(s: &Server, victim: &str, before: &common::Census, round: u32) -> Duration {
+    let now = s.census().unwrap();
+    let hosted = now.entities_of(victim).unwrap_or(0);
+    assert!(
+        hosted > 0,
+        "round {round}: {victim} hosts no entity, a kill of it tests nothing (W3code-6): {now:?}"
     );
-    // 12 walking clients, connected through the kill.
-    let bots = bots_in_background(&s, 1, 12, 30.0);
-    let before = s.stable_census(12, STABLE);
-    std::thread::sleep(checkpointed());
-    let old = s.pid_of("sim-0").unwrap();
-    let mark = s.census_mark();
+    let old = s.pid_of(victim).unwrap();
+    let from = s.log().len();
     let t0 = Instant::now();
     common::signal(old, "-9");
+    // The survivor may take the victim's Cells and restore them within one census interval, so no census line need
+    // show the loss: the restored set is looked for in the lines after the supervisor saw the exit and recovered.
+    wait_recovered(s, victim, from, rto(ChildKind::Sim));
+    let mark = s.census_mark();
     let back = s
-        .census_restored(&before, mark, t0, rto(ChildKind::Sim))
+        .census_matches(before, mark, false, t0, rto(ChildKind::Sim))
         .unwrap_or_else(|| {
             panic!(
-                "the same {} entities were not back within the sim RTO {:?} (last {:?}):\n{}",
+                "round {round}: the same {} entities were not back within the sim RTO {:?} after the kill of {victim} \
+                 (last {:?}):\n{}",
                 before.entities,
                 rto(ChildKind::Sim),
                 s.census(),
@@ -83,11 +82,86 @@ fn worker_kill_restores_the_same_entities_within_rto_and_places_no_new_avatar() 
             )
         });
     let after = s.census().unwrap();
-    assert!(after.same_set(&before));
+    assert!(after.same_set(before), "round {round}: {after:?}");
     // The replacement restored the entities from checkpoints; it spawned no avatar for an existing session.
-    assert_eq!(after.avatars_of("sim-0"), Some(0), "{after:?}");
-    let new = s.pid_of("sim-0").unwrap();
-    assert_ne!(new, old);
+    assert_eq!(
+        after.avatars_of(victim),
+        Some(0),
+        "round {round}: {after:?}"
+    );
+    assert_ne!(s.pid_of(victim).unwrap(), old);
+    eprintln!(
+        "worker kill round {round}: {victim} hosted {hosted}; the same set back after {back:?}"
+    );
+    back
+}
+
+/// After a recovery: one checkpoint interval lets records in flight to the dead process settle, then a steady
+/// window of two checkpoint intervals must show every checkpoint batch accepted and no security event (honest
+/// clients and honest nodes only). W3code-6: a recovered world must stay durable.
+fn steady_and_durable(s: &Server, round: u32) {
+    std::thread::sleep(checkpointed());
+    let from = s.log().len();
+    std::thread::sleep(checkpointed() * 2);
+    let log = s.log();
+    let window = log.get(from..).unwrap_or_default();
+    let refused: Vec<&str> = window
+        .lines()
+        .filter(|l| l.contains("checkpoint batch refused"))
+        .take(5)
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "round {round}: checkpoint batches refused after the recovery (the world is no longer durable): {refused:#?}"
+    );
+    let events: Vec<&str> = common::security_lines(window)
+        .into_iter()
+        .take(10)
+        .collect();
+    assert!(
+        events.is_empty(),
+        "round {round}: security events against honest clients or nodes after the recovery: {events:#?}"
+    );
+}
+
+/// M1 worker kill and recovery durability (W3code-6, with W3code-1): kill the busiest worker with 12 walking clients
+/// connected; the replacement restores exactly the same entities from checkpoints within the sim RTO and places no
+/// avatar; afterwards every checkpoint batch is accepted and no security event is raised; once the replacement hosts
+/// entities again and checkpointed them, it is killed a second time and everything comes back again. The clients
+/// stay in session throughout.
+#[test]
+fn worker_kills_restore_the_same_entities_twice_and_the_recovered_world_stays_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::start(&dir.path().join("w"), free_udp(), 240, &[]);
+    s.wait_ready(READY);
+    let kids = children_of(s.pid);
+    assert_eq!(
+        kids.len(),
+        8,
+        "ca cm store auth mgmt edge sim-0 sim-1: {kids:?}"
+    );
+    // 12 walking clients, connected through both kills.
+    let bots = bots_in_background(&s, 1, 12, 150.0);
+    let before = s.stable_census(12, STABLE);
+    std::thread::sleep(checkpointed());
+    let (victim, _) = s.census().unwrap().busiest().unwrap();
+    let back1 = kill_worker(&s, &victim, &before, 1);
+    steady_and_durable(&s, 1);
+    // The replacement must host entities again, and have checkpointed them, before the second kill.
+    let rehosted = wait_for(Duration::from_secs(60), || {
+        s.census()
+            .and_then(|c| c.entities_of(&victim))
+            .is_some_and(|e| e > 0)
+    });
+    assert!(
+        rehosted.is_some(),
+        "the replacement {victim} hosts no entity a minute after its recovery: {:?}",
+        s.census()
+    );
+    std::thread::sleep(checkpointed());
+    let back2 = kill_worker(&s, &victim, &before, 2);
+    steady_and_durable(&s, 2);
+    let new = s.pid_of(&victim).unwrap();
     // `vn admin status` lists the children with the supervisor's pids, states and restart counts (T4code-19).
     let ok = wait_for(Duration::from_secs(5), || {
         let st = s.status();
@@ -98,34 +172,50 @@ fn worker_kill_restores_the_same_entities_within_rto_and_places_no_new_avatar() 
         .iter()
         .all(|n| names.contains(n))
             && st.children.iter().any(|c| {
-                c.name == "sim-0" && c.state == "ready" && c.pid == Some(new) && c.restarts == 1
+                c.name == victim && c.state == "ready" && c.pid == Some(new) && c.restarts == 2
             })
             && st
                 .children
                 .iter()
-                .filter(|c| c.name != "sim-0")
+                .filter(|c| c.name != victim)
                 .all(|c| c.state == "ready" && c.restarts == 0 && c.pid.is_some())
+            // W3code-10: the child layout's status shows the connected clients and a running world tick.
+            && st.sessions == 12
+            && st.tick > 0
     });
-    assert!(ok.is_some(), "status: {:#?}", s.status().children);
+    let st = s.status();
+    assert!(
+        ok.is_some(),
+        "status: sessions {} tick {} children {:#?}",
+        st.sessions,
+        st.tick,
+        st.children
+    );
     let r = bots.join().unwrap();
     assert_eq!(r.connected, 12, "{}", r.to_text());
+    assert_eq!(
+        r.in_session_at_end,
+        12,
+        "clients lost their sessions through worker kills: {}",
+        r.to_text()
+    );
     assert_eq!(r.decode_errors, 0, "{}", r.to_text());
     let dir_w = s.dir.clone();
     let (code, v) = s.stop();
     assert_eq!(code, Some(0), "{v:#}");
     no_safe_mode(&v);
     let rec = recoveries(&v);
-    assert_eq!(rec.len(), 1, "{v:#}");
-    assert_eq!(rec[0].0, "sim-0");
-    assert!(!rec[0].3, "a worker restarts alone");
-    assert!(
-        rec[0].1 <= rec[0].2,
-        "supervisor RTO {} ms over {} ms",
-        rec[0].1,
-        rec[0].2
-    );
-    // The ca's issuance log (T4secu-14): hash-chained, one `issued` record per enrolled NodeId, the replacement
-    // included.
+    assert_eq!(rec.len(), 2, "{v:#}");
+    for (child, rto_ms, target_ms, cascade) in &rec {
+        assert_eq!(child, &victim);
+        assert!(!cascade, "a worker restarts alone");
+        assert!(
+            rto_ms <= target_ms,
+            "supervisor RTO {rto_ms} ms over {target_ms} ms"
+        );
+    }
+    // The ca's issuance log (T4secu-14): hash-chained (every hash recomputed), one `issued` record per enrolled
+    // NodeId, the replacements included.
     let recs = common::issuance_records(&dir_w);
     let issued: Vec<u64> = recs
         .iter()
@@ -142,25 +232,28 @@ fn worker_kill_restores_the_same_entities_within_rto_and_places_no_new_avatar() 
         }
     }
     assert!(
-        issued.len() >= 7,
-        "cm store auth edge sim-0 sim-1 and the new sim-0: {issued:?}"
+        issued.len() >= 8,
+        "cm store auth edge sim-0 sim-1 and two replacements: {issued:?}"
     );
     eprintln!(
-        "worker kill: entities restored in {back:?} (target {:?}); supervisor RTO {} ms",
+        "worker kills: entities restored in {back1:?} and {back2:?} (target {:?}); supervisor RTOs {:?}",
         rto(ChildKind::Sim),
-        rec[0].1
+        rec.iter().map(|r| r.1).collect::<Vec<_>>()
     );
 }
 
-/// cm and store: the cascade restarts every child that holds the dead NodeId (cm, store, edge, workers); the
-/// restarted cm re-grants every fenced Cell and the workers restore the same entities from checkpoints.
+/// cm and store: the cascade restarts the children that hold the dead NodeId (cm, store, workers), never the edge
+/// (W3code-3); the restarted cm re-grants every fenced Cell and the workers restore the same entities from
+/// checkpoints. The clients connected through the kill stay in session (ADR-0001 I5 death table: live sessions
+/// continue) and keep their avatars.
 fn core_kill(kind: ChildKind) {
     let dir = tempfile::tempdir().unwrap();
     let s = Server::start(&dir.path().join("w"), free_udp(), 120, &[]);
     s.wait_ready(READY);
-    let bots = bots_in_background(&s, 1, 8, 20.0);
+    let bots = bots_in_background(&s, 1, 8, 45.0);
     let before = s.stable_census(8, STABLE);
     std::thread::sleep(checkpointed());
+    let edge = s.pid_of("edge").unwrap();
     let from = s.log().len();
     let mark = s.census_mark();
     let t0 = Instant::now();
@@ -191,7 +284,23 @@ fn core_kill(kind: ChildKind) {
         "the cascade's own stops counted as crashes (T4code-3):\n{}",
         s.tail(80)
     );
-    let _ = bots.join().unwrap();
+    // W3code-3: the edge is not part of the cascade, and every client connected through the kill is still in
+    // session at the end of its run, none kicked.
+    assert_eq!(
+        s.pid_of("edge"),
+        Some(edge),
+        "{}: the edge restarted",
+        kind.name()
+    );
+    let r = bots.join().unwrap();
+    assert_eq!(r.connected, 8, "{}", r.to_text());
+    assert_eq!(
+        r.in_session_at_end,
+        8,
+        "{}: connected clients lost their sessions (ADR-0001 I5: live sessions continue): {}",
+        kind.name(),
+        r.to_text()
+    );
     // New clients bind and play after the recovery.
     let r = fleet(s.addr, s.key(), s.world_id(), 100, 4, Scenario::Walk, 4.0);
     assert_eq!(r.connected, 4, "{}", r.to_text());
@@ -218,25 +327,33 @@ fn core_kill(kind: ChildKind) {
 }
 
 #[test]
-fn cm_kill_recovers_within_rto_with_every_entity_and_no_safe_mode() {
+fn cm_kill_restores_every_entity_within_rto_and_keeps_every_session() {
     core_kill(ChildKind::Cm);
 }
 
 #[test]
-fn store_kill_restarts_its_holders_within_rto_and_restores_every_entity() {
+fn store_kill_restores_every_entity_and_keeps_every_session() {
     core_kill(ChildKind::Store);
 }
 
+/// ADR-0001 I5 death table, auth: "live sessions continue" (W3code-3). Kills auth with 8 walking clients connected:
+/// auth is back within its RTO and alone (the edge is not restarted), the Cells keep ticking (the same set on every
+/// census line), the restarted auth restores its session table from its snapshot, so the clients stay in session
+/// and keep their avatars, also past the 30 s after which an auth that forgot them would despawn them (the orphan
+/// sweep): no avatar is despawned or placed again.
 #[test]
-fn auth_kill_keeps_every_entity_and_a_rebind_never_duplicates_an_avatar() {
+fn auth_kill_keeps_every_session_and_its_avatar() {
     let dir = tempfile::tempdir().unwrap();
     let s = Server::start(&dir.path().join("w"), free_udp(), 120, &[]);
     s.wait_ready(READY);
-    let r = fleet(s.addr, s.key(), s.world_id(), 1, 8, Scenario::Walk, 6.0);
-    assert_eq!(r.connected, 8, "{}", r.to_text());
+    let bots = bots_in_background(&s, 1, 8, 55.0);
     let before = s.stable_census(8, STABLE);
+    // The snapshot is written within a fraction of a second of a change; leave it time to settle.
+    std::thread::sleep(Duration::from_secs(2));
+    let edge = s.pid_of("edge").unwrap();
     let from = s.log().len();
     let mark = s.census_mark();
+    let killed_at = Instant::now();
     common::signal(s.pid_of("auth").unwrap(), "-9");
     wait_recovered(
         &s,
@@ -251,16 +368,38 @@ fn auth_kill_keeps_every_entity_and_a_rebind_never_duplicates_an_avatar() {
             "an entity was lost or added by an auth restart: {c:?}"
         );
     }
-    // The restarted auth does not know the sessions: their re-binds are fresh. Each session ends up with exactly
-    // one avatar (the stale one is despawned where it is hosted), never two (T4code-14).
-    let r = fleet(s.addr, s.key(), s.world_id(), 1, 8, Scenario::Walk, 6.0);
-    assert_eq!(r.connected, 8, "{}", r.to_text());
-    let after = s.stable_census(8, STABLE);
-    assert_eq!(after.entities, 8, "duplicated avatars: {after:?}");
+    // 35 s after the kill (past the 30 s linger an auth without the table would close the sessions after) the
+    // clients still play with the same avatars.
+    if let Some(rest) = Duration::from_secs(35).checked_sub(killed_at.elapsed()) {
+        std::thread::sleep(rest);
+    }
+    let late = s.census().unwrap();
+    assert!(
+        late.same_set(&before),
+        "35 s after the auth kill the avatars changed: {before:?} → {late:?}"
+    );
     assert_eq!(
-        Server::avatars_spawned(&after),
-        Server::avatars_spawned(&before) + 8,
-        "one fresh avatar per re-bound session: {before:?} → {after:?}"
+        Server::avatars_spawned(&late),
+        Server::avatars_spawned(&before),
+        "an avatar was placed again after the auth restart: {before:?} → {late:?}"
+    );
+    assert_eq!(s.pid_of("edge"), Some(edge), "the edge restarted with auth");
+    let r = bots.join().unwrap();
+    assert_eq!(r.connected, 8, "{}", r.to_text());
+    assert_eq!(
+        r.in_session_at_end,
+        8,
+        "clients lost their sessions through an auth kill (ADR-0001 I5): {}",
+        r.to_text()
+    );
+    let after_log = s.log();
+    let events: Vec<&str> = common::security_lines(after_log.get(from..).unwrap_or_default())
+        .into_iter()
+        .take(10)
+        .collect();
+    assert!(
+        events.is_empty(),
+        "security events against honest clients through an auth kill: {events:#?}"
     );
     let (code, v) = s.stop();
     assert_eq!(code, Some(0), "{v:#}");
@@ -268,6 +407,7 @@ fn auth_kill_keeps_every_entity_and_a_rebind_never_duplicates_an_avatar() {
     let rec = recoveries(&v);
     assert_eq!(rec.len(), 1, "{v:#}");
     assert_eq!(rec[0].0, "auth");
+    assert!(!rec[0].3, "auth restarts alone (W3code-3)");
     assert!(
         rec[0].1 <= rec[0].2,
         "auth RTO {} ms over {} ms",
@@ -275,7 +415,7 @@ fn auth_kill_keeps_every_entity_and_a_rebind_never_duplicates_an_avatar() {
         rec[0].2
     );
     eprintln!(
-        "auth kill: auth and edge ready in {} ms (target {} ms)",
+        "auth kill: auth ready in {} ms (target {} ms); sessions and avatars kept",
         rec[0].1, rec[0].2
     );
 }
@@ -691,4 +831,96 @@ fn killing_the_supervisor_kills_every_child() {
             .filter(|p| common::alive(**p))
             .collect::<Vec<_>>()
     );
+}
+
+/// `vn admin backup` over the management socket, then `vn-server restore` into fresh data directories (ADR-0008
+/// §D6): a backup taken while 8 clients play holds every checkpointed entity; the restored world starts with exactly
+/// that set (recovered from the restored checkpoints, no avatar placed). An unencrypted backup without `plaintext`
+/// is refused.
+fn backup_and_restore(children: bool) {
+    let layout = if children {
+        "child layout"
+    } else {
+        "dev layout"
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().join("w");
+    let s = Server::start_layout(&w, free_udp(), 120, children, &[]);
+    s.wait_ready(READY);
+    let bots = bots_in_background(&s, 1, 8, 30.0);
+    let before = s.stable_census(8, STABLE);
+    std::thread::sleep(checkpointed());
+    let mut c =
+        vn_mgmt::MgmtClient::connect(&vn_mgmt::default_socket_path(&w), Duration::from_secs(5))
+            .unwrap();
+    let refused = c.call("backup", serde_json::json!({"plaintext": false}));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("plaintext")),
+        "{layout}: an unencrypted backup without plaintext: {refused:?}"
+    );
+    let at_backup = s.census().unwrap();
+    let out = c
+        .call("backup", serde_json::json!({"plaintext": true}))
+        .unwrap_or_else(|e| panic!("{layout}: backup: {e}\n{}", s.tail(60)));
+    let file = out["file"].as_str().unwrap().to_owned();
+    assert!(
+        file.starts_with("vnbak-") && !file.contains('/'),
+        "{layout}: {out}"
+    );
+    let path = w.join("data/backups").join(&file);
+    let len = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(out["bytes"].as_u64(), Some(len), "{layout}: {out}");
+    assert!(out["sha256"].as_str().unwrap().starts_with("sha256:"));
+    let _ = bots.join().unwrap();
+    let (code, v) = s.stop();
+    assert_eq!(code, Some(0), "{v:#}");
+    // The whole data directory is lost; the archive (moved aside) and the world's secrets remain.
+    let archive = dir.path().join(&file);
+    std::fs::rename(&path, &archive).unwrap();
+    std::fs::remove_dir_all(w.join("data")).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_vn-server"))
+        .args(["restore", "--profile", "dev", "--data-dir"])
+        .arg(&w)
+        .arg("--from")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{layout}: vn-server restore: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // The restored world starts with the backed-up entities (restored, not placed).
+    let s = Server::start_layout(&w, free_udp(), 60, children, &[]);
+    s.wait_ready(READY);
+    let ok = wait_for(Duration::from_secs(30), || {
+        s.census()
+            .is_some_and(|c| c.workers == 2 && c.same_set(&at_backup))
+    });
+    assert!(
+        ok.is_some(),
+        "{layout}: the restored world does not show the backed-up set {at_backup:?} (before {before:?}), last {:?}:\n{}",
+        s.census(),
+        s.tail(80)
+    );
+    assert_eq!(
+        Server::avatars_spawned(&s.census().unwrap()),
+        0,
+        "{layout}: avatars placed instead of restored"
+    );
+    let (code, v) = s.stop();
+    assert_eq!(code, Some(0), "{v:#}");
+}
+
+#[test]
+fn backup_over_mgmt_and_restore_bring_back_every_checkpointed_entity_in_the_child_layout() {
+    backup_and_restore(true);
+}
+
+#[test]
+fn backup_over_mgmt_and_restore_bring_back_every_checkpointed_entity_in_the_dev_layout() {
+    backup_and_restore(false);
 }

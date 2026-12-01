@@ -49,7 +49,7 @@ use vn_runtime_core::vn_api::types::server as vserver;
 use vn_types::{LeaseEpoch, NodeId, ResourceId, Role, SessionId, SpaceRef, WorldId};
 
 use crate::call::{
-    CallId, CallResult, CallerKind, Callers, Completion, MAX_ARGS, MAX_METHOD, ServiceCall,
+    CallId, CallResult, CallerKind, Callers, Completion, Dedupe, MAX_ARGS, MAX_METHOD, ServiceCall,
     ServiceError,
 };
 use crate::fence::{Actor, Admission};
@@ -376,8 +376,7 @@ pub struct ScriptServices {
     slots: HashMap<(ServiceName, Vec<u8>), Slot>,
     ready: VecDeque<(ServiceName, Vec<u8>)>,
     turns: Vec<Turn>,
-    dedupe: HashMap<CallId, (CallResult, Instant)>,
-    dedupe_order: VecDeque<(CallId, Instant)>,
+    dedupe: Dedupe,
     inflight: HashSet<CallId>,
     queued: usize,
     completions: Vec<Completion>,
@@ -403,6 +402,7 @@ impl ScriptServices {
     pub fn new(cfg: ScriptConfig) -> Self {
         Self {
             leases: LeaseTable::new(cfg.node, cfg.fence_after),
+            dedupe: Dedupe::new(cfg.dedupe_capacity, cfg.dedupe_ttl),
             cfg,
             decls: HashMap::new(),
             verifiers: HashMap::new(),
@@ -412,8 +412,6 @@ impl ScriptServices {
             slots: HashMap::new(),
             ready: VecDeque::new(),
             turns: Vec::new(),
-            dedupe: HashMap::new(),
-            dedupe_order: VecDeque::new(),
             inflight: HashSet::new(),
             queued: 0,
             completions: Vec::new(),
@@ -546,15 +544,14 @@ impl ScriptServices {
     fn complete(&mut self, call_id: CallId, result: CallResult, now: Instant, cache: bool) {
         self.inflight.remove(&call_id);
         if cache {
-            if self.dedupe.len() >= self.cfg.dedupe_capacity
-                && let Some((old, _)) = self.dedupe_order.pop_front()
-            {
-                self.dedupe.remove(&old);
-            }
-            self.dedupe.insert(call_id, (result.clone(), now));
-            self.dedupe_order.push_back((call_id, now));
+            self.dedupe.insert(call_id, result.clone(), now);
         }
         self.completions.push(Completion { call_id, result });
+    }
+
+    /// Remembered completed calls and the dedupe eviction watermark (UUIDv7 ms).
+    pub fn dedupe_state(&self) -> (usize, u64) {
+        self.dedupe.state()
     }
 
     fn drop_partition(&mut self, service: &ServiceName, partition: PartitionId) {
@@ -623,13 +620,17 @@ impl ScriptServices {
 
     /// Submits a call (from the bus, role- and domain-checked by `vn-bus`, B4).
     pub fn submit(&mut self, call: ServiceCall, now: Instant) -> Submitted {
-        if let Some((r, _)) = self.dedupe.get(&call.call_id) {
+        if let Some(r) = self.dedupe.get(&call.call_id) {
             self.stats.dedupe_hits = self.stats.dedupe_hits.saturating_add(1);
             return Submitted::Done(r.clone());
         }
         if self.inflight.contains(&call.call_id) {
             self.stats.dedupe_hits = self.stats.dedupe_hits.saturating_add(1);
             return Submitted::InFlight;
+        }
+        if self.dedupe.behind(&call.call_id) {
+            // Possibly ran and was evicted from the table: refused, never applied twice (P3).
+            return Submitted::Done(Err(ServiceError::BehindDedupeWatermark));
         }
         let partition = match self.check(&call, now) {
             Ok(p) => p,
@@ -982,14 +983,7 @@ impl ScriptServices {
         for (service, partition) in self.leases.check(now) {
             self.drop_partition(&service, partition);
         }
-        let ttl = self.cfg.dedupe_ttl;
-        while let Some((id, at)) = self.dedupe_order.front().copied() {
-            if now.saturating_duration_since(at) < ttl {
-                break;
-            }
-            self.dedupe_order.pop_front();
-            self.dedupe.remove(&id);
-        }
+        self.dedupe.expire(now);
     }
 }
 

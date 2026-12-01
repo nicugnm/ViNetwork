@@ -190,6 +190,9 @@ async fn deadlines_pending_bounds_and_link_failure() {
                         seq: 1,
                         tick: Tick::new(1),
                         renewed: 0,
+                        world_rx_us: i64::MIN,
+                        world_tx_us: i64::MIN,
+                        horizon: Tick::MAX,
                     },
                     SendMeta::default(),
                 )

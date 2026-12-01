@@ -27,6 +27,9 @@ pub enum BackendError {
     /// Not implemented by this backend yet.
     #[error("unsupported")]
     Unsupported,
+    /// The request is refused as asked (e.g. an unencrypted backup without `plaintext`).
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 /// One child process (ADR-0001 rev 4 §4 I5 process tree).
@@ -224,6 +227,31 @@ pub struct PartitionReport {
     pub services: Vec<ServicePartitions>,
 }
 
+/// `backup` arguments (`vn backup`; the shape `tools/vn-cli` sends, `[INVENTED]`). Unknown fields are refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BackupRequest {
+    /// Include the secrets directory (refused until archives are encrypted).
+    pub secrets: bool,
+    /// Include plugin snapshots.
+    pub plugin_data: bool,
+    /// Write without encryption (required until age encryption exists: backups hold personal data).
+    pub plaintext: bool,
+}
+
+/// Result of `backup`: the archive written under `<world>/data/backups/` (`vn backup`'s shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupOutcome {
+    /// File name inside `data/backups/` (a bare name).
+    pub file: String,
+    /// Size in bytes.
+    pub bytes: u64,
+    /// `sha256:<hex>` of the archive.
+    pub sha256: String,
+    /// Wall time of the consistent cut (UTC ms).
+    pub snapshot_unix_ms: u64,
+}
+
 /// The integrator's view of the world.
 pub trait MgmtBackend: Send + Sync {
     /// `status`.
@@ -247,6 +275,11 @@ pub trait MgmtBackend: Send + Sync {
         &self,
         _resource: Option<vn_types::ResourceId>,
     ) -> BoxFuture<'_, Result<ReloadOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `backup` (the caller audits it): a signed `vnbak/1` archive of the running world under
+    /// `<world>/data/backups/`. Backends without a store answer `Unsupported`.
+    fn backup(&self, _req: BackupRequest) -> BoxFuture<'_, Result<BackupOutcome, BackendError>> {
         Box::pin(async { Err(BackendError::Unsupported) })
     }
 }

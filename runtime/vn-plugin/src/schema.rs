@@ -147,7 +147,12 @@ impl Schema {
 
     /// Decodes and validates the arguments of `fn_path` (ADR-0006 §8). `client_input` applies the client rules
     /// (finite floats unless `allow-nonfinite`).
-    pub fn check_args(&self, fn_path: &str, bytes: &[u8], client_input: bool) -> Result<Vec<Value>, SchemaError> {
+    pub fn check_args(
+        &self,
+        fn_path: &str,
+        bytes: &[u8],
+        client_input: bool,
+    ) -> Result<Vec<Value>, SchemaError> {
         let args = self.decode_args(fn_path, bytes)?;
         Validator::new(&self.api)
             .validate_args(fn_path, &args, client_input)
@@ -195,7 +200,9 @@ impl Schema {
             (Some(t), Some(v)) => Enc { ix: &ix }.ty(&mut w, t, v, 0)?,
             (None, None) => {}
             (Some(_), None) => return Err(SchemaError::Shape("missing result".into())),
-            (None, Some(_)) => return Err(SchemaError::Shape("the function returns nothing".into())),
+            (None, Some(_)) => {
+                return Err(SchemaError::Shape("the function returns nothing".into()));
+            }
         }
         Ok(w.finish()?)
     }
@@ -307,17 +314,21 @@ impl<'a> Dec<'_, 'a> {
             }
             Ty::Own { .. } | Ty::Borrow { .. } => Value::Handle(r.u32()?),
             Ty::Named { r#ref } => {
-                let def = self
-                    .ix
-                    .ty(r#ref)
-                    .ok_or_else(|| SchemaError::Unsupported(format!("unknown type {}", r#ref.path())))?;
+                let def = self.ix.ty(r#ref).ok_or_else(|| {
+                    SchemaError::Unsupported(format!("unknown type {}", r#ref.path()))
+                })?;
                 self.named(r, def, next)?
             }
             Ty::Unsupported { what } => return Err(SchemaError::Unsupported(what.clone())),
         })
     }
 
-    fn named(&mut self, r: &mut Reader<'_>, def: &'a TypeDef, depth: u32) -> Result<Value, SchemaError> {
+    fn named(
+        &mut self,
+        r: &mut Reader<'_>,
+        def: &'a TypeDef,
+        depth: u32,
+    ) -> Result<Value, SchemaError> {
         if depth > MAX_DEPTH {
             return Err(SchemaError::Depth);
         }
@@ -332,7 +343,8 @@ impl<'a> Dec<'_, 'a> {
                 Value::Record(out)
             }
             TypeKind::Variant { cases } => {
-                let n = u32::try_from(cases.len()).map_err(|_| SchemaError::Unsupported("too many cases".into()))?;
+                let n = u32::try_from(cases.len())
+                    .map_err(|_| SchemaError::Unsupported("too many cases".into()))?;
                 let i = r.tag32(n)?;
                 let case = cases
                     .get(usize::try_from(i).map_err(|_| WireError::BadTag)?)
@@ -344,7 +356,8 @@ impl<'a> Dec<'_, 'a> {
                 Value::Case(case.name.clone(), payload)
             }
             TypeKind::Enum { cases } => {
-                let n = u32::try_from(cases.len()).map_err(|_| SchemaError::Unsupported("too many cases".into()))?;
+                let n = u32::try_from(cases.len())
+                    .map_err(|_| SchemaError::Unsupported("too many cases".into()))?;
                 let i = r.tag32(n)?;
                 let case = cases
                     .get(usize::try_from(i).map_err(|_| WireError::BadTag)?)
@@ -512,10 +525,9 @@ impl<'a> Enc<'_, 'a> {
                 _ => return Err(shape("a handle", ty)),
             },
             Ty::Named { r#ref } => {
-                let def = self
-                    .ix
-                    .ty(r#ref)
-                    .ok_or_else(|| SchemaError::Unsupported(format!("unknown type {}", r#ref.path())))?;
+                let def = self.ix.ty(r#ref).ok_or_else(|| {
+                    SchemaError::Unsupported(format!("unknown type {}", r#ref.path()))
+                })?;
                 self.named(w, ty, def, v, next)?;
             }
             Ty::Unsupported { what } => return Err(SchemaError::Unsupported(what.clone())),
@@ -523,7 +535,14 @@ impl<'a> Enc<'_, 'a> {
         Ok(())
     }
 
-    fn named(&self, w: &mut Writer, ty: &Ty, def: &'a TypeDef, v: &Value, depth: u32) -> Result<(), SchemaError> {
+    fn named(
+        &self,
+        w: &mut Writer,
+        ty: &Ty,
+        def: &'a TypeDef,
+        v: &Value,
+        depth: u32,
+    ) -> Result<(), SchemaError> {
         let next = depth.saturating_add(1);
         match &def.kind {
             TypeKind::Alias { target } => self.ty(w, target, v, next)?,
@@ -540,7 +559,9 @@ impl<'a> Enc<'_, 'a> {
                         None if matches!(self.ix.unalias(&f.ty).0, Ty::Option { .. }) => {
                             self.ty(w, &f.ty, &Value::Opt(None), next)?;
                         }
-                        None => return Err(SchemaError::Shape(format!("missing field `{}`", f.name))),
+                        None => {
+                            return Err(SchemaError::Shape(format!("missing field `{}`", f.name)));
+                        }
                     }
                 }
             }
@@ -649,7 +670,10 @@ interface svc {
         let args = vec![
             Value::Int(7),
             Value::Flags(vec!["write".into()]),
-            Value::Case("many".into(), Some(Box::new(Value::List(vec![Value::Int(1), Value::Int(2)])))),
+            Value::Case(
+                "many".into(),
+                Some(Box::new(Value::List(vec![Value::Int(1), Value::Int(2)]))),
+            ),
         ];
         let b = s.encode_args("acme:t/svc#get", &args).unwrap();
         assert_eq!(&b[..4], &7u32.to_le_bytes());
@@ -658,15 +682,23 @@ interface svc {
         let res = Value::Case("ok".into(), Some(Box::new(Value::List(vec![item("a", 3)]))));
         let rb = s.encode_result("acme:t/svc#get", Some(&res)).unwrap();
         assert_eq!(s.check_result("acme:t/svc#get", &rb).unwrap(), Some(res));
-        assert_eq!(s.encode_result("acme:t/svc#put", None).unwrap(), Vec::<u8>::new());
+        assert_eq!(
+            s.encode_result("acme:t/svc#put", None).unwrap(),
+            Vec::<u8>::new()
+        );
         assert_eq!(s.check_result("acme:t/svc#put", &[]).unwrap(), None);
-        assert_eq!(s.functions("acme:t/svc").unwrap(), vec!["get".to_string(), "put".to_string()]);
+        assert_eq!(
+            s.functions("acme:t/svc").unwrap(),
+            vec!["get".to_string(), "put".to_string()]
+        );
     }
 
     #[test]
     fn validators_run_on_decoded_values() {
         let s = schema();
-        let long = s.encode_args("acme:t/svc#put", &[item("much-too-long", 3)]).unwrap();
+        let long = s
+            .encode_args("acme:t/svc#put", &[item("much-too-long", 3)])
+            .unwrap();
         assert!(matches!(
             s.check_args("acme:t/svc#put", &long, false),
             Err(SchemaError::Rejected(r)) if r.rule == "max-len"
@@ -676,9 +708,15 @@ interface svc {
             s.check_args("acme:t/svc#put", &range, false),
             Err(SchemaError::Rejected(r)) if r.rule == "range"
         ));
-        let bad = Value::Case("ok".into(), Some(Box::new(Value::List(vec![item("ok", 0)]))));
+        let bad = Value::Case(
+            "ok".into(),
+            Some(Box::new(Value::List(vec![item("ok", 0)]))),
+        );
         let rb = s.encode_result("acme:t/svc#get", Some(&bad)).unwrap();
-        assert!(matches!(s.check_result("acme:t/svc#get", &rb), Err(SchemaError::Rejected(_))));
+        assert!(matches!(
+            s.check_result("acme:t/svc#get", &rb),
+            Err(SchemaError::Rejected(_))
+        ));
     }
 
     #[test]
@@ -688,12 +726,21 @@ interface svc {
         let mut b = 1u32.to_le_bytes().to_vec();
         b.extend_from_slice(&4u64.to_le_bytes());
         b.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(s.decode_args("acme:t/svc#get", &b), Err(SchemaError::Wire(WireError::BadTag)));
+        assert_eq!(
+            s.decode_args("acme:t/svc#get", &b),
+            Err(SchemaError::Wire(WireError::BadTag))
+        );
         let mut b = 1u32.to_le_bytes().to_vec();
         b.extend_from_slice(&0u64.to_le_bytes());
         b.extend_from_slice(&3u32.to_le_bytes());
-        assert_eq!(s.decode_args("acme:t/svc#get", &b), Err(SchemaError::Wire(WireError::BadTag)));
-        assert_eq!(s.decode_result("acme:t/svc#put", &[0]), Err(SchemaError::Wire(WireError::Trailing)));
+        assert_eq!(
+            s.decode_args("acme:t/svc#get", &b),
+            Err(SchemaError::Wire(WireError::BadTag))
+        );
+        assert_eq!(
+            s.decode_result("acme:t/svc#put", &[0]),
+            Err(SchemaError::Wire(WireError::Trailing))
+        );
         assert_eq!(
             s.decode_result("acme:t/svc#get", &[1, 9, 0, 0, 0]),
             Err(SchemaError::Wire(WireError::BadTag))
@@ -703,7 +750,10 @@ interface svc {
             s.decode_result("acme:t/svc#get", &[0, 0xFF, 0xFF, 0, 0]),
             Err(SchemaError::Wire(WireError::TooMany))
         );
-        assert!(matches!(s.decode_args("acme:t/svc#nope", &[]), Err(SchemaError::UnknownFunction(_))));
+        assert!(matches!(
+            s.decode_args("acme:t/svc#nope", &[]),
+            Err(SchemaError::UnknownFunction(_))
+        ));
     }
 
     #[test]
@@ -728,6 +778,9 @@ interface svc {
     fn interface_hash_matches_vn_idl() {
         let s = schema();
         let h = s.interface_hash("acme:t/svc").unwrap();
-        assert_eq!(h, vn_idl::codegen::plugin::interface_hash(s.api(), "acme:t/svc").unwrap());
+        assert_eq!(
+            h,
+            vn_idl::codegen::plugin::interface_hash(s.api(), "acme:t/svc").unwrap()
+        );
     }
 }

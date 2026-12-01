@@ -115,7 +115,9 @@
 //! [`Executor::arrive_recovered`]: with a P4 re-check host set ([`Executor::set_lease_recheck`]) it asks the lease
 //! authority before any handler runs, and a copy of an entity that a live entity lease is anchored on, restored
 //! outside the lease's active Space, comes back as [`RecoveredArrival::Stale`]: no script saw it, despawn it
-//! (contracts §5.3 P4). Scene members and the other members of an attachment group are never reported stale.
+//! (contracts §5.3 P4). Scene members and the other members of an attachment group are never reported stale. While
+//! the authority cannot see every lease (a failover in progress) the answer is [`RecoveredArrival::Unavailable`]: no
+//! script saw the copy either; keep it recovering and call `arrive_recovered` again later.
 //!
 //! ## 5. Budgets and escalation
 //!
@@ -161,6 +163,7 @@
 //! [`Executor::arrive_recovered`]: crate::executor::Executor::arrive_recovered
 //! [`Executor::set_lease_recheck`]: crate::executor::Executor::set_lease_recheck
 //! [`RecoveredArrival::Stale`]: crate::executor::RecoveredArrival::Stale
+//! [`RecoveredArrival::Unavailable`]: crate::executor::RecoveredArrival::Unavailable
 //! [`Executor::escalations`]: crate::executor::Executor::escalations
 //! [`Executor::set_escalation_hook`]: crate::executor::Executor::set_escalation_hook
 //! [`EntryStatus::Overran`]: crate::executor::EntryStatus::Overran

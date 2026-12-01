@@ -524,7 +524,11 @@ fn a_turn_cancelled_at_its_deadline_never_continues() {
     let id = c.call_id;
     assert_eq!(w.host.submit(c, w.now()), Submitted::Queued);
     w.settle(1);
-    assert!(w.logs().contains(&"start late".to_owned()), "{:?}", w.logs());
+    assert!(
+        w.logs().contains(&"start late".to_owned()),
+        "{:?}",
+        w.logs()
+    );
     w.advance(600);
     let r = w.settle(1);
     assert_eq!(r[&id], Err(ServiceError::DeadlineExceeded));

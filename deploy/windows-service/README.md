@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Windows service notes
 
-**Status (2026-11-30): a Windows world is never public, and vn-server cannot yet run as a Windows service.**
+**Status (2026-12-01): a Windows world is never public, and vn-server cannot yet run as a Windows service.**
 
 - The I5 sandbox on Windows (an AppContainer or restricted token per child, job objects; ADR-0001 rev 4 §4 I5
   *Windows*) is `TODO(M2)`. On Windows, vn-server's self-test fails closed and the world refuses public exposure
@@ -32,4 +32,7 @@ sc.exe failure vn-world-a reset= 600 actions= restart/5000/restart/5000/restart/
 icacls C:\ProgramData\ViNetwork\a /inheritance:r /grant:r "NT SERVICE\vn-world-a:(OI)(CI)F" "Administrators:(OI)(CI)F"
 ```
 
-`vn doctor` on Windows skips the permission and hosting checks today (`TODO(M2)`: Windows ACL checks, contracts §5.7).
+`vn doctor` on Windows is meant to skip the permission and hosting checks (`TODO(M2)`: Windows ACL checks, contracts
+§5.7), and the doctor and deploy modules gate their Unix-only parts for that. But `vn` itself does not build on
+Windows today (2026-12-01): the non-Unix stand-in of the management client in `tools/vn-cli/src/admin.rs` lacks the
+`reload` method that `vn admin reload` calls. No Windows build was run for this change.

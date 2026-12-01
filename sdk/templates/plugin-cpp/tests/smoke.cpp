@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// Calls the plugin's exported table exactly as the plugin host does (in-process or in a worker child): park, list
+// Calls the plugin's exported table exactly as the plugin host does (in-process or in a worker child): park, vehicles
 // and take through `invoke`, idempotent retries, player separation, and a malformed argument refused without a
 // completion.
 #include "acme_garage.hpp"
@@ -79,9 +79,14 @@ int main() {
     CHECK(call<ParkR>(1, g::kFnPark, 42, "k1", enc(car)).has_value());
     CHECK(call<ParkR>(2, g::kFnPark, 42, "k1", enc(car)).has_value()); // retry: answered once
     CHECK(call<ParkR>(3, g::kFnPark, 42, "k2", enc(car)) == ParkR(std::unexpected(GarageError::Duplicate)));
-    CHECK(call<ListR>(4, g::kFnList, 7, "", {}).value().empty()); // another player sees nothing
-    CHECK(call<ListR>(5, g::kFnList, 42, "", {}).value() == std::vector<Vehicle>{car});
+    CHECK(call<ListR>(4, g::kFnVehicles, 7, "", {}).value().empty()); // another player sees nothing
+    CHECK(call<ListR>(5, g::kFnVehicles, 42, "", {}).value() == std::vector<Vehicle>{car});
+    // Another player reusing player 42's key does not replay 42's answer: keys are scoped per player.
+    const Vehicle other{"ZZ99", 8, 100};
+    CHECK(call<ParkR>(10, g::kFnPark, 7, "k1", enc(other)).has_value());
+    CHECK(call<ListR>(11, g::kFnVehicles, 7, "", {}).value() == std::vector<Vehicle>{other});
     CHECK(call<TakeR>(6, g::kFnTake, 42, "k3", enc(std::string("AB12"))).value() == car);
+    CHECK(call<TakeR>(12, g::kFnTake, 42, "k3", enc(std::string("AB12"))).value() == car); // retried take
     CHECK(call<TakeR>(7, g::kFnTake, 42, "k4", enc(std::string("AB12"))) == TakeR(std::unexpected(GarageError::NotFound)));
 
     // A malformed argument is refused by the generated decoder and never completed.

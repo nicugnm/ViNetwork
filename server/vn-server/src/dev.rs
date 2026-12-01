@@ -309,7 +309,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         stop_rx.clone(),
     )
     .await;
-    roles::store::run(
+    let store_handle = roles::store::run(
         &cfg.data_dir(),
         store_tag,
         store_node,
@@ -451,6 +451,14 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         children: Arc::new(move || children.clone()),
         capacity: 10_000,
         reload: Some(roles::mgmt::hub_reloader(hub.clone())),
+        load: None,
+        backup: Some(crate::backup::local(
+            store_handle,
+            cmgr.clone(),
+            clock,
+            cfg.world_dir.clone(),
+            cfg.world,
+        )),
     }));
     if let Err(e) = roles::mgmt::spawn(
         cfg.mgmt_socket(),

@@ -64,6 +64,8 @@ pub struct NodeClock {
     pub drifting: bool,
     buckets: VecDeque<Best>,
     last_warn: Option<Instant>,
+    /// True once a bucket completed (offset warnings wait for it, ADR-0012 F5).
+    primed: bool,
 }
 
 /// What one sample showed.
@@ -111,6 +113,7 @@ impl ClockBook {
             drifting: false,
             buckets: VecDeque::new(),
             last_warn: None,
+            primed: false,
         });
         c.offset_us = offset_us;
         let mut verdict = ClockVerdict {
@@ -148,6 +151,7 @@ impl ClockBook {
         // The offset estimate: the last completed bucket's (the open one may hold only a late sample so far).
         if let Some(b) = completed {
             c.best_offset_us = b.offset_us;
+            c.primed = true;
         } else if c.buckets.len() == 1
             && let Some(b) = c.buckets.back()
         {
@@ -174,7 +178,11 @@ impl ClockBook {
                 c.buckets.pop_front();
             }
         }
-        if c.best_offset_us.saturating_abs() > OFFSET_WARN_US
+        // ADR-0012 F5: no warning from an unprimed first bucket. A node's first samples (a replacement's first
+        // heartbeat, queued behind its start-up) carry one-way delay the minimum-delay filter has not seen past yet;
+        // the warning waits for the first completed bucket's estimate.
+        if c.primed
+            && c.best_offset_us.saturating_abs() > OFFSET_WARN_US
             && c.last_warn
                 .is_none_or(|w| at.saturating_duration_since(w) >= WARN_EVERY)
         {
@@ -237,12 +245,17 @@ mod tests {
         assert_eq!(v.offset_us, 4_000);
         assert!(!v.warn_offset);
         let v = b.observe(N, 2_000_000 + 6_000, 2_000_000, s(t, 1));
-        assert!(v.warn_offset, "above 5 ms warns");
-        // Rate-limited.
+        assert!(
+            !v.warn_offset,
+            "the first bucket is not complete yet (ADR-0012 F5)"
+        );
         let v = b.observe(N, 3_000_000 + 6_000, 3_000_000, s(t, 2));
+        assert!(v.warn_offset, "above 5 ms warns once a bucket completed");
+        // Rate-limited.
+        let v = b.observe(N, 4_000_000 + 6_000, 4_000_000, s(t, 3));
         assert!(!v.warn_offset);
         // A constant 6 ms offset is not drift, and an offset never refuses.
-        let vs = beats(&mut b, t, 3, 26, 6_000, 0);
+        let vs = beats(&mut b, t, 4, 25, 6_000, 0);
         let ppm: Vec<f64> = vs.iter().filter_map(|v| v.drift_ppm).collect();
         assert!(!ppm.is_empty(), "a window completed");
         assert!(ppm.iter().all(|p| p.abs() < 1.0), "{ppm:?}");
@@ -276,6 +289,28 @@ mod tests {
         assert!(vs.iter().any(|v| v.drift_changed == Some(true)));
         b.remove(N);
         assert!(!b.is_drifting(N));
+    }
+
+    /// ADR-0012 F5 (E5: `offset_us=-7433` at a replacement worker's first heartbeat, 13 ms after its start): a late
+    /// first sample alone never warns; once the first bucket completes, the minimum-delay estimate (≈0 here) decides.
+    #[test]
+    fn an_unprimed_first_bucket_never_warns() {
+        let mut b = ClockBook::new();
+        let t = Instant::now();
+        let v = b.observe(N, 1_000_000 - 7_433, 1_000_000, t);
+        assert_eq!(v.offset_us, -7_433);
+        assert!(!v.warn_offset, "a single late first sample");
+        let vs = beats(&mut b, t, 1, 12, -40, 0);
+        assert!(vs.iter().all(|v| !v.warn_offset), "on-time samples follow");
+        assert!(b.get(N).unwrap().best_offset_us.abs() < 100);
+        // A real offset is still reported, once primed.
+        let mut b = ClockBook::new();
+        let vs = beats(&mut b, t, 0, 4, 9_000, 0);
+        assert!(!vs[0].warn_offset && !vs[1].warn_offset);
+        assert!(
+            vs.iter().any(|v| v.warn_offset),
+            "a persistent 9 ms offset warns"
+        );
     }
 
     #[test]

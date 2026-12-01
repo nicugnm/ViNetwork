@@ -99,12 +99,18 @@ impl core::fmt::Display for ConfigError {
         match self {
             ConfigError::BadId(s) => write!(f, "bad plugin id `{s}`"),
             ConfigError::Duplicate(s) => write!(f, "plugin `{s}` is listed twice"),
-            ConfigError::UnknownInterface(p, i) => write!(f, "plugin `{p}` provides `{i}`, which is not pinned"),
+            ConfigError::UnknownInterface(p, i) => {
+                write!(f, "plugin `{p}` provides `{i}`, which is not pinned")
+            }
             ConfigError::InProcessRefused(p) => write!(
                 f,
                 "plugin `{p}` declares secrets, egress or net.direct and cannot load in-process (ADR-0001 §2)"
             ),
-            ConfigError::TooManyDeps(p) => write!(f, "plugin `{p}` has more than {} dependencies", vn_plugin::ipc::MAX_DEPS),
+            ConfigError::TooManyDeps(p) => write!(
+                f,
+                "plugin `{p}` has more than {} dependencies",
+                vn_plugin::ipc::MAX_DEPS
+            ),
             ConfigError::BadGrant(g) => write!(f, "bad grant `{g}`"),
             ConfigError::NoSpawner => f.write_str("process-isolated plugins need a worker spawner"),
         }
@@ -116,7 +122,8 @@ impl std::error::Error for ConfigError {}
 fn is_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
-        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         && !s.starts_with('-')
 }
 
@@ -181,12 +188,19 @@ impl Grants {
 
     /// Grants `g` to `resource`.
     pub fn grant(&mut self, resource: &str, g: Grant) {
-        self.by_resource.entry(resource.to_string()).or_default().insert(g);
+        self.by_resource
+            .entry(resource.to_string())
+            .or_default()
+            .insert(g);
     }
 
     /// Parses and grants every `plugin:` entry of `resource`'s world-config capability list (other capabilities
     /// are ignored here).
-    pub fn grant_all<'a>(&mut self, resource: &str, caps: impl IntoIterator<Item = &'a str>) -> Result<(), ConfigError> {
+    pub fn grant_all<'a>(
+        &mut self,
+        resource: &str,
+        caps: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), ConfigError> {
         for c in caps {
             if c.starts_with("plugin:") {
                 let g: Grant = c.parse()?;
@@ -200,7 +214,9 @@ impl Grants {
     pub fn allows(&self, resource: &str, plugin: &str, service: &str, method: &str) -> bool {
         self.by_resource.get(resource).is_some_and(|set| {
             set.iter().any(|g| {
-                g.plugin == plugin && g.service == service && g.method.as_deref().is_none_or(|m| m == method)
+                g.plugin == plugin
+                    && g.service == service
+                    && g.method.as_deref().is_none_or(|m| m == method)
             })
         })
     }
@@ -266,7 +282,15 @@ mod tests {
     #[test]
     fn grants_parse_and_scope_to_service_and_method() {
         let mut g = Grants::new();
-        g.grant_all("shop-ui", ["http", "plugin:acme-bank/shop", "plugin:acme-bank/bank#credit"]).unwrap();
+        g.grant_all(
+            "shop-ui",
+            [
+                "http",
+                "plugin:acme-bank/shop",
+                "plugin:acme-bank/bank#credit",
+            ],
+        )
+        .unwrap();
         assert!(g.allows("shop-ui", "acme-bank", "shop", "buy"));
         assert!(g.allows("shop-ui", "acme-bank", "bank", "credit"));
         assert!(!g.allows("shop-ui", "acme-bank", "bank", "debit"));
@@ -274,10 +298,21 @@ mod tests {
         assert!(!g.allows("shop-ui", "acme-garage", "shop", "buy"));
         g.revoke_all("shop-ui");
         assert!(!g.allows("shop-ui", "acme-bank", "shop", "buy"));
-        for bad in ["plugin:", "plugin:a", "plugin:A/b", "plugin:a/b#", "plugin:a/b#c#d", "plugin:-a/b", "plugin:a/*"] {
+        for bad in [
+            "plugin:",
+            "plugin:a",
+            "plugin:A/b",
+            "plugin:a/b#",
+            "plugin:a/b#c#d",
+            "plugin:-a/b",
+            "plugin:a/*",
+        ] {
             assert!(bad.parse::<Grant>().is_err(), "{bad}");
         }
-        assert_eq!("plugin:a/b#c".parse::<Grant>().unwrap().to_string(), "plugin:a/b#c");
+        assert_eq!(
+            "plugin:a/b#c".parse::<Grant>().unwrap().to_string(),
+            "plugin:a/b#c"
+        );
     }
 
     #[test]

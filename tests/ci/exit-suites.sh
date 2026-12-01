@@ -19,7 +19,8 @@
 #                                       conformance (vn-services, vn-receipt, vn-egress, vn-kv) and the resume-proof
 #                                       negative tests (vn-front over real HTTPS in front of vn-auth)
 #   sh tests/ci/exit-suites.sh fuzz     fuzz smoke (cargo-fuzz, nightly): hostile client, hostile world and every
-#                                       target, each replaying the committed reproducers first
+#                                       target, each replaying the committed reproducers first; then a build and
+#                                       replay-only pass over every target run-smoke.sh lists
 #   sh tests/ci/exit-suites.sh tsdiff   the vn-tsc differential suite (Node 22)
 #   sh tests/ci/exit-suites.sh known    the known-failure tests (expected to fail until their NEEDS land)
 #   sh tests/ci/exit-suites.sh all      perf, m1, m2, fuzz, tsdiff (not known)
@@ -99,9 +100,13 @@ m2() {
     # service runtime (vn-services), the receipt envelope and reference verifier (vn-receipt), and the economy-safely
     # flow through the real egress broker (vn-egress). End to end through vn-server: m2_primitives, BLOCKED below.
     run m2-p4-leases cargo test -p vn-services --test p4_fenced_leases --test p4_recovered_copy \
-        --test script_services
+        --test script_services --test host
+    # Service turns in both languages: async (TypeScript) handlers answer when their promise settles, and a turn cut
+    # off at its deadline never continues (contracts §5.2); the committed vn-tsc fixtures must be current.
+    run m2-service-turns cargo test -p vn-runtime-luau --test ts_runtime --test embedding
+    run m2-ts-fixtures node runtime/vn-runtime-luau/tests/ts/build.mjs --check
     run m2-p6-receipts cargo test -p vn-receipt --test p6_receipts
-    run m2-p4-p6-egress cargo test -p vn-egress --test economy_safely
+    run m2-p4-p6-egress cargo test -p vn-egress --test fenced_owner_backend
     # Resume-proof negative test (contracts §6 M2, T5, TMR-6): replays and substitutions a compromised front could
     # try all fail, over real HTTPS (vn-front) in front of the real vn-auth. Crate level: vn-server does not serve
     # front yet.
@@ -117,6 +122,23 @@ fuzz() {
         cp -r "$HOME/.cache/vinetwork/fuzz-corpus" "${VN_FUZZ_CORPUS:-$HOME/.cache/vinetwork/fuzz-corpus-it}"
     fi
     run fuzz cargo test -p vn-it --test m2_toolchains -- --ignored --test-threads 1 --nocapture fuzz_smoke
+    # Build every target fuzz/run-smoke.sh lists (fz24_backup_archive included) and replay every committed
+    # reproducer, KNOWN_OPEN ones expected to crash (W3secu-7). No fuzzing, so nothing lands in fuzz/artifacts.
+    run fuzz-replay fuzz_replay
+}
+
+# `cargo fuzz build` rewrites a stale fuzz/Cargo.lock: keep the checkout's bytes and report the staleness.
+fuzz_replay() {
+    lock_copy=$(mktemp)
+    cp "$root/fuzz/Cargo.lock" "$lock_copy"
+    bash "$root/fuzz/run-smoke.sh" 0
+    status=$?
+    if ! cmp -s "$lock_copy" "$root/fuzz/Cargo.lock"; then
+        echo "fuzz/Cargo.lock is stale (restored): refresh it with a fuzz build" >&2
+        cp "$lock_copy" "$root/fuzz/Cargo.lock"
+    fi
+    rm -f "$lock_copy"
+    return "$status"
 }
 
 tsdiff() {
@@ -137,7 +159,7 @@ for step in "$@"; do
         tsdiff) tsdiff ;;
         known) known ;;
         all) perf; m1; m2; fuzz; tsdiff ;;
-        -h | --help) sed -n '3,36p' "$0"; exit 0 ;;
+        -h | --help) sed -n '3,37p' "$0"; exit 0 ;;
         *) echo "exit-suites: unknown step: $step" >&2; exit 2 ;;
     esac
 done

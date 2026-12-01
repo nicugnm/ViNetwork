@@ -40,18 +40,18 @@ systemctl daemon-reload && systemctl enable --now vn-world@a.service
 - **Kernel:** Landlock must be enabled at boot (`landlock` in `lsm=`; check `/sys/kernel/security/lsm`), at ABI 3 or
   later for public exposure. Without it the world stays on loopback.
 
-## Verification status (2026-11-30)
+## Verification status (2026-12-01)
 
-- `systemd-analyze verify` (systemd 255) passes for `vn-world@a.service` when `ExecStart` names an existing
-  `vn-server`. `systemd-analyze security --offline=yes` rates it 2.8 "OK".
-- `vn-server self-test --json` was run under the unit's settings through the user manager (`systemd-run --user`
-  with the `[Service]` options above except `User=`, `SecureBits=` and `ReadWritePaths=`, and with
-  `ProtectHome=read-only` so the binary in a home directory stays reachable). `ca`, `cm`, `store`, `auth` and `mgmt`
-  started with every barrier and `selftest_failed=[]`. The run did **not** finish: the build host's root filesystem
-  went read-only (an I/O error from its virtual disk) while the edge was starting. So the edge and `sim-N` under these
-  settings, and the final `"public_refused": null`, are **not verified**.
+- `systemd-analyze verify` (systemd 255) passes for `vn-world@a.service`. It also passes for a world-specific
+  instance with the drop-in that `vn deploy render systemd` writes (`ExecStart=`, `ReadWritePaths=`, `MemoryMax=`,
+  `TasksMax=` replaced). Both runs used an offline `--root` holding the stock units and a real `vn-server` at
+  `/usr/local/bin`. `systemd-analyze security --offline=true` rates both 2.8 "OK". `../check.sh` repeats this.
+- **Not verified:** `vn-server self-test --json` under the unit's sandboxing options. The build host available to
+  this task has no systemd (WSL init is PID 1), so neither `systemd-run` nor a user manager was available. An
+  earlier attempt (2026-11-30) saw `ca`, `cm`, `store`, `auth` and `mgmt` start with every barrier under those
+  options, then lost its disk before the edge and `sim-N` started. The final `"public_refused": null` under the unit
+  is still open.
 - The unit has **not** been started as a system service on a host.
-- The wave-4 run could not finish the interrupted self-test either: the build host's disk stayed read-only.
 
 The proof on a real host, as root:
 `systemd-run --wait --pipe -p User=vn-a -p NoNewPrivileges=yes -p RestrictNamespaces=yes ... vn-server self-test --json`

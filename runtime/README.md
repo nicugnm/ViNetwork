@@ -52,8 +52,14 @@ Entities a sim executor restores from a checkpoint (a Cell crash, a migration th
 `exec.arrive_recovered(entity, space)`, not a plain `on_arrived`: with `exec.set_lease_recheck(...)` set (P4; the
 reference host is `vn_services::fence_host::AuthorityRecheck` over the lease authority) it asks whether a live fenced
 lease names the entity with another active Space before any handler runs, and answers `RecoveredArrival::Stale` for
-such a copy, which the embedder despawns. `receipt=` service methods check `vn_runtime_core::receipt::check_binds`
-(`receipt-bind`) after `vn_receipt::Verifier` accepted the receipt.
+such a copy, which the embedder despawns. While the authority cannot see every lease (a failover) it answers
+`RecoveredArrival::Unavailable`: no handler ran, keep the copy recovering and ask again. `receipt=` service methods
+check `vn_runtime_core::receipt::check_binds` (`receipt-bind`) after `vn_receipt::Verifier` accepted the receipt.
+
+Async dispatches (`deliver_async`, e.g. `services-dispatch.on-call`) answer when the handler finishes, also after it
+yielded; a handler that returns a promise (TypeScript `async`, any thenable) answers with the settled value. Dropping
+the returned future cancels the dispatch: the VM never resumes its handler, promise settlements or jobs again, so a
+service turn cut off at its 20 s deadline commits nothing afterwards (contracts §5.2).
 
 The runtime implements the runtime-internal interfaces itself (`vn_runtime_core::idl::RUNTIME_INTERFACES`). Async
 host functions return `HostFuture`s (`vn_runtime_core::calls::{ready, oneshot}`), polled by `pump`; the 20 s SR5
@@ -64,5 +70,5 @@ deadline cancels them. `vn_runtime_core::fakes` (feature `fakes`) has reference 
 `cargo test -p vn-runtime-core -p vn-runtime-luau`. `vn-runtime-luau/tests/` covers sandbox escapes, budgets and
 the unenforceable-deadline escalation, the primitives through the generated binding, hot reload, the scheduler,
 taint-and-restart, the embedding API, the vn-tsc host contract, and TypeScript compiled by vn-tsc running on the
-production host (`tests/ts`, rebuilt with `node runtime/vn-runtime-luau/tests/ts/build.mjs [--check]` after
-`node tools/vn-tsc/scripts/build.mjs`).
+production host (`tests/ts`: a sim fixture in `out/` and a service fixture in `out-service/`, rebuilt with
+`node runtime/vn-runtime-luau/tests/ts/build.mjs [--check]` after `node tools/vn-tsc/scripts/build.mjs`).

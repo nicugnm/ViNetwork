@@ -59,7 +59,8 @@ server = ["dep:vn-server"]
 mgmt = ["dep:vn-mgmt", "dep:tokio", "dep:serde_json"]
 client = ["dep:vn-client-core", "dep:vn-runtime-core", "dep:vn-repl"]
 assets = ["dep:vn-client-core", "dep:ed25519-dalek"]
-all = ["proto", "net", "relay", "bus", "repl", "cm", "store", "server", "mgmt", "client", "assets"]
+archive = ["dep:vn-store", "dep:ed25519-dalek", "dep:serde_json"]
+all = ["proto", "net", "relay", "bus", "repl", "cm", "store", "server", "mgmt", "client", "assets", "archive"]
 
 # Release with debug assertions and overflow checks (threat model §10, ADR-0001 I0).
 [profile.release]
@@ -143,6 +144,14 @@ bench = false
 name = "fz22_client_stream"
 path = "fuzz_targets/fz22_client_stream.rs"
 required-features = ["client"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fz24_backup_archive"
+path = "fuzz_targets/fz24_backup_archive.rs"
+required-features = ["archive"]
 test = false
 doc = false
 bench = false

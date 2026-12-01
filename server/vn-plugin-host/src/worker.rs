@@ -161,7 +161,13 @@ struct SlotCookie {
     slot: u32,
 }
 
-unsafe extern "C" fn on_complete(host: *mut c_void, token: u64, status: i32, data: *const u8, len: usize) {
+unsafe extern "C" fn on_complete(
+    host: *mut c_void,
+    token: u64,
+    status: i32,
+    data: *const u8,
+    len: usize,
+) {
     let Some(o) = out() else {
         return;
     };
@@ -174,7 +180,10 @@ unsafe extern "C" fn on_complete(host: *mut c_void, token: u64, status: i32, dat
             (st, Vec::new())
         } else {
             // SAFETY: the plugin lends `len` readable bytes for the duration of the completion (vn_plugin.h).
-            (st, unsafe { core::slice::from_raw_parts(data, len) }.to_vec())
+            (
+                st,
+                unsafe { core::slice::from_raw_parts(data, len) }.to_vec(),
+            )
         }
     } else {
         (st, Vec::new())
@@ -197,7 +206,11 @@ unsafe extern "C" fn on_log(host: *mut c_void, level: u32, msg: *const u8, len: 
     while s.len() > MAX_LOG {
         s.pop();
     }
-    o.send(&FromWorker::Log { slot, level, msg: s });
+    o.send(&FromWorker::Log {
+        slot,
+        level,
+        msg: s,
+    });
 }
 
 unsafe extern "C" fn on_host_call(
@@ -213,7 +226,11 @@ unsafe extern "C" fn on_host_call(
     };
     // SAFETY: the cookie is the leaked `SlotCookie` of this plugin.
     let slot = unsafe { &*host.cast_const().cast::<SlotCookie>() }.slot;
-    if func.len > MAX_NAME || func.ptr.is_null() || args_len > MAX_MESSAGE || (args.is_null() && args_len > 0) {
+    if func.len > MAX_NAME
+        || func.ptr.is_null()
+        || args_len > MAX_MESSAGE
+        || (args.is_null() && args_len > 0)
+    {
         return Status::INVALID.0;
     }
     // SAFETY: the plugin lends `func.len` bytes for the call.
@@ -261,7 +278,11 @@ unsafe extern "C" fn on_host_call(
         Some(write) if !data.is_empty() => {
             // SAFETY: the plugin's sink with bytes valid for the call.
             let r = unsafe { write(result.user, data.as_ptr(), data.len()) };
-            if r == 0 { Status::OK.0 } else { Status(r).normalized().0 }
+            if r == 0 {
+                Status::OK.0
+            } else {
+                Status(r).normalized().0
+            }
         }
         _ => Status::OK.0,
     }
@@ -272,17 +293,29 @@ struct Slot {
     plugin: LoadedPlugin,
 }
 
-fn load(slot: u32, id: &str, sha256: [u8; 32], deps: Vec<[u8; 32]>, mut fds: Vec<OwnedFd>) -> Result<Slot, (Status, String)> {
+fn load(
+    slot: u32,
+    id: &str,
+    sha256: [u8; 32],
+    deps: Vec<[u8; 32]>,
+    mut fds: Vec<OwnedFd>,
+) -> Result<Slot, (Status, String)> {
     if fds.len() != deps.len().saturating_add(1) {
         return Err((Status::INVALID, "descriptor count does not match".into()));
     }
-    let lib_fd = fds.pop().ok_or((Status::INVALID, "no library descriptor".to_string()))?;
-    let lib = SealedImage::from_sealed(lib_fd).map_err(|e| (Status::INVALID, format!("library: {e}")))?;
-    lib.verify(&sha256).map_err(|e| (Status::VERSION, format!("library: {e}")))?;
+    let lib_fd = fds
+        .pop()
+        .ok_or((Status::INVALID, "no library descriptor".to_string()))?;
+    let lib =
+        SealedImage::from_sealed(lib_fd).map_err(|e| (Status::INVALID, format!("library: {e}")))?;
+    lib.verify(&sha256)
+        .map_err(|e| (Status::VERSION, format!("library: {e}")))?;
     let mut dep_images = Vec::with_capacity(deps.len());
     for (fd, want) in fds.into_iter().zip(&deps) {
-        let img = SealedImage::from_sealed(fd).map_err(|e| (Status::INVALID, format!("dependency: {e}")))?;
-        img.verify(want).map_err(|e| (Status::VERSION, format!("dependency: {e}")))?;
+        let img = SealedImage::from_sealed(fd)
+            .map_err(|e| (Status::INVALID, format!("dependency: {e}")))?;
+        img.verify(want)
+            .map_err(|e| (Status::VERSION, format!("dependency: {e}")))?;
         dep_images.push(img);
     }
     let cookie: &'static SlotCookie = Box::leak(Box::new(SlotCookie { slot }));
@@ -360,9 +393,11 @@ fn dispatcher(rx: MpscReceiver<Work>) {
                 ctx,
                 args,
             } => {
-                let svc = slots
-                    .get(&slot)
-                    .and_then(|s| s.plugin.services.get(usize::try_from(service).unwrap_or(usize::MAX)));
+                let svc = slots.get(&slot).and_then(|s| {
+                    s.plugin
+                        .services
+                        .get(usize::try_from(service).unwrap_or(usize::MAX))
+                });
                 let Some(svc) = svc else {
                     o.send(&FromWorker::Reply {
                         seq,
@@ -414,7 +449,7 @@ pub fn run(sock: OwnedFd) -> i32 {
     }
     let mut r = Receiver::new(stream, true);
     loop {
-        let body = match r.next() {
+        let body = match r.recv_frame() {
             Ok(Some(b)) => b,
             Ok(None) => die(0),
             Err(e) => {
@@ -475,8 +510,13 @@ pub fn run(sock: OwnedFd) -> i32 {
 /// The worker binary's entry: adopts the socket named by [`ENV_FD`], makes it close-on-exec (plugins that spawn
 /// processes do not leak the channel), asks the kernel to kill the worker with its parent, and [`run`]s.
 pub fn main_from_env() -> i32 {
-    let Some(fd) = std::env::var(ENV_FD).ok().and_then(|v| v.parse::<i32>().ok()) else {
-        eprintln!("vn-plugin-worker: {ENV_FD} is not set; this binary is started by the plugin host");
+    let Some(fd) = std::env::var(ENV_FD)
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+    else {
+        eprintln!(
+            "vn-plugin-worker: {ENV_FD} is not set; this binary is started by the plugin host"
+        );
         return 2;
     };
     if fd < 0 {

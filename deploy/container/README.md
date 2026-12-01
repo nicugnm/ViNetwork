@@ -30,6 +30,10 @@ them.
 | Memory and pids limits | B10: its own cgroup; one world cannot starve its neighbours | `--memory`, `--pids-limit` | `resources.limits.memory`; pids via the kubelet's `podPidsLimit` |
 | Host Yama `kernel.yama.ptrace_scope ≥ 1` | S-YAMA (ptrace between same-uid processes); vn-server's children are also non-dumpable | n/a (host sysctl, not namespaced) | n/a (node) |
 
+**Another uid** than 10001 needs its own image: `docker build --build-arg VN_UID=<uid> ...`. The build argument
+sets the image's `/etc/passwd` and `/etc/group` entries and the owner of `/var/lib/vinetwork/world`, which a named
+volume copies on first use. `vn deploy render compose|k8s --uid <uid>` warns about this.
+
 **Never** run the world with `--privileged`, `--security-opt seccomp=unconfined`, `--cap-add SYS_ADMIN` or
 `SYS_PTRACE`, `--pid host`, or a Docker socket mounted. Unconfined seccomp does not break vn-server's own sandbox, but
 it removes the outer filter around the supervisor, which runs no seccomp filter of its own. `vn deploy lint` flags
@@ -78,24 +82,28 @@ docker run --rm --read-only --tmpfs /tmp:mode=1777 --cap-drop ALL \
 
 It must exit 0, and its JSON must have `"public_refused": null`. Any other answer names the missing barrier.
 
-## Verification status (2026-11-30)
+## Verification status (2026-12-01)
 
-- `docker build` and `docker run` have **not been run**: the Docker daemon on the build host was not running, and
-  starting it needs root.
-- `selftest-rootfs.sh` was run against binaries built from this tree by an earlier, interrupted run of this task (not
-  re-run since: the build host's root filesystem went read-only before the re-run). It stages this image's root
-  filesystem and runs `vn-server self-test --json` chrooted into it, as an unprivileged user in new user, mount and
-  PID namespaces. That run reported exit 0 with every child sandboxed (Landlock ABI 7, seccomp with the arch guard,
-  default-deny for edge and sim) and public exposure allowed. That proves the layout. It does not prove a runtime's
-  seccomp or AppArmor profile.
-- The same run reported that the staged binaries also run from the staged root filesystem alone (`chroot`, no host
-  libraries).
-- No Dockerfile linter (such as hadolint) is installed on the build host. `vn deploy lint` checks this Dockerfile
-  (rules DL001-DL004).
-- `vn deploy lint deploy/` checks this Dockerfile and the manifests (see `tools/vn-cli/src/deploy/lint.rs`).
-- The wave-4 run (same day) could run nothing, neither `docker` nor `cargo` nor the scripts above: the build host's
-  Linux disk was read-only and returned I/O errors throughout. The first `docker build` of this file and the
-  `docker run ... self-test --json` proof are still to be done.
+Run on the Linux build host (WSL2 kernel 6.18, Landlock ABI 7, Yama 1) with debug builds of this tree:
+
+- `docker build` and `docker run` have **not been run**: no container daemon is available to this task, and none was
+  started. The image itself, the `rust:1.100.1-slim-trixie` tag [ASSUMED] and the runtime proof below are therefore
+  unverified.
+- `selftest-rootfs.sh` **passes**: it staged this image's root filesystem (9 files: the two binaries, glibc, libm,
+  libgcc_s, libstdc++, the loader, passwd, group; no shell) and ran `vn-server self-test --json` chrooted into it as
+  an unprivileged user in new user, mount and PID namespaces. Exit 0, `"public_refused": null`, children `ca`, `cm`,
+  `store`, `auth`, `mgmt`, `edge`, `sim-0` with no failed check; every child had Landlock ABI 7 and seccomp with the
+  arch guard, and edge and sim had the default-deny filter plus Landlock net and scope rules. That proves the layout,
+  not a runtime's seccomp or AppArmor profile.
+- `vn doctor --hosting --exposure` runs inside the same staged root filesystem (no shell, no host libraries) and its
+  self-test passes there.
+- hadolint 2.15.1 reports nothing (DL3008 is suppressed in the build stage with the reason written next to it);
+  ShellCheck 0.9.0 reports nothing for both scripts; `vn deploy lint` (DL001-DL004) reports nothing.
+- `../check.sh` repeats all of the static checks above.
+
+Under a container's seccomp profile, `hosting.seccomp` in `vn doctor --hosting` warns that the process already runs
+under an outer filter. In the same run, a passing `sandbox.self-test` (run as the doctor's child, under the same
+filter) turns that into `ok`. So run the doctor with the self-test (the default) inside the world's container.
 
 ## Files
 

@@ -93,11 +93,14 @@ fn rule_max(m: &BusMessage) -> usize {
     }
 }
 
+/// Every type decodes its current schema version N and, once it has bumped, N−1 (B1); nothing else. Today every
+/// type is at version 1 except `HeartbeatAck` (2, ADR-0012), whose version-1 decoder `msg::control` tests.
 #[test]
-fn only_the_current_version_exists() {
+fn only_the_current_and_the_previous_version_decode() {
     for m in sample_messages() {
         let body = m.encode_body().unwrap();
-        for v in [0u8, 2, 255] {
+        let current = m.version().get();
+        for v in [0u8, current + 1, 255] {
             assert!(
                 matches!(
                     BusMessage::decode(m.message_type(), SchemaVersion::new(v), &body),
@@ -221,8 +224,16 @@ proptest! {
         body in proptest::collection::vec(any::<u8>(), 0..512),
     ) {
         let ty = RULES[idx].ty;
-        if let Ok(m) = BusMessage::decode(ty, SchemaVersion::new(1), &body) {
-            prop_assert_eq!(m.encode_body().unwrap(), body);
+        for v in [1u8, 2] {
+            if let Ok(m) = BusMessage::decode(ty, SchemaVersion::new(v), &body) {
+                if m.version().get() == v {
+                    prop_assert_eq!(m.encode_body().unwrap(), body.clone());
+                } else {
+                    // An N−1 body (B1) decodes into the current schema; re-encoded, it reads back the same.
+                    let again = BusMessage::decode(ty, m.version(), &m.encode_body().unwrap()).unwrap();
+                    prop_assert_eq!(again, m);
+                }
+            }
         }
     }
 

@@ -28,13 +28,15 @@ async fn drifting_nodes_are_refused_leases_until_they_recover() {
     let mut seq = Seq(0);
     cm.heartbeat(n, seq.next()).unwrap();
 
-    // In sync, then a constant 6 ms offset: warned about, never refused.
+    // In sync, then a constant 6 ms offset: warned about once the first bucket completed (not on the unprimed first
+    // sample, ADR-0012 F5), never refused.
     let base = cm.world_us(clock.now());
     let (t, p) = position(base + 6_000);
     let v = cm.observe_clock(n, t, p);
     assert_eq!(v.offset_us, 6_000);
-    assert!(v.warn_offset);
+    assert!(!v.warn_offset, "unprimed first bucket");
     assert!(!cm.is_drifting(n));
+    let mut warned = false;
 
     // One heartbeat per second; over the next ~12 s the node gains 2 ms per second: 2,000 ppm. The cm measures
     // drift between minimum-delay bucket estimates ≥ 10 s apart (T4code-22), so it is seen once a bucket completes.
@@ -45,10 +47,13 @@ async fn drifting_nodes_are_refused_leases_until_they_recover() {
         ahead += 2_000;
         cm.heartbeat(n, seq.next()).unwrap();
         let (t, p) = position(cm.world_us(clock.now()) + ahead);
-        if let Some(ppm) = cm.observe_clock(n, t, p).drift_ppm {
+        let v = cm.observe_clock(n, t, p);
+        warned |= v.warn_offset;
+        if let Some(ppm) = v.drift_ppm {
             seen.get_or_insert(ppm);
         }
     }
+    assert!(warned, "the offset above 5 ms is reported once primed");
     let ppm = seen.expect("a drift window completed");
     assert!((ppm - 2_000.0).abs() < 5.0, "{ppm}");
     assert!(cm.is_drifting(n));
@@ -123,7 +128,6 @@ async fn the_b8_timeline_is_anchored_after_t0_is_logged() {
 /// A host sample in the manual clock's domain: the host's shared monotonic clock reads `mono0` plus the manual
 /// clock's elapsed time (what `CLOCK_MONOTONIC` does for every process of a host).
 fn sample(clock: &vn_cell_manager::session::ManualClock, mono0: u64) -> vn_types::time::HostSample {
-    use vn_cell_manager::session::Clock;
     let now = clock.now();
     vn_types::time::HostSample {
         instant: now,
@@ -142,6 +146,9 @@ async fn the_cm_tick_ignores_wall_clock_steps() {
     for k in 1..=4u64 {
         clock.advance(secs(31));
         clock.step_wall(1_800);
+        // The bus endpoint's periodic pass keeps the clock mark (the horizon) ahead; without it the cm holds below
+        // its last committed mark (ADR-0012 D5).
+        cm.maintain_clock_mark().await.unwrap();
         let tick = cm.now_tick();
         assert_eq!(
             tick.get() - start.get(),
@@ -189,37 +196,137 @@ async fn a_restarted_cm_resumes_at_the_clock_mark_and_never_repeats_a_tick() {
     assert!(cm.read(|s| s.node(n).is_some()));
 }
 
-/// A cm restarted while its children live adopts the epoch they run on (the supervisor hands it back): it then reads
-/// exactly what they read, instead of resuming at the mark. An epoch behind the log is refused.
+/// ADR-0012 D4 / F2 (test S2): a cm restarted while its children live opens with the supervisor's hand-back and adopts
+/// it inside `open`, before `FenceAll` logs a tick. It then reads exactly what the children read, and the `FenceAll`
+/// record carries a tick on the adopted timeline. Before F2 the hand-back was adopted after `open` (`adopt_epoch`), so
+/// `FenceAll` was logged on the resumed timeline, 30-60 s ahead of the children: the control below shows that tick. A
+/// hand-back below the log's floor (another boot's or world's epoch) is refused and the timeline resumes from the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restarted_cm_adopts_the_running_clusters_epoch() {
+async fn a_restarted_cm_adopts_the_hand_back_before_fence_all_logs_a_tick() {
+    use vn_types::time::{ClusterEpoch, Timeline};
     let clock = clock();
     let engines = Engines::new();
     let mono0 = 9_000_000_000_000u64;
     let cm = engines.open(clock.clone()).await;
+    let n = cm.enroll_node(worker()).await.unwrap();
+    cm.define_cell(cell_def(1)).await.unwrap();
+    cm.heartbeat(n, 1).unwrap();
+    cm.grant_cell(vn_types::CellId::new(1), n).await.unwrap();
     clock.advance(secs(40));
     cm.maintain_clock_mark().await.unwrap();
     let epoch = cm.publish_epoch(sample(&clock, mono0)).unwrap();
-    let published = vn_types::time::ClusterEpoch::unpack(epoch.pack()).unwrap();
+    let published = ClusterEpoch::unpack(epoch.pack()).unwrap();
     clock.advance(secs(5));
-    let child = vn_types::time::Timeline::from_epoch(published, sample(&clock, mono0));
+    let child = Timeline::from_epoch(published, sample(&clock, mono0));
     drop(cm);
     clock.step_wall(3_600);
     clock.advance(secs(1));
-    let cm = engines.crash().open(clock.clone()).await;
-    // Resumed at the mark: ahead of the children.
-    assert!(cm.now_tick() > child.tick_at(vn_cell_manager::session::Clock::now(&*clock)));
-    cm.adopt_epoch(published, sample(&clock, mono0))
-        .await
-        .unwrap();
-    let at = vn_cell_manager::session::Clock::now(&*clock);
+    let fence_tick = |cm: &vn_cell_manager::CellManager| {
+        cm.read(|s| s.cell(vn_types::CellId::new(1)).unwrap().since)
+    };
+
+    // Control: no hand-back. The timeline resumes at the mark and FenceAll is logged there, far ahead of the children.
+    let resumed = engines.crash().open(clock.clone()).await;
+    let at = clock.now();
+    assert!(fence_tick(&resumed).get() >= child.tick_at(at).get() + 20 * 30);
+    drop(resumed);
+
+    // F2: the hand-back is adopted inside open.
+    let mut o = options();
+    o.handback = Some((published, sample(&clock, mono0)));
+    let cm = engines.crash().open_with(clock.clone(), o).await;
+    let at = clock.now();
     assert_eq!(cm.now_tick(), child.tick_at(at));
-    // Another boot's epoch (world position far behind what the log recorded) is refused.
-    let foreign = vn_types::time::ClusterEpoch::at(mono0, Duration::ZERO).unwrap();
-    clock.advance(secs(1));
-    assert!(matches!(
-        cm.adopt_epoch(foreign, sample(&clock, mono0 - 3_600_000_000_000))
-            .await,
-        Err(CmError::Epoch(_))
+    let fenced = fence_tick(&cm);
+    assert!(
+        fenced <= cm.now_tick() && fenced.get() + 1 >= child.tick_at(at).get(),
+        "FenceAll at {fenced} on the adopted timeline (children at {})",
+        child.tick_at(at)
+    );
+    drop(cm);
+
+    // Another boot's epoch (world position far behind what the log recorded) is refused at open.
+    let foreign = ClusterEpoch::at(mono0, Duration::ZERO).unwrap();
+    let mut o = options();
+    o.handback = Some((foreign, sample(&clock, mono0 - 3_600_000_000_000)));
+    let cm = engines.crash().open_with(clock.clone(), o).await;
+    assert!(cm.now_tick().get() >= child.tick_at(clock.now()).get() + 20 * 30);
+}
+
+/// ADR-0012 D5 / F1 (test S1, cm level): a cell manager whose ConsensusLog cannot append any more (fsync fails, the
+/// engine fail-stops) can no longer commit clock marks. It keeps renewing leases only while the last committed mark
+/// (the horizon) leads its timeline by `MIN_HORIZON_LEAD`, then refuses every renewal, so holders self-fence (4 s)
+/// before anyone reaches the horizon. Its own ticks, and those of a child that learned the horizon from a heartbeat
+/// answer, are HELD below the horizon however long the log stays broken. Before F1 the cm renewed leases and every
+/// process ticked past the mark: a whole-world restart then resumed below ticks already stamped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cm_whose_log_cannot_append_holds_every_tick_below_the_horizon_and_stops_renewing() {
+    use vn_cell_manager::manager::MIN_HORIZON_LEAD;
+    use vn_types::time::{ClusterClock, ClusterEpoch, Timeline};
+    let clock = clock();
+    let engines = Engines::new();
+    let mono0 = 5_000_000_000_000u64;
+    let cm = engines.open(clock.clone()).await;
+    let n = cm.enroll_node(worker()).await.unwrap();
+    cm.define_cell(cell_def(1)).await.unwrap();
+    let mut seq = Seq(0);
+    cm.heartbeat(n, seq.next()).unwrap();
+    cm.grant_cell(CellId::new(1), n).await.unwrap();
+    // A child on the published timeline, which learns the horizon from heartbeat answers.
+    let epoch = cm.publish_epoch(sample(&clock, mono0)).unwrap();
+    let child = ClusterClock::new(Timeline::from_epoch(
+        ClusterEpoch::unpack(epoch.pack()).unwrap(),
+        sample(&clock, mono0),
     ));
+    child.observe_horizon(cm.horizon());
+
+    // The log stops appending.
+    engines.log.fail_next_sync();
+    let horizon = cm.horizon();
+    assert!(horizon > cm.now_tick());
+    let mut last_renewed = None;
+    let mut refused = 0;
+    for s in 1..=120u64 {
+        clock.advance(secs(1));
+        assert!(
+            cm.maintain_clock_mark().await.is_err() || cm.horizon() == horizon,
+            "no mark commits"
+        );
+        assert_eq!(cm.horizon(), horizon);
+        match cm.heartbeat(n, seq.next()) {
+            Ok(_) => {
+                last_renewed = Some(s);
+                // Every answer carries the committed mark (HeartbeatAck v2 `horizon`).
+                child.observe_horizon(cm.horizon());
+            }
+            Err(CmError::HorizonNear { lead_ms }) => {
+                assert!(Duration::from_millis(lead_ms) < MIN_HORIZON_LEAD);
+                refused += 1;
+            }
+            Err(e) => panic!("unexpected refusal {e}"),
+        }
+        let at = clock.now();
+        assert!(
+            cm.now_tick() < horizon,
+            "the cm ticked to its horizon at {s} s"
+        );
+        assert!(
+            child.tick_at(at) < horizon,
+            "the child ticked to the horizon at {s} s"
+        );
+    }
+    // Renewals stopped at least MIN_HORIZON_LEAD before the horizon, so the holder's 4 s self-fence (+0.9 s ack
+    // timeout) runs out before any process reaches it.
+    let renewed_until = Duration::from_secs(last_renewed.expect("renewed at first"));
+    let horizon_at = horizon.start_offset();
+    let opened_at = Duration::ZERO;
+    assert!(
+        horizon_at.saturating_sub(opened_at + renewed_until)
+            >= MIN_HORIZON_LEAD - Duration::from_secs(1),
+        "last renewal {renewed_until:?}, horizon {horizon_at:?}"
+    );
+    assert!(refused > 0);
+    // Both are HELD at the horizon now.
+    assert!(child.held_at(clock.now()));
+    assert_eq!(cm.now_tick().get(), horizon.get() - 1);
 }

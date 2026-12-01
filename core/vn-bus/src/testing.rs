@@ -804,6 +804,9 @@ pub fn sample_messages() -> Vec<BusMessage> {
             seq: 3,
             tick: Tick::new(91),
             renewed: 4,
+            world_rx_us: 3_033_000,
+            world_tx_us: 3_033_050,
+            horizon: Tick::new(2_700),
         }
         .into(),
         CellLeaseGrant {

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Upgrades: vn-server and resources
 
-**Status (2026-11-30): there is no rolling upgrade yet.** Every upgrade of a world today is **stop, replace, start**.
+**Status (2026-12-01): there is no rolling upgrade yet.** Every upgrade of a world today is **stop, replace, start**.
 Every player is disconnected for the length of the restart. This runbook describes that procedure so it is safe and
 reversible. It also lists what a real rolling upgrade needs and which parts exist.
 

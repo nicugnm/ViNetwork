@@ -15,6 +15,8 @@
 //! | [`supervisor`], [`child`], [`control`] | the production layout: death table, enrollment relay, TD4 gate | ADR-0001 rev 4 §4 I5 |
 //! | [`front`], [`front_child`] | the HTTPS `/join` front (`vn-front`) over `auth`'s `JoinService` and the identity providers (one process, or the `front` child over an auth lane) | contracts §3.1, §5.20 J1, T4, T5 |
 //! | [`lane`] | auth lanes: session ends and live reports (gateway → `auth`), connect-token keys, `front` → `auth` requests | ADR-0001 I5; W3secu-1 |
+//! | [`hooks`] | the owner's J3/J4 login hooks (`connection.request`, `connection.waitlist`) bound to a service executor's scripts | contracts §5.20 J3, J4 |
+//! | [`backup`] | `vn admin backup` (signed `vnbak/1` archives) and the offline `vn-server restore` | ADR-0008 §D6; ADR-0012 D4 |
 //! | [`resources`], [`scripts`], [`assets`] | resources in the live world: built bundles, sim executors, client bundles over HTTPS, hot reload | contracts §5.1, §5.6; ADR-0004 |
 //!
 //! Dependency rule (B2): only this crate depends on every role crate.
@@ -25,6 +27,7 @@
 #![warn(missing_docs)]
 
 pub mod assets;
+pub mod backup;
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub mod child;
@@ -38,6 +41,7 @@ pub mod edge;
 pub mod front;
 #[cfg(unix)]
 pub mod front_child;
+pub mod hooks;
 pub mod lane;
 pub mod plan;
 pub mod resources;

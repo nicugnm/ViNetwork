@@ -3,8 +3,8 @@
 
 Procedures for operators of ViNetwork worlds (contracts §5.19, threat model §11). Each runbook marks every step as
 either **works today** or **gap** (a step the framework cannot do yet, with the stopgap to use until it can). As of
-2026-11-30, after wave 3, several tools these runbooks need do not exist: they are listed in each "Gaps" section so
-nobody discovers them during an incident.
+2026-12-01 (re-checked against the tree in wave 4b), several tools these runbooks need do not exist. Each runbook
+lists them in its "Gaps" section, so nobody discovers them during an incident.
 
 | Runbook | When |
 |---|---|

@@ -45,6 +45,11 @@ bus_message!(NodeHeartbeat {
 
 wire_struct! {
     /// The acknowledgement that renews the node's leases (a node unacknowledged for 4 s fences itself).
+    ///
+    /// Schema version 2 (ADR-0012 §D5, §D6 table) adds the reference's world time at receipt and at answer (µs on
+    /// the cluster timeline; consumed by the M3 four-timestamp exchange) and the **horizon**: the committed clock
+    /// mark, beyond which no process ticks. Version-1 bodies decode with both world times `i64::MIN` (unknown) and
+    /// horizon `Tick::MAX` (none known: no clamp).
     pub struct HeartbeatAck {
         /// The acknowledged sequence.
         pub seq: u64,
@@ -52,11 +57,30 @@ wire_struct! {
         pub tick: Tick,
         /// Leases renewed.
         pub renewed: u32,
+        /// The reference's world time when the heartbeat arrived (µs; `i64::MIN` unknown). v2.
+        pub world_rx_us: i64,
+        /// The reference's world time when it answered (µs; `i64::MIN` unknown). v2.
+        pub world_tx_us: i64,
+        /// The committed clock mark: no tick at or beyond it may be read or stamped (`Tick::MAX`: none known). v2.
+        pub horizon: Tick,
     }
 }
-bus_message!(HeartbeatAck {
+
+/// Decodes a version-1 [`HeartbeatAck`] body (`seq`, `tick`, `renewed`; B1 N−1 window).
+fn heartbeat_ack_v1(r: &mut Reader<'_>) -> Result<HeartbeatAck, DecodeError> {
+    Ok(HeartbeatAck {
+        seq: r.read_u64()?,
+        tick: Tick::decode(r)?,
+        renewed: r.read_u32()?,
+        world_rx_us: i64::MIN,
+        world_tx_us: i64::MIN,
+        horizon: Tick::MAX,
+    })
+}
+
+bus_message!(HeartbeatAck v2(heartbeat_ack_v1) {
     ty: 0x2002,
-    max: 32,
+    max: 48,
     plane: Control,
     kind: response,
     from: CELL_MANAGER,
@@ -672,3 +696,48 @@ bus_message!(CertIssued {
     delivery: Rpc,
     clause: "B11",
 });
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use vn_types::codec::{decode_versioned, encode_versioned};
+    use vn_types::{SchemaVersion, Versioned};
+
+    use super::*;
+
+    /// ADR-0012 F1: `HeartbeatAck` v2 carries the reference's world times and the horizon; a v1 body (B1 N−1) still
+    /// decodes, with unknown world times and no horizon, and a v3 body is refused.
+    #[test]
+    fn heartbeat_ack_v2_round_trips_and_reads_v1_bodies() {
+        let ack = HeartbeatAck {
+            seq: 9,
+            tick: Tick::new(1_000),
+            renewed: 3,
+            world_rx_us: 33_333_000,
+            world_tx_us: 33_333_020,
+            horizon: Tick::new(2_800),
+        };
+        assert_eq!(HeartbeatAck::VERSION, SchemaVersion::new(2));
+        let body = encode_versioned(&ack).unwrap();
+        assert!(body.len() <= HeartbeatAck::MAX_ENCODED_LEN);
+        assert_eq!(
+            decode_versioned::<HeartbeatAck>(SchemaVersion::new(2), &body).unwrap(),
+            ack
+        );
+        let mut w = Writer::new(32);
+        w.write_u64(9).unwrap();
+        Tick::new(1_000).encode(&mut w).unwrap();
+        w.write_u32(3).unwrap();
+        let v1 = w.into_vec();
+        let old = decode_versioned::<HeartbeatAck>(SchemaVersion::new(1), &v1).unwrap();
+        assert_eq!((old.seq, old.tick, old.renewed), (9, Tick::new(1_000), 3));
+        assert_eq!(
+            (old.world_rx_us, old.world_tx_us, old.horizon),
+            (i64::MIN, i64::MIN, Tick::MAX)
+        );
+        assert!(decode_versioned::<HeartbeatAck>(SchemaVersion::new(3), &body).is_err());
+        // A v1 body read as v2 is short: refused, never misread.
+        assert!(decode_versioned::<HeartbeatAck>(SchemaVersion::new(2), &v1).is_err());
+    }
+}

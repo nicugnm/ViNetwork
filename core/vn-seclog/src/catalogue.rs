@@ -236,6 +236,11 @@ pub static CATALOGUE: &[TypeInfo] = &[
         "vn-server supervisor.rs (child flooded its control channel)",
     ),
     ext(
+        "sup.control_malformed",
+        High,
+        "vn-server supervisor.rs (child sent unreadable control messages; killed)",
+    ),
+    ext(
         "sup.control_violation",
         High,
         "vn-server supervisor.rs (child broke the control protocol)",

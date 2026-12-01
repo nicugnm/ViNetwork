@@ -52,18 +52,18 @@ impl Engines {
         }
     }
     pub async fn open(&self, clock: Arc<ManualClock>) -> CellManager {
+        self.open_with(clock, options()).await
+    }
+    pub async fn open_with(
+        &self,
+        clock: Arc<ManualClock>,
+        opts: CellManagerOptions,
+    ) -> CellManager {
         let log: Arc<dyn Engine> = self.log.clone();
         let sm: Arc<dyn Engine> = self.sm.clone();
-        CellManager::open_engines(
-            log,
-            sm,
-            TagKey::insecure_test_key(),
-            signer(),
-            options(),
-            clock,
-        )
-        .await
-        .unwrap()
+        CellManager::open_engines(log, sm, TagKey::insecure_test_key(), signer(), opts, clock)
+            .await
+            .unwrap()
     }
 }
 

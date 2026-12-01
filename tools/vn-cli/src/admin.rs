@@ -475,6 +475,10 @@ impl Admin {
         Err(AdminError::Unsupported(Self::MSG))
     }
     /// Unreachable.
+    pub fn reload(&mut self, _resource: Option<&str>) -> Result<Value, AdminError> {
+        Err(AdminError::Unsupported(Self::MSG))
+    }
+    /// Unreachable.
     pub fn logs(&mut self, _q: &LogsQuery) -> Result<LogsPage, AdminError> {
         Err(AdminError::Unsupported(Self::MSG))
     }

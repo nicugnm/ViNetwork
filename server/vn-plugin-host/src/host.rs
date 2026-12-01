@@ -24,8 +24,12 @@ use std::time::{Duration, Instant};
 
 use vn_idl::ir::Api;
 use vn_idl::validate::Value;
-use vn_plugin::abi::{ABI_MAJOR, ABI_VERSION, Status, VnCallCtx, VnCompletion, VnHostV1, VnSink, VnStr, abi_major};
-use vn_plugin::ipc::{AttestedWire, CallCtxWire, FromWorker, LoadConfig, MAX_LOG, MAX_NAME, ServiceDesc, ToWorker};
+use vn_plugin::abi::{
+    ABI_MAJOR, ABI_VERSION, Status, VnCallCtx, VnCompletion, VnHostV1, VnSink, VnStr, abi_major,
+};
+use vn_plugin::ipc::{
+    AttestedWire, CallCtxWire, FromWorker, LoadConfig, MAX_LOG, MAX_NAME, ServiceDesc, ToWorker,
+};
 use vn_plugin::schema::Schema;
 use vn_plugin::wire::MAX_MESSAGE;
 
@@ -88,7 +92,14 @@ impl Gatekeeper for FailClosed {
     fn admit_fence(&self, _: &str, _: &str, _: &CallCtxWire) -> Result<(), Status> {
         Err(Status::DENIED)
     }
-    fn verify_receipt(&self, _: &str, _: &str, _: &[u8], _: &[Value], _: &CallCtxWire) -> Result<AttestedWire, Status> {
+    fn verify_receipt(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: &[Value],
+        _: &CallCtxWire,
+    ) -> Result<AttestedWire, Status> {
         Err(Status::DENIED)
     }
 }
@@ -227,8 +238,10 @@ pub struct CallRequest {
     pub iface: String,
     /// Function name (`buy`).
     pub func: String,
-    /// Caller context (P6). The host sets `resource` from [`CallRequest::caller`] and `deadline_ms`, and clears
-    /// `fence` and `attested` unless the gatekeeper admitted them.
+    /// Caller context (P6), asserted by the caller's runtime. The host sets `resource` from
+    /// [`CallRequest::caller`], `deadline_ms`, a CallId and idempotency key if empty, and the framework side for
+    /// framework callers; it clears `fence` and `attested` unless the gatekeeper admitted them, and refuses a
+    /// resource call whose `side` is not `sim` or `service` or whose strings exceed [`MAX_CTX_STR`].
     pub ctx: CallCtxWire,
     /// Canonical arguments.
     pub args: Vec<u8>,
@@ -239,14 +252,23 @@ pub struct CallRequest {
 }
 
 impl CallRequest {
-    /// A call with an empty context.
-    pub fn new(caller: Caller, plugin: &str, iface: &str, func: &str, args: Vec<u8>) -> CallRequest {
+    /// A call from the `sim` side with an otherwise empty context.
+    pub fn new(
+        caller: Caller,
+        plugin: &str,
+        iface: &str,
+        func: &str,
+        args: Vec<u8>,
+    ) -> CallRequest {
         CallRequest {
             caller,
             plugin: plugin.to_string(),
             iface: iface.to_string(),
             func: func.to_string(),
-            ctx: CallCtxWire::default(),
+            ctx: CallCtxWire {
+                side: vn_plugin::abi::side::SIM,
+                ..CallCtxWire::default()
+            },
             args,
             receipt: None,
             deadline: None,
@@ -307,6 +329,63 @@ struct Shared {
     gate: Arc<dyn Gatekeeper>,
     spawner: Option<Arc<dyn Spawner>>,
     seq: AtomicU64,
+    /// Random per host instance: host-made CallIds never collide with another instance's.
+    nonce: u64,
+    call_ids: AtomicU64,
+}
+
+impl Shared {
+    /// A CallId for a caller that sent none (`vnph-<instance>-<n>`).
+    fn fresh_call_id(&self) -> String {
+        let n = self.call_ids.fetch_add(1, Ordering::Relaxed);
+        format!("vnph-{:016x}-{n:x}", self.nonce)
+    }
+}
+
+/// 64 random bits from the kernel (time and pid if `getrandom` fails, which only weakens CallId uniqueness across
+/// host instances).
+fn random_u64() -> u64 {
+    let mut b = [0u8; 8];
+    // SAFETY: `b` is writable for its 8 bytes during the call; flags 0 (urandom pool, may block only before the
+    // pool is initialised at boot).
+    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    if n == 8 {
+        return u64::from_le_bytes(b);
+    }
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    (t as u64) ^ (u64::from(std::process::id()) << 32)
+}
+
+/// Longest string in a caller context (resource, CallId, idempotency key, fence key, event type) [INVENTED].
+pub const MAX_CTX_STR: usize = 1024;
+
+/// What the host accepts in a caller-supplied context: bounded strings, and a side that matches the caller
+/// (resources call from `sim` or `service`; the framework side is set by the host for framework callers only).
+fn check_ctx(caller: &Caller, c: &CallCtxWire) -> Result<(), String> {
+    if let Caller::Resource(r) = caller {
+        if r.len() > MAX_CTX_STR {
+            return Err("resource name too long".into());
+        }
+        if c.side != vn_plugin::abi::side::SIM && c.side != vn_plugin::abi::side::SERVICE {
+            return Err(format!("caller side {} is not sim or service", c.side));
+        }
+    }
+    let long = [
+        Some(c.call_id.as_str()),
+        Some(c.idem.as_str()),
+        c.fence.as_ref().map(|(k, _)| k.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| s.len() > MAX_CTX_STR);
+    if long {
+        return Err(format!(
+            "a call context string is longer than {MAX_CTX_STR} bytes"
+        ));
+    }
+    Ok(())
 }
 
 struct Images {
@@ -359,14 +438,16 @@ impl Plugin {
         if let Some(i) = g.as_ref() {
             return Ok(Arc::clone(i));
         }
-        let open = |path: &std::path::Path, want: &[u8; 32], what: &str| -> Result<SealedImage, String> {
-            let img = SealedImage::open(path, self.id()).map_err(|e| format!("{what} {}: {e}", path.display()))?;
-            img.verify(want).map_err(|e| match e {
-                ImageError::HashMismatch { .. } => format!("{what} {}: {e}", path.display()),
-                other => other.to_string(),
-            })?;
-            Ok(img)
-        };
+        let open =
+            |path: &std::path::Path, want: &[u8; 32], what: &str| -> Result<SealedImage, String> {
+                let img = SealedImage::open(path, self.id())
+                    .map_err(|e| format!("{what} {}: {e}", path.display()))?;
+                img.verify(want).map_err(|e| match e {
+                    ImageError::HashMismatch { .. } => format!("{what} {}: {e}", path.display()),
+                    other => other.to_string(),
+                })?;
+                Ok(img)
+            };
         let mut deps = Vec::with_capacity(self.spec.deps.len());
         for d in &self.spec.deps {
             deps.push(open(&d.path, &d.sha256, "dependency")?);
@@ -382,7 +463,11 @@ impl Plugin {
         let now = Instant::now();
         if now.saturating_duration_since(l.0) >= Duration::from_secs(1) {
             if l.2 > 0 {
-                tracing::warn!(plugin = self.id(), dropped = l.2, "plugin log lines dropped (rate limit)");
+                tracing::warn!(
+                    plugin = self.id(),
+                    dropped = l.2,
+                    "plugin log lines dropped (rate limit)"
+                );
             }
             *l = (now, 0, 0);
         }
@@ -396,13 +481,23 @@ impl Plugin {
     }
 
     /// Checks a loaded table against the manifest and the pinned IR.
-    fn verify_table(&self, schema: &Schema, abi: u32, id: &str, version: &str, services: &[ServiceDesc]) -> Result<(), String> {
+    fn verify_table(
+        &self,
+        schema: &Schema,
+        abi: u32,
+        id: &str,
+        version: &str,
+        services: &[ServiceDesc],
+    ) -> Result<(), String> {
         let m = &self.spec.manifest;
         if abi_major(abi) != ABI_MAJOR {
             return Err(format!("plugin ABI {abi:#x}, host {ABI_VERSION:#x}"));
         }
         if id != m.id || version != m.version {
-            return Err(format!("table says {id}@{version}, manifest {}@{}", m.id, m.version));
+            return Err(format!(
+                "table says {id}@{version}, manifest {}@{}",
+                m.id, m.version
+            ));
         }
         for (n, s) in services.iter().enumerate() {
             if !m.provides.contains(&s.iface) {
@@ -413,15 +508,29 @@ impl Plugin {
             }
             let want = schema.interface_hash(&s.iface).map_err(|e| e.to_string())?;
             if want != s.schema_hash {
-                return Err(format!("{}: schema hash {} differs from the pinned {want}", s.iface, s.schema_hash));
+                return Err(format!(
+                    "{}: schema hash {} differs from the pinned {want}",
+                    s.iface, s.schema_hash
+                ));
             }
-            let fns = schema.functions(&s.iface).ok_or_else(|| format!("{} is not pinned", s.iface))?;
+            let fns = schema
+                .functions(&s.iface)
+                .ok_or_else(|| format!("{} is not pinned", s.iface))?;
             if fns != s.functions {
-                return Err(format!("{}: function table differs from the pinned schema", s.iface));
+                return Err(format!(
+                    "{}: function table differs from the pinned schema",
+                    s.iface
+                ));
             }
         }
-        if let Some(missing) = m.provides.iter().find(|p| !services.iter().any(|s| &s.iface == *p)) {
-            return Err(format!("declared service {missing} is missing from the table"));
+        if let Some(missing) = m
+            .provides
+            .iter()
+            .find(|p| !services.iter().any(|s| &s.iface == *p))
+        {
+            return Err(format!(
+                "declared service {missing} is missing from the table"
+            ));
         }
         Ok(())
     }
@@ -547,7 +656,11 @@ impl Conn {
             return Err(Queue::Closed);
         }
         let frame = m.encode().map_err(|_| Queue::Full)?;
-        let cap = if matches!(m, ToWorker::Call { .. }) { OUTBOX_CALL_BYTES } else { OUTBOX_MAX_BYTES };
+        let cap = if matches!(m, ToWorker::Call { .. }) {
+            OUTBOX_CALL_BYTES
+        } else {
+            OUTBOX_MAX_BYTES
+        };
         self.outbox.push(frame, cap)
     }
 
@@ -579,6 +692,9 @@ enum Boot {
     Idle,
 }
 
+/// The first completion an in-process `invoke` made before returning: `(status, canonical result)`.
+type Held = Option<(i32, Vec<u8>)>;
+
 struct Group {
     name: String,
     shared: Arc<Shared>,
@@ -596,7 +712,7 @@ struct Group {
     /// In-process calls whose `invoke` is running, with the first completion it made meanwhile (held until `invoke`
     /// returns: delivered if it returns OK, dropped if it fails; the `vn_plugin.h` call rule). The worker child
     /// enforces the same rule for isolated plugins.
-    invoking: Mutex<HashMap<u64, Option<(i32, Vec<u8>)>>>,
+    invoking: Mutex<HashMap<u64, Held>>,
 }
 
 fn fail(done: &Completer, f: Failure) {
@@ -618,7 +734,12 @@ fn frame_kind(m: &FromWorker) -> &'static str {
 
 /// Milliseconds from now to `deadline` (0 if it passed), for `vn_call_ctx.deadline_ms`.
 fn ms_left(deadline: Instant) -> u32 {
-    u32::try_from(deadline.saturating_duration_since(Instant::now()).as_millis()).unwrap_or(u32::MAX)
+    u32::try_from(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(u32::MAX)
 }
 
 /// Keeps the join handles of running threads only (restarts add a reader and a writer each).
@@ -629,7 +750,9 @@ fn push_thread(threads: &Mutex<Vec<JoinHandle<()>>>, h: JoinHandle<()>) {
 }
 
 fn strip_controls(s: &str) -> String {
-    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 impl Group {
@@ -659,7 +782,9 @@ impl Group {
         let p = lock(&self.pending).remove(&token);
         match p {
             Some(p) => self.finish(p, status, data),
-            None => tracing::debug!(group = %self.name, token, "late or unknown completion ignored"),
+            None => {
+                tracing::debug!(group = %self.name, token, "late or unknown completion ignored")
+            }
         }
     }
 
@@ -731,17 +856,23 @@ impl Group {
                     // retried by the supervisor instead, and this entry is then already gone).
                     if let Some(p) = lock(&self.pending).remove(&seq) {
                         p.plugin.in_flight.fetch_sub(1, Ordering::SeqCst);
-                        fail(&p.done, if q == Queue::Full { Failure::Busy } else { Failure::Unavailable });
+                        fail(
+                            &p.done,
+                            if q == Queue::Full {
+                                Failure::Busy
+                            } else {
+                                Failure::Unavailable
+                            },
+                        );
                     }
                 }
             }
             Isolation::InProcess => {
                 let plugin = Arc::clone(&p.plugin);
-                let Some(svc) = plugin
-                    .inproc
-                    .get()
-                    .and_then(|lp| lp.services.get(usize::try_from(p.service).unwrap_or(usize::MAX)))
-                else {
+                let Some(svc) = plugin.inproc.get().and_then(|lp| {
+                    lp.services
+                        .get(usize::try_from(p.service).unwrap_or(usize::MAX))
+                }) else {
                     p.plugin.in_flight.fetch_sub(1, Ordering::SeqCst);
                     fail(&p.done, Failure::Unavailable);
                     return;
@@ -788,7 +919,11 @@ impl Group {
     fn expire(&self, now: Instant) {
         let expired: Vec<Pending> = {
             let mut g = lock(&self.pending);
-            let keys: Vec<u64> = g.iter().filter(|(_, p)| p.deadline <= now).map(|(k, _)| *k).collect();
+            let keys: Vec<u64> = g
+                .iter()
+                .filter(|(_, p)| p.deadline <= now)
+                .map(|(k, _)| *k)
+                .collect();
             keys.into_iter().filter_map(|k| g.remove(&k)).collect()
         };
         for p in expired {
@@ -836,7 +971,8 @@ impl Group {
             e
         };
         // Boot talks on the socket directly (the writer thread starts once the worker is up), bounded both ways.
-        rx.set_timeout(Some(limits.boot_timeout)).map_err(|e| kill(e.to_string()))?;
+        rx.set_timeout(Some(limits.boot_timeout))
+            .map_err(|e| kill(e.to_string()))?;
         host_end
             .set_write_timeout(Some(limits.boot_timeout))
             .map_err(|e| kill(e.to_string()))?;
@@ -844,10 +980,16 @@ impl Group {
             let frame = m.encode().map_err(|e| e.to_string())?;
             chan::send(&host_end, &frame, fds).map_err(|e| e.to_string())
         };
-        direct(&ToWorker::Hello { abi: ABI_VERSION }, &[]).map_err(|e| kill(format!("hello: {e}")))?;
+        direct(&ToWorker::Hello { abi: ABI_VERSION }, &[])
+            .map_err(|e| kill(format!("hello: {e}")))?;
         match self.next_boot_frame(&mut rx).map_err(kill)? {
             FromWorker::HelloAck { abi, .. } if abi_major(abi) == ABI_MAJOR => {}
-            other => return Err(kill(format!("unexpected hello answer: {}", frame_kind(&other)))),
+            other => {
+                return Err(kill(format!(
+                    "unexpected hello answer: {}",
+                    frame_kind(&other)
+                )));
+            }
         }
         for (p, img) in &loads {
             let mut fds: Vec<BorrowedFd<'_>> = img.deps.iter().map(SealedImage::fd).collect();
@@ -868,23 +1010,40 @@ impl Group {
                     version,
                     services,
                 } if slot == p.slot => {
-                    if let Err(why) = p.verify_table(&self.shared.schema, abi, &id, &version, &services) {
+                    if let Err(why) =
+                        p.verify_table(&self.shared.schema, abi, &id, &version, &services)
+                    {
                         p.refuse(why);
                         conn.kill();
                         return Ok(Boot::Again);
                     }
                     *lock(&p.services) = services;
                 }
-                FromWorker::LoadFailed { slot, status, reason } if slot == p.slot => {
-                    p.refuse(format!("load failed ({}): {}", Status(status).normalized(), strip_controls(&reason)));
+                FromWorker::LoadFailed {
+                    slot,
+                    status,
+                    reason,
+                } if slot == p.slot => {
+                    p.refuse(format!(
+                        "load failed ({}): {}",
+                        Status(status).normalized(),
+                        strip_controls(&reason)
+                    ));
                     conn.kill();
                     return Ok(Boot::Again);
                 }
-                other => return Err(kill(format!("unexpected load answer: {}", frame_kind(&other)))),
+                other => {
+                    return Err(kill(format!(
+                        "unexpected load answer: {}",
+                        frame_kind(&other)
+                    )));
+                }
             }
         }
         rx.set_timeout(None).map_err(|e| kill(e.to_string()))?;
-        host_end.set_write_timeout(None).map_err(|e| kill(e.to_string()))?;
+        host_end
+            .set_write_timeout(None)
+            .map_err(|e| kill(e.to_string()))?;
         // From here on only the writer thread touches the socket's write side.
         let c2 = Arc::clone(&conn);
         let writer = std::thread::Builder::new()
@@ -905,12 +1064,13 @@ impl Group {
     /// The next frame during boot, skipping logs and pongs.
     fn next_boot_frame(&self, rx: &mut Receiver) -> Result<FromWorker, String> {
         loop {
-            let body = match rx.next() {
+            let body = match rx.recv_frame() {
                 Ok(Some(b)) => b,
                 Ok(None) => return Err("worker exited during boot".into()),
                 Err(e) => return Err(format!("boot: {e}")),
             };
-            let m = FromWorker::decode(&body).map_err(|e| format!("malformed frame during boot: {e}"))?;
+            let m = FromWorker::decode(&body)
+                .map_err(|e| format!("malformed frame during boot: {e}"))?;
             match m {
                 FromWorker::Log { slot, level, msg } => {
                     if let Some(p) = self.member(slot) {
@@ -936,7 +1096,7 @@ impl Group {
 
     fn reader(self: Arc<Self>, conn: Arc<Conn>, mut rx: Receiver) {
         loop {
-            let body = match rx.next() {
+            let body = match rx.recv_frame() {
                 Ok(Some(b)) => b,
                 Ok(None) => break,
                 Err(e) => {
@@ -958,7 +1118,12 @@ impl Group {
             };
             match m {
                 FromWorker::Reply { seq, status, data } => self.complete_token(seq, status, &data),
-                FromWorker::HostCall { hseq, slot, func, args } => {
+                FromWorker::HostCall {
+                    hseq,
+                    slot,
+                    func,
+                    args,
+                } => {
                     let r = match self.member(slot) {
                         Some(p) => self.host_call(p, &func, &args),
                         None => Err(Status::NOT_FOUND),
@@ -967,7 +1132,10 @@ impl Group {
                         Ok(d) => (Status::OK.0, d),
                         Err(s) => (s.normalized().0, Vec::new()),
                     };
-                    if conn.send(&ToWorker::HostReply { hseq, status, data }).is_err() {
+                    if conn
+                        .send(&ToWorker::HostReply { hseq, status, data })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -1055,7 +1223,10 @@ impl Group {
         }
         let mut c = lock(&self.crashes);
         c.push_back(now);
-        while c.front().is_some_and(|t| now.saturating_duration_since(*t) > limits.crash_window) {
+        while c
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > limits.crash_window)
+        {
             c.pop_front();
         }
         (retry, c.len() >= limits.crash_limit)
@@ -1208,8 +1379,15 @@ impl Group {
                     continue;
                 }
             };
-            tracing::warn!(plugin = m.id(), "plugin loaded IN-PROCESS: full trust, no crash containment (ADR-0001 §2)");
-            let reopen = |s: &SealedImage| s.dup().map_err(ImageError::Io).and_then(SealedImage::from_sealed);
+            tracing::warn!(
+                plugin = m.id(),
+                "plugin loaded IN-PROCESS: full trust, no crash containment (ADR-0001 §2)"
+            );
+            let reopen = |s: &SealedImage| {
+                s.dup()
+                    .map_err(ImageError::Io)
+                    .and_then(SealedImage::from_sealed)
+            };
             let lib = match reopen(&img.lib) {
                 Ok(l) => l,
                 Err(e) => {
@@ -1246,8 +1424,11 @@ impl Group {
             // and lives as long as the process, as plugins require.
             match unsafe { table::load(lib, deps, host) } {
                 Ok(lp) => {
-                    let services: Vec<ServiceDesc> = lp.services.iter().map(|s| s.desc.clone()).collect();
-                    if let Err(why) = m.verify_table(&self.shared.schema, lp.abi, &lp.id, &lp.version, &services) {
+                    let services: Vec<ServiceDesc> =
+                        lp.services.iter().map(|s| s.desc.clone()).collect();
+                    if let Err(why) =
+                        m.verify_table(&self.shared.schema, lp.abi, &lp.id, &lp.version, &services)
+                    {
                         m.refuse(why);
                         continue;
                     }
@@ -1277,7 +1458,13 @@ struct InprocCookie {
     slot: u32,
 }
 
-unsafe extern "C" fn inproc_complete(host: *mut c_void, token: u64, status: i32, data: *const u8, len: usize) {
+unsafe extern "C" fn inproc_complete(
+    host: *mut c_void,
+    token: u64,
+    status: i32,
+    data: *const u8,
+    len: usize,
+) {
     let Some((g, _)) = inproc_slot(host) else {
         return;
     };
@@ -1329,7 +1516,11 @@ unsafe extern "C" fn inproc_host_call(
     let Some((g, slot)) = inproc_slot(host) else {
         return Status::UNAVAILABLE.0;
     };
-    if func.ptr.is_null() || func.len > MAX_NAME || args_len > MAX_MESSAGE || (args.is_null() && args_len > 0) {
+    if func.ptr.is_null()
+        || func.len > MAX_NAME
+        || args_len > MAX_MESSAGE
+        || (args.is_null() && args_len > 0)
+    {
         return Status::INVALID.0;
     }
     // SAFETY: the plugin lends `func.len` bytes for the call.
@@ -1351,7 +1542,11 @@ unsafe extern "C" fn inproc_host_call(
             Some(w) if !data.is_empty() => {
                 // SAFETY: the plugin's sink, with bytes valid for the call.
                 let r = unsafe { w(result.user, data.as_ptr(), data.len()) };
-                if r == 0 { Status::OK.0 } else { Status(r).normalized().0 }
+                if r == 0 {
+                    Status::OK.0
+                } else {
+                    Status(r).normalized().0
+                }
             }
             _ => Status::OK.0,
         },
@@ -1416,7 +1611,12 @@ impl Builder {
             if !seen.insert(id.clone()) {
                 return Err(ConfigError::Duplicate(id.clone()));
             }
-            if let Some(i) = p.manifest.provides.iter().find(|i| schema.functions(i).is_none()) {
+            if let Some(i) = p
+                .manifest
+                .provides
+                .iter()
+                .find(|i| schema.functions(i).is_none())
+            {
                 return Err(ConfigError::UnknownInterface(id.clone(), i.clone()));
             }
             if p.isolation == Isolation::InProcess && p.manifest.needs_isolation() {
@@ -1436,6 +1636,8 @@ impl Builder {
             gate: self.gate,
             spawner: self.spawner,
             seq: AtomicU64::new(1),
+            nonce: random_u64(),
+            call_ids: AtomicU64::new(1),
         });
         // Group membership: an explicit group, else the plugin alone. In-process plugins share one group.
         let mut members: BTreeMap<(String, bool), Vec<PluginSpec>> = BTreeMap::new();
@@ -1474,7 +1676,11 @@ impl Builder {
                 name,
                 shared: Arc::clone(&shared),
                 members: ms,
-                mode: if inproc { Isolation::InProcess } else { Isolation::Process },
+                mode: if inproc {
+                    Isolation::InProcess
+                } else {
+                    Isolation::Process
+                },
                 conn: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 stop: AtomicBool::new(false),
@@ -1532,43 +1738,54 @@ impl PluginHost {
         }
     }
 
-    /// Opens, verifies and loads every plugin (workers first boot synchronously, so the returned states are final
-    /// for this start), then supervises them. Idempotent.
+    /// Opens, verifies and loads every plugin, then supervises them. Worker groups boot in parallel on their own
+    /// supervisor threads (the thread that spawns a worker must outlive it, see `supervise`); this waits for every
+    /// first boot, so the returned states are final for this start. Safe to call from any thread, including one
+    /// that exits right after. Idempotent.
     pub fn start(&self) -> Vec<(String, PluginStatus)> {
         if !self.started.swap(true, Ordering::SeqCst) {
+            let mut booting = Vec::new();
             for g in &self.groups {
                 match g.mode {
                     Isolation::InProcess => {
                         g.boot_inproc();
                         let g2 = Arc::clone(g);
-                        if let Ok(h) = std::thread::Builder::new()
+                        match std::thread::Builder::new()
                             .name("vn-plugin-inproc".into())
                             .spawn(move || g2.watch_inproc())
                         {
-                            lock(&g.threads).push(h);
+                            Ok(h) => push_thread(&g.threads, h),
+                            Err(e) => {
+                                tracing::error!(error = %e, "no deadline watcher for in-process plugins")
+                            }
                         }
                     }
                     Isolation::Process => {
-                        let first = match g.boot_until_settled() {
-                            Ok(Some(up)) => Some(up),
-                            Ok(None) => continue,
-                            Err(e) => {
-                                tracing::warn!(group = %g.name, error = %e, "plugin worker failed to start; retrying");
-                                for m in &g.members {
-                                    m.set_status(PluginStatus::Restarting);
-                                }
-                                None
-                            }
-                        };
+                        let (tx, rx) = mpsc::sync_channel(1);
                         let g2 = Arc::clone(g);
-                        if let Ok(h) = std::thread::Builder::new()
+                        match std::thread::Builder::new()
                             .name(format!("vn-plugin-sup-{}", g.name))
-                            .spawn(move || g2.supervise(first))
+                            .spawn(move || g2.supervise(tx))
                         {
-                            lock(&g.threads).push(h);
+                            Ok(h) => {
+                                push_thread(&g.threads, h);
+                                booting.push(rx);
+                            }
+                            Err(e) => {
+                                tracing::error!(group = %g.name, error = %e, "no supervisor thread; plugins unavailable");
+                                for m in &g.members {
+                                    m.set_status(PluginStatus::Faulted(format!(
+                                        "no supervisor thread: {e}"
+                                    )));
+                                }
+                            }
                         }
                     }
                 }
+            }
+            // Each supervisor reports once (or drops the sender if it died), so this cannot wait forever.
+            for rx in booting {
+                let _ = rx.recv();
             }
         }
         self.plugins
@@ -1584,7 +1801,9 @@ impl PluginHost {
 
     /// The state of `plugin`.
     pub fn status(&self, plugin: &str) -> Option<PluginStatus> {
-        self.plugins.get(plugin).map(|(p, _)| lock(&p.status).clone())
+        self.plugins
+            .get(plugin)
+            .map(|(p, _)| lock(&p.status).clone())
     }
 
     /// Per-plugin monitor rows.
@@ -1597,7 +1816,10 @@ impl PluginHost {
                 isolation: p.spec.isolation,
                 label: p.label(),
                 group: p.group.clone(),
-                pid: lock(&g.conn).as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).map(|c| c.pid),
+                pid: lock(&g.conn)
+                    .as_ref()
+                    .filter(|c| !c.dead.load(Ordering::SeqCst))
+                    .map(|c| c.pid),
                 restarts: g.restarts.load(Ordering::Relaxed),
                 crashes: p.crashes.load(Ordering::Relaxed),
                 denied: p.denied.load(Ordering::Relaxed),
@@ -1647,7 +1869,19 @@ impl PluginHost {
     fn prepare(
         &self,
         req: &mut CallRequest,
-    ) -> Result<(Arc<Plugin>, Arc<Group>, u32, u32, String, Instant, Completer, CallHandle), CallError> {
+    ) -> Result<
+        (
+            Arc<Plugin>,
+            Arc<Group>,
+            u32,
+            u32,
+            String,
+            Instant,
+            Completer,
+            CallHandle,
+        ),
+        CallError,
+    > {
         let (p, g) = self
             .plugins
             .get(&req.plugin)
@@ -1655,11 +1889,16 @@ impl PluginHost {
         let fn_path = format!("{}#{}", req.iface, req.func);
         let service_name = req.iface.rsplit_once('/').map_or("", |(_, s)| s);
         let allowed = match &req.caller {
-            Caller::Resource(r) => self
-                .grants
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .allows(r, p.id(), service_name, &req.func),
+            // Framework interfaces (identity providers, connection hooks) are for framework callers only, whatever
+            // the grants say; resources reach owner interfaces with a `plugin:` grant.
+            Caller::Resource(r) => {
+                !req.iface.starts_with("vn:")
+                    && self
+                        .grants
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .allows(r, p.id(), service_name, &req.func)
+            }
             Caller::Framework => req.iface.starts_with("vn:connect/"),
         };
         if !allowed {
@@ -1691,6 +1930,7 @@ impl PluginHost {
                 u32::try_from(fi).map_err(|_| CallError::new(Failure::UnknownFunction))?,
             )
         };
+        check_ctx(&req.caller, &req.ctx).map_err(|e| CallError::new(Failure::InvalidArgs(e)))?;
         let args = self
             .shared
             .schema
@@ -1700,9 +1940,15 @@ impl PluginHost {
         // admitted it, and `attested` only from a verified receipt.
         let requested_fence = req.ctx.fence.take();
         req.ctx.attested = None;
-        let tags = self.shared.schema.function(&fn_path).map(|f| f.tags.clone()).unwrap_or_default();
+        let tags = self
+            .shared
+            .schema
+            .function(&fn_path)
+            .map(|f| f.tags.clone())
+            .unwrap_or_default();
         if tags.has("fenced") {
-            let fence = requested_fence.ok_or_else(|| CallError::new(Failure::Gate("fence required".into())))?;
+            let fence = requested_fence
+                .ok_or_else(|| CallError::new(Failure::Gate("fence required".into())))?;
             req.ctx.fence = Some(fence);
             self.shared
                 .gate
@@ -1726,7 +1972,10 @@ impl PluginHost {
             p.in_flight.fetch_sub(1, Ordering::SeqCst);
             return Err(CallError::new(Failure::Busy));
         }
-        let d = req.deadline.unwrap_or(limits.default_deadline).min(limits.max_deadline);
+        let d = req
+            .deadline
+            .unwrap_or(limits.default_deadline)
+            .min(limits.max_deadline);
         let now = Instant::now();
         let deadline = now.checked_add(d).unwrap_or(now);
         req.ctx.deadline_ms = u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
@@ -1737,8 +1986,26 @@ impl PluginHost {
         if matches!(req.caller, Caller::Framework) {
             req.ctx.side = vn_plugin::abi::side::FRAMEWORK;
         }
+        // Every at-least-once call carries a CallId (contracts §5.3 P3) and the plugin dedupes on `idem` (the CallId
+        // by default, ADR-0006 `mutating`). A caller that sent none gets a fresh one, which the host's own retries
+        // after a crash keep.
+        if req.ctx.call_id.is_empty() {
+            req.ctx.call_id = self.shared.fresh_call_id();
+        }
+        if req.ctx.idem.is_empty() {
+            req.ctx.idem = req.ctx.call_id.clone();
+        }
         let (h, done) = handle::pair();
-        Ok((Arc::clone(p), Arc::clone(g), service, func, fn_path, deadline, done, h))
+        Ok((
+            Arc::clone(p),
+            Arc::clone(g),
+            service,
+            func,
+            fn_path,
+            deadline,
+            done,
+            h,
+        ))
     }
 
     /// Stops every worker and fails what is in flight with `VN_E_UNAVAILABLE`. In-process plugins stay mapped
@@ -1778,4 +2045,6 @@ mod tests {
 
     #[test]
     fn control_characters_are_stripped_from_plugin_text() {
-        assert_eq!
+        assert_eq!(strip_controls("a\x1b[2Jb\nc"), "a?[2Jb?c");
+    }
+}

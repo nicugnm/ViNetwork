@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Restore a world
 
-**Status (2026-11-30): `vn backup` and `vn restore` are not functional yet.** They check their preconditions and then
+**Status (2026-12-01): `vn backup` and `vn restore` are not functional yet.** They check their preconditions and then
 exit 3 with `TODO(M2)`: vn-mgmt has no `backup` command, and vn-store has no `vnbak/1` writer or reader and no restore
 rebuild (tools/vn-cli/src/backup.rs). Until they land, the only backup is a **cold copy of a stopped world**. This
 runbook says exactly what that does and does not give you.

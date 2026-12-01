@@ -20,7 +20,8 @@
 //! - [`Timeline`] is the pure mapping "local monotonic instant → world position" with **bounded slew**: a
 //!   correction is applied at no more than [`MAX_SLEW_PPM`] (ticks never repeat or run backwards), except that a clock
 //!   found more than [`STEP_FORWARD_AFTER`] behind steps forward at once.
-//! - [`ClusterClock`] is a `Copy` handle to one shared [`Timeline`] (every copy sees the same corrections).
+//! - [`ClusterClock`] is a `Copy` handle to one shared [`Timeline`] (every copy sees the same corrections); its tick
+//!   reads are clamped below the committed horizon (HELD beyond it) and never decrease (ADR-0012 D5, F1, F4).
 //!
 //! The wall clock is used only for display (t0, the world's creation time) and for token expiries with a skew
 //! tolerance; never to place a tick.
@@ -658,73 +659,155 @@ impl Timeline {
     }
 }
 
+/// The shared state behind a [`ClusterClock`].
+#[derive(Debug, Clone)]
+struct Shared {
+    timeline: Timeline,
+    /// The committed horizon (ADR-0012 D5): no tick at or beyond it is ever read. `Tick::MAX`: none known yet.
+    horizon: Tick,
+    /// The highest tick any reader was given (ADR-0012 F4): no reader ever sees a lower one.
+    high_water: Tick,
+}
+
+impl Shared {
+    fn read(&mut self, at: Instant) -> Tick {
+        let raw = self.timeline.tick_at(at);
+        let capped = if raw >= self.horizon {
+            self.horizon.saturating_sub(TickSpan::from_ticks(1))
+        } else {
+            raw
+        };
+        let t = capped.max(self.high_water);
+        self.high_water = t;
+        t
+    }
+}
+
 /// A `Copy` handle to one shared [`Timeline`]: the cell manager's clock in the one-process layout, or a child's
 /// clock derived from the published [`ClusterEpoch`]. Every copy reads and corrects the same timeline.
+///
+/// Tick reads ([`ClusterClock::now`], [`ClusterClock::tick_at`]) are guarded twice (ADR-0012):
+///
+/// - **Horizon (D5, F1).** Once a horizon is known (the cell manager's committed clock mark, carried in heartbeat
+///   answers; the cell manager sets its own), every read is clamped to `horizon − 1` and the clock is **HELD** while
+///   the timeline is at or beyond it ([`ClusterClock::held`]); a later, higher horizon releases it (the ticks skip
+///   forward to the timeline). So no process ticks or stamps a tick at or beyond a mark that is not committed.
+/// - **Monotone (F4).** Every read is at least the highest tick any reader was given before, whatever the local
+///   monotonic clock or a re-base does.
+///
+/// World positions ([`ClusterClock::world_at`], [`ClusterClock::world_us`]) are the raw timeline: the B8 reference,
+/// the published epoch and the cell manager's horizon arithmetic use them.
 ///
 /// The timeline is allocated once and never freed (so the handle can be `Copy`): create one per process role, not
 /// per tick or per message.
 #[derive(Clone, Copy)]
 pub struct ClusterClock {
-    cell: &'static Mutex<Timeline>,
+    cell: &'static Mutex<Shared>,
 }
 
+/// How long a reader waits before it checks a HELD clock again ([`ClusterClock::start_of`] of a tick at or beyond the
+/// horizon) `[INVENTED]`.
+pub const HELD_RECHECK: Duration = Duration::from_millis(100);
+
 impl ClusterClock {
-    /// A shared clock over `timeline` (one allocation for the life of the process).
+    /// A shared clock over `timeline` (one allocation for the life of the process), with no horizon yet.
     pub fn new(timeline: Timeline) -> Self {
         Self {
-            cell: Box::leak(Box::new(Mutex::new(timeline))),
+            cell: Box::leak(Box::new(Mutex::new(Shared {
+                timeline,
+                horizon: Tick::MAX,
+                high_water: Tick::ZERO,
+            }))),
         }
     }
     /// The clock a published epoch gives this process.
     pub fn from_epoch(epoch: ClusterEpoch, sample: HostSample) -> Self {
         Self::new(Timeline::from_epoch(epoch, sample))
     }
-    fn with<R>(&self, f: impl FnOnce(&mut Timeline) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Shared) -> R) -> R {
         let mut g = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut g)
     }
-    /// The current tick (local monotonic clock; never the wall clock).
+    /// The current tick (local monotonic clock; never the wall clock), clamped below the horizon and never below a
+    /// tick read before.
     pub fn now(&self) -> Tick {
         self.tick_at(Instant::now())
     }
-    /// The tick at local instant `at`.
+    /// The tick at local instant `at`, clamped below the horizon and never below a tick read before (so an `at`
+    /// earlier than a previous read gives that read's tick).
     pub fn tick_at(&self, at: Instant) -> Tick {
-        self.with(|t| t.tick_at(at))
+        self.with(|s| s.read(at))
     }
-    /// The world position at local instant `at`.
+    /// The raw timeline's world position at local instant `at` (not clamped).
     pub fn world_at(&self, at: Instant) -> Duration {
-        self.with(|t| t.world_at(at))
+        self.with(|s| s.timeline.world_at(at))
     }
-    /// The world position at `at` in signed microseconds (B8).
+    /// The raw world position at `at` in signed microseconds (B8).
     pub fn world_us(&self, at: Instant) -> i64 {
-        self.with(|t| t.world_us(at))
+        self.with(|s| s.timeline.world_us(at))
     }
-    /// The local instant tick `t` starts.
+    /// The local instant tick `t` starts. A tick at or beyond the horizon does not start until a higher horizon is
+    /// known: the answer is [`HELD_RECHECK`] from now, so a driver sleeping until it wakes to check again.
     pub fn start_of(&self, t: Tick) -> Instant {
-        self.with(|tl| tl.start_of(t))
+        self.with(|s| {
+            if t >= s.horizon {
+                let now = Instant::now();
+                now.checked_add(HELD_RECHECK).unwrap_or(now)
+            } else {
+                s.timeline.start_of(t)
+            }
+        })
     }
     /// See [`Timeline::steer`].
     pub fn steer(&self, at: Instant, delta_ns: i64) -> Steer {
-        self.with(|t| t.steer(at, delta_ns))
+        self.with(|s| s.timeline.steer(at, delta_ns))
     }
     /// Corrects this clock from a reference's answer (see [`Timeline::reference_error`]); returns what it did.
     pub fn observe_reference(&self, tick: Tick, sent: Instant, received: Instant) -> Steer {
-        self.with(|t| match t.reference_error(tick, sent, received) {
-            Some(err) => t.steer(received, err),
+        self.with(|s| match s.timeline.reference_error(tick, sent, received) {
+            Some(err) => s.timeline.steer(received, err),
             None => Steer::Kept,
         })
     }
-    /// See [`Timeline::rebase`].
+    /// Raises the horizon to `horizon` (ADR-0012 D5: the reference's committed clock mark). Never lowers it; returns
+    /// true if it rose. A horizon of zero (a reference that knows none) is ignored.
+    pub fn observe_horizon(&self, horizon: Tick) -> bool {
+        self.with(|s| {
+            if horizon == Tick::ZERO || (s.horizon != Tick::MAX && horizon <= s.horizon) {
+                return false;
+            }
+            s.horizon = horizon;
+            true
+        })
+    }
+    /// The horizon, if one is known.
+    pub fn horizon(&self) -> Option<Tick> {
+        self.with(|s| (s.horizon != Tick::MAX).then_some(s.horizon))
+    }
+    /// True while the timeline is at or beyond the horizon at `at` (HELD: reads are clamped to `horizon − 1`).
+    pub fn held_at(&self, at: Instant) -> bool {
+        self.with(|s| s.timeline.tick_at(at) >= s.horizon)
+    }
+    /// True while the clock is HELD now.
+    pub fn held(&self) -> bool {
+        self.held_at(Instant::now())
+    }
+    /// The highest tick any reader was given (F4).
+    pub fn high_water(&self) -> Tick {
+        self.with(|s| s.high_water)
+    }
+    /// See [`Timeline::rebase`]. The horizon and the high-water tick stay: a re-base before serving (cm open) leaves
+    /// both untouched, and one that would move reads back is held at the high-water tick instead.
     pub fn rebase(&self, at: Instant, world: Duration) {
-        self.with(|t| t.rebase(at, world));
+        self.with(|s| s.timeline.rebase(at, world));
     }
     /// The epoch to publish for this clock, from one host sample.
     pub fn epoch(&self, sample: HostSample) -> Result<ClusterEpoch, EpochError> {
-        self.with(|t| t.epoch(sample))
+        self.with(|s| s.timeline.epoch(sample))
     }
     /// A copy of the timeline.
     pub fn snapshot(&self) -> Timeline {
-        self.with(|t| t.clone())
+        self.with(|s| s.timeline.clone())
     }
     /// True if both handles share one timeline.
     pub fn same_as(&self, other: &ClusterClock) -> bool {
@@ -734,8 +817,11 @@ impl ClusterClock {
 
 impl fmt::Debug for ClusterClock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("ClusterClock")
-            .field(&self.snapshot())
+        let s = self.with(|s| s.clone());
+        f.debug_struct("ClusterClock")
+            .field("timeline", &s.timeline)
+            .field("horizon", &s.horizon)
+            .field("high_water", &s.high_water)
             .finish()
     }
 }
@@ -984,6 +1070,65 @@ mod tests {
         assert_eq!(a.world_at(i0), Duration::from_secs(2));
         let c = ClusterClock::new(Timeline::new(i0, Duration::ZERO));
         assert!(!a.same_as(&c));
+    }
+
+    /// ADR-0012 D5 / F1: once a horizon is known, no read reaches it. At the horizon the clock is HELD (reads stay at
+    /// `horizon − 1`, the next tick's start is a re-check later); a lower or zero horizon changes nothing; a higher one
+    /// releases the clock, whose ticks then skip forward to the timeline.
+    #[test]
+    fn a_clock_never_reads_at_or_beyond_its_horizon_and_is_held_there() {
+        let i0 = Instant::now();
+        let c = ClusterClock::new(Timeline::new(i0, Duration::from_secs(100)));
+        assert_eq!(c.horizon(), None);
+        let horizon = Tick::from_elapsed(Duration::from_secs(105));
+        assert!(c.observe_horizon(horizon));
+        assert!(
+            !c.observe_horizon(Tick::new(horizon.get() - 30)),
+            "never lowered"
+        );
+        assert!(!c.observe_horizon(Tick::ZERO));
+        assert_eq!(c.horizon(), Some(horizon));
+        let before = i0 + Duration::from_secs(4);
+        assert_eq!(
+            c.tick_at(before),
+            Tick::from_elapsed(Duration::from_secs(104))
+        );
+        assert!(!c.held_at(before));
+        let past = i0 + Duration::from_secs(9);
+        assert_eq!(c.tick_at(past).get(), horizon.get() - 1);
+        assert!(c.held_at(past));
+        // A driver waiting for the horizon tick re-checks later instead of running it.
+        let next = c.start_of(horizon);
+        assert!(next > Instant::now() && next <= Instant::now() + HELD_RECHECK);
+        // A higher horizon releases the clock: the ticks skip to the timeline (never repeat).
+        assert!(c.observe_horizon(Tick::from_elapsed(Duration::from_secs(200))));
+        assert!(!c.held_at(past));
+        assert_eq!(
+            c.tick_at(past),
+            Tick::from_elapsed(Duration::from_secs(109))
+        );
+    }
+
+    /// ADR-0012 F4 (test S4): an instant source that runs back 1 s, or a re-base backwards, never gives any reader a
+    /// lower tick than one already read.
+    #[test]
+    fn reads_never_run_back_whatever_the_instant_source_does() {
+        let i0 = Instant::now();
+        let c = ClusterClock::new(Timeline::new(i0, Duration::from_secs(50)));
+        let reader = c;
+        let t2 = c.tick_at(i0 + Duration::from_secs(2));
+        // The local clock "runs back" by a second: every reader still sees at least t2.
+        assert_eq!(reader.tick_at(i0 + Duration::from_secs(1)), t2);
+        assert_eq!(c.high_water(), t2);
+        // A re-base 10 s back holds reads at the high-water tick until the timeline passes it.
+        c.rebase(i0 + Duration::from_secs(2), Duration::from_secs(42));
+        assert_eq!(reader.tick_at(i0 + Duration::from_secs(5)), t2);
+        assert!(reader.tick_at(i0 + Duration::from_secs(20)) > t2);
+        // The world position (B8, epochs) is the raw timeline.
+        assert_eq!(
+            c.world_at(i0 + Duration::from_secs(2)),
+            Duration::from_secs(42)
+        );
     }
 
     proptest! {

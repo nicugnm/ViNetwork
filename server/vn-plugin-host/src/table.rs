@@ -10,8 +10,8 @@
 use core::ffi::c_void;
 
 use vn_plugin::abi::{
-    ABI_MAJOR, ABI_VERSION, InvokeFn, QUERY_SYMBOL, QueryFn, Status, VnAttested, VnBytes, VnCallCtx, VnCompletion,
-    VnHostV1, VnLease, VnPluginV1, VnServiceV1, VnStr, abi_major,
+    ABI_MAJOR, ABI_VERSION, InvokeFn, QUERY_SYMBOL, QueryFn, Status, VnAttested, VnBytes,
+    VnCallCtx, VnCompletion, VnHostV1, VnLease, VnPluginV1, VnServiceV1, VnStr, abi_major,
 };
 use vn_plugin::ipc::{CallCtxWire, MAX_FUNCTIONS, MAX_NAME, MAX_SERVICES, ServiceDesc};
 
@@ -79,11 +79,13 @@ pub unsafe fn load(
     let mut libs = Vec::with_capacity(deps.len().saturating_add(1));
     for d in deps {
         // SAFETY: the caller accepted running the images' code; a loaded image keeps its descriptor (Library).
-        let l = unsafe { Library::load(d, true) }.map_err(|e| fail(Status::INVALID, format!("dependency: {e}")))?;
+        let l = unsafe { Library::load(d, true) }
+            .map_err(|e| fail(Status::INVALID, format!("dependency: {e}")))?;
         libs.push(l);
     }
     // SAFETY: as above.
-    let main = unsafe { Library::load(lib, false) }.map_err(|e| fail(Status::INVALID, format!("dlopen: {e}")))?;
+    let main = unsafe { Library::load(lib, false) }
+        .map_err(|e| fail(Status::INVALID, format!("dlopen: {e}")))?;
     let sym = main
         .symbol(QUERY_SYMBOL)
         .ok_or_else(|| fail(Status::UNSUPPORTED, "no vn_plugin_query_v1 symbol"))?;
@@ -93,23 +95,34 @@ pub unsafe fn load(
     let table = unsafe { query(ABI_VERSION, host) };
     libs.push(main);
     if table.is_null() {
-        return Err(fail(Status::VERSION, "the plugin refused the host (query returned null)"));
+        return Err(fail(
+            Status::VERSION,
+            "the plugin refused the host (query returned null)",
+        ));
     }
     // SAFETY: non-null; the table is static for the plugin's lifetime and `struct_size`, a `u32`, is its first field
     // (`repr(C)`, offset 0), read before anything else.
     let size = unsafe { table.cast::<u32>().read() };
     if usize::try_from(size).unwrap_or(0) < core::mem::size_of::<VnPluginV1>() {
-        return Err(fail(Status::VERSION, format!("vn_plugin_v1.struct_size {size} is too small")));
+        return Err(fail(
+            Status::VERSION,
+            format!("vn_plugin_v1.struct_size {size} is too small"),
+        ));
     }
     // SAFETY: at least our v1 size (checked above).
     let p: VnPluginV1 = unsafe { table.read() };
     if abi_major(p.abi_version) != ABI_MAJOR {
-        return Err(fail(Status::VERSION, format!("plugin ABI {:#x}, host {ABI_VERSION:#x}", p.abi_version)));
+        return Err(fail(
+            Status::VERSION,
+            format!("plugin ABI {:#x}, host {ABI_VERSION:#x}", p.abi_version),
+        ));
     }
     // SAFETY: table strings are valid for their lengths (vn_plugin.h).
-    let id = unsafe { read_str(p.id, MAX_NAME) }.ok_or_else(|| fail(Status::INVALID, "bad plugin id"))?;
+    let id = unsafe { read_str(p.id, MAX_NAME) }
+        .ok_or_else(|| fail(Status::INVALID, "bad plugin id"))?;
     // SAFETY: as above.
-    let version = unsafe { read_str(p.version, MAX_NAME) }.ok_or_else(|| fail(Status::INVALID, "bad version"))?;
+    let version = unsafe { read_str(p.version, MAX_NAME) }
+        .ok_or_else(|| fail(Status::INVALID, "bad version"))?;
     let count = usize::try_from(p.service_count).unwrap_or(usize::MAX);
     if count > MAX_SERVICES || (count > 0 && p.services.is_null()) {
         return Err(fail(Status::LIMIT, format!("{count} services")));
@@ -143,10 +156,11 @@ fn read_service(sp: *const VnServiceV1) -> Result<LoadedService, (Status, String
     // SAFETY: at least our v1 size.
     let s: VnServiceV1 = unsafe { sp.read() };
     // SAFETY: table strings are valid for their lengths.
-    let iface = unsafe { read_str(s.iface, MAX_NAME) }.ok_or_else(|| fail(Status::INVALID, "bad interface"))?;
+    let iface = unsafe { read_str(s.iface, MAX_NAME) }
+        .ok_or_else(|| fail(Status::INVALID, "bad interface"))?;
     // SAFETY: as above.
-    let schema_hash =
-        unsafe { read_str(s.schema_hash, MAX_NAME) }.ok_or_else(|| fail(Status::INVALID, "bad schema hash"))?;
+    let schema_hash = unsafe { read_str(s.schema_hash, MAX_NAME) }
+        .ok_or_else(|| fail(Status::INVALID, "bad schema hash"))?;
     let n = usize::try_from(s.fn_count).unwrap_or(usize::MAX);
     if n > MAX_FUNCTIONS || (n > 0 && s.fn_names.is_null()) {
         return Err(fail(Status::LIMIT, format!("{iface}: {n} functions")));
@@ -157,10 +171,13 @@ fn read_service(sp: *const VnServiceV1) -> Result<LoadedService, (Status, String
         // SAFETY: `fn_names` holds `fn_count` entries; `k` is below it.
         let name = unsafe { at.read() };
         // SAFETY: table strings are valid for their lengths.
-        let f = unsafe { read_str(name, MAX_NAME) }.ok_or_else(|| fail(Status::INVALID, "bad function name"))?;
+        let f = unsafe { read_str(name, MAX_NAME) }
+            .ok_or_else(|| fail(Status::INVALID, "bad function name"))?;
         functions.push(f);
     }
-    let invoke = s.invoke.ok_or_else(|| fail(Status::INVALID, format!("{iface}: null invoke")))?;
+    let invoke = s
+        .invoke
+        .ok_or_else(|| fail(Status::INVALID, format!("{iface}: null invoke")))?;
     Ok(LoadedService {
         desc: ServiceDesc {
             iface,
@@ -216,7 +233,13 @@ pub fn with_raw_ctx<R>(c: &CallCtxWire, f: impl FnOnce(&VnCallCtx) -> R) -> R {
 
 impl LoadedService {
     /// Calls `invoke(this, fn_index, ctx, args, done)`. The plugin completes `done` iff this returns OK.
-    pub fn invoke(&self, fn_index: u32, ctx: &CallCtxWire, args: &[u8], done: VnCompletion) -> Status {
+    pub fn invoke(
+        &self,
+        fn_index: u32,
+        ctx: &CallCtxWire,
+        args: &[u8],
+        done: VnCompletion,
+    ) -> Status {
         let st = with_raw_ctx(ctx, |raw| {
             // SAFETY: the plugin's dispatcher with its own cookie; `raw` and `args` are valid for the call (the
             // vn_plugin.h borrowing rule) and `done` is a completion the host honours from any thread.

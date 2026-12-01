@@ -59,7 +59,11 @@ pub const DEFAULT_SERVICE_PARTITIONS: u16 = 1024;
 /// resumes at the mark, so its ticks never repeat; one log append per [`CLOCK_MARK_LEAD`] / 2.
 pub const CLOCK_MARK_LEAD: Duration = Duration::from_secs(60);
 /// The logged mark is renewed once the timeline comes closer to it than this (half of [`CLOCK_MARK_LEAD`]).
-const CLOCK_MARK_RENEW: Duration = Duration::from_secs(30);
+pub const CLOCK_MARK_RENEW: Duration = Duration::from_secs(30);
+/// Least lead of the committed clock mark (the horizon) over the timeline for a lease renewal (ADR-0012 D5)
+/// `[INVENTED]`: a cell manager whose log stops committing marks stops renewing this long before the horizon, so
+/// every holder self-fences (4 s + the 0.9 s answer timeout + one tick) before any process is HELD there.
+pub const MIN_HORIZON_LEAD: Duration = Duration::from_secs(10);
 
 /// Errors of the cell manager API.
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +107,13 @@ pub enum CmError {
     /// A cluster epoch cannot be published or adopted (W3code-1).
     #[error("cluster epoch: {0}")]
     Epoch(EpochError),
+    /// The committed clock mark (the horizon) leads the timeline by less than [`MIN_HORIZON_LEAD`]: leases are not
+    /// renewed (ADR-0012 D5; the ConsensusLog is not committing marks).
+    #[error("horizon {lead_ms} ms ahead, below the renewal lead: leases not renewed")]
+    HorizonNear {
+        /// The horizon's lead over the timeline (0 at or beyond it).
+        lead_ms: u64,
+    },
     /// An unexpected response.
     #[error("unexpected consensus response {0:?}")]
     Unexpected(CmResponse),
@@ -125,6 +136,11 @@ pub struct CellManagerOptions {
     pub engine: EngineOptions,
     /// Durable-point policy of the state machine.
     pub durable: DurablePolicy,
+    /// The supervisor's hand-back on a cell-manager restart (ADR-0012 D4, F2): the epoch the live children run on,
+    /// with a host sample in this cell manager's [`Clock`] domain. Adopted inside [`CellManager::open`] before anything
+    /// reads or logs a tick (so `FenceAll` is logged on the adopted timeline), unless it puts the timeline below the
+    /// log's mark minus [`CLOCK_MARK_LEAD`] (another boot's or world's epoch).
+    pub handback: Option<(ClusterEpoch, HostSample)>,
 }
 
 impl CellManagerOptions {
@@ -136,6 +152,7 @@ impl CellManagerOptions {
             service_partitions: DEFAULT_SERVICE_PARTITIONS,
             engine: EngineOptions::default(),
             durable: DurablePolicy::default(),
+            handback: None,
         }
     }
 }
@@ -228,12 +245,10 @@ pub struct CellManager {
     map_rx: watch::Receiver<SharedMap>,
     raft_node: u64,
     clocks: Mutex<ClockBook>,
-    /// The cluster timeline (W3code-1): local monotonic time, resumed at the logged clock mark on a restart and
-    /// re-based on the epoch the cluster already runs on ([`CellManager::adopt_epoch`]). Never the wall clock.
+    /// The cluster timeline (W3code-1): local monotonic time, resumed at the logged clock mark on a restart or the
+    /// supervisor's hand-back adopted at open ([`CellManagerOptions::handback`]); clamped below the committed mark
+    /// (ADR-0012 D5). Never the wall clock.
     timeline: ClusterClock,
-    /// The earliest world position a running cluster's epoch may give at adoption: the clock mark found at open
-    /// minus [`CLOCK_MARK_LEAD`] (where the previous cell manager's timeline was when it logged that mark).
-    adopt_floor: Duration,
     /// Waits for our engine handles to close at shutdown.
     engines: EngineReleaseGuard,
 }
@@ -326,17 +341,44 @@ impl CellManager {
                 .max(clock.wall().saturating_since(w.t0)),
         });
         let timeline = ClusterClock::new(Timeline::new(clock.now(), resume));
-        let adopt_floor = sm
-            .read(ConsensusState::clock_mark)
+        let committed_mark = sm.read(ConsensusState::clock_mark);
+        let adopt_floor = committed_mark
             .start_offset()
             .saturating_sub(CLOCK_MARK_LEAD);
+        // F2 (ADR-0012 D4): the supervisor's hand-back is adopted here, before anything reads or logs a tick, so
+        // `FenceAll` and every later record carry ticks on the timeline the live children run on.
+        if let Some((epoch, sample)) = options.handback {
+            let existing = sm.read(|s| s.world().map(|w| w.world));
+            let world = epoch.world_at(sample.mono_ns);
+            if existing != Some(options.world) {
+                tracing::warn!(
+                    ?epoch,
+                    "cluster epoch hand-back ignored: no running world in this log"
+                );
+            } else if world < adopt_floor {
+                tracing::warn!(
+                    ?epoch,
+                    handed_back_ms = u64::try_from(world.as_millis()).unwrap_or(u64::MAX),
+                    floor_ms = u64::try_from(adopt_floor.as_millis()).unwrap_or(u64::MAX),
+                    "cluster epoch hand-back refused (another boot or world); the timeline resumes from the log"
+                );
+            } else {
+                timeline.rebase(sample.instant, world);
+                tracing::info!(
+                    ?epoch,
+                    tick = Tick::from_elapsed(world).get(),
+                    "cell manager adopted the running cluster's epoch"
+                );
+            }
+        }
+        // D5: no tick at or beyond the committed mark is ever read (HELD there until a later mark commits).
+        timeline.observe_horizon(committed_mark);
         let cm = Self {
             raft,
             sm,
             sessions: Mutex::new(NodeSessions::new(clock.now())),
             clocks: Mutex::new(ClockBook::new()),
             timeline,
-            adopt_floor,
             clock,
             signer,
             map_rx,
@@ -369,16 +411,18 @@ impl CellManager {
                     expected: options.world,
                 });
             }
-            Some(_) => {
-                tracing::info!(
-                    tick = cm.now_tick().get(),
-                    "cell manager restarted: the cluster timeline resumes at the logged clock mark"
-                );
-                true
-            }
+            Some(_) => true,
         };
-        // The mark is logged before anything ticks on this timeline.
+        // The mark is logged before anything ticks on this timeline (it also lifts the horizon above the resumed
+        // timeline, which starts at the old mark).
         cm.maintain_clock_mark().await?;
+        if restarted {
+            tracing::info!(
+                tick = cm.now_tick().get(),
+                horizon = cm.horizon().get(),
+                "cell manager restarted: the cluster timeline continues (hand-back) or resumes at the clock mark"
+            );
+        }
         // A restart: fence every lease still held (ADR-0003 §D13).
         if restarted
             && cm.sm.read(|s| {
@@ -442,42 +486,39 @@ impl CellManager {
         Ok(epoch)
     }
 
-    /// Adopts the epoch the cluster already runs on (W3code-1: a cell manager restarted while its children live
-    /// keeps their timeline instead of resuming at the clock mark). Call before serving. Refuses an epoch that puts
-    /// the timeline before where the previous cell manager was when it logged its last mark (an epoch of another
-    /// boot or another world); the resumed timeline is kept then.
-    pub async fn adopt_epoch(
-        &self,
-        epoch: ClusterEpoch,
-        sample: HostSample,
-    ) -> Result<(), CmError> {
-        let world = epoch.world_at(sample.mono_ns);
-        let at = Tick::from_elapsed(world);
-        if world < self.adopt_floor {
-            return Err(CmError::Epoch(EpochError::Range));
-        }
-        self.timeline.rebase(sample.instant, world);
-        tracing::info!(
-            epoch = ?epoch,
-            tick = at.get(),
-            "cell manager adopted the running cluster's epoch"
-        );
-        self.maintain_clock_mark().await
-    }
-
-    /// Keeps the logged clock mark at least [`CLOCK_MARK_LEAD`] / 2 ahead of the timeline (W3code-1): proposes a new
-    /// mark [`CLOCK_MARK_LEAD`] ahead when the old one comes closer. Called at open and periodically by the bus
-    /// endpoint (one log append per 30 s).
+    /// Keeps the logged clock mark at least [`CLOCK_MARK_RENEW`] ahead of the timeline (W3code-1): proposes a new mark
+    /// [`CLOCK_MARK_LEAD`] ahead of the raw timeline when the old one comes closer. Called at open and periodically by
+    /// the bus endpoint (one log append per 30 s). The committed mark is this cell manager's horizon (ADR-0012 D5): its
+    /// own tick reads are clamped below it, and heartbeat answers carry it to every node.
     pub async fn maintain_clock_mark(&self) -> Result<(), CmError> {
+        let committed = self.sm.read(ConsensusState::clock_mark);
+        self.timeline.observe_horizon(committed);
+        // The raw timeline (not the clamped tick): a cell manager HELD at an old mark catches up in one append.
         let now = self.timeline.world_at(self.clock.now());
-        let mark = self.sm.read(ConsensusState::clock_mark).start_offset();
-        if mark >= now.saturating_add(CLOCK_MARK_RENEW) {
+        if committed.start_offset() >= now.saturating_add(CLOCK_MARK_RENEW) {
             return Ok(());
         }
         let tick = Tick::from_elapsed(now.saturating_add(CLOCK_MARK_LEAD));
         self.propose(CmCommand::ClockMark { tick }).await?;
-        tracing::debug!(mark = tick.get(), "cluster clock mark logged");
+        let committed = self.sm.read(ConsensusState::clock_mark);
+        if self.timeline.observe_horizon(committed) {
+            tracing::debug!(
+                mark = committed.get(),
+                "cluster clock mark committed: horizon raised"
+            );
+        }
         Ok(())
+    }
+
+    /// The horizon (ADR-0012 D5): the committed clock mark. No process reads or stamps a tick at or beyond it.
+    pub fn horizon(&self) -> Tick {
+        self.sm.read(ConsensusState::clock_mark)
+    }
+
+    /// How far the horizon leads the raw timeline now (zero at or beyond it).
+    pub fn horizon_lead(&self) -> Duration {
+        let now = self.timeline.world_at(self.clock.now());
+        self.horizon().start_offset().saturating_sub(now)
     }
 
     /// The cell manager's part of a backup (ADR-0008 §D6): the consensus state's logical stream, read under one read
@@ -762,6 +803,14 @@ impl CellManager {
                 return Err(CmError::Refused(Refusal::NodeDenied));
             }
             Some(_) => {}
+        }
+        // ADR-0012 D5: leases are renewed only while the committed mark leads the timeline by MIN_HORIZON_LEAD, so a
+        // cell manager whose log stops committing marks lets every holder self-fence before anyone reaches the mark.
+        let lead = self.horizon_lead();
+        if lead < MIN_HORIZON_LEAD {
+            return Err(CmError::HorizonNear {
+                lead_ms: u64::try_from(lead.as_millis()).unwrap_or(u64::MAX),
+            });
         }
         self.sessions()
             .heartbeat(node, seq, self.clock.now())

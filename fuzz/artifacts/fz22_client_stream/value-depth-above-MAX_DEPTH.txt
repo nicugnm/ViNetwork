@@ -3,8 +3,8 @@ value-depth-above-MAX_DEPTH.bin (116 bytes). Run: <fuzz build dir>/fz22_client_s
 
 Status 2026-11-30 (wave 4): fixed by the owner of vn-runtime-core (uncommitted when this note was written). It was
 removed from KNOWN_OPEN in fuzz/run-smoke.sh, so the smoke replays it as a regression input. If it crashes again,
-the depth rule below is back. Fixed by code reading: the replay was not run after the fix because the build host's
-Linux disk failed (read-only, then I/O errors). The first smoke run on a working host must show it "ok".
+the depth rule below is back. Verified 2026-12-01 (wave 4b, vn-build): `fuzz/run-smoke.sh 0` replays it "ok"
+against the owner's fix; see the H3-net-fuzz hand-off for the 180 s run of the target.
 
 The finding: the client accepted a payload value of 33 nested containers (with an empty innermost one), although
 the payload codec documents "depth <= MAX_DEPTH" (32). read_value and write_value in

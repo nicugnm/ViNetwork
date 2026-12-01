@@ -1464,7 +1464,12 @@ fn an_idle_entity_of_a_live_cell_stays_mirrored_and_its_owner_records_are_accept
         "an entity of a silent Cell is still pruned"
     );
     // The idle client's owner record for its own ped is routed, not refused.
-    let own_slot = h.gw.session(cid(1)).unwrap().view.slot_of(eid(100)).unwrap();
+    let own_slot =
+        h.gw.session(cid(1))
+            .unwrap()
+            .view
+            .slot_of(eid(100))
+            .unwrap();
     let q = h.gw.config().kin_quant;
     let state = q
         .quantize(&kinematics(Vec3::new(10.0, 10.0, 0.0), Vec3::ZERO, 3))
@@ -1492,5 +1497,82 @@ fn an_idle_entity_of_a_live_cell_stays_mirrored_and_its_owner_records_are_accept
     assert!(
         !h.security_types().contains(&"val.ownership_revoked"),
         "an honest idle owner raised D9.owner_only"
+    );
+}
+
+#[test]
+fn owner_records_buffered_in_a_gap_collapse_to_the_newest_one_per_entity() {
+    // W3code-3: Cells recovered after a cell-manager or store restart received every owner record buffered during
+    // the gap in one burst, which the recovered entity's fresh send clock counted as a flood (`D8.rate` against an
+    // honest client). An owner record is the entity's whole state: only the newest one is forwarded.
+    let mut h = harness();
+    let t = h.t0;
+    h.bind(1, 1, t);
+    h.place(1, 100, 1, Vec3::new(250.0, 100.0, 0.0), t);
+    // A jump in the authority chain: a gap until the cell manager answers.
+    let mut d = h.spawn_in(14, 999, Vec3::ZERO, None, 300);
+    d.spawns.clear();
+    d.authority.push(signed_change(
+        &h.w,
+        eid(100),
+        5,
+        13,
+        14,
+        Vec3::new(800.0, 300.0, 0.0),
+        300,
+    ));
+    h.gw.on_cell_delta(&d, t);
+    assert!(h.gw.authority().holder(eid(100)).is_none());
+    let slot =
+        h.gw.session(cid(1))
+            .unwrap()
+            .view
+            .slot_of(eid(100))
+            .unwrap();
+    let q = h.gw.config().kin_quant;
+    // 30 owner records at 30 Hz while the holder is unknown, then one event (events are never collapsed).
+    let mut now = t;
+    for seq in 1..=30u16 {
+        now = t + Duration::from_millis(33 * u64::from(seq));
+        let state = q
+            .quantize(&kinematics(Vec3::new(250.0, 100.0, 0.0), Vec3::ZERO, 3))
+            .unwrap();
+        let chunk = encode_owner_chunk(
+            &[OwnerRecord {
+                slot,
+                ownership_epoch: 0,
+                owner_seq: seq,
+                state,
+            }],
+            &q,
+            1150,
+        )
+        .unwrap();
+        h.gw.on_chunk(cid(1), chunk_type::OWNER, &chunk, now);
+    }
+    h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"keep"), now);
+    assert!(h.gw.stats().owner_superseded >= 28, "{:?}", h.gw.stats());
+    h.gw.on_authority_record(&record(&h.w, eid(100), 5, 14), now);
+    h.gw.tick(now);
+    let fx = h.gw.drain_effects();
+    let items: Vec<&ItemKind> = H::batches(&fx)
+        .iter()
+        .flat_map(|b| b.items.iter().map(|i| &i.kind))
+        .collect();
+    let owner_seqs: Vec<u16> = items
+        .iter()
+        .filter_map(|k| match k {
+            ItemKind::Owner { owner_seq, .. } => Some(*owner_seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        owner_seqs,
+        vec![30],
+        "only the newest owner record: {items:?}"
+    );
+    assert!(
+        items.iter().any(|k| matches!(k, ItemKind::Event { .. })),
+        "the buffered event is still delivered: {items:?}"
     );
 }

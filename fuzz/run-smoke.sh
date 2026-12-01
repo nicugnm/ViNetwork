@@ -39,15 +39,16 @@ all=(
   fz13_crash_ring:server
   fz21_client_assets:assets
   fz22_client_stream:client
+  fz24_backup_archive:archive
   fz25_control_pipe:server
   fz26_mgmt:mgmt
   fz27_checkpoint:store
 )
 
 # Reproducers of open findings in other owners' crates (each has a .txt next to it naming the owner and the fix).
-# Empty in wave 4: fz22_client_stream/value-depth-above-MAX_DEPTH.bin left the list when vn-runtime-core's wire.rs
-# began counting containers (container_fits), and fz27_checkpoint/cold-start-order-dependent.bin when cold_start
-# got its total tie-break. Both are now regression inputs.
+# fz22_client_stream/value-depth-above-MAX_DEPTH.bin left the list when vn-runtime-core's wire.rs began counting
+# containers (container_fits), and fz27_checkpoint/cold-start-order-dependent.bin when cold_start got its total
+# tie-break (wave 4): both are regression inputs now.
 KNOWN_OPEN=(
 )
 
@@ -107,7 +108,9 @@ if [ "$secs" -gt 0 ]; then
     t="${tf%%:*}"
     while [ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]; do sleep 1; done
     mkdir -p "$corpus_root/$t" "$artifacts_root/$t"
-    # Not seeded from artifacts/: a known-open reproducer would crash the run at load (the replay covers them).
+    # Committed seeds (fuzz/seeds/<target>/, e.g. a valid signed backup archive) join the corpus; never artifacts/:
+    # a known-open reproducer would crash the run at load (the replay covers them).
+    if [ -d "$here/seeds/$t" ]; then cp -n "$here/seeds/$t"/* "$corpus_root/$t"/ 2>/dev/null || true; fi
     "$bin/$t" "$corpus_root/$t" -max_total_time="$secs" -print_final_stats=1 \
       -artifact_prefix="$artifacts_root/$t/" >"$logs/$t.run.log" 2>&1 &
     pids+=("$!:$t")

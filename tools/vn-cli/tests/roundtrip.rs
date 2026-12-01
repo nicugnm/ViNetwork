@@ -28,6 +28,23 @@ const TEMPLATES: &[(&str, &str, bool)] = &[
     ("mixed", "acme-mixed", true),
     ("ts-basic", "acme-tsbasic", true),
 ];
+/// Templates in `sdk/templates` that are not resource templates, with the reason. Native plugin templates
+/// (ADR-0001 §2, ADR-0006 §5 M3) build a shared library with cargo or CMake, not a resource bundle, so
+/// `vn build`/`check`/`verify` do not apply; their own gates are `cargo test -p acme-garage-plugin` (Rust), the
+/// template's ctest smoke and fuzz replays (C++), and vn-idl's `plugin_templates_are_fresh` (generated files match the
+/// WIT). `vn new` currently embeds every template directory, so it also offers these as plain copies (no placeholders,
+/// and the Rust template's path dependencies resolve only inside this repository); their round trip here is
+/// `plugin_templates_copy_through_vn_new`. Making `vn new` plugin-aware (or leaving plugins out of it) is vn-cli work.
+const NOT_VN_NEW: &[(&str, &str)] = &[
+    (
+        "plugin-cpp",
+        "native C++23 plugin template (CMake), not a resource bundle; tested by its ctest",
+    ),
+    (
+        "plugin-rust",
+        "native Rust plugin template (cargo cdylib), not a resource bundle; tested by cargo test",
+    ),
+];
 /// `(example directory, resource name, has TypeScript)`.
 const EXAMPLES: &[(&str, &str, bool)] = &[
     ("economy-safely", "example-economy-safely", true),
@@ -634,14 +651,26 @@ fn example_economy_safely_round_trip() {
 fn every_template_and_example_has_a_round_trip() {
     let sdk = repo().join("sdk");
     let templates: Vec<&str> = TEMPLATES.iter().map(|t| t.0).collect();
-    assert_eq!(subdirs(&sdk.join("templates")), templates);
+    let mut on_disk: Vec<&str> = templates.clone();
+    on_disk.extend(NOT_VN_NEW.iter().map(|t| t.0));
+    on_disk.sort_unstable();
+    assert_eq!(subdirs(&sdk.join("templates")), on_disk);
+    for (dir, why) in NOT_VN_NEW {
+        let base = sdk.join("templates").join(dir);
+        assert!(
+            base.join("README.md").is_file() && base.join("wit").is_dir(),
+            "{dir} ({why}) needs a README.md and its wit/"
+        );
+    }
     let examples: Vec<&str> = EXAMPLES.iter().map(|e| e.0).collect();
     assert_eq!(subdirs(&sdk.join("examples")), examples);
     let listed = vn(["new", "--list"]).ok("vn new --list");
-    assert_eq!(
-        listed.stdout.lines().collect::<Vec<_>>(),
-        templates,
-        "the templates built into vn"
+    let listed: Vec<&str> = listed.stdout.lines().collect();
+    // Every resource template, and the plugin templates either not at all or all of them (vn embeds every
+    // directory today; see NOT_VN_NEW).
+    assert!(
+        listed == templates || listed == on_disk,
+        "the templates built into vn: {listed:?} (resource templates {templates:?}, all {on_disk:?})"
     );
     for (dir, name, _) in EXAMPLES {
         let manifest =
@@ -653,6 +682,59 @@ fn every_template_and_example_has_a_round_trip() {
             "{dir} has no README"
         );
     }
+}
+
+/// The plugin templates' round trip through `vn new` (see NOT_VN_NEW): when `vn new` offers them, it must write every
+/// file of the template byte for byte (the shipped generated bindings, harnesses and seed corpus included), so a new
+/// plugin starts from exactly what the template's own tests build.
+#[test]
+fn plugin_templates_copy_through_vn_new() {
+    let listed = vn(["new", "--list"]).ok("vn new --list");
+    let sdk_templates = repo().join("sdk").join("templates");
+    for (tpl, why) in NOT_VN_NEW {
+        if !listed.stdout.lines().any(|l| l == *tpl) {
+            continue; // not offered by `vn new`: nothing to round-trip
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        vn([
+            "new".as_ref(),
+            tpl.as_ref(),
+            "acme-garage".as_ref(),
+            "--dir".as_ref(),
+            p(tmp.path()),
+        ])
+        .ok(&format!("vn new {tpl} ({why})"));
+        let out = tmp.path().join("acme-garage");
+        let want = files_under(&sdk_templates.join(tpl));
+        assert!(want.len() > 5, "{tpl}: {} files", want.len());
+        assert_eq!(
+            files_under(&out),
+            want,
+            "{tpl}: vn new must copy the template exactly"
+        );
+    }
+}
+
+/// Every file under `dir`: relative path (with `/`) and bytes.
+fn files_under(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(dir).unwrap();
+                let rel: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                out.insert(rel.join("/"), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+    out
 }
 
 // ---- what vn check refuses ---------------------------------------------------------------------------------------

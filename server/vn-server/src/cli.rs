@@ -44,6 +44,18 @@ enum Command {
     /// Internal: a supervised child (started by the supervisor only).
     #[command(hide = true)]
     Child(crate::child::ChildArgs),
+    /// Restore a `vn admin backup` archive into a stopped world with fresh data directories (ADR-0008 §D6).
+    Restore {
+        /// World directory (default: $VN_DATA_DIR, else ./vn-data).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// The archive (`data/backups/vnbak-….vnbak`), signed by the world's backup key.
+        #[arg(long)]
+        from: PathBuf,
+        /// Profile of the world (default: the world's, else production).
+        #[arg(long)]
+        profile: Option<String>,
+    },
 }
 
 /// `run` options.
@@ -103,6 +115,64 @@ pub fn main() -> ExitCode {
         Command::SelfTest { json } => {
             init_tracing(cli.log.as_deref());
             crate::supervisor::self_test_command(json)
+        }
+        Command::Restore {
+            data_dir,
+            from,
+            profile,
+        } => {
+            init_tracing(cli.log.as_deref());
+            let a = RunArgs {
+                profile,
+                data_dir,
+                lan: false,
+                bind: None,
+                workers: None,
+                dev_tokens: false,
+                children: false,
+                duration: None,
+                stats_out: None,
+                seed_abort: None,
+            };
+            let cfg = match resolve(&a) {
+                Ok(c) => c,
+                Err(RunError::Usage(m)) => {
+                    eprintln!("vn-server: {m}");
+                    return ExitCode::from(2);
+                }
+                Err(RunError::Failed(e)) => {
+                    eprintln!("vn-server: {e:#}");
+                    return ExitCode::from(1);
+                }
+            };
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("vn-server: runtime: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            match rt.block_on(crate::backup::restore(
+                &cfg.world_dir,
+                cfg.world,
+                cfg.partitions,
+                &from,
+            )) {
+                Ok(s) => {
+                    println!(
+                        "restored: {} cells, snapshot {} ms, SessionId floor {}; start the world normally",
+                        s.cells, s.snapshot_unix_ms, s.session_floor
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("vn-server: restore: {e:#}");
+                    ExitCode::from(1)
+                }
+            }
         }
         Command::Run(a) => {
             init_tracing(cli.log.as_deref());

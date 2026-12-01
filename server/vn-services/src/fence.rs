@@ -274,6 +274,10 @@ pub enum HolderCheck {
     Live(Vec<FencedLease>),
     /// A live entity lease anchored on the entity has another active Space: this copy is stale and must not act.
     Stale(Vec<FencedLease>),
+    /// The authority cannot see every lease now: it does not serve all of its partitions (one is being re-granted
+    /// after a failover), so a live lease anchored on the entity may be invisible. The copy must not run scripts
+    /// yet; re-check it later (fail closed: "a stale entity copy never acts").
+    Unavailable,
 }
 
 /// A durable journal record (contracts §5.4: the ConsensusLog records fenced-lease grants, never renewals).
@@ -1374,10 +1378,21 @@ impl LeaseAuthority {
         }
     }
 
+    /// True if this authority serves every one of its P partitions, so it sees every live lease (the cell manager
+    /// grants all of the authority's partitions to one process, contracts §5.4 "the single authority").
+    pub fn serves_all_partitions(&self) -> bool {
+        (0..self.cfg.partitions).all(|p| self.parts.contains_key(&PartitionId(p)))
+    }
+
     /// The re-check of a recovered entity copy before scripts run (contracts P4): `Stale` if a live entity lease
     /// anchored on `entity` has an active Space other than `space`. Leases that only list the entity as a scene member
-    /// or a non-anchor attachment member are ignored (see [`HolderCheck`]).
+    /// or a non-anchor attachment member are ignored (see [`HolderCheck`]). `Unavailable` while the authority does
+    /// not serve every partition: an entity's leases may live in any partition, so a partial view could miss the
+    /// lease that makes this copy stale.
     pub fn holder_check(&mut self, entity: EntityId, space: SpaceRef, now: Now) -> HolderCheck {
+        if !self.serves_all_partitions() {
+            return HolderCheck::Unavailable;
+        }
         let keys: Vec<ScopedKey> = self
             .by_member
             .get(&entity)

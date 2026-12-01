@@ -32,7 +32,7 @@ zeroize = { workspace = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
 rcgen = { workspace = true }
-# tests/economy_safely.rs only: the P4 lease authority egress admits fenced calls against (vn-services), the P6
+# tests/fenced_owner_backend.rs only: the P4 lease authority egress admits fenced calls against (vn-services), the P6
 # receipt minting and the reference verifier the owner service uses (vn-receipt), and the script-wire record codec
 # (vn-runtime-core). Test-only edges; the crate itself still depends on core/* only (contracts §3.3 B2).
 vn-services = { workspace = true }

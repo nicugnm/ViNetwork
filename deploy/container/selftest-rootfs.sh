@@ -29,10 +29,11 @@ if ! unshare --map-current-user true 2>/dev/null; then
 fi
 
 rm -rf "$root"
+# stdout carries only the self-test's JSON; staging reports on stderr.
 if [ -n "$cli" ]; then
-    sh "$here/stage-rootfs.sh" "$root" "$server" "$cli"
+    sh "$here/stage-rootfs.sh" "$root" "$server" "$cli" >&2
 else
-    sh "$here/stage-rootfs.sh" "$root" "$server"
+    sh "$here/stage-rootfs.sh" "$root" "$server" >&2
 fi
 install -d -m 0755 "$root/proc" "$root/dev"
 # A device node needs CAP_MKNOD in the initial namespace; an empty regular file stands in for /dev/null here (the

@@ -26,6 +26,11 @@ name = "vn-plugin-worker"
 path = "src/bin/vn-plugin-worker.rs"
 
 [dependencies]
+vn-plugin = { workspace = true }
+
+# The host itself is Linux only (memfd seals, SCM_RIGHTS, PR_SET_PDEATHSIG, dlopen via /proc/self/fd); other targets
+# build the portable config and call-result types only (see the crate docs).
+[target.'cfg(target_os = "linux")'.dependencies]
 vn-plugin = { workspace = true, features = ["schema"] }
 vn-idl = { workspace = true }
 tracing = { workspace = true }
@@ -35,6 +40,7 @@ libc = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 tempfile = { workspace = true }
+vn-idl = { workspace = true }
 # The fault-injection plugin the integration tests load (a cdylib; built as a dependency of the tests).
 vn-plugin-host-fixture = { path = "tests/fixture-plugin" }
 

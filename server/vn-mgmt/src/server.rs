@@ -436,6 +436,7 @@ fn backend_err(id: u64, e: BackendError) -> Response {
         BackendError::NotFound(m) => Response::err(id, ErrorCode::NotFound, m),
         BackendError::Unavailable(m) => Response::err(id, ErrorCode::Internal, m),
         BackendError::Unsupported => Response::err(id, ErrorCode::Unsupported, "not available yet"),
+        BackendError::Refused(m) => Response::err(id, ErrorCode::BadArgs, m),
     }
 }
 
@@ -518,6 +519,28 @@ async fn dispatch(shared: &Shared, peer: &PeerCredentials, id: u64, cmd: Command
             }
             tracing::info!(uid = peer.uid, %detail, "management reload");
             timed(shared, id, b.reload(resource))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
+        Command::Backup(req) => {
+            let detail = format!(
+                "secrets={} plugin_data={} plaintext={}",
+                req.secrets, req.plugin_data, req.plaintext
+            );
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.backup",
+                action: "backup",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; backup refused");
+                return Response::err(id, ErrorCode::Internal, "audit unavailable; backup refused");
+            }
+            tracing::info!(uid = peer.uid, %detail, "management backup");
+            timed(shared, id, b.backup(req))
                 .await
                 .map_or_else(|r| r, |v| to_value(id, v))
         }

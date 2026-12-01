@@ -37,4 +37,29 @@ interface probe {
 
   /// Counts the calls this worker process served.
   count: async func() -> u32;
+
+  /// What the plugin saw of its caller context.
+  record ctx-view {
+    call-id: string,
+    idem: string,
+    side: u32,
+    deadline-ms: u32,
+    attempt: u32,
+  }
+
+  /// Answers the caller context it got.
+  ctx-echo: async func() -> ctx-view;
+
+  /// Aborts the worker on the first delivery and answers the caller context on the retry (at-least-once).
+  crash-once: async func() -> ctx-view;
+
+  /// Completes with a valid result, then fails `invoke` (the host must drop that completion).
+  complete-then-fail: async func() -> u32;
+
+  /// Stops the whole worker process (SIGSTOP): it stops reading its socket and answering pings.
+  freeze: async func() -> u32;
+
+  /// Accepts up to 1 MiB and answers its length.
+  /// @vn param=data max-len=1048576
+  sink: async func(data: list<u8>) -> u32;
 }

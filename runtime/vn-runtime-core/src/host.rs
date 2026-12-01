@@ -570,6 +570,9 @@ pub enum RecheckVerdict {
     MayRun,
     /// A live lease names the entity with another active Space: this copy is stale and must not act.
     Stale,
+    /// The authority could not answer for every lease (a failover in progress): the copy must not run scripts yet
+    /// and is re-checked later (fail closed).
+    Unavailable,
 }
 
 /// The entity-lease re-check of contracts §5.3 P4: "on `entity.arrived{reason: "recovered"}` the runtime re-checks an

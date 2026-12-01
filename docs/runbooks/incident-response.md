@@ -67,8 +67,10 @@ Do this before rotating keys, rebuilding or restoring. Record times in UTC, note
 (`timedatectl`, `chronyc tracking`): log timestamps come from the wall clock, which can step.
 
 1. **Logs:** `journalctl -u vn-world@<world> -o export > vn-<world>-journal.export` (or the container runtime's log
-   export). The supervisor log holds every child's relayed lines and every `vn::security` event; there are no
-   per-child security event files yet (**gap**, threat model §9).
+   export). The supervisor log holds every child's relayed lines and every `vn::security` event. vn-server writes
+   no per-child security event files yet (**gap**, threat model §9). The writer for them (`core/vn-seclog`) exists as
+   a library since wave 4, but vn-server does not use it yet. If a later build does, also collect
+   `security-<child>.jsonl` and its `.chain` files.
 2. **CA issuance log:** `W/secrets/ca/issuance-*.jsonl` (append-only, hash-chained within one `ca` run; the chain does
    not span `ca` restarts, W3code-9).
 3. **Configuration and code:** `W/world.toml`, `W/deploy.toml` if present, and `W/resources/` (the bundles, their
@@ -129,7 +131,7 @@ The resource-backdoor runbook in depth (threat model §11) is not written yet (*
 - Keep the evidence for as long as your retention policy says. A legal hold is a recorded justification for keeping
   data longer (contracts §5.8).
 
-## Gaps (2026-11-30)
+## Gaps (2026-12-01)
 
 - **Gap:** the world does not serve `vn admin stop` and `vn admin logs` yet (vn-mgmt TODO(M2)). Use the service
   manager and the journal.

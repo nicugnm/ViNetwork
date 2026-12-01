@@ -25,5 +25,6 @@ server/vn-cell-manager/tests/cold_start.rs a_tick_and_cell_tie_is_decided_the_sa
 
 Evidence from the security engineer: the input replayed clean against the fixed tree, and a build carrying an
 equivalent patch ran 1,924,558 runs in 131 s without a crash (it had crashed within about 1,800 to 5,000 runs
-before). Not yet shown: a full 120 s run of fz27 against the owners' final tree. That run was started, but the
-build host's Linux disk failed before its result was recorded. Re-run `fuzz/run-smoke.sh 120 fz27_checkpoint`.
+before). Shown 2026-12-01 (wave 4b, vn-build, the owners' fix in the working tree): the input replays "ok" and a
+180 s run of fz27 was clean (1,747,294 runs, cov 2421); the owners' crate tests pass
+(vn-cell-manager cold_start 12/12, vn-repl a_tombstone_beside_an_offer_copy_of_the_same_entity_is_refused).

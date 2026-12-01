@@ -259,6 +259,8 @@ pub struct WorkerBinding {
     results_rx: mpsc::Receiver<Envelope>,
     loopback: VecDeque<Envelope>,
     heartbeat_seq: u64,
+    /// When the last `NodeHeartbeat` went out (local monotonic time; HELD probes, ADR-0012 D5).
+    last_heartbeat_sent: Option<std::time::Instant>,
     clock: Option<TickClock>,
     players: Option<Arc<dyn PlayerDirectory>>,
     sessions: Option<Arc<SessionTable>>,
@@ -280,6 +282,35 @@ impl core::fmt::Debug for WorkerBinding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the bus inbox was already taken")]
 pub struct InboxTaken;
+
+/// The B8 clock sample a heartbeat carries: the clock's tick at `at` and the time since that tick started, from one
+/// reading. Without a clock (tests), the simulation tick and phase 0.
+///
+/// Before, the tick was the envelope's (the simulation tick the worker had reached when it queued the heartbeat) and
+/// the phase came from the clock: a worker whose simulation lagged its clock (start-up, Recover, catch-up after a
+/// stall) reported a clock offset that was a simulation backlog (observed: `offset_us=-516539` right after a
+/// restarted worker's start, W3code-1 binary run).
+fn b8_sample(clock: Option<&TickClock>, sim_tick: Tick, at: std::time::Instant) -> (Tick, i32) {
+    match clock {
+        Some(c) => {
+            let tick = c.tick_at(at);
+            let phase = at.saturating_duration_since(c.start_of(tick));
+            (tick, i32::try_from(phase.as_micros()).unwrap_or(i32::MAX))
+        }
+        None => (sim_tick, 0),
+    }
+}
+
+/// How often a HELD worker asks the cell manager for a higher horizon `[INVENTED]` (the heartbeat cadence, §5.4).
+pub const HELD_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Feeds one heartbeat answer's horizon to the worker's clock (ADR-0012 D5) and logs a release from HELD.
+fn observe_cm_horizon(clock: &TickClock, node: NodeId, horizon: Tick) {
+    let held = clock.held();
+    if clock.observe_horizon(horizon) && held && !clock.held() {
+        tracing::info!(%node, horizon = horizon.get(), "clock released: the cell manager committed a higher horizon");
+    }
+}
 
 /// Feeds one heartbeat answer to the worker's clock (W3code-1) and logs what it changed.
 fn observe_cm_tick(
@@ -328,6 +359,7 @@ impl WorkerBinding {
             results_rx,
             loopback: VecDeque::new(),
             heartbeat_seq: 0,
+            last_heartbeat_sent: None,
             clock: None,
             players: None,
             sessions: None,
@@ -412,6 +444,7 @@ impl WorkerBinding {
 
     /// Delivers everything that arrived (frames, request answers, loopback) to `worker`.
     pub fn poll(&mut self, worker: &mut CellWorker, now: Tick) {
+        self.probe_if_held(now);
         let mut ready: Vec<Envelope> = self.loopback.drain(..).collect();
         while let Ok(env) = self.results_rx.try_recv() {
             ready.push(env);
@@ -967,49 +1000,69 @@ impl WorkerBinding {
         }
     }
 
+    /// Sends one `NodeHeartbeat` (B8 sample from the clock) and maps its answer to `HeartbeatAck` for the worker. The
+    /// answer also corrects this node's clock (B8 / W3code-1: the cell manager's tick, measured from the send and
+    /// receive instants here, not from when the worker next polls) and raises its horizon (ADR-0012 D5: the
+    /// committed clock mark; a HELD clock is released by a higher one).
+    fn send_heartbeat(&mut self, sim_tick: Tick) {
+        let cm = self.cfg.cell_manager;
+        let me = self.node;
+        self.heartbeat_seq = self.heartbeat_seq.saturating_add(1);
+        self.last_heartbeat_sent = Some(std::time::Instant::now());
+        let (tick, phase_us) = b8_sample(self.clock.as_ref(), sim_tick, std::time::Instant::now());
+        let hb = vn_bus::msg::NodeHeartbeat {
+            seq: self.heartbeat_seq,
+            tick,
+            wall: UnixMillis::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            ),
+            tick_offset_us: phase_us,
+        };
+        let timeout = self.cfg.heartbeat_timeout;
+        let clock = self.clock;
+        let sent = std::time::Instant::now();
+        self.request(cm, hb, SendMeta::at(tick), timeout, move |r| {
+            r.map(|ack| {
+                if let Some(c) = clock {
+                    observe_cm_horizon(&c, me, ack.horizon);
+                    observe_cm_tick(&c, me, ack.tick, sent, std::time::Instant::now());
+                }
+                Envelope {
+                    from: Endpoint::CellManager,
+                    to: Endpoint::Worker(me),
+                    lease: None,
+                    body: Message::HeartbeatAck { node: me },
+                }
+            })
+        });
+    }
+
+    /// ADR-0012 D5: a HELD clock no longer advances the worker's tick-driven heartbeat cadence, so the binding asks
+    /// for a higher horizon itself, once per [`HELD_PROBE_EVERY`] of local monotonic time.
+    fn probe_if_held(&mut self, now: Tick) {
+        let Some(clock) = self.clock else {
+            return;
+        };
+        if !clock.held() {
+            return;
+        }
+        let due = self
+            .last_heartbeat_sent
+            .is_none_or(|t| t.elapsed() >= HELD_PROBE_EVERY);
+        if due {
+            tracing::debug!(node = %self.node, tick = now.get(), horizon = ?clock.horizon(), "clock HELD at the horizon; asking the cell manager");
+            self.send_heartbeat(now);
+        }
+    }
+
     fn send_to_cm(&mut self, env: Envelope, meta: SendMeta) {
         let cm = self.cfg.cell_manager;
         let me = self.node;
         let from = env.from;
         match env.body {
-            Message::Heartbeat { .. } => {
-                self.heartbeat_seq = self.heartbeat_seq.saturating_add(1);
-                let phase_us = self.clock.map_or(0, |c| {
-                    let now = c.now();
-                    let elapsed =
-                        std::time::Instant::now().saturating_duration_since(c.start_of(now));
-                    i32::try_from(elapsed.as_micros()).unwrap_or(i32::MAX)
-                });
-                let hb = vn_bus::msg::NodeHeartbeat {
-                    seq: self.heartbeat_seq,
-                    tick: meta.tick,
-                    wall: UnixMillis::new(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-                    ),
-                    tick_offset_us: phase_us,
-                };
-                let timeout = self.cfg.heartbeat_timeout;
-                // B8 / W3code-1: the answer carries the cell manager's tick; a clock that disagrees by more than a
-                // tick is corrected (bounded slew; forward beyond 1 s steps), measured from the send and receive
-                // instants here, not from when the worker next polls.
-                let clock = self.clock;
-                let sent = std::time::Instant::now();
-                self.request(cm, hb, SendMeta::at(meta.tick), timeout, move |r| {
-                    r.map(|ack| {
-                        if let Some(c) = clock {
-                            observe_cm_tick(&c, me, ack.tick, sent, std::time::Instant::now());
-                        }
-                        Envelope {
-                            from: Endpoint::CellManager,
-                            to: Endpoint::Worker(me),
-                            lease: None,
-                            body: Message::HeartbeatAck { node: me },
-                        }
-                    })
-                });
-            }
+            Message::Heartbeat { .. } => self.send_heartbeat(meta.tick),
             Message::Fetch(f) => {
                 let timeout = self.cfg.rpc_timeout;
                 self.request(cm, f, SendMeta::at(meta.tick), timeout, move |r| {
@@ -1265,5 +1318,31 @@ mod tests {
         assert!(!ring.verify_node(NodeId::new(8), &d, &signer.sign(&d)));
         assert!(ring.verify_cm(&d, &cm.sign(&d)));
         assert!(!ring.verify_cm(&d, &signer.sign(&d)));
+    }
+
+    /// B8 samples come from one clock reading (W3code-1 binary run: a restarted worker's first heartbeat reported
+    /// its lagging simulation tick with the clock's phase, and the cell manager logged a −516 ms clock offset). A
+    /// simulation 15 ticks behind its clock does not move the sample; the phase lies inside the clock's tick.
+    #[test]
+    fn heartbeat_b8_samples_read_the_clock_not_the_simulation_tick() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let clock = TickClock::anchored(t0, Duration::from_secs(100));
+        let at = t0 + Duration::from_millis(1_234);
+        let clock_tick = clock.tick_at(at);
+        let lagging_sim = Tick::new(clock_tick.get() - 15);
+        let (tick, phase_us) = b8_sample(Some(&clock), lagging_sim, at);
+        assert_eq!(tick, clock_tick);
+        assert!((0..33_334).contains(&phase_us), "phase {phase_us} µs");
+        // The cell manager's view of this sample: exactly the clock's position at `at`.
+        let reported =
+            tick.start_offset() + Duration::from_micros(u64::try_from(phase_us).unwrap());
+        let truth = Duration::from_secs(100) + Duration::from_millis(1_234);
+        assert!(
+            reported.abs_diff(truth) < Duration::from_micros(2),
+            "{reported:?} vs {truth:?}"
+        );
+        // Without a clock (tests and harnesses) the simulation tick is all there is.
+        assert_eq!(b8_sample(None, lagging_sim, at), (lagging_sim, 0));
     }
 }

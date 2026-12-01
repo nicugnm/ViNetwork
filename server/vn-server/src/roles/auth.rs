@@ -314,7 +314,8 @@ impl Table {
             .sessions
             .get(&session)
             .is_some_and(|b| b.gateway == gateway && b.state == SessionState::Active);
-        if ok && (self.pending_ends.len() < MAX_SESSIONS || self.pending_ends.contains_key(&session))
+        if ok
+            && (self.pending_ends.len() < MAX_SESSIONS || self.pending_ends.contains_key(&session))
         {
             self.pending_ends.insert(session, (gateway, now));
         }
@@ -523,9 +524,7 @@ impl Table {
                     gateway: b.gateway.get(),
                     linger: b.state == SessionState::Linger,
                     version: b.version,
-                    linger_left_ms: b
-                        .linger_until
-                        .map(|t| ms(t.saturating_duration_since(now))),
+                    linger_left_ms: b.linger_until.map(|t| ms(t.saturating_duration_since(now))),
                 })
                 .collect(),
             quarantined: self
@@ -598,7 +597,9 @@ impl Table {
                     until: now + Duration::from_millis(q.left_ms.min(Q2_DECAY.as_millis() as u64)),
                     level: q.level,
                     last: now
-                        .checked_sub(Duration::from_millis(q.ago_ms.min(Q2_DECAY.as_millis() as u64)))
+                        .checked_sub(Duration::from_millis(
+                            q.ago_ms.min(Q2_DECAY.as_millis() as u64),
+                        ))
                         .unwrap_or(now),
                 },
             );
@@ -680,7 +681,10 @@ pub struct SnapQuarantine {
 pub fn write_snapshot(path: &std::path::Path, snap: &Snapshot) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
     let dir = path.parent().unwrap_or(std::path::Path::new("."));
-    let tmp = dir.join(format!(".{SNAPSHOT_FILE}.{:016x}.tmp", rand::random::<u64>()));
+    let tmp = dir.join(format!(
+        ".{SNAPSHOT_FILE}.{:016x}.tmp",
+        rand::random::<u64>()
+    ));
     {
         use std::io::Write;
         let mut o = std::fs::OpenOptions::new();
@@ -701,6 +705,30 @@ pub fn write_snapshot(path: &std::path::Path, snap: &Snapshot) -> std::io::Resul
         return Err(e);
     }
     Ok(())
+}
+
+/// Writes `text` to `path` atomically as a 0600 file (a fresh temporary file, synced, renamed).
+pub fn write_text_0600(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    let tmp = dir.join(format!(".tmp.{:016x}", rand::random::<u64>()));
+    {
+        use std::io::Write;
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        if let Err(e) = f.write_all(text.as_bytes()).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Reads a snapshot (`None`: none, or unreadable; an unreadable one is logged and ignored).
@@ -1066,7 +1094,11 @@ fn after_linger(state: &AuthState, records: &[SessionRecord]) {
 /// Publishes `JoinService`'s effects (W3secu-1): its records drive the bus-facing table (a resume lingers the
 /// session, a kick, a superseded session or an ended linger closes it: receivers despawn its avatar), and its
 /// evictions close the connection at the bound gateway (bus `Evict`).
-pub fn apply_join_effects(bus: &Bus, state: &AuthState, effects: Vec<vn_auth::session::SessionEffect>) {
+pub fn apply_join_effects(
+    bus: &Bus,
+    state: &AuthState,
+    effects: Vec<vn_auth::session::SessionEffect>,
+) {
     use vn_auth::session::{EvictionReason, SessionEffect, SessionStatus};
     let now = Instant::now();
     let mut records = Vec::new();
@@ -1110,7 +1142,9 @@ fn evict(bus: &Bus, gateway: NodeId, session: SessionId, reason: EvictReason) {
                 tracing::info!(session = %session, %gateway, ?reason, "auth: session evicted at its gateway");
             }
         }
-        None => tracing::warn!(session = %session, %gateway, "auth: no link to the session's gateway for Evict"),
+        None => {
+            tracing::warn!(session = %session, %gateway, "auth: no link to the session's gateway for Evict")
+        }
     }
 }
 
@@ -1210,7 +1244,10 @@ async fn front_lane(state: Arc<AuthState>, mut lane: crate::lane::Lane) {
 }
 
 /// One front request against `FrontApi` (every field re-checked: `front` is edge domain).
-pub async fn answer_front(state: &AuthState, call: crate::lane::FrontCall) -> crate::lane::FrontAnswer {
+pub async fn answer_front(
+    state: &AuthState,
+    call: crate::lane::FrontCall,
+) -> crate::lane::FrontAnswer {
     use crate::lane::{FrontAnswer, FrontCall};
     let Some(api) = state.api() else {
         return FrontAnswer::Unavailable {
@@ -1255,7 +1292,9 @@ pub async fn answer_front(state: &AuthState, call: crate::lane::FrontCall) -> cr
                 .await;
             FrontAnswer::from_join(&crate::front::map_join(r))
         }
-        FrontCall::Poll { join_id, wait_ms, .. } => {
+        FrontCall::Poll {
+            join_id, wait_ms, ..
+        } => {
             let Ok(id) = <[u8; 16]>::try_from(join_id.as_slice()) else {
                 return bad();
             };

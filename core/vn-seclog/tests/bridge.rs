@@ -169,3 +169,91 @@ fn lane_malformed_reaches_the_writer() {
     assert_eq!(r["action"], "reject");
     assert_eq!(r["detail"]["lane"], "sim-0/ctl");
 }
+
+/// Every security event type the workspace emits (literal `r#type`, `ty`, `family` + `event` and `const fn event`
+/// values, grepped on 2026-12-01 across vn-auth, vn-ca, vn-mgmt, vn-store, vn-cell-manager, vn-cell-worker,
+/// vn-gateway, vn-relay, vn-egress, vn-kv, vn-assets, vn-services and vn-server) is in the catalogue, so the writer
+/// never refuses a real event as unknown. Regression (wave 4b): vn-server's supervisor emits
+/// `sup.control_malformed` (a child that sends unreadable control messages is killed), which was missing, so that
+/// event was dropped and only counted in `log.dropped`.
+#[test]
+fn every_type_the_workspace_emits_is_catalogued() {
+    let emitted = [
+        "auth.hook_error",
+        "auth.hook_fail_open",
+        "auth.issuance_cap",
+        "auth.join_denied",
+        "auth.quarantine",
+        "auth.resume_fail",
+        "auth.sessionbind_refused",
+        "flt.child_abort",
+        "flt.poison",
+        "flt.quarantine",
+        "flt.quarantine_kick",
+        "flt.ring_refused",
+        "lane.malformed",
+        "mgmt.kick",
+        "mgmt.login",
+        "mgmt.reload",
+        "net.attack_mode",
+        "net.cap_exceeded",
+        "net.decode_error",
+        "net.handshake_reject",
+        "node.cert_revoked",
+        "node.child_exit",
+        "node.clock_drift",
+        "node.denied_heartbeat",
+        "node.enroll",
+        "node.unknown_heartbeat",
+        "repl.bounds_fail",
+        "repl.pair_violation",
+        "repl.resolve_fail",
+        "repl.stale_lease",
+        "sbx.capability_denied",
+        "sbx.egress_refused",
+        "sbx.selftest_fail",
+        "sup.child_not_reading",
+        "sup.control_flood",
+        "sup.control_malformed",
+        "sup.control_violation",
+        "supply.signature_fail",
+        "val.attest_invalid",
+        "val.attest_replay",
+        "val.idl_reject",
+        "val.kick",
+        "val.move_reject",
+        "val.ownership_revoked",
+    ];
+    let missing: Vec<&str> = emitted
+        .iter()
+        .copied()
+        .filter(|t| vn_seclog::lookup(t).is_none())
+        .collect();
+    assert!(missing.is_empty(), "not in the catalogue: {missing:?}");
+
+    // And the supervisor's spelling reaches the file.
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let (log, _t) = SecLog::open(
+        SecLogConfig::new(5, "sup", "supervisor"),
+        Sink::Memory(lines.clone()),
+        Arc::new(SystemClock),
+    )
+    .unwrap();
+    let sub = tracing_subscriber::registry().with(SecLogLayer::new(log.clone()));
+    tracing::subscriber::with_default(sub, || {
+        tracing::warn!(target: "security", r#type = "sup.control_malformed", action = "kill", child = "sim-0", count = 16u64, "child sent unreadable control messages");
+    });
+    log.flush();
+    let recs: Vec<Value> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let r = recs
+        .iter()
+        .find(|r| r["type"] == "sup.control_malformed")
+        .unwrap_or_else(|| panic!("sup.control_malformed refused: {recs:#?}"));
+    assert_eq!(r["action"], "quarantine");
+    assert_eq!(r["detail"]["child"], "sim-0");
+}

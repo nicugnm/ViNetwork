@@ -20,7 +20,13 @@ set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 set(VN_ABI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../abi" CACHE PATH "Directory holding vn_plugin.h and vn_plugin.hpp")
 option(VN_LIBFUZZER "Build the fuzz harnesses as libFuzzer targets (clang only)" OFF)
 
+# Generated bindings and fuzz harnesses, shipped in gen/ (vn-idl's plugin_templates_are_fresh test keeps them equal to
+# wit/); regenerate after editing the WIT (README.md).
 set(GEN "${CMAKE_CURRENT_SOURCE_DIR}/gen")
+if(NOT EXISTS "${GEN}/cpp/acme_garage.hpp" OR NOT EXISTS "${GEN}/c/acme_garage.h")
+    message(FATAL_ERROR "gen/ is missing the generated bindings: run `vn-idl plugin --deps <sdk>/api wit --out <tmp>` "
+                        "and copy them as README.md describes")
+endif()
 set(WARN -Wall -Wextra -Wpedantic -Werror -Wconversion -Wno-sign-conversion)
 
 add_library(acme_garage_obj OBJECT src/garage.cpp)
@@ -30,7 +36,9 @@ target_compile_options(acme_garage_obj PRIVATE ${WARN})
 # The plugin the host loads. Link libstdc++ statically where you can (ADR-0001 §2: plugins link statically except
 # libc and libstdc++, or list every dependency with its digest).
 add_library(acme_garage SHARED $<TARGET_OBJECTS:acme_garage_obj>)
-target_link_options(acme_garage PRIVATE -Wl,--no-undefined -Wl,-z,now -Wl,-z,relro)
+target_link_options(acme_garage PRIVATE -Wl,--no-undefined -Wl,-z,now -Wl,-z,relro
+                    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/plugin.map")
+set_property(TARGET acme_garage APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/plugin.map")
 
 enable_testing()
 

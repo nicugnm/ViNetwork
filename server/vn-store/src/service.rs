@@ -13,6 +13,10 @@
 //!   the host passes (derived from the cell manager's published epoch, never the wall clock), never behind the
 //!   highest frame tick the cell manager sent this store (plus the local monotonic time since). A store whose own
 //!   clock lags the cell manager's therefore never refuses honest writers that follow the cell manager.
+//! - **Horizon (ADR-0012 D5).** The service heartbeats the cell manager once per [`HORIZON_PROBE_EVERY`] (it holds no
+//!   lease; the answer carries the horizon, the committed clock mark) and refuses a batch whose tick is at or beyond
+//!   the horizon as unavailable (belt and braces behind the writers' own clamp; counted in
+//!   [`ServiceStats::beyond_horizon`], no security event). Until a horizon is known nothing is refused for it.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -35,6 +39,10 @@ pub const DEFAULT_DILATION_M: f32 = 125.0;
 /// Requests handled concurrently (checkpoint writes and recovers, session records) `[INVENTED]`; above it the
 /// store answers `Busy` and the writer retries (C3 keeps its Offer copies meanwhile).
 pub const MAX_INFLIGHT: usize = 1024;
+/// How often the store asks the cell manager for the horizon (ADR-0012 D5) `[INVENTED]`: the node heartbeat cadence.
+pub const HORIZON_PROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long one horizon probe waits for its answer `[INVENTED]`.
+pub const HORIZON_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(900);
 
 /// The production [`LinkVerifier`]: node signatures with the certificate keys peers authenticated with, cell-manager
 /// signatures with the cell manager's certificate key.
@@ -80,6 +88,24 @@ pub struct ServiceStats {
     pub recovered: std::sync::atomic::AtomicU64,
     /// Session records persisted.
     pub sessions: std::sync::atomic::AtomicU64,
+    /// Batches refused because their tick was at or beyond the horizon (ADR-0012 D5; also counted in `refused`).
+    pub beyond_horizon: std::sync::atomic::AtomicU64,
+    /// The horizon learned from the cell manager (ADR-0012 D5; `u64::MAX` none, which `Default` cannot express, so
+    /// stored + 1: 0 means none).
+    horizon_plus_one: std::sync::atomic::AtomicU64,
+}
+
+impl ServiceStats {
+    /// The horizon the service learned from the cell manager (ADR-0012 D5), if any.
+    pub fn horizon(&self) -> Option<Tick> {
+        match self
+            .horizon_plus_one
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            0 => None,
+            h => Some(Tick::new(h.saturating_sub(1))),
+        }
+    }
 }
 
 /// The store's bus endpoint.
@@ -91,6 +117,8 @@ pub struct StoreService {
     now: Arc<dyn Fn() -> Tick + Send + Sync>,
     /// The cell manager's timeline as observed here: its highest frame tick and the local instant it arrived.
     reference: Mutex<Option<(Tick, Instant)>>,
+    /// Heartbeat sequence (the horizon probe).
+    heartbeat_seq: std::sync::atomic::AtomicU64,
     cell_manager: NodeId,
     dilation_m: f32,
     stats: Arc<ServiceStats>,
@@ -126,6 +154,7 @@ impl StoreService {
             links,
             now,
             reference: Mutex::new(None),
+            heartbeat_seq: std::sync::atomic::AtomicU64::new(0),
             cell_manager,
             dilation_m: DEFAULT_DILATION_M,
             stats: Arc::new(ServiceStats::default()),
@@ -139,18 +168,23 @@ impl StoreService {
     }
 
     /// This store's tick on the cluster timeline: the host's clock, never behind the cell manager's timeline as
-    /// observed from its frames (W3code-1).
+    /// observed from its frames (W3code-1), and always below the horizon once one is known (ADR-0012 D5).
     pub fn now(&self) -> Tick {
         let own = (self.now)();
         let reference = *self
             .reference
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match reference {
+        let t = match reference {
             Some((tick, at)) => own.max(Tick::from_elapsed(
                 tick.start_offset().saturating_add(at.elapsed()),
             )),
             None => own,
+        };
+        // ADR-0012 D5: never at or beyond the horizon (the store stamps and validates with this tick).
+        match self.horizon() {
+            Some(h) if t >= h => h.saturating_sub(vn_types::TickSpan::from_ticks(1)),
+            _ => t,
         }
     }
 
@@ -182,13 +216,61 @@ impl StoreService {
         }
     }
 
+    /// The horizon learned from the cell manager (ADR-0012 D5), if any.
+    pub fn horizon(&self) -> Option<Tick> {
+        self.stats.horizon()
+    }
+
+    /// Raises the horizon (never lowers it; zero and `Tick::MAX` mean "none" and are ignored).
+    pub fn observe_horizon(&self, horizon: Tick) {
+        if horizon != Tick::ZERO && horizon != Tick::MAX {
+            self.stats.horizon_plus_one.fetch_max(
+                horizon.get().saturating_add(1),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// One horizon probe: a `NodeHeartbeat` to the cell manager (this node holds no lease; B8 samples are not
+    /// taken from it, the cell manager measures lease holders only). Errors are normal while the horizon is near
+    /// (renewals withheld) or the cell manager restarts, and only logged at debug level.
+    async fn probe_horizon(self: Arc<Self>) {
+        let Some(link) = self.bus.link_to(self.cell_manager) else {
+            return;
+        };
+        let seq = self
+            .heartbeat_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        let now = self.now();
+        let hb = vn_bus::msg::NodeHeartbeat {
+            seq,
+            tick: now,
+            wall: vn_types::UnixMillis::now(),
+            tick_offset_us: 0,
+        };
+        match link
+            .request(&hb, SendMeta::at(now), HORIZON_PROBE_TIMEOUT)
+            .await
+        {
+            Ok(ack) => self.observe_horizon(ack.horizon),
+            Err(e) => tracing::debug!(error = %e, "store: horizon probe not answered"),
+        }
+    }
+
     /// Serves `inbox` until `stop` turns true or the bus goes away.
     pub async fn run(self, mut inbox: Inbox, mut stop: watch::Receiver<bool>) {
         let me = Arc::new(self);
+        let mut probe = tokio::time::interval(HORIZON_PROBE_EVERY);
+        probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let inbound = tokio::select! {
                 m = inbox.recv() => m,
                 _ = stop.changed() => None,
+                _ = probe.tick() => {
+                    tokio::spawn(Arc::clone(&me).probe_horizon());
+                    continue;
+                }
             };
             let Some(inbound) = inbound else { break };
             if *stop.borrow() {
@@ -306,6 +388,25 @@ impl StoreService {
         match &inbound.message {
             BusMessage::CheckpointWrite(CheckpointWrite { batch }) => {
                 let (cell, tick) = (batch.cell, batch.tick);
+                // ADR-0012 D5: no batch at or beyond the horizon (counted, no security event; the writer retries).
+                if self.horizon().is_some_and(|h| tick >= h) {
+                    self.stats
+                        .beyond_horizon
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.stats
+                        .refused
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::debug!(%cell, tick = tick.get(), horizon = ?self.horizon(), "checkpoint batch at or beyond the horizon refused");
+                    let _ = inbound.respond(
+                        &CheckpointWriteResult {
+                            cell,
+                            tick,
+                            outcome: WriteOutcome::Unavailable,
+                        },
+                        SendMeta::at(now),
+                    );
+                    return;
+                }
                 let outcome = match self
                     .store
                     .write_batch(writer, batch, &*self.links, now)
@@ -366,5 +467,69 @@ impl StoreService {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use vn_bus::{AuthzViews, BusConfig, PeerIdentity, PeerKeys, TracingSecuritySink};
+    use vn_types::{NodeId, Role, RoleSet, WorldId};
+
+    use super::*;
+    use crate::partition::StoreOptions;
+    use crate::storage::{Engine, MemEngine, TagKey};
+
+    /// ADR-0012 D5 (F1): once the store learned a horizon it never reads (and so never stamps or validates with) a
+    /// tick at or beyond it; the horizon only rises, and "none" values from older cell managers are ignored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_store_reads_below_its_horizon_and_the_horizon_only_rises() {
+        let me = NodeId::new(2);
+        let mut opts = StoreOptions::new(me);
+        opts.partitions = 4;
+        let store = Store::open_engines(
+            Arc::new(MemEngine::new()) as Arc<dyn Engine>,
+            (0..4)
+                .map(|_| Arc::new(MemEngine::new()) as Arc<dyn Engine>)
+                .collect(),
+            TagKey::insecure_test_key(),
+            opts,
+        )
+        .await
+        .unwrap();
+        let mirror = Arc::new(MapMirror::new());
+        let bus = Bus::new(
+            PeerIdentity::for_roles(WorldId::new(9), me, RoleSet::single(Role::Store)).unwrap(),
+            BusConfig::default(),
+            AuthzViews::deny_all(),
+            Arc::new(TracingSecuritySink),
+        );
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(500));
+        let c = clock.clone();
+        let svc = StoreService::new(
+            Arc::new(store),
+            bus,
+            mirror,
+            Arc::new(CertLinks::new(PeerKeys::new(), NodeId::new(1))),
+            NodeId::new(1),
+            Arc::new(move || Tick::new(c.load(std::sync::atomic::Ordering::Relaxed))),
+        );
+        assert_eq!(svc.horizon(), None);
+        assert_eq!(svc.now(), Tick::new(500), "no horizon known: no clamp");
+        svc.observe_horizon(Tick::new(450));
+        assert_eq!(svc.horizon(), Some(Tick::new(450)));
+        assert_eq!(svc.now(), Tick::new(449), "held below the horizon");
+        svc.observe_horizon(Tick::new(300));
+        svc.observe_horizon(Tick::MAX);
+        svc.observe_horizon(Tick::ZERO);
+        assert_eq!(
+            svc.horizon(),
+            Some(Tick::new(450)),
+            "never lowered, sentinels ignored"
+        );
+        assert_eq!(svc.stats().horizon(), Some(Tick::new(450)));
+        svc.observe_horizon(Tick::new(2_000));
+        assert_eq!(svc.now(), Tick::new(500), "released by a higher horizon");
     }
 }

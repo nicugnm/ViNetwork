@@ -1,0 +1,8 @@
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+/* Linker version script: a plugin exports exactly one symbol, vn_plugin_query_v1 (vn_plugin.h). Everything else,
+   including the C++ standard library's template instantiations (which -fvisibility=hidden does not hide), stays
+   local, so plugins sharing a worker child cannot interpose each other's symbols. */
+{
+  global: vn_plugin_query_v1;
+  local: *;
+};

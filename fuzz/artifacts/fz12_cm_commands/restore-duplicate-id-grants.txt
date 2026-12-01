@@ -1,0 +1,64 @@
+FZ-12 regression input (fuzz/fuzz_targets/fz12_cm_commands.rs, canonical-codec mode, hostile snapshot half),
+found 2026-12-01 (wave 4b, H3-net-fuzz) in a 180 s run after 200,456 runs; libFuzzer could not shrink it (181 bytes):
+restore-duplicate-id-grants.bin. Run: <fuzz build dir>/fz12_cm_commands fuzz/artifacts/fz12_cm_commands/restore-duplicate-id-grants.bin
+
+Status: FIXED 2026-12-01 (H1a-clock) by `ConsensusState::check_reachable` in server/vn-cell-manager/src/state.rs
+(regression test `state::tests::restore_refuses_states_no_command_sequence_produces`). The three entries were removed
+from KNOWN_OPEN in fuzz/run-smoke.sh; this input and its two siblings are now regression inputs that must replay clean.
+
+The finding: StateMachineCore::restore_state (ConsensusState::decode_state, server/vn-cell-manager/src/state.rs,
+the id-grant loop after `let last_block = Option::<u64>::decode(r)?`) accepts any list of id grants. The input's
+bytes (after the mode byte) restore to a state with five grants of EntityIdBlockIndex(0) (node 0) plus one of
+index 543162464 (node 6), with `last_block = None` and an entity-block floor of 0. Nothing the command path can
+produce looks like that: GrantIdBlock issues max(last_block + 1, floor) and records it as last_block,
+RestoreIdGrant only adds an absent index below the floor. The gap is the same at HEAD (8d4af0a); earlier runs had
+not reached it.
+
+Impact (E3: needs write access to the cell manager's snapshot, a Raft peer's InstallSnapshot or a restored image):
+after such a restore the next GrantIdBlock computes next = 0 again (last_block None) and hands block 0 to a second
+node, so two nodes allocate the same EntityIds. Snapshots bypass apply_command's validation, so decode must enforce
+the invariants apply_command keeps.
+
+Behind it (found by fuzzing a scratch copy with only the id-grant check added, 198 s; kept as
+restore-held-by-unknown-node.bin and restore-granted-to-denied-node.bin, also in KNOWN_OPEN): restore also accepts a held
+Cell whose holder is not an enrolled node ("cell CellId(16843009) held by unknown node NodeId(4294967295)") and a
+Granted Cell held by a deny-listed node. By the same pattern (not reached by the oracle): node ids above last_node
+(the next EnrollNode would reuse an id and overwrite that node's roles) and decision ids above last_decision.
+
+Fix, verified (decode_state, right after `let floors = Floors::decode(r)?;`):
+
+    // Snapshots bypass apply_command: refuse every state it could never produce (FZ-12). Ids are only ever
+    // issued above the high-water marks or restored below the floors, never twice; held Cells belong to
+    // enrolled nodes.
+    let refuse = |what: &'static str| Err(DecodeError::InvalidValue { what });
+    if nodes.keys().any(|n| n.get() > last_node) {
+        return refuse("node above last_node");
+    }
+    let mut blocks = std::collections::HashSet::with_capacity(id_grants.len());
+    for b in &id_grants {
+        let i = b.index.get();
+        let issued = last_block.is_some_and(|l| i <= l);
+        if !blocks.insert(i) || !(issued || i < floors.entity_block) {
+            return refuse("id grant");
+        }
+    }
+    if decisions.keys().any(|&id| !(id <= last_decision || (id > 0 && id < floors.decision))) {
+        return refuse("decision id");
+    }
+    for l in cells.values() {
+        if l.state.is_held() {
+            match l.holder.and_then(|h| nodes.get(&h)) {
+                None => return refuse("held cell without an enrolled holder"),
+                Some(n) if n.denied && l.state == LeaseState::Granted => {
+                    return refuse("cell granted to a deny-listed node");
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+Verification on a scratch copy of the 2026-12-01 tree with exactly this patch (outside the repo): cargo test
+-p vn-cell-manager 79 passed, 0 failed; this input and both follow-up crash inputs replay clean; fz12 ran 196 s in
+fork mode (1,466,131 runs, cov 1840) with 0 crashes. Crate regression test to add next to the fix: encode a state
+with two grants of one index, a held Cell of an unknown node and a node above last_node, and assert restore_state
+refuses each.

@@ -265,6 +265,45 @@ fn at_least_once_retries_are_deduplicated() {
     assert_eq!(h.stats().dedupe_hits, 2);
 }
 
+/// Regression (wave 4b): the dedupe table evicted its oldest entry at capacity without a watermark, so a retry of an
+/// evicted call (still inside its 20 s deadline under load) ran a second turn. An evicted CallId is now refused
+/// (`BehindDedupeWatermark`, P3 "refuse calls behind an eviction watermark"), never applied twice.
+#[test]
+fn a_retry_of_an_evicted_call_is_refused_never_run_twice() {
+    let t = Instant::now();
+    let mut cfg = HostConfig::new(NODE);
+    cfg.dedupe_capacity = 2;
+    let mut reg = ServiceRegistry::new();
+    reg.register(Arc::new(EchoService::with_fault_method(P).unwrap()))
+        .unwrap();
+    let mut h = ServiceHost::new(cfg, reg);
+    grant_all(&mut h, 1, t);
+    let at = |n: u8, key: &[u8]| {
+        let mut c = call(n, "count", key, b"", 1, t);
+        c.call_id = CallId::v7(1_800_000_000_000 + u64::from(n), [n; 10]);
+        c
+    };
+    let (a, b, c) = (at(1, b"a"), at(2, b"b"), at(3, b"c"));
+    for x in [&a, &b, &c] {
+        assert_eq!(h.submit(x.clone(), t), Submitted::Queued);
+        assert_eq!(h.run(t, 10), 1);
+    }
+    assert_eq!(h.take_completions().len(), 3);
+    assert_eq!(h.stats().turns, 3);
+    // `a` was evicted to make room for `c`: its retry is refused, not run again.
+    assert_eq!(
+        h.submit(a, t),
+        Submitted::Done(Err(ServiceError::BehindDedupeWatermark))
+    );
+    assert_eq!(h.run(t, 10), 0);
+    assert_eq!(h.stats().turns, 3);
+    assert_eq!(h.dedupe_state(), (2, 1_800_000_000_001));
+    // Remembered calls still get their cached result, and newer calls run.
+    assert!(matches!(h.submit(c, t), Submitted::Done(Ok(_))));
+    assert_eq!(h.submit(at(9, b"d"), t), Submitted::Queued);
+    assert_eq!(h.run(t, 10), 1);
+}
+
 #[test]
 fn methods_declare_allowed_callers_and_caps_apply() {
     let t = Instant::now();

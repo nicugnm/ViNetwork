@@ -18,6 +18,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 vn-plugin-sdk = { workspace = true }
+
+# Only the unix fault injections (garbage on the socket, SIGSTOP) use it.
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [build-dependencies]

@@ -176,7 +176,11 @@ pub async fn run(
     }
     if let Some(f) = served {
         tracing::info!(
-            requests = f.front.stats().requests.load(std::sync::atomic::Ordering::Relaxed),
+            requests = f
+                .front
+                .stats()
+                .requests
+                .load(std::sync::atomic::Ordering::Relaxed),
             "front stopped"
         );
     }

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # Key rotation
 
-Which keys a world has today (2026-11-30), where they live, and how each one is replaced. The normative key table is
+Which keys a world has today (2026-12-01), where they live, and how each one is replaced. The normative key table is
 contracts §5.7. Where the implementation differs from it, this runbook says so. Secrets live only in `W/secrets/`
 (0700 directories, 0600 files, owned by `U`), never in config, environment or argv. `vn doctor` checks that.
 

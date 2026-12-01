@@ -49,5 +49,10 @@ pub fn fixture_so() -> PathBuf {
         })
         .max_by_key(|(t, _): &(SystemTime, PathBuf)| *t)
         .map(|(_, p)| p)
-        .unwrap_or_else(|| panic!("{STEM}.so was not built (dev-dependency cdylib) under {}", profile.display()))
+        .unwrap_or_else(|| {
+            panic!(
+                "{STEM}.so was not built (dev-dependency cdylib) under {}",
+                profile.display()
+            )
+        })
 }

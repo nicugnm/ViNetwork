@@ -439,23 +439,24 @@ impl LeasesHost {
     }
 }
 
-/// The runtime's re-check of a recovered entity (contracts P4) through a client: `true` if the copy may run
-/// scripts, `false` if it is stale and must be despawned. An unreachable authority keeps the copy (fail open on
-/// liveness): its fenced operations are still refused at admission, so a stale copy cannot act.
-pub async fn recovered_copy_may_run(
-    client: &dyn AuthorityClient,
-    entity: EntityId,
-    space: SpaceRef,
-) -> bool {
-    !matches!(
-        client.holder_check(entity, space).await,
-        HolderCheck::Stale(_)
-    )
+/// The runtime's verdict on a holder check (contracts P4 "a stale entity copy never acts"): `Stale` → despawn;
+/// `Unavailable` (the authority cannot see every lease, e.g. during a failover) → keep the copy recovering and ask
+/// again (fail closed, never run scripts on a partial view); otherwise the copy may run.
+pub fn recheck_verdict(check: &HolderCheck) -> RecheckVerdict {
+    match check {
+        HolderCheck::Stale(_) => RecheckVerdict::Stale,
+        HolderCheck::Unavailable => RecheckVerdict::Unavailable,
+        HolderCheck::Live(_) | HolderCheck::NoLease => RecheckVerdict::MayRun,
+    }
 }
 
 /// The runtime's P4 re-check host over an authority client: set it on every sim executor of a world that grants
 /// `leases` (`Executor::set_lease_recheck`), then restore entities with `Executor::arrive_recovered`, which runs
-/// no handler on a stale copy and tells the embedder to despawn it.
+/// no handler on a stale copy and tells the embedder to despawn it, and runs none while the authority cannot answer
+/// (`RecoveredArrival::Unavailable`: keep the copy recovering, re-check later).
+///
+/// A client over a sharded authority (several processes holding the authority's partitions) must ask every
+/// partition holder and answer `HolderCheck::Unavailable` unless all of them answered.
 pub struct AuthorityRecheck(
     /// The lease authority.
     pub Arc<dyn AuthorityClient>,
@@ -470,12 +471,7 @@ impl core::fmt::Debug for AuthorityRecheck {
 impl LeaseRecheck for AuthorityRecheck {
     fn recheck(&self, entity: EntityId, space: SpaceRef) -> HostFuture<RecheckVerdict> {
         let check = self.0.holder_check(entity, space);
-        Box::pin(async move {
-            match check.await {
-                HolderCheck::Stale(_) => RecheckVerdict::Stale,
-                HolderCheck::Live(_) | HolderCheck::NoLease => RecheckVerdict::MayRun,
-            }
-        })
+        Box::pin(async move { recheck_verdict(&check.await) })
     }
 }
 

@@ -194,6 +194,90 @@ pub enum ServiceError {
     /// A `fenced` method's lease was refused at the lease authority (P4: stale epoch, non-member, wrong Space).
     #[error("fence refused")]
     FenceRefused,
+    /// The CallId is at or below the dedupe eviction watermark and no longer remembered: it may already have run,
+    /// so it is refused, never applied twice (P3, ADR-0008 §D7). Not retryable.
+    #[error("call id behind the dedupe watermark")]
+    BehindDedupeWatermark,
+}
+
+/// The UUIDv7 Unix-ms time of a CallId.
+pub(crate) fn call_ms(id: &CallId) -> u64 {
+    let mut b = [0u8; 8];
+    for (dst, src) in b.iter_mut().skip(2).zip(id.bytes().iter()) {
+        *dst = *src;
+    }
+    u64::from_be_bytes(b)
+}
+
+/// The in-memory CallId dedupe of a service host (P3): completed results kept for `ttl`, at most `capacity`, oldest
+/// evicted first. Every eviction raises a watermark to the evicted CallId's UUIDv7 time; a call at or below it that
+/// is not remembered is refused ([`ServiceError::BehindDedupeWatermark`]) instead of running a second time (ADR-0008
+/// §D7). Before wave 4b the hosts evicted without a watermark, so under load (more than `capacity` completions within
+/// one 20 s deadline) a retry of an evicted call ran again.
+#[derive(Debug)]
+pub(crate) struct Dedupe {
+    map: std::collections::HashMap<CallId, CallResult>,
+    order: std::collections::VecDeque<(CallId, Instant)>,
+    watermark_ms: u64,
+    capacity: usize,
+    ttl: std::time::Duration,
+}
+
+impl Dedupe {
+    pub(crate) fn new(capacity: usize, ttl: std::time::Duration) -> Self {
+        Self {
+            map: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            watermark_ms: 0,
+            capacity: capacity.max(1),
+            ttl,
+        }
+    }
+
+    /// The remembered result of `id`.
+    pub(crate) fn get(&self, id: &CallId) -> Option<&CallResult> {
+        self.map.get(id)
+    }
+
+    /// True if `id` is not remembered and at or below the eviction watermark.
+    pub(crate) fn behind(&self, id: &CallId) -> bool {
+        self.watermark_ms > 0 && !self.map.contains_key(id) && call_ms(id) <= self.watermark_ms
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some((old, _)) = self.order.pop_front() {
+            self.map.remove(&old);
+            self.watermark_ms = self.watermark_ms.max(call_ms(&old));
+        }
+    }
+
+    /// Remembers a completed call.
+    pub(crate) fn insert(&mut self, id: CallId, result: CallResult, now: Instant) {
+        if self.map.contains_key(&id) {
+            return;
+        }
+        while self.map.len() >= self.capacity && !self.order.is_empty() {
+            self.evict_oldest();
+        }
+        self.map.insert(id, result);
+        self.order.push_back((id, now));
+    }
+
+    /// Forgets results older than the TTL.
+    pub(crate) fn expire(&mut self, now: Instant) {
+        while self
+            .order
+            .front()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= self.ttl)
+        {
+            self.evict_oldest();
+        }
+    }
+
+    /// Remembered calls and the watermark (UUIDv7 ms).
+    pub(crate) fn state(&self) -> (usize, u64) {
+        (self.map.len(), self.watermark_ms)
+    }
 }
 
 impl ServiceError {

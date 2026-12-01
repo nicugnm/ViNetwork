@@ -5,9 +5,10 @@ How to run ViNetwork worlds on any host: one PC, bare metal, a VM, containers, K
 provider recommendations). The framework runs worlds; what a world does, which database it uses and how it is
 administered are the owner's decisions (D11).
 
-> **Readiness (2026-11-30, after wave 3).** Do not expose a world to the internet yet. The wave-3 security review left
-> open findings that matter for public worlds (instruction/handoff/wave3.md: W3secu-1 session lifecycle at `/join`,
-> W3code-1 and W3code-2 clock handling). Off-site relays, the web pool and the network management API
+> **Readiness (2026-12-01).** Do not expose a world to the internet yet. The wave-3 security review left open
+> findings that matter for public worlds (instruction/handoff/wave3.md: W3secu-1 session lifecycle at `/join`,
+> W3code-1 and W3code-2 clock handling). Wave 4 is working on them, but its fixes have not been reviewed yet (see
+> `instruction/handoff/` for the current state). Off-site relays, the web pool and the network management API
 > (ADR-0007, required before any public M3 world, contracts §5.18) do not exist yet. Everything below already
 > applies to LAN and staging worlds, and `vn doctor` checks it.
 
@@ -103,3 +104,12 @@ that proves it on a given runtime. In short: host kernel with Landlock, the defa
 `unconfined`), no capabilities, non-root, read-only root plus a tmpfs `/tmp`, memory and pids limits.
 `vn deploy lint` flags settings that break this (`privileged`, `seccomp=unconfined`, added capabilities, host
 namespaces, a root user, writable root filesystem).
+
+Run `vn doctor --hosting --exposure` inside the world's running container (`docker compose exec`, `kubectl exec`),
+with its self-test (the default). Under the runtime's seccomp profile, `hosting.seccomp` reports an outer filter; a
+passing `sandbox.self-test` in the same run proves that filter lets the children sandbox themselves, and the check
+is `ok`. Without that pass it stays a warning.
+
+`../check.sh` runs the offline checks of every file in `deploy/`: hadolint, ShellCheck, `docker compose config`,
+kustomize with kubeconform, and `systemd-analyze verify`. With `--vn`, it also checks the overlays `vn deploy render`
+writes.

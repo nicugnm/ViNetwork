@@ -36,7 +36,13 @@ fn rty(unit: &Unit<'_>, here: &str, ty: &Ty) -> String {
 
 /// The Rust type of `ty` with absolute paths below `base` (`my_plugin::bindings`), for code outside the module.
 pub fn abs_type(unit: &Unit<'_>, base: &str, ty: &Ty) -> String {
-    rty_with(ty, &|r| format!("{base}::{}::{}", module_of(unit, &r.iface), names::rust_type(&r.name)))
+    rty_with(ty, &|r| {
+        format!(
+            "{base}::{}::{}",
+            module_of(unit, &r.iface),
+            names::rust_type(&r.name)
+        )
+    })
 }
 
 fn rty_with(ty: &Ty, named: &dyn Fn(&TypeRef) -> String) -> String {
@@ -79,7 +85,11 @@ fn rty_with(ty: &Ty, named: &dyn Fn(&TypeRef) -> String) -> String {
 fn named(unit: &Unit<'_>, here: &str, r: &TypeRef) -> String {
     let m = module_of(unit, &r.iface);
     let n = names::rust_type(&r.name);
-    if m == here { n } else { format!("super::{m}::{n}") }
+    if m == here {
+        n
+    } else {
+        format!("super::{m}::{n}")
+    }
 }
 
 /// The Rust module of one generated unit.
@@ -95,7 +105,10 @@ pub fn module(unit: &Unit<'_>, api: &Api, rt_path: &str) -> Result<String, IdlEr
         o,
         "//! Plugin bindings of `{}{}` (ADR-0006 §5 M3, contracts §5.3 P8): types with the canonical codec,",
         unit.package,
-        unit.version.as_deref().map(|v| format!("@{v}")).unwrap_or_default()
+        unit.version
+            .as_deref()
+            .map(|v| format!("@{v}"))
+            .unwrap_or_default()
     );
     let _ = writeln!(
         o,
@@ -111,7 +124,11 @@ pub fn module(unit: &Unit<'_>, api: &Api, rt_path: &str) -> Result<String, IdlEr
     );
     let _ = writeln!(o);
     let _ = writeln!(o, "/// The package.");
-    let _ = writeln!(o, "pub const PACKAGE: &str = {};", names::quote(&unit.package));
+    let _ = writeln!(
+        o,
+        "pub const PACKAGE: &str = {};",
+        names::quote(&unit.package)
+    );
     let _ = writeln!(
         o,
         "/// The package version.\npub const VERSION: &str = {};",
@@ -132,7 +149,11 @@ pub fn module(unit: &Unit<'_>, api: &Api, rt_path: &str) -> Result<String, IdlEr
         let _ = writeln!(o, "    use {rt_path} as rt;");
         let _ = writeln!(o);
         let _ = writeln!(o, "    /// The interface path.");
-        let _ = writeln!(o, "    pub const IFACE: &str = {};", names::quote(&iface.path));
+        let _ = writeln!(
+            o,
+            "    pub const IFACE: &str = {};",
+            names::quote(&iface.path)
+        );
         for (_, t) in unit.types.iter().filter(|(i, _)| i.path == iface.path) {
             type_def(&mut o, unit, &here, iface, t);
         }
@@ -158,7 +179,13 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
     let name = type_name(t);
     let _ = writeln!(o);
     docs(o, "    ", &t.docs);
-    let _ = writeln!(o, "    /// `{}.{}` ({}).", iface.path, t.name, t.kind.word());
+    let _ = writeln!(
+        o,
+        "    /// `{}.{}` ({}).",
+        iface.path,
+        t.name,
+        t.kind.word()
+    );
     match &t.kind {
         TypeKind::Alias { target } => {
             let _ = writeln!(o, "    pub type {name} = {};", rty(unit, here, target));
@@ -181,10 +208,18 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
                 .iter()
                 .map(|f| format!("<{} as rt::Wire>::MIN", rty(unit, here, &f.ty)))
                 .collect();
-            let _ = writeln!(o, "        const MIN: usize = rt::min_sum(&[{}]);", mins.join(", "));
+            let _ = writeln!(
+                o,
+                "        const MIN: usize = rt::min_sum(&[{}]);",
+                mins.join(", ")
+            );
             let _ = writeln!(o, "        fn encode(&self, w: &mut rt::Writer) {{");
             for f in fields {
-                let _ = writeln!(o, "            rt::Wire::encode(&self.{}, w);", names::rust_ident(&f.name));
+                let _ = writeln!(
+                    o,
+                    "            rt::Wire::encode(&self.{}, w);",
+                    names::rust_ident(&f.name)
+                );
             }
             let _ = writeln!(o, "        }}");
             let _ = writeln!(
@@ -210,7 +245,12 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
                 docs(o, "        ", &c.docs);
                 match &c.ty {
                     Some(ty) => {
-                        let _ = writeln!(o, "        {}({}),", names::rust_type(&c.name), rty(unit, here, ty));
+                        let _ = writeln!(
+                            o,
+                            "        {}({}),",
+                            names::rust_type(&c.name),
+                            rty(unit, here, ty)
+                        );
                     }
                     None => {
                         let _ = writeln!(o, "        {},", names::rust_type(&c.name));
@@ -225,7 +265,10 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
             for (n, c) in cases.iter().enumerate() {
                 let cn = names::rust_type(&c.name);
                 if c.ty.is_some() {
-                    let _ = writeln!(o, "                Self::{cn}(v) => {{ w.u32({n}); rt::Wire::encode(v, w); }}");
+                    let _ = writeln!(
+                        o,
+                        "                Self::{cn}(v) => {{ w.u32({n}); rt::Wire::encode(v, w); }}"
+                    );
                 } else {
                     let _ = writeln!(o, "                Self::{cn} => w.u32({n}),");
                 }
@@ -240,18 +283,30 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
             for (n, c) in cases.iter().enumerate() {
                 let cn = names::rust_type(&c.name);
                 if c.ty.is_some() {
-                    let _ = writeln!(o, "                {n} => ::core::result::Result::Ok(Self::{cn}(rt::Wire::decode(r)?)),");
+                    let _ = writeln!(
+                        o,
+                        "                {n} => ::core::result::Result::Ok(Self::{cn}(rt::Wire::decode(r)?)),"
+                    );
                 } else {
-                    let _ = writeln!(o, "                {n} => ::core::result::Result::Ok(Self::{cn}),");
+                    let _ = writeln!(
+                        o,
+                        "                {n} => ::core::result::Result::Ok(Self::{cn}),"
+                    );
                 }
             }
-            let _ = writeln!(o, "                _ => ::core::result::Result::Err(rt::WireError::BadTag),");
+            let _ = writeln!(
+                o,
+                "                _ => ::core::result::Result::Err(rt::WireError::BadTag),"
+            );
             let _ = writeln!(o, "            }}");
             let _ = writeln!(o, "        }}");
             let _ = writeln!(o, "    }}");
         }
         TypeKind::Enum { cases } => {
-            let _ = writeln!(o, "    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]");
+            let _ = writeln!(
+                o,
+                "    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]"
+            );
             let _ = writeln!(o, "    pub enum {name} {{");
             for c in cases {
                 docs(o, "        ", &c.docs);
@@ -259,14 +314,29 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
             }
             let _ = writeln!(o, "    }}");
             let _ = writeln!(o, "    impl {name} {{");
-            let _ = writeln!(o, "        /// Every case in declaration order (the wire value is the position).");
-            let list: Vec<String> = cases.iter().map(|c| format!("Self::{}", names::rust_type(&c.name))).collect();
-            let _ = writeln!(o, "        pub const CASES: &'static [Self] = &[{}];", list.join(", "));
+            let _ = writeln!(
+                o,
+                "        /// Every case in declaration order (the wire value is the position)."
+            );
+            let list: Vec<String> = cases
+                .iter()
+                .map(|c| format!("Self::{}", names::rust_type(&c.name)))
+                .collect();
+            let _ = writeln!(
+                o,
+                "        pub const CASES: &'static [Self] = &[{}];",
+                list.join(", ")
+            );
             let _ = writeln!(o, "        /// The WIT case name.");
             let _ = writeln!(o, "        pub fn as_str(&self) -> &'static str {{");
             let _ = writeln!(o, "            match self {{");
             for c in cases {
-                let _ = writeln!(o, "                Self::{} => {},", names::rust_type(&c.name), names::quote(&c.name));
+                let _ = writeln!(
+                    o,
+                    "                Self::{} => {},",
+                    names::rust_type(&c.name),
+                    names::quote(&c.name)
+                );
             }
             let _ = writeln!(o, "            }}");
             let _ = writeln!(o, "        }}");
@@ -289,23 +359,36 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
             let _ = writeln!(o, "    }}");
         }
         TypeKind::Flags { flags } => {
-            let _ = writeln!(o, "    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]");
+            let _ = writeln!(
+                o,
+                "    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]"
+            );
             let _ = writeln!(o, "    pub struct {name}(pub u64);");
             let _ = writeln!(o, "    impl {name} {{");
             let mut all: u64 = 0;
             for (n, f) in flags.iter().enumerate().take(64) {
                 docs(o, "        ", &f.docs);
-                let _ = writeln!(o, "        pub const {}: {name} = {name}(1u64 << {n});", names::screaming(&f.name));
+                let _ = writeln!(
+                    o,
+                    "        pub const {}: {name} = {name}(1u64 << {n});",
+                    names::screaming(&f.name)
+                );
                 all |= 1u64 << n;
             }
             let _ = writeln!(o, "        /// Every defined bit.");
             let _ = writeln!(o, "        pub const ALL: u64 = {all:#x};");
             let _ = writeln!(o, "        /// True if every bit of `other` is set.");
-            let _ = writeln!(o, "        pub fn contains(self, other: {name}) -> bool {{ self.0 & other.0 == other.0 }}");
+            let _ = writeln!(
+                o,
+                "        pub fn contains(self, other: {name}) -> bool {{ self.0 & other.0 == other.0 }}"
+            );
             let _ = writeln!(o, "    }}");
             let _ = writeln!(o, "    impl rt::Wire for {name} {{");
             let _ = writeln!(o, "        const MIN: usize = 8;");
-            let _ = writeln!(o, "        fn encode(&self, w: &mut rt::Writer) {{ w.u64(self.0); }}");
+            let _ = writeln!(
+                o,
+                "        fn encode(&self, w: &mut rt::Writer) {{ w.u64(self.0); }}"
+            );
             let _ = writeln!(
                 o,
                 "        fn decode(r: &mut rt::Reader<'_>) -> ::core::result::Result<Self, rt::WireError> {{"
@@ -323,7 +406,10 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
             let _ = writeln!(o, "    pub struct {name}(pub rt::Handle);");
             let _ = writeln!(o, "    impl rt::Wire for {name} {{");
             let _ = writeln!(o, "        const MIN: usize = 4;");
-            let _ = writeln!(o, "        fn encode(&self, w: &mut rt::Writer) {{ rt::Wire::encode(&self.0, w); }}");
+            let _ = writeln!(
+                o,
+                "        fn encode(&self, w: &mut rt::Writer) {{ rt::Wire::encode(&self.0, w); }}"
+            );
             let _ = writeln!(
                 o,
                 "        fn decode(r: &mut rt::Reader<'_>) -> ::core::result::Result<Self, rt::WireError> {{ ::core::result::Result::Ok({name}(rt::Wire::decode(r)?)) }}"
@@ -334,7 +420,11 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
                 name: t.name.clone(),
             });
             if host && !methods.is_empty() {
-                let _ = writeln!(o, "    /// Host calls: refused unless the plugin's manifest declares `{}`.", iface.path);
+                let _ = writeln!(
+                    o,
+                    "    /// Host calls: refused unless the plugin's manifest declares `{}`.",
+                    iface.path
+                );
                 let _ = writeln!(o, "    impl {name} {{");
                 for m in methods.iter().filter(|m| matches!(m.kind, FnKind::Method)) {
                     host_method(o, unit, here, iface, t, m);
@@ -345,14 +435,29 @@ fn type_def(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &
     }
 }
 
-fn host_method(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t: &TypeDef, m: &Function) {
+fn host_method(
+    o: &mut String,
+    unit: &Unit<'_>,
+    here: &str,
+    iface: &Interface,
+    t: &TypeDef,
+    m: &Function,
+) {
     docs(o, "        ", &m.docs);
     let func = format!("{}#{}.{}", iface.path, t.name, m.name);
     let mut sig = String::new();
     for p in &m.params {
-        let _ = write!(sig, ", {}: &{}", names::rust_ident(&p.name), rty(unit, here, &p.ty));
+        let _ = write!(
+            sig,
+            ", {}: &{}",
+            names::rust_ident(&p.name),
+            rty(unit, here, &p.ty)
+        );
     }
-    let ret = m.result.as_ref().map_or("()".to_string(), |r| rty(unit, here, r));
+    let ret = m
+        .result
+        .as_ref()
+        .map_or("()".to_string(), |r| rty(unit, here, r));
     let _ = writeln!(o, "        /// Host call `{func}`.");
     let _ = writeln!(
         o,
@@ -362,27 +467,65 @@ fn host_method(o: &mut String, unit: &Unit<'_>, here: &str, iface: &Interface, t
     let _ = writeln!(o, "            let mut w = rt::Writer::new();");
     let _ = writeln!(o, "            rt::Wire::encode(self, &mut w);");
     for p in &m.params {
-        let _ = writeln!(o, "            rt::Wire::encode({}, &mut w);", names::rust_ident(&p.name));
+        let _ = writeln!(
+            o,
+            "            rt::Wire::encode({}, &mut w);",
+            names::rust_ident(&p.name)
+        );
     }
-    let _ = writeln!(o, "            let args = w.finish().map_err(|_| rt::Status::LIMIT)?;");
-    let _ = writeln!(o, "            let out = host.call(ctx, {}, &args)?;", names::quote(&func));
-    let _ = writeln!(o, "            rt::from_bytes::<{ret}>(&out).map_err(|_| rt::Status::INVALID)");
+    let _ = writeln!(
+        o,
+        "            let args = w.finish().map_err(|_| rt::Status::LIMIT)?;"
+    );
+    let _ = writeln!(
+        o,
+        "            let out = host.call(ctx, {}, &args)?;",
+        names::quote(&func)
+    );
+    let _ = writeln!(
+        o,
+        "            rt::from_bytes::<{ret}>(&out).map_err(|_| rt::Status::INVALID)"
+    );
     let _ = writeln!(o, "        }}");
 }
 
-fn service(o: &mut String, unit: &Unit<'_>, api: &Api, here: &str, iface: &Interface) -> Result<(), IdlError> {
+fn service(
+    o: &mut String,
+    unit: &Unit<'_>,
+    api: &Api,
+    here: &str,
+    iface: &Interface,
+) -> Result<(), IdlError> {
     let hash = interface_hash(api, &iface.path)?;
     let funcs = Unit::functions(iface);
     let trait_name = names::rust_type(&iface.name);
     let _ = writeln!(o);
-    let _ = writeln!(o, "    /// The service's schema hash (checked by the plugin host against the pinned IR).");
-    let _ = writeln!(o, "    pub const SCHEMA_HASH: &str = {};", names::quote(&hash));
-    let _ = writeln!(o, "    /// Function names in table order (`fn_index` is the position).");
+    let _ = writeln!(
+        o,
+        "    /// The service's schema hash (checked by the plugin host against the pinned IR)."
+    );
+    let _ = writeln!(
+        o,
+        "    pub const SCHEMA_HASH: &str = {};",
+        names::quote(&hash)
+    );
+    let _ = writeln!(
+        o,
+        "    /// Function names in table order (`fn_index` is the position)."
+    );
     let list: Vec<String> = funcs.iter().map(|f| names::quote(&f.name)).collect();
-    let _ = writeln!(o, "    pub const FUNCTIONS: &[&str] = &[{}];", list.join(", "));
+    let _ = writeln!(
+        o,
+        "    pub const FUNCTIONS: &[&str] = &[{}];",
+        list.join(", ")
+    );
     for (n, f) in funcs.iter().enumerate() {
         let _ = writeln!(o, "    /// `fn_index` of `{}`.", f.name);
-        let _ = writeln!(o, "    pub const FN_{}: u32 = {n};", names::screaming(&f.name));
+        let _ = writeln!(
+            o,
+            "    pub const FN_{}: u32 = {n};",
+            names::screaming(&f.name)
+        );
     }
     let _ = writeln!(o);
     docs(o, "    ", &iface.docs);
@@ -395,7 +538,10 @@ fn service(o: &mut String, unit: &Unit<'_>, api: &Api, here: &str, iface: &Inter
         o,
         "    /// completes the call with `VN_E_INTERNAL`); arguments arrive decoded and host-validated (ADR-0006 §8)."
     );
-    let _ = writeln!(o, "    pub trait {trait_name}: ::core::marker::Send + ::core::marker::Sync + 'static {{");
+    let _ = writeln!(
+        o,
+        "    pub trait {trait_name}: ::core::marker::Send + ::core::marker::Sync + 'static {{"
+    );
     for f in &funcs {
         docs(o, "        ", &f.docs);
         let tags = f.tags.canonical_sorted();
@@ -405,9 +551,17 @@ fn service(o: &mut String, unit: &Unit<'_>, api: &Api, here: &str, iface: &Inter
         }
         let mut sig = String::new();
         for p in &f.params {
-            let _ = write!(sig, ", {}: {}", names::rust_ident(&p.name), rty(unit, here, &p.ty));
+            let _ = write!(
+                sig,
+                ", {}: {}",
+                names::rust_ident(&p.name),
+                rty(unit, here, &p.ty)
+            );
         }
-        let ret = f.result.as_ref().map_or("()".to_string(), |r| rty(unit, here, r));
+        let ret = f
+            .result
+            .as_ref()
+            .map_or("()".to_string(), |r| rty(unit, here, r));
         let _ = writeln!(
             o,
             "        fn {}(&self, ctx: rt::Ctx{sig}, reply: rt::Reply<{ret}>);",
@@ -417,7 +571,10 @@ fn service(o: &mut String, unit: &Unit<'_>, api: &Api, here: &str, iface: &Inter
     let _ = writeln!(o, "    }}");
     let _ = writeln!(o);
     let _ = writeln!(o, "    struct Dispatcher<T>(T);");
-    let _ = writeln!(o, "    impl<T: {trait_name}> rt::Dispatch for Dispatcher<T> {{");
+    let _ = writeln!(
+        o,
+        "    impl<T: {trait_name}> rt::Dispatch for Dispatcher<T> {{"
+    );
     let _ = writeln!(
         o,
         "        fn invoke(&self, fn_index: u32, ctx: rt::Ctx, args: &[u8], done: rt::Completion) -> rt::Status {{"
@@ -434,8 +591,15 @@ fn service(o: &mut String, unit: &Unit<'_>, api: &Api, here: &str, iface: &Inter
                 rty(unit, here, &p.ty)
             );
         }
-        let _ = writeln!(o, "                    if r.finish().is_err() {{ done.cancel(); return rt::Status::INVALID; }}");
-        let args: Vec<String> = f.params.iter().map(|p| names::rust_ident(&p.name)).collect();
+        let _ = writeln!(
+            o,
+            "                    if r.finish().is_err() {{ done.cancel(); return rt::Status::INVALID; }}"
+        );
+        let args: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| names::rust_ident(&p.name))
+            .collect();
         let mut call_args = String::from("ctx");
         for a in &args {
             call_args.push_str(", ");
@@ -449,14 +613,26 @@ fn service(o: &mut String, unit: &Unit<'_>, api: &Api, here: &str, iface: &Inter
         let _ = writeln!(o, "                    rt::Status::OK");
         let _ = writeln!(o, "                }}");
     }
-    let _ = writeln!(o, "                _ => {{ done.cancel(); rt::Status::NOT_FOUND }}");
+    let _ = writeln!(
+        o,
+        "                _ => {{ done.cancel(); rt::Status::NOT_FOUND }}"
+    );
     let _ = writeln!(o, "            }}");
     let _ = writeln!(o, "        }}");
     let _ = writeln!(o, "    }}");
     let _ = writeln!(o);
-    let _ = writeln!(o, "    /// The service table entry for `imp` (pass it to `export_plugin!`'s `init`).");
-    let _ = writeln!(o, "    pub fn service<T: {trait_name}>(imp: T) -> rt::Service {{");
-    let _ = writeln!(o, "        rt::Service::new(IFACE, SCHEMA_HASH, FUNCTIONS, Dispatcher(imp))");
+    let _ = writeln!(
+        o,
+        "    /// The service table entry for `imp` (pass it to `export_plugin!`'s `init`)."
+    );
+    let _ = writeln!(
+        o,
+        "    pub fn service<T: {trait_name}>(imp: T) -> rt::Service {{"
+    );
+    let _ = writeln!(
+        o,
+        "        rt::Service::new(IFACE, SCHEMA_HASH, FUNCTIONS, Dispatcher(imp))"
+    );
     let _ = writeln!(o, "    }}");
     Ok(())
 }

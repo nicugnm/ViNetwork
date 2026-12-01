@@ -66,8 +66,39 @@ pub struct Summary {
     pub resyncs: u64,
     /// Owner records that did not re-encode.
     pub bad_records: u64,
+    /// The transport's token-time and path counters (W3code-2): refused tokens by the time rules, wall-clock steps
+    /// seen, replayed REBINDs, aggregated security events.
+    pub transport: TransportSummary,
     /// Resources and their scripts (M2).
     pub scripts: ScriptSummary,
+}
+
+/// The edge transport's counters a token-clock or path problem shows in (W3code-2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct TransportSummary {
+    /// Connect tokens refused by the time rules (ceiling, restart rule).
+    pub dropped_token_time: u64,
+    /// Connect tokens refused as expired.
+    pub dropped_expired: u64,
+    /// Wall-clock steps against the monotonic clock the gateway saw.
+    pub wall_clock_steps: u64,
+    /// Replayed REBINDs refused.
+    pub rebind_replayed: u64,
+    /// Security events aggregated (rate-limited).
+    pub security_aggregated: u64,
+}
+
+impl TransportSummary {
+    /// From the transport's counters.
+    pub fn of(s: &vn_net::ServerStats) -> Self {
+        Self {
+            dropped_token_time: s.dropped_token_time,
+            dropped_expired: s.dropped_expired,
+            wall_clock_steps: s.wall_clock_steps,
+            rebind_replayed: s.rebind_replayed,
+            security_aggregated: s.security_aggregated,
+        }
+    }
 }
 
 /// Resources and scripts over every executor of the run.
@@ -143,6 +174,7 @@ impl Summary {
             frames: e.frames.load(Ordering::Relaxed),
             resyncs: e.resyncs.load(Ordering::Relaxed),
             bad_records: e.bad_records.load(Ordering::Relaxed),
+            transport: TransportSummary::of(&e.transport()),
             scripts: {
                 let k = c.scripts.counters();
                 let (generation, res) = c.scripts.current();

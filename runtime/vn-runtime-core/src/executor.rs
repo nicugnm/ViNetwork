@@ -625,6 +625,10 @@ pub enum RecoveredArrival {
     /// A live fenced lease names the entity with another active Space: no script saw this copy, and the embedder
     /// must despawn it (contracts P4 "despawns a stale copy").
     Stale,
+    /// The lease authority could not answer for every lease (a failover in progress): no script saw this copy. Keep
+    /// it recovering (it must not act; contracts A4 keeps restored entities RECOVERING) and call
+    /// [`Executor::arrive_recovered`] again later. Running it on a partial view could run a stale copy.
+    Unavailable,
     /// The executor was dropped before the re-check answered.
     Gone,
 }
@@ -727,7 +731,9 @@ impl Executor {
     ///
     /// - the re-check host says the copy may run (no live lease names the entity with another active Space): the hook
     ///   runs on every resource's handlers with the entity and `space` as context → [`RecoveredArrival::Delivered`];
-    /// - it says the copy is stale → no handler runs, [`RecoveredArrival::Stale`]: the embedder despawns the copy.
+    /// - it says the copy is stale → no handler runs, [`RecoveredArrival::Stale`]: the embedder despawns the copy;
+    /// - it cannot answer (the authority does not see every lease yet) → no handler runs,
+    ///   [`RecoveredArrival::Unavailable`]: the embedder keeps the copy recovering and asks again later.
     ///
     /// Without a re-check host the hook is delivered at once (worlds without fenced leases). The future completes when
     /// the authority answers; poll it from the executor's thread (it runs the handlers). A6 restarts of a VM
@@ -745,10 +751,12 @@ impl Executor {
             .map(|r| r.recheck(entity, space));
         let core = self.core.me.clone();
         Box::pin(async move {
-            if let Some(v) = verdict
-                && v.await == RecheckVerdict::Stale
-            {
-                return RecoveredArrival::Stale;
+            if let Some(v) = verdict {
+                match v.await {
+                    RecheckVerdict::MayRun => {}
+                    RecheckVerdict::Stale => return RecoveredArrival::Stale,
+                    RecheckVerdict::Unavailable => return RecoveredArrival::Unavailable,
+                }
             }
             let Some(core) = core.upgrade() else {
                 return RecoveredArrival::Gone;

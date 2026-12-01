@@ -1634,7 +1634,7 @@ impl ConsensusState {
         } else {
             Tick::decode(r)?
         };
-        Ok(Self {
+        let state = Self {
             world,
             nodes,
             last_node,
@@ -1650,7 +1650,57 @@ impl ConsensusState {
             clock_mark,
             publisher: None,
             published_version: None,
-        })
+        };
+        state.check_reachable()?;
+        Ok(state)
+    }
+
+    /// Refuses a decoded state that no sequence of commands can produce (H3secu-1, FZ-12). Snapshots (a Raft
+    /// `InstallSnapshot`, a restored backup image, the state machine's own durable file) bypass
+    /// [`ConsensusState::apply_command`]'s validation, so decode enforces the invariants the commands keep:
+    ///
+    /// - every enrolled node id is ≤ `last_node` (else the next `EnrollNode` reissues an id and overwrites that node);
+    /// - every EntityId block grant is unique and was either issued (≤ `last_block`) or restored below the entity-block
+    ///   floor (else the next `GrantIdBlock` hands a granted block to a second node: duplicate EntityIds);
+    /// - every decision id is ≥ 1 and either issued (≤ `last_decision`) or restored below the decision floor;
+    /// - every held Cell or partition lease (Granted, Revoking) belongs to an enrolled node that is not deny-listed
+    ///   (`DenyNode` expires a node's held leases; nodes are never removed).
+    fn check_reachable(&self) -> Result<(), DecodeError> {
+        let refuse = |what: &'static str| Err(DecodeError::InvalidValue { what });
+        if self.nodes.keys().any(|n| n.get() > self.last_node) {
+            return refuse("node above last_node");
+        }
+        let mut blocks = std::collections::HashSet::with_capacity(self.id_grants.len());
+        for b in &self.id_grants {
+            let i = b.index.get();
+            let issued = self.last_block.is_some_and(|l| i <= l);
+            let restored = i < self.floors.entity_block;
+            if !blocks.insert(i) || !(issued || restored) {
+                return refuse("id grant");
+            }
+        }
+        let decision_ok =
+            |id: u64| id > 0 && (id <= self.last_decision || id < self.floors.decision);
+        if self.decisions.keys().any(|id| !decision_ok(*id)) {
+            return refuse("decision id");
+        }
+        let holder_ok = |state: LeaseState, holder: Option<NodeId>| {
+            !state.is_held()
+                || holder
+                    .and_then(|h| self.nodes.get(&h))
+                    .is_some_and(|n| !n.denied)
+        };
+        if self.cells.values().any(|l| !holder_ok(l.state, l.holder)) {
+            return refuse("held cell without an enrolled, admitted holder");
+        }
+        if self
+            .partitions
+            .iter()
+            .any(|p| !holder_ok(p.state, p.holder))
+        {
+            return refuse("held partition without an enrolled, admitted holder");
+        }
+        Ok(())
     }
 }
 
@@ -1681,3 +1731,133 @@ impl StateMachineCore<CmConfig> for ConsensusState {
 
 /// Encodes a list of decision ids (helper for bounded bus messages).
 pub type DecisionIds = BoundedVec<u64, 4096>;
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use vn_types::Vec3;
+
+    use super::*;
+
+    fn cell_def(cell: u32) -> CellDef {
+        CellDef {
+            key: CellKey {
+                region: RegionId::new(1),
+                layer: LayerIndex::BASE,
+                cell: CellId::new(cell),
+            },
+            auth_space: AuthSpaceId::new(100),
+            bounds: Bounds::new(Vec3::new(0.0, 0.0, -100.0), Vec3::new(256.0, 256.0, 500.0))
+                .unwrap(),
+            dilation_m: 10.0,
+        }
+    }
+
+    /// A world with one worker holding Cell 1 and one EntityId block: a state the commands produce.
+    fn reachable() -> ConsensusState {
+        let mut s = ConsensusState::new();
+        let run = |s: &mut ConsensusState, c: CmCommand| {
+            assert!(
+                !matches!(s.apply_command(&c), CmResponse::Refused(_)),
+                "{c:?} refused"
+            );
+        };
+        run(
+            &mut s,
+            CmCommand::InitWorld {
+                world: WorldId::new(7),
+                t0: UnixMillis::new(1),
+                service_partitions: 4,
+            },
+        );
+        run(
+            &mut s,
+            CmCommand::EnrollNode {
+                roles: RoleSet::single(Role::CellWorker),
+                tick: Tick::new(1),
+            },
+        );
+        let node = *s.nodes.keys().next().unwrap();
+        run(&mut s, CmCommand::DefineCell { def: cell_def(1) });
+        run(
+            &mut s,
+            CmCommand::GrantCell {
+                cell: CellId::new(1),
+                node,
+                expect: LeaseEpoch::ZERO,
+                tick: Tick::new(2),
+            },
+        );
+        run(
+            &mut s,
+            CmCommand::GrantIdBlock {
+                node,
+                tick: Tick::new(3),
+            },
+        );
+        s
+    }
+
+    fn restore(s: &ConsensusState) -> Result<(), StorageError> {
+        let bytes = <ConsensusState as StateMachineCore<CmConfig>>::encode_state(s).unwrap();
+        let mut fresh = ConsensusState::new();
+        <ConsensusState as StateMachineCore<CmConfig>>::restore_state(&mut fresh, &bytes)
+    }
+
+    /// H3secu-1 (FZ-12 reproducers `restore-duplicate-id-grants`, `restore-held-by-unknown-node`,
+    /// `restore-granted-to-denied-node`): a snapshot bypasses `apply_command`, so before the fix it restored states no
+    /// command sequence produces. Each one below would let the next command hand out an id or a lease twice.
+    #[test]
+    fn restore_refuses_states_no_command_sequence_produces() {
+        let ok = reachable();
+        restore(&ok).expect("a reachable state restores");
+
+        // Two grants of one EntityId block (the next GrantIdBlock with no high-water mark reissues it).
+        let mut s = reachable();
+        let first = *s.id_grants.front().unwrap();
+        s.id_grants.push_back(EntityIdBlock {
+            node: NodeId::new(99),
+            ..first
+        });
+        assert!(restore(&s).is_err(), "duplicate id-block grant");
+        // A grant above the high-water mark and not below the restore floor.
+        let mut s = reachable();
+        s.last_block = None;
+        assert!(restore(&s).is_err(), "grant never issued");
+
+        // A held Cell of a node that never enrolled.
+        let mut s = reachable();
+        s.cells.get_mut(&CellId::new(1)).unwrap().holder = Some(NodeId::new(4_000_000));
+        assert!(restore(&s).is_err(), "held cell of an unknown node");
+        // A held Cell of a deny-listed node (DenyNode expires every held lease of the node).
+        let mut s = reachable();
+        let holder = s.cells[&CellId::new(1)].holder.unwrap();
+        s.nodes.get_mut(&holder).unwrap().denied = true;
+        assert!(restore(&s).is_err(), "cell granted to a deny-listed node");
+
+        // A node above last_node (the next EnrollNode reuses its id and overwrites its roles).
+        let mut s = reachable();
+        s.last_node = 0;
+        assert!(restore(&s).is_err(), "node above last_node");
+
+        // A decision id never issued and not below the floor, and decision id 0.
+        let mut s = reachable();
+        let d = DecisionRecord {
+            id: 5,
+            tick: Tick::new(4),
+            kind: DecisionKind::Resolve {
+                entity: EntityId::new(1).unwrap(),
+                epoch: AuthorityEpoch::new(2),
+                winner: CellId::new(1),
+                winner_lease_epoch: LeaseEpoch::new(1),
+            },
+        };
+        s.decisions.insert(5, d);
+        assert!(restore(&s).is_err(), "decision id above last_decision");
+        s.last_decision = 5;
+        restore(&s).expect("an issued decision restores");
+        s.decisions.insert(0, DecisionRecord { id: 0, ..d });
+        assert!(restore(&s).is_err(), "decision id 0");
+    }
+}

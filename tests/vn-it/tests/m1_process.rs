@@ -1081,7 +1081,10 @@ fn session_end(l: &Launch) {
         rejoined.is_ok(),
         "{layout}: one avatar per player after the rejoin: {rejoined:?}"
     );
-    no_safe_mode(&v);
+    // Safe mode is a supervisor state: only the child layout's summary has it.
+    if l.children {
+        no_safe_mode(&v);
+    }
 }
 
 #[test]
@@ -1328,4 +1331,189 @@ fn binary_whole_world_power_cut_loses_no_checkpointed_entity_in_the_child_layout
 #[ignore = "needs the vn-server binary; run with --ignored"]
 fn binary_whole_world_power_cut_loses_no_checkpointed_entity_in_the_dev_layout() {
     restart(&Launch::dev(60), End::PowerCut);
+}
+
+/// How long the ladder test's `fly` clients play: long enough for the 10th counted failure (see [`ladder`]).
+const LADDER_FLEET_S: f64 = 90.0;
+
+/// The `session=` subject of a security or ladder line, in any of the emitters' forms.
+fn session_of(line: &str) -> Option<u64> {
+    for pat in ["session=Some(SessionId(", "session=Some(", "session="] {
+        if let Some(i) = line.find(pat) {
+            let digits: String = line[i + pat.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(s) = digits.parse() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// W3code-5: the movement ladder's temporary revocation and re-grant, end to end with the real edge and real
+/// clients (vn-client-core). 4 `fly` clients (250 m/s against the dev world's 70 m/s movement class) trip the
+/// ladder: each session's ownership is revoked, held and re-granted at the next epoch; the re-grant reaches the
+/// client (its owner updates reach the Cell again: further `val.move_reject` after the re-grant, never a gateway
+/// `D9.owner_only` refusal), and a client that keeps failing is kicked at 10 failures (ADR-0003 §D8). An honest
+/// client revoked by mistake takes the same path; that half needs a client that trips the ladder once and then
+/// behaves (NEEDS in the H1b report: no vn-mockworld scenario does that).
+///
+/// Timing: 5 counted failures (one per 0.5 s episode) revoke; every later counted failure revokes again after a 2 s
+/// hold and a re-grant, and a failure of the re-granted client is counted only once its updates reach the Cell again,
+/// so the 10th failure of the 60 s window, the kick, comes about a minute in (measured ~9 s per cycle on this host).
+fn ladder(l: &Launch) {
+    let layout = if l.children {
+        "child layout"
+    } else {
+        "dev layout"
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let w = start(&dir.path().join("w"), free_udp(), l);
+    let (key, world) = (w.key().unwrap(), w.world_id().unwrap());
+    let r = vn_it::server::fleet(
+        w.addr,
+        key,
+        world,
+        1,
+        4,
+        vn_mockworld::Scenario::Fly,
+        LADDER_FLEET_S,
+    );
+    let log = w.log();
+    let v = stop_clean(w);
+    let r = r.unwrap_or_else(|e| panic!("{layout}: vn-bot fleet: {e}"));
+    let lines: Vec<&str> = log.lines().collect();
+    let regranted: Vec<(usize, u64)> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains("ownership re-granted after the ladder's hold"))
+        .filter_map(|(i, l)| Some((i, session_of(l)?)))
+        .collect();
+    let revoked = lines
+        .iter()
+        .filter(|l| l.contains("val.ownership_revoked") && l.contains("D8."))
+        .count();
+    let owner_only = lines.iter().filter(|l| l.contains("D9.owner_only")).count();
+    // A re-granted session's updates reach the Cell again: a movement reject of that session after its re-grant.
+    let used_after_regrant: Vec<u64> = regranted
+        .iter()
+        .filter(|(i, s)| {
+            lines[*i..]
+                .iter()
+                .any(|l| l.contains("val.move_reject") && session_of(l) == Some(*s))
+        })
+        .map(|(_, s)| *s)
+        .collect();
+    let kicks = lines.iter().filter(|l| l.contains("val.kick")).count();
+    eprintln!(
+        "ladder ({layout}): {} revocations by the movement rules, {} re-grants {:?}, sessions whose updates reached \
+         the Cell after the re-grant {used_after_regrant:?}, {owner_only} gateway D9.owner_only refusals, {kicks} \
+         val.kick events; fleet connected {} in session at end {} ended {:?}",
+        revoked,
+        regranted.len(),
+        regranted.iter().map(|(_, s)| s).collect::<Vec<_>>(),
+        r.connected,
+        r.in_session_at_end,
+        r.ended.0
+    );
+    assert_eq!(r.connected, 4, "{layout}: {}", r.to_text());
+    assert!(revoked >= 1, "{layout}: the ladder never revoked ownership");
+    assert!(
+        !regranted.is_empty(),
+        "{layout}: no revoked ownership was re-granted after the hold"
+    );
+    assert!(
+        !used_after_regrant.is_empty(),
+        "{layout}: after the re-grant no client's owner update reached its Cell again (W3code-5)"
+    );
+    assert_eq!(
+        owner_only, 0,
+        "{layout}: the gateway refused owner updates of re-granted sessions as D9.owner_only (W3code-5)"
+    );
+    assert!(
+        kicks >= 1 && r.ended.0.get("kicked").copied().unwrap_or(0) >= 1,
+        "{layout}: clients that keep failing were never kicked at 10 failures: {kicks} val.kick, ended {:?}",
+        r.ended.0
+    );
+    if l.children {
+        no_safe_mode(&v);
+    }
+}
+
+#[test]
+#[ignore = "needs the vn-server binary (production child layout); run with --ignored"]
+fn binary_ladder_regrant_reaches_the_client_and_repeat_offenders_are_kicked_in_the_child_layout() {
+    ladder(&Launch::children(150));
+}
+
+#[test]
+#[ignore = "needs the vn-server binary; run with --ignored"]
+fn binary_ladder_regrant_reaches_the_client_and_repeat_offenders_are_kicked_in_the_dev_layout() {
+    ladder(&Launch::dev(150));
+}
+
+/// W3code-2 at the edge: a client joining more than 90 s after the edge started is admitted. The edge checks connect
+/// tokens against the system wall clock at every request (`vn_net::WallClock::System`); the old code anchored a Unix
+/// clock once at start and advanced it monotonically, so on a host whose wall clock steps (this project's WSL2 host:
+/// about +0.5–1.8 s every ~31 s) every fresh token was refused about a minute into a world's life. The transport's
+/// token-time counters are exported (the one-process summary's `transport`, the edge's stop line).
+fn late_join(l: &Launch) {
+    let layout = if l.children {
+        "child layout"
+    } else {
+        "dev layout"
+    };
+    let drift = WallDrift::start();
+    let dir = tempfile::tempdir().unwrap();
+    let w = start(&dir.path().join("w"), free_udp(), l);
+    std::thread::sleep(Duration::from_secs(95));
+    let r = w.fleet(1, 2, 5.0);
+    let log_file = w.log_file.clone();
+    let v = stop_clean(w);
+    // The edge logs its counters when it stops: read the whole log after the stop (the relay thread drains last).
+    std::thread::sleep(Duration::from_millis(500));
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    let r = r.unwrap_or_else(|e| panic!("{layout}: vn-bot fleet: {e}"));
+    eprintln!(
+        "late join ({layout}): wall clock drift over the run {} ms; connected {} in session {}; transport {}",
+        drift.ms(),
+        r.connected,
+        r.in_session_at_end,
+        v["transport"]
+    );
+    assert_eq!(
+        (r.connected, r.in_session_at_end),
+        (2, 2),
+        "{layout}: clients joining 95 s after the edge started were not admitted (W3code-2): {}",
+        r.to_text()
+    );
+    if l.children {
+        assert!(
+            log.lines()
+                .any(|l| l.contains("edge stopped") && l.contains("dropped_token_time")),
+            "{layout}: the edge's stop line does not export the transport's token-time counters"
+        );
+    } else {
+        assert_eq!(
+            v["transport"]["dropped_token_time"].as_u64(),
+            Some(0),
+            "{layout}: {}",
+            v["transport"]
+        );
+        assert!(v["transport"]["wall_clock_steps"].is_u64(), "{v:#}");
+    }
+}
+
+#[test]
+#[ignore = "needs the vn-server binary (production child layout); run with --ignored"]
+fn binary_a_client_joining_95_s_after_the_edge_started_is_admitted_in_the_child_layout() {
+    late_join(&Launch::children(150));
+}
+
+#[test]
+#[ignore = "needs the vn-server binary; run with --ignored"]
+fn binary_a_client_joining_95_s_after_the_edge_started_is_admitted_in_the_dev_layout() {
+    late_join(&Launch::dev(150));
 }
