@@ -28,7 +28,12 @@
 (* bus::walk, vn_cell_worker::cell).                                          *)
 (*                                                                            *)
 (* Every Fix* constant is FALSE for "the design as written" and TRUE for the  *)
-(* proposed fix of the finding it names (see models/*.cfg).                   *)
+(* proposed fix of the finding it names (see models/*.cfg and README.md). No  *)
+(* proposed fix is in the ADRs or contracts yet.                              *)
+(*                                                                            *)
+(* Ghost variables (legit, gone, cancelled, flags, offers, commits) exist     *)
+(* only to state the invariants; no protocol step reads them except as "a     *)
+(* valid signature exists" (offers, commits, resolves, decs).                 *)
 (******************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
@@ -64,8 +69,12 @@ CONSTANTS
     FixClaim,       \* H6-5: the fetch carries the claimant; a Holder answer is refuted by a successor's proof
     FixEvidence,    \* H6-7: in the sweep and at cold start a bare (uncommitted) Offer is no pair evidence
                     \*       against the source's own record or ACTIVE state at the same epoch
-    FixSweepCAS     \* hardening (no design counterexample needed it so far): a winner activates only after
+    FixSweepCAS,    \* hardening (no design counterexample needed it so far): a winner activates only after
                     \*       every loser dropped e, and only if it is still in the state it reported
+    FixSweepEvidence \* H6-9: a sweep / cold-start candidate counts only if its evidence verifies against the
+                    \*       rest of the sweep: a claim resting on an Offer needs the source's Commit or the
+                    \*       source's own evidence showing that exact Offer outstanding; a live Offer copy needs
+                    \*       its source's inbound proof at that epoch
     \* (H6-6 is LeaseAddressed = FALSE; H6-8, equivocation, has no fix in the model: see b6_equivocation.)
 
 ASSUME Byz \in Cells \cup {NoCell}
@@ -127,18 +136,19 @@ VARIABLES
     nextId,     \* next cm decision id
     legit,      \* ghost: <<epoch, cell, lease>> legitimately established holders
     gone,       \* ghost: <<epoch, cell, lease>> holders that legitimately gave e away
+    cancelled,  \* ghost: honest Offers whose source took e back (Refused, or re-activated by a Resolve)
     flags,      \* ghost: [equiv, badcert, byzwin] (equivocation seen; stale cm certificate; Byzantine evidence won)
     crashes,    \* worker crashes so far
     worlds      \* whole-world crashes so far
 
 vars == <<alive, lease, phase, st, ep, inb, lin, out, otl, natt, fwd, rtj, rin, view, fetch, seen,
           chan, ann, walk, recs, ckpt, sweep, sres, offers, commits, resolves, decs, nextId,
-          legit, gone, flags, crashes, worlds>>
+          legit, gone, cancelled, flags, crashes, worlds>>
 
 cellVars == <<st, ep, inb, lin, out, otl, natt, fwd, rtj, rin>>
 obsVars  == <<view, fetch, seen>>
 cmVars   == <<alive, lease, phase, sweep, sres, resolves, decs, nextId, crashes, worlds>>
-ghost    == <<offers, commits, legit, gone, flags>>
+ghost    == <<offers, commits, legit, gone, cancelled, flags>>
 
 (* ------------------------------------------------------------------------ *)
 (* Helpers                                                                   *)
@@ -261,6 +271,7 @@ Init ==
     /\ nextId   = 1
     /\ legit    = {<<0, C0, 1>>}
     /\ gone     = {}
+    /\ cancelled = {}
     /\ flags    = [equiv |-> FALSE, badcert |-> FALSE, byzwin |-> FALSE]
     /\ crashes  = 0
     /\ worlds   = 0
@@ -290,7 +301,8 @@ StartOffer(a, b) ==
     /\ CanOffer(a, b)
     /\ OfferOut(a, b, [k |-> ep[a], src |-> a, sl |-> lease[a], tgt |-> b, dec |-> 0,
                        n |-> IF FixAttempt THEN natt[a] + 1 ELSE 0])
-    /\ UNCHANGED <<ep, inb, lin, fwd, rin, obsVars, ann, walk, recs, ckpt, cmVars, commits, legit, gone, flags>>
+    /\ UNCHANGED <<ep, inb, lin, fwd, rin, obsVars, ann, walk, recs, ckpt, cmVars, commits, legit, gone, cancelled,
+                   flags>>
 
 \* A discontinuous move (teleport / PlaceDecision): the cm signs a decision for e into b (it records the
 \* source, its lease and k too; the design's receivers check only (entity, target)).
@@ -302,7 +314,7 @@ StartTeleport(a, b) ==
     /\ OfferOut(a, b, [k |-> ep[a], src |-> a, sl |-> lease[a], tgt |-> b, dec |-> nextId,
                        n |-> IF FixAttempt THEN natt[a] + 1 ELSE 0])
     /\ UNCHANGED <<ep, inb, lin, fwd, rin, obsVars, ann, walk, recs, ckpt, alive, lease, phase, sweep, sres,
-                   resolves, crashes, worlds, commits, legit, gone, flags>>
+                   resolves, crashes, worlds, commits, legit, gone, cancelled, flags>>
 
 \* B's admission (A3: an Offer counts only from e's current authority in B's verified view; geometry and
 \* deferred admission are the nondeterministic choice between this and Refused).
@@ -355,7 +367,7 @@ RecvOffer(a, b) ==
                                   ![<<b, a>>] = Append(@, Msg("refused", AnsId(m.o), m.o.k, lease[b], {}, m.fl))]
           /\ fetch' = [fetch EXCEPT ![b] = @ \/ (WithFetch /\ ~view[b].known)]
           /\ UNCHANGED <<cellVars, view, seen, ann, legit, gone, flags>>
-    /\ UNCHANGED <<cmVars, walk, recs, ckpt, offers, commits>>
+    /\ UNCHANGED <<cmVars, walk, recs, ckpt, offers, commits, cancelled>>
 
 \* A receives Accept{k+1} or Have{k+1} from its target: OFFERING -> ABSENT, forwarding entry.
 \* FixCommit: A signs a Commit over the accepted Offer and sends it to B.
@@ -383,7 +395,7 @@ RecvAccept(b, a) ==
             /\ UNCHANGED <<ep, inb, lin, otl, natt, rtj, rin>>
        ELSE /\ chan' = [chan EXCEPT ![<<b, a>>] = rest]
             /\ UNCHANGED <<cellVars, view, commits, legit, gone>>
-    /\ UNCHANGED <<cmVars, fetch, seen, ann, walk, recs, ckpt, offers, flags>>
+    /\ UNCHANGED <<cmVars, fetch, seen, ann, walk, recs, ckpt, offers, cancelled, flags>>
 
 \* FixCommit only: B receives the source's Commit and announces with it as the link.
 RecvCommit(a, b) ==
@@ -410,8 +422,10 @@ RecvRefused(b, a) ==
           THEN /\ st'  = [st EXCEPT ![a] = "active"]
                /\ rtj' = [rtj EXCEPT ![a] = @ \ {out[a]}]
                /\ out' = [out EXCEPT ![a] = NoOffer]
-          ELSE UNCHANGED <<st, rtj, out>>
-    /\ UNCHANGED <<cmVars, ep, inb, lin, otl, natt, fwd, rin, obsVars, ann, walk, recs, ckpt, ghost>>
+               /\ cancelled' = cancelled \cup {out[a]}
+          ELSE UNCHANGED <<st, rtj, out, cancelled>>
+    /\ UNCHANGED <<cmVars, ep, inb, lin, otl, natt, fwd, rin, obsVars, ann, walk, recs, ckpt,
+                   offers, commits, legit, gone, flags>>
 
 \* 500 ms without an answer: Query{k} on the same ordered link (repeatable; stands in for the 1 s
 \* escalation too, which ends the same way between live Cells).
@@ -575,7 +589,7 @@ WalkStep(r) ==
                                     hops |-> w.hops + 1]]
                       /\ UNCHANGED <<recs, flags>>
             [] OTHER -> Fallback(r, w)
-    /\ UNCHANGED <<cmVars, cellVars, obsVars, chan, ann, ckpt, offers, commits, legit, gone>>
+    /\ UNCHANGED <<cmVars, cellVars, obsVars, chan, ann, ckpt, offers, commits, legit, gone, cancelled>>
 
 \* AuthorityRecord: accepted only as the answer to r's own fetch, holder lease current, not behind.
 RecvRec(r) ==
@@ -691,8 +705,19 @@ ByzReports(F) ==
              o \in {o2 \in offers : o2.tgt = Byz /\ o2.k < MaxEpoch}, l \in ByzLin}
     \cup {{Cand(Byz, TRUE, "active", R.ep, ResL(R), NoOffer, l, TRUE)} :
              R \in {R2 \in resolves : R2.w = Byz}, l \in ByzLin}
-    \cup {{Cand(Byz, TRUE, "copy", o.k, FreshL, o, l, TRUE)} :
-             o \in {o2 \in ByzOwn : o2.tgt \in F}, l \in ByzLin}
+    \cup (IF FixSweepEvidence
+          \* H6-9: a live copy carries its source's proof of holding e at that epoch (an Offer to it at k - 1 or
+          \* a Resolve naming it), like C6 already demands of batch copies
+          THEN {{Cand(Byz, TRUE, "copy", p[1].k, OfferL(p[2]), p[1], l, TRUE)} :
+                   p \in {q \in {o3 \in ByzOwn : o3.tgt \in F} \X {o4 \in offers : o4.tgt = Byz} :
+                            q[2].k + 1 = q[1].k},
+                   l \in ByzLin}
+               \cup {{Cand(Byz, TRUE, "copy", p[1].k, ResL(p[2]), p[1], l, TRUE)} :
+                   p \in {q \in {o3 \in ByzOwn : o3.tgt \in F} \X {R2 \in resolves : R2.w = Byz} :
+                            q[2].ep = q[1].k},
+                   l \in ByzLin}
+          ELSE {{Cand(Byz, TRUE, "copy", o.k, FreshL, o, l, TRUE)} :
+                   o \in {o2 \in ByzOwn : o2.tgt \in F}, l \in ByzLin})
 
 Report(c) ==
     /\ sweep.on /\ ~sweep.cold
@@ -770,33 +795,56 @@ Snap(c) == [st |-> st[c], ep |-> ep[c], out |-> out[c]]
 \* The Byzantine node legitimately held e at some point (Byz-named legit triples).
 ByzHeldLegit == \E t \in legit : t[2] = Byz /\ t[3] = ByzLease
 
-\* A winning Byzantine claim that rests on an Offer to it which its source still shows outstanding (live:
-\* OFFERING it; fenced: its newest batch carries the copy) is indistinguishable from an honest arrival and
-\* gives the Byzantine node nothing the Offer did not already give it.
+\* A winning Byzantine claim that rests on an honest Offer to it that its source never took back (no Refused,
+\* no Resolve re-activating the source) is indistinguishable from an honest arrival: an honest target in the
+\* same position wins the same way, so it gives the Byzantine node nothing the Offer did not already give it.
+\* (An earlier revision required the source's committed batch to carry the copy; that flagged the benign
+\* "target checkpointed, source crashed before its next batch" case as a Byzantine win.)
+\* A take-back counts only where the decider can see it: the source is live (it reports ACTIVE), or the source's
+\* committed batch no longer carries the copy. A Refused that the source received but never checkpointed before
+\* it died is invisible to the sweep and the cold start; the outcome then equals an honest acceptance (a <= C
+\* rollback of the source's activity), which the design accepts.
 PendingToByz(best, F) ==
-    LET Pend(o) == /\ o.tgt = Byz /\ o.src \in Cells
-                   /\ IF o.src \notin F /\ Up(o.src) THEN st[o.src] = "offering" /\ out[o.src] = o
-                      ELSE o \in ckpt[o.src].copies
+    LET TookBack(o) == o \in cancelled /\ (o.src \notin F \/ o \notin ckpt[o.src].copies)
+        \* any open attempt of the same (source, k) to the Byzantine node would give it the same result
+        Open(o)     == /\ o.tgt = Byz
+                       /\ \E o2 \in offers : o2.tgt = Byz /\ o2.src = o.src /\ o2.k = o.k /\ ~TookBack(o2)
     IN IF best.kind = "copy" /\ best.offer.src = Byz
-       \* its own Offer copy at k': backed by a pending Offer to it at k' - 1 (C6 validates the copy's link)
-       THEN \E o \in offers : o.k + 1 = best.ep /\ Pend(o)
-       ELSE Pend(IF best.kind = "copy" THEN best.offer ELSE best.inb.o)
+       \* its own Offer copy at k': an honest Z holding an open Offer at k could hand e on at k + 1, so a copy
+       \* at any k' <= k + 1 gives it nothing more (the Resolve epoch is max over all evidence + 2 anyway)
+       THEN \E o \in offers : best.ep <= o.k + 1 /\ Open(o)
+       ELSE Open(IF best.kind = "copy" THEN best.offer ELSE best.inb.o)
 
 \* Ghost for NoByzantineWin: Byzantine evidence decided a sweep without a legitimate basis.
 ByzWinIllegit(best, F) == best.byz /\ ~ByzHeldLegit /\ ~PendingToByz(best, F)
 
+\* FixSweepEvidence (H6-9): a candidate whose holding rests on an Offer o (its inbound link) counts only if the
+\* source committed o, or the source's own evidence in this sweep still shows exactly o outstanding (its OFFERING
+\* report or an Offer copy of o, live or in its batch). An Offer the source took back (it reports ACTIVE, or its
+\* newer batch has its record and no copy of o) proves nothing. Honest copies are assumed to carry their valid
+\* inbound proof (the model does not store it), so only copies with an Offer link are checked here.
+ValidCand(c, all) ==
+    \/ ~FixSweepEvidence
+    \/ c.inb.t \notin {"offer", "dec"}
+    \/ c.kind = "passed"
+    \/ Committed(c.inb.o)
+    \/ \E s \in all : s.holder = c.inb.o.src /\ s.kind \in {"copy", "offering"} /\ s.offer = c.inb.o
+
 \* All live workers reported: decide, sign the Resolve, send results. max_seen: the cm's own Resolves.
+\* Candidates that fail ValidCand are dropped (a pair-rule security event in the design's terms).
 SweepDecide ==
     /\ sweep.on
     /\ \A c \in Cells : (Up(c) /\ c \notin sweep.F) => c \in sweep.reported \/ sweep.cold
     /\ LET F     == sweep.F
-           cands == sweep.reports \cup BatchCands(F)
+           all   == sweep.reports \cup BatchCands(F)
+           cands == {c \in all : ValidCand(c, all)}
            H     == Holders(cands, F)
-           maxv  == Max({c.ep : c \in cands} \cup {R2.ep : R2 \in resolves} \cup {0})
+           maxv  == Max({c.ep : c \in all} \cup {R2.ep : R2 \in resolves} \cup {0})
        IN \E best \in (IF H = {} THEN {NoBest} ELSE Top(H)) :
           LET win    == IF H = {} THEN NoCell ELSE IntoCell(best, F)
               res    == H # {} /\ NeedsResolve(best, H, F)
-              losers == {c.holder : c \in {c2 \in cands : IsLoser(c2, F) /\ c2.holder # win}}
+              \* over all candidates: a live holder whose claim was dropped as invalid must still drop e
+              losers == {c.holder : c \in {c2 \in all : IsLoser(c2, F) /\ c2.holder # win}}
               R      == [ep |-> maxv + 2, w |-> win, wl |-> IF win = NoCell THEN 0 ELSE lease[win],
                          id |-> nextId]
               was    == IF win \in F \/ win = NoCell THEN [st |-> "none", ep |-> 0, out |-> NoOffer]
@@ -805,7 +853,11 @@ SweepDecide ==
           /\ (res => (R.ep <= MaxEpoch /\ nextId <= MaxIds))
           /\ resolves' = IF res THEN resolves \cup {R} ELSE resolves
           /\ nextId'   = IF res THEN nextId + 1 ELSE nextId
-          /\ legit'    = IF res THEN legit \cup {<<R.ep, win, R.wl>>} ELSE legit
+          \* A sweep decision establishes its winner like a Resolve does, also when it keeps a live holder
+          \* without one (whether the decision was justified is NoByzantineWin's question, not legit's).
+          /\ legit'    = IF res THEN legit \cup {<<R.ep, win, R.wl>>}
+                         ELSE IF H # {} /\ win # NoCell THEN legit \cup {<<best.ep, win, lease[win]>>}
+                         ELSE legit
           /\ flags'    = IF ByzWinIllegit(best, F) THEN [flags EXCEPT !.byzwin = TRUE] ELSE flags
           /\ sres' = [c \in Cells |->
                         sres[c] \o
@@ -818,7 +870,7 @@ SweepDecide ==
                               ELSE <<>>)]
           /\ sweep' = [on |-> FALSE, F |-> {}, reports |-> {}, reported |-> {}, cold |-> FALSE]
     /\ UNCHANGED <<alive, lease, phase, decs, crashes, worlds, cellVars, obsVars, chan, ann, walk, recs,
-                   ckpt, offers, commits, gone>>
+                   ckpt, offers, commits, gone, cancelled>>
 
 \* FixSweepCAS: an Activate applies only if the Cell is still as reported (a live winner that has since
 \* handed e on, or re-activated, ignores it and the cm re-sweeps on the next escalation).
@@ -851,19 +903,20 @@ ApplySweep(c) ==
                       /\ view' = [view EXCEPT ![c] = [known |-> TRUE, ep |-> a.r.ep, h |-> c, hl |-> lease[c]]]
                       /\ Announce(c, a.r.ep, NoCell, ResL(a.r))
                       /\ phase' = [phase EXCEPT ![c] = "normal"]
+                      /\ cancelled' = IF out[c] # NoOffer THEN cancelled \cup {out[c]} ELSE cancelled
                       /\ UNCHANGED <<otl, natt, fwd, rin>>
-                 ELSE UNCHANGED <<cellVars, view, ann, phase>>
+                 ELSE UNCHANGED <<cellVars, view, ann, phase, cancelled>>
             [] a.kind = "drop" ->
                  /\ IF st[c] # "none" /\ ep[c] <= a.upto
                     THEN /\ st'  = [st EXCEPT ![c] = "none"]
                          /\ out' = [out EXCEPT ![c] = NoOffer]
                     ELSE UNCHANGED <<st, out>>
-                 /\ UNCHANGED <<ep, inb, lin, otl, natt, fwd, rtj, rin, view, ann, phase>>
+                 /\ UNCHANGED <<ep, inb, lin, otl, natt, fwd, rtj, rin, view, ann, phase, cancelled>>
             [] OTHER ->  \* "ready": a replacement leaves RECOVERING
                  /\ phase' = [phase EXCEPT ![c] = "normal"]
-                 /\ UNCHANGED <<cellVars, view, ann>>
+                 /\ UNCHANGED <<cellVars, view, ann, cancelled>>
     /\ UNCHANGED <<alive, lease, sweep, resolves, decs, nextId, crashes, worlds, fetch, seen, chan, walk,
-                   recs, ckpt, ghost>>
+                   recs, ckpt, offers, commits, legit, gone, flags>>
 
 (* ======================================================================== *)
 (* Whole-world crash and cold start (C5, C6; ADR-0008 D4)                     *)
@@ -932,7 +985,7 @@ ByzOffer(b) ==
         /\ AcceptOffer(b, m)
         /\ Announce(b, k + 1, Byz, OfferL(o))
         /\ chan' = [chan EXCEPT ![<<b, Byz>>] = Append(@, Msg("accept", AnsId(o), k + 1, lease[b], {}, ByzLease))]
-    /\ UNCHANGED <<cmVars, out, otl, natt, fwd, rtj, fetch, seen, walk, recs, ckpt, offers, commits>>
+    /\ UNCHANGED <<cmVars, out, otl, natt, fwd, rtj, fetch, seen, walk, recs, ckpt, offers, commits, cancelled>>
 
 \* Answers it sends to an honest source about that source's Offer: Accept/Have or Refused (or silence).
 ByzReply(a) ==
@@ -1011,14 +1064,32 @@ NoDuplicateAuthority ==
 \* exists only if the Byzantine node provably signed two accepted Offers for the same (e, k, lease).
 NoDuplicateUnlessEquivocation == NoDuplicateAuthority \/ flags.equiv
 
-\* "Observers accept only legitimate transfers": every verified record an honest receiver holds names an
-\* (epoch, Cell, lease) that an honest acceptance, a source's received Accept or a cm Resolve established.
-ObserversAcceptOnlyLegitimate ==
-    \A r \in Receivers : (Observer(r) /\ view[r].known) => <<view[r].ep, view[r].h, view[r].hl>> \in legit
+\* An honest live source is still OFFERING e to t[2] at epoch t[1] - 1, addressed to t[2]'s lease t[3]. The
+\* target may still accept; an observer that already follows it is early, not wrong (ADR-0003 D7: B announces in
+\* delta(n+1) while its Accept is still travelling to A). Once the source takes e back (Refused, Resolve) the
+\* window closes and an observer still following the target is following a holder that never was one.
+PendingTo(t) ==
+    \E c \in Cells : /\ HonestCell(c) /\ Up(c) /\ st[c] = "offering"
+                     /\ out[c].tgt = t[2] /\ out[c].k + 1 = t[1] /\ otl[c] = t[3]
+LegitOrPending(t) == t \in legit \/ PendingTo(t)
 
-\* A3: "no sender can inflate a receiver's epoch".
-MaxLegitEpoch == Max({t[1] : t \in legit})
+\* "Observers accept only legitimate transfers": every verified record an honest receiver holds names an
+\* (epoch, Cell, lease) that an honest acceptance, a source's received Accept or a cm Resolve established,
+\* or one an honest source is still offering to.
+ObserversAcceptOnlyLegitimate ==
+    \A r \in Receivers : (Observer(r) /\ view[r].known) => LegitOrPending(<<view[r].ep, view[r].h, view[r].hl>>)
+
+\* A3: "no sender can inflate a receiver's epoch" beyond any epoch the protocol legitimately reached or offered.
+MaxLegitEpoch == Max({t[1] : t \in legit} \cup {out[c].k + 1 : c \in {c2 \in Cells : st[c2] = "offering"}})
 NoEpochInflation == \A r \in Receivers : Observer(r) => view[r].ep <= MaxLegitEpoch
+
+\* RES-18 / A3 bound, as the contracts state it: "a single Byzantine holder cannot capture, in an honest
+\* receiver's view, an entity it never held". An honest observer follows the Byzantine node only if it legitimately
+\* held e at some point, or an honest source is still offering e to it at that epoch.
+NoCaptureOfUnheldEntity ==
+    \A r \in Receivers :
+        (Observer(r) /\ view[r].known /\ Byz # NoCell /\ view[r].h = Byz /\ view[r].hl = ByzLease)
+            => (ByzHeldLegit \/ PendingTo(<<view[r].ep, Byz, ByzLease>>))
 
 \* A3 liveness claim ("an honest observer converges once the cm answers its fetch"), as a safety proxy:
 \* the cm never certifies the Byzantine node as holder at an epoch it has already given away.
