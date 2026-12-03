@@ -5,7 +5,7 @@
       "name": "vn:types",
       "namespace": "vn",
       "short": "types",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Types every side shares. No money or item type exists in any vn:* package (contracts F2, D11).",
       "framework": true,
       "external": false,
@@ -812,8 +812,8 @@
       "name": "vn:runtime",
       "namespace": "vn",
       "short": "runtime",
-      "version": "0.1.1",
-      "docs": "Logging, time, call ids and durable keys, resource config and the resource lifecycle hooks.",
+      "version": "0.2.0",
+      "docs": "Logging, time, call ids and durable keys, resource config, the resource lifecycle hooks and command registration.",
       "framework": true,
       "external": false,
       "interfaces": [
@@ -1629,10 +1629,10 @@
         {
           "name": "commands",
           "path": "vn:runtime/commands",
-          "docs": "Command registration on every side (`commands.register(name, { permission, help, console })`). Commands are owner\npolicy, not management RBAC, so they belong to the script runtime (ADR-0006 revision 4.2 §11, ADR-0007 delta 16).\nThis is the new home of `vn:mgmt/commands`, unchanged: the side worlds switch to it when the train moves to 0.2.0;\nuntil then it is unstable and no world imports it.",
+          "docs": "Command registration on every side (`commands.register(name, { permission, help, console })`). Commands are owner\npolicy, not management RBAC, so they belong to the script runtime (ADR-0006 revision 4.2 §11, ADR-0007 delta 16).\nTrain 0.2.0 moved it here unchanged from `vn:mgmt/commands` (0.1.x); `vn:mgmt` is reserved for the management\ncatalogue (`sdk/mgmt`, its own train), which no script world may import.",
           "gate": {
-            "gate": "unstable",
-            "feature": "vn-runtime-commands"
+            "gate": "stable",
+            "since": "0.2.0"
           },
           "uses": [
             {
@@ -1660,8 +1660,8 @@
                 }
               ],
               "gate": {
-                "gate": "unstable",
-                "feature": "vn-runtime-commands"
+                "gate": "stable",
+                "since": "0.2.0"
               },
               "kind": {
                 "kind": "alias",
@@ -1678,8 +1678,8 @@
                 }
               ],
               "gate": {
-                "gate": "unstable",
-                "feature": "vn-runtime-commands"
+                "gate": "stable",
+                "since": "0.2.0"
               },
               "kind": {
                 "kind": "record",
@@ -1740,8 +1740,8 @@
                 }
               ],
               "gate": {
-                "gate": "unstable",
-                "feature": "vn-runtime-commands"
+                "gate": "stable",
+                "since": "0.2.0"
               },
               "params": [
                 {
@@ -1783,15 +1783,21 @@
                 }
               }
             }
-          ]
+          ],
+          "sides": [
+            "client",
+            "service",
+            "sim"
+          ],
+          "role": "import"
         },
         {
           "name": "commands-dispatch",
           "path": "vn:runtime/commands-dispatch",
           "docs": "Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).",
           "gate": {
-            "gate": "unstable",
-            "feature": "vn-runtime-commands"
+            "gate": "stable",
+            "since": "0.2.0"
           },
           "uses": [
             {
@@ -1806,8 +1812,8 @@
             {
               "name": "invocation",
               "gate": {
-                "gate": "unstable",
-                "feature": "vn-runtime-commands"
+                "gate": "stable",
+                "since": "0.2.0"
               },
               "kind": {
                 "kind": "record",
@@ -1849,8 +1855,8 @@
             {
               "name": "on-command",
               "gate": {
-                "gate": "unstable",
-                "feature": "vn-runtime-commands"
+                "gate": "stable",
+                "since": "0.2.0"
               },
               "params": [
                 {
@@ -1865,7 +1871,13 @@
                 }
               ]
             }
-          ]
+          ],
+          "sides": [
+            "client",
+            "service",
+            "sim"
+          ],
+          "role": "export"
         }
       ],
       "worlds": []
@@ -1874,7 +1886,7 @@
       "name": "vn:events",
       "namespace": "vn",
       "short": "events",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Typed events. Payloads are declared records (`Schema<T>`); the host validates them against the\nschema (C§5.13) before any handler runs. Validation is not authorization (SR6).",
       "framework": true,
       "external": false,
@@ -2242,7 +2254,7 @@
       "name": "vn:net",
       "namespace": "vn",
       "short": "net",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Typed network events. Schemas are resource records tagged `@vn net-event dir=...`; client->*\nevents carry rate, burst, size and value limits that gateways enforce before routing (C§5.13).",
       "framework": true,
       "external": false,
@@ -2966,7 +2978,7 @@
       "name": "vn:entities",
       "namespace": "vn",
       "short": "entities",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Networked entities and their declared components. Entity state lives only in components\n(SR2); writes need authority (SR4, `NotAuthorityError`). No gameplay types: models are opaque\nadapter names ([UNKNOWN] for GTA VI, Q-005).",
       "framework": true,
       "external": false,
@@ -4932,7 +4944,7 @@
       "name": "vn:timers",
       "namespace": "vn",
       "short": "timers",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Executor-local timers (dropped on any move, reload or VM taint) and named entity timers that\nmigrate with the entity and survive handoffs, Space changes, reloads and VM restarts (SR7).\n`vn.sleep(ms)` in the prelude is built on `after`.",
       "framework": true,
       "external": false,
@@ -5481,7 +5493,7 @@
       "name": "vn:state",
       "namespace": "vn",
       "short": "state",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Replicated key/value state on a Space, Region or the world, typed by records tagged\n`@vn state scope=... max-bytes=...`. Last committed value wins; a crash may lose <= C = 5 s\n(C§5.2). Not a ledger (contracts F6). Entity-scoped state is components (`vn:entities`).",
       "framework": true,
       "external": false,
@@ -6358,7 +6370,7 @@
       "name": "vn:services",
       "namespace": "vn",
       "short": "services",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Cross-resource calls. Generated modules (`@gen/<resource>`, `@plugin/<id>`) wrap these raw\ncalls with the callee's typed signatures; scripts normally never call them directly.\nEvery call carries a `caller-context` the callee cannot forge (P6).",
       "framework": true,
       "external": false,
@@ -6492,6 +6504,10 @@
                   },
                   {
                     "name": "receipt-rejected"
+                  },
+                  {
+                    "name": "duplicate",
+                    "docs": "The call's owner idempotency key (`opts.idem`, e.g. `vn.durableKey(...)`) was already used within its\nhorizon: the effect may have happened, so the call did not run again (P3). Final: do not retry."
                   }
                 ]
               }
@@ -7340,7 +7356,7 @@
       "name": "vn:client",
       "namespace": "vn",
       "short": "client",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Client-side storage. Game input, HUD and natives come from the adapter's natives package\n(`vn:game-<adapter>@<build>`, ADR-0006 §7, [UNKNOWN] for GTA VI, Q-005), not from here.",
       "framework": true,
       "external": false,
@@ -7520,289 +7536,10 @@
       "worlds": []
     },
     {
-      "name": "vn:mgmt",
-      "namespace": "vn",
-      "short": "mgmt",
-      "version": "0.1.1",
-      "docs": "What resources expose to operators: commands callable from the `vn admin` console and from\nclients, gated by world-config permissions (RBAC with ADR-0007). The management API itself\n(`mgmt.*`) is not generated until ADR-0007 is accepted (RES-15); start, stop and reload by\n`vn admin` arrive as the `resource.*` lifecycle hooks (`vn:runtime/lifecycle`).",
-      "framework": true,
-      "external": false,
-      "interfaces": [
-        {
-          "name": "commands",
-          "path": "vn:mgmt/commands",
-          "docs": "Command registration on every side (`commands.register(name, { side, permission, args })`).\nDeprecated: commands move to `vn:runtime/commands` at train 0.2.0 (ADR-0006 revision 4.2 §11).",
-          "tags": [
-            {
-              "key": "replaced-by",
-              "value": "vn:runtime/commands"
-            }
-          ],
-          "gate": {
-            "gate": "stable",
-            "since": "0.1.0",
-            "deprecated": "0.1.1"
-          },
-          "uses": [
-            {
-              "name": "handler",
-              "target": {
-                "iface": "vn:types/core",
-                "name": "handler"
-              }
-            },
-            {
-              "name": "subscription",
-              "target": {
-                "iface": "vn:types/core",
-                "name": "subscription"
-              }
-            }
-          ],
-          "types": [
-            {
-              "name": "command-name",
-              "tags": [
-                {
-                  "key": "max-len",
-                  "value": "32"
-                }
-              ],
-              "gate": {
-                "gate": "stable",
-                "since": "0.1.0"
-              },
-              "kind": {
-                "kind": "alias",
-                "target": {
-                  "t": "string"
-                }
-              }
-            },
-            {
-              "name": "command-opts",
-              "tags": [
-                {
-                  "key": "options"
-                }
-              ],
-              "gate": {
-                "gate": "stable",
-                "since": "0.1.0"
-              },
-              "kind": {
-                "kind": "record",
-                "fields": [
-                  {
-                    "name": "permission",
-                    "docs": "A world-config permission the invoker must hold; none = everyone on this side.",
-                    "tags": [
-                      {
-                        "key": "max-len",
-                        "value": "64"
-                      }
-                    ],
-                    "ty": {
-                      "t": "option",
-                      "inner": {
-                        "t": "string"
-                      }
-                    }
-                  },
-                  {
-                    "name": "help",
-                    "docs": "One-line help for `vn admin` and clients.",
-                    "tags": [
-                      {
-                        "key": "max-len",
-                        "value": "256"
-                      }
-                    ],
-                    "ty": {
-                      "t": "option",
-                      "inner": {
-                        "t": "string"
-                      }
-                    }
-                  },
-                  {
-                    "name": "console",
-                    "docs": "Also callable from the `vn admin` console (server sides only).",
-                    "ty": {
-                      "t": "option",
-                      "inner": {
-                        "t": "bool"
-                      }
-                    }
-                  }
-                ]
-              }
-            }
-          ],
-          "functions": [
-            {
-              "name": "register",
-              "tags": [
-                {
-                  "key": "handler",
-                  "value": "fn:commands-dispatch.on-command"
-                }
-              ],
-              "gate": {
-                "gate": "stable",
-                "since": "0.1.0"
-              },
-              "params": [
-                {
-                  "name": "name",
-                  "ty": {
-                    "t": "named",
-                    "ref": {
-                      "iface": "vn:mgmt/commands",
-                      "name": "command-name"
-                    }
-                  }
-                },
-                {
-                  "name": "opts",
-                  "ty": {
-                    "t": "named",
-                    "ref": {
-                      "iface": "vn:mgmt/commands",
-                      "name": "command-opts"
-                    }
-                  }
-                },
-                {
-                  "name": "fn",
-                  "ty": {
-                    "t": "named",
-                    "ref": {
-                      "iface": "vn:types/core",
-                      "name": "handler"
-                    }
-                  }
-                }
-              ],
-              "result": {
-                "t": "own",
-                "ref": {
-                  "iface": "vn:types/core",
-                  "name": "subscription"
-                }
-              }
-            }
-          ],
-          "sides": [
-            "client",
-            "service",
-            "sim"
-          ],
-          "role": "import"
-        },
-        {
-          "name": "commands-dispatch",
-          "path": "vn:mgmt/commands-dispatch",
-          "docs": "Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).\nDeprecated: moves to `vn:runtime/commands-dispatch` at train 0.2.0 (ADR-0006 revision 4.2 §11).",
-          "tags": [
-            {
-              "key": "replaced-by",
-              "value": "vn:runtime/commands-dispatch"
-            }
-          ],
-          "gate": {
-            "gate": "stable",
-            "since": "0.1.0",
-            "deprecated": "0.1.1"
-          },
-          "uses": [
-            {
-              "name": "player-id",
-              "target": {
-                "iface": "vn:types/core",
-                "name": "player-id"
-              }
-            }
-          ],
-          "types": [
-            {
-              "name": "invocation",
-              "gate": {
-                "gate": "stable",
-                "since": "0.1.0"
-              },
-              "kind": {
-                "kind": "record",
-                "fields": [
-                  {
-                    "name": "player",
-                    "docs": "None when invoked from the `vn admin` console.",
-                    "ty": {
-                      "t": "option",
-                      "inner": {
-                        "t": "named",
-                        "ref": {
-                          "iface": "vn:types/core",
-                          "name": "player-id"
-                        }
-                      }
-                    }
-                  },
-                  {
-                    "name": "args",
-                    "tags": [
-                      {
-                        "key": "max-len",
-                        "value": "16"
-                      }
-                    ],
-                    "ty": {
-                      "t": "list",
-                      "elem": {
-                        "t": "string"
-                      }
-                    }
-                  }
-                ]
-              }
-            }
-          ],
-          "functions": [
-            {
-              "name": "on-command",
-              "gate": {
-                "gate": "stable",
-                "since": "0.1.0"
-              },
-              "params": [
-                {
-                  "name": "inv",
-                  "ty": {
-                    "t": "named",
-                    "ref": {
-                      "iface": "vn:mgmt/commands-dispatch",
-                      "name": "invocation"
-                    }
-                  }
-                }
-              ]
-            }
-          ],
-          "sides": [
-            "client",
-            "service",
-            "sim"
-          ],
-          "role": "export"
-        }
-      ],
-      "worlds": []
-    },
-    {
       "name": "vn:diag",
       "namespace": "vn",
       "short": "diag",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "The only client error path: a capped, rate-limited `client->service` event the client runtime\nsends for script errors. Frames index the session-signed bundle list, never paths.",
       "framework": true,
       "external": false,
@@ -7941,7 +7678,7 @@
       "name": "vn:spatial",
       "namespace": "vn",
       "short": "spatial",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Geography for scripts: area sets with `area.enter`/`area.leave`, visibility-bounded queries, and\nlogical Spaces. Cells, Region-layers and AuthSpaceIds are invisible (L10, SR1).",
       "framework": true,
       "external": false,
@@ -8818,7 +8555,7 @@
       "name": "vn:connect",
       "namespace": "vn",
       "short": "connect",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "The login flow's owner hooks. One `connection.request` handler per world (a service method or a\nplugin) decides accept, deny or defer; an optional `connection.waitlist` handler orders deferred\njoins in a full world. Never an in-world queue (D4, J4).",
       "framework": true,
       "external": false,
@@ -9378,7 +9115,7 @@
       "name": "vn:players",
       "namespace": "vn",
       "short": "players",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Players as ids, never a world-wide player list on sim (ADR-0004 §d.1). Accounts, bans,\nwhitelists and priority are owner policy (J5); the framework sanction is `sessions.kick`.",
       "framework": true,
       "external": false,
@@ -10070,7 +9807,7 @@
       "name": "vn:leases",
       "namespace": "vn",
       "short": "leases",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Fenced leases. A holder is an engagement component (a scene of members present in the caller's\nSpace, or one entity with its attachment group), never a crew. A fenced operation is admitted\nonly if, at one linearization point in the lease authority, (key, epoch) is current, the actor\nis in the holder and the actor's Space is the lease's active Space (P4); the receiving host\nrequests admission, never the caller.",
       "framework": true,
       "external": false,
@@ -10513,7 +10250,7 @@
       "name": "vn:links",
       "namespace": "vn",
       "short": "links",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Inputs to the layer placer. Gamemodes influence placement only through these; they never choose a\nSpace (L0, L3). Unstable until M4 (`vn-layers`, ADR-0006 §4.5).",
       "framework": true,
       "external": false,
@@ -11184,7 +10921,7 @@
       "name": "vn:instances",
       "namespace": "vn",
       "short": "instances",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Script- or operator-created Spaces (missions, apartments, arenas, lobbies) and cross-Space moves.\nLocked entities move only as a whole component (L11). Unstable until M4 (`vn-layers`).",
       "framework": true,
       "external": false,
@@ -11697,7 +11434,7 @@
       "name": "vn:kv",
       "namespace": "vn",
       "short": "kv",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "One namespace per resource; keys <= 256 B, values <= 16 KB, 64 MB and <= 200 writes/s per\nresource with a 2 s burst [INVENTED, config]. Single-key, linearizable, durable on ack; no lock\nspans a script yield. Owners MAY disable it. Not a ledger: a restore rolls KV back (SR8, S6).",
       "framework": true,
       "external": false,
@@ -12341,7 +12078,7 @@
       "name": "vn:http",
       "namespace": "vn",
       "short": "http",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "Outbound HTTP through `egress` only (TD3): per-resource destination allow-list, HTTPS by\ndefault, private, loopback, link-local, multicast, cluster and store addresses refused\n(contracts §5.12). At-most-once unless `idempotent` (then retried with `Idempotency-Key`).",
       "framework": true,
       "external": false,
@@ -12760,7 +12497,7 @@
       "name": "vn:api",
       "namespace": "vn",
       "short": "api",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "docs": "One world per side. Imports are the host API a side's scripts may request (each interface is a\ncapability unit; ungranted ones do not resolve); exports are the dispatch interfaces through which\nthe host delivers hooks, events and calls. `shared` is pure code and must be a subset of every\nside. The client world never reaches a `server-only` interface (G2, lint `client-server-only`).",
       "framework": true,
       "external": false,
@@ -12874,10 +12611,10 @@
               }
             },
             {
-              "iface": "vn:mgmt/commands",
+              "iface": "vn:runtime/commands",
               "gate": {
                 "gate": "stable",
-                "since": "0.1.0"
+                "since": "0.2.0"
               }
             },
             {
@@ -12932,10 +12669,10 @@
               }
             },
             {
-              "iface": "vn:mgmt/commands-dispatch",
+              "iface": "vn:runtime/commands-dispatch",
               "gate": {
                 "gate": "stable",
-                "since": "0.1.0"
+                "since": "0.2.0"
               }
             }
           ]
@@ -13209,10 +12946,10 @@
               }
             },
             {
-              "iface": "vn:mgmt/commands",
+              "iface": "vn:runtime/commands",
               "gate": {
                 "gate": "stable",
-                "since": "0.1.0"
+                "since": "0.2.0"
               }
             }
           ],
@@ -13302,10 +13039,10 @@
               }
             },
             {
-              "iface": "vn:mgmt/commands-dispatch",
+              "iface": "vn:runtime/commands-dispatch",
               "gate": {
                 "gate": "stable",
-                "since": "0.1.0"
+                "since": "0.2.0"
               }
             }
           ]
@@ -13551,10 +13288,10 @@
               }
             },
             {
-              "iface": "vn:mgmt/commands",
+              "iface": "vn:runtime/commands",
               "gate": {
                 "gate": "stable",
-                "since": "0.1.0"
+                "since": "0.2.0"
               }
             }
           ],
@@ -13637,10 +13374,10 @@
               }
             },
             {
-              "iface": "vn:mgmt/commands-dispatch",
+              "iface": "vn:runtime/commands-dispatch",
               "gate": {
                 "gate": "stable",
-                "since": "0.1.0"
+                "since": "0.2.0"
               }
             }
           ]

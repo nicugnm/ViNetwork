@@ -47,6 +47,9 @@ pub struct InEntry {
     pub arrived: Tick,
     /// This Cell's checkpoint committed the entity and the source was told.
     pub checkpointed: bool,
+    /// The source's Commit, once this Cell held it (H6-2): only such an entry is reported as "passed on" (rev 4.3
+    /// §9.2 item 10).
+    pub commit: Option<vn_repl::Signature64>,
 }
 
 /// A forwarding entry.
@@ -157,9 +160,15 @@ impl Rtj {
             .filter(|o| o.offer.header.attempt == attempt)
             .and_then(|o| o.commit.map(|c| (o.offer, c)))
     }
-    /// Forgets an incoming entry (a cancelled or discarded arrival).
+    /// Forgets an incoming entry (a cancelled or discarded arrival, a sweep `Drop` or `Discard`).
     pub fn forget_incoming(&mut self, e: EntityId) {
         self.inn.remove(&e);
+    }
+    /// Records the source's Commit on the incoming entry of `e`.
+    pub fn incoming_committed(&mut self, e: EntityId, commit: vn_repl::Signature64) {
+        if let Some(i) = self.inn.get_mut(&e) {
+            i.commit = Some(commit);
+        }
     }
     /// Drops an outgoing entry (refused, or the sweep decided).
     pub fn cancel(&mut self, e: EntityId) -> Option<OutEntry> {
@@ -174,6 +183,7 @@ impl Rtj {
                 lineage,
                 arrived: now,
                 checkpointed: false,
+                commit: None,
             },
         );
     }

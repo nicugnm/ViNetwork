@@ -106,10 +106,16 @@ struct Inner {
 }
 
 /// `auth`'s end: the owner hooks served by the services node over a lane.
+///
+/// **Configured** (R0-5, contracts J3): fixed by `auth`'s `[connection]` at construction. Not configured: `auth`
+/// never asks the lane and every call answers `NotConfigured` at once (the join runs without step 4, whether or not a
+/// services node is up). Configured: no lane, a closed lane and a `NotConfigured` answer from the services node are
+/// all failures of the configured hook (the fail policy decides).
 #[derive(Clone, Default)]
 pub struct LaneHooks {
     inner: Arc<Mutex<Inner>>,
     next: Arc<AtomicU64>,
+    configured: bool,
 }
 
 impl core::fmt::Debug for LaneHooks {
@@ -132,9 +138,13 @@ impl Drop for Forget {
 }
 
 impl LaneHooks {
-    /// No lane yet (every call fails until [`LaneHooks::attach`]).
-    pub fn new() -> Self {
-        Self::default()
+    /// No lane yet (every call of a configured hook fails until [`LaneHooks::attach`]); `configured` from
+    /// `[connection]` ([`crate::hooks::ConnectionSection::configured`]).
+    pub fn new(configured: bool) -> Self {
+        Self {
+            configured,
+            ..Self::default()
+        }
     }
 
     /// As the owner hooks `crate::front` passes to `JoinService`.
@@ -231,12 +241,12 @@ fn answer(w: Waiter, r: HookReply) {
         (Waiter::Waitlist(tx), HookReply::Rank { rank }) => {
             let _ = tx.send(Ok(rank));
         }
-        (Waiter::Request(tx, _), HookReply::NotConfigured) => {
-            let _ = tx.send(Err(HookError::NotConfigured));
-        }
-        (Waiter::Waitlist(tx), HookReply::NotConfigured) => {
-            let _ = tx.send(Err(HookError::NotConfigured));
-        }
+        // R0-5: only a configured hook asks the lane, so "not configured" there is the named handler missing (not
+        // loaded, never registered): a failure under the fail policy, never an admission without step 4.
+        (w, HookReply::NotConfigured) => fail(
+            w,
+            "the configured connection hook has no handler on the services node",
+        ),
         (w, HookReply::Error { text }) => fail(w, &short_text(&text)),
         (w, _) => fail(w, "the services node answered the wrong kind of reply"),
     }
@@ -248,6 +258,9 @@ impl ConnectionHook for LaneHooks {
         req: HookRequest,
         join: PendingJoin,
     ) -> vn_auth::identity::BoxFuture<'static, Result<HookDecision, HookError>> {
+        if !self.configured {
+            return Box::pin(core::future::ready(Err(HookError::NotConfigured)));
+        }
         let (tx, rx) = oneshot::channel();
         let call = HookCall::Request {
             player: req.player.get(),
@@ -275,6 +288,9 @@ impl vn_auth::WaitlistHook for LaneHooks {
         player: PlayerId,
         since: UnixMillis,
     ) -> vn_auth::identity::BoxFuture<'static, Result<i32, HookError>> {
+        if !self.configured {
+            return Box::pin(core::future::ready(Err(HookError::NotConfigured)));
+        }
         let (tx, rx) = oneshot::channel();
         let call = HookCall::Waitlist {
             player: player.get(),
@@ -432,7 +448,7 @@ mod tests {
     /// fails at once (the fail policy decides) instead of hanging.
     #[tokio::test]
     async fn auths_hooks_reach_the_services_executor_over_a_lane() {
-        let auth = LaneHooks::new();
+        let auth = LaneHooks::new(true);
         // No lane: an immediate failure.
         let r = tokio::time::timeout(
             Duration::from_secs(2),
@@ -493,17 +509,16 @@ mod tests {
         thread.join().unwrap();
     }
 
-    /// P1 (wave 5, QA5-exit): a services node whose world has no `connection.hook` resource answers "not
-    /// configured" across the lane (auth admits as without a hook), not an error (auth would deny every join with
-    /// retry); a configured one whose script side never answers still fails.
+    /// R0-5 (contracts J3 "Configured", replacing wave 5's P1 rule): `auth` decides from its `[connection]`, never
+    /// from the services node. With no handler named, every call is "not configured" at once, also with no services
+    /// node at all (its child down: joins are still admitted; before R0-5 they failed with `retry`). With a handler
+    /// named, a services node that answers "not configured" (the handler is not there) is a failure under the fail
+    /// policy, as is a script side that never answers.
     #[tokio::test]
-    async fn an_unconfigured_services_node_answers_not_configured_across_the_lane() {
+    async fn auth_decides_configured_from_its_config_not_from_the_services_node() {
         use vn_auth::WaitlistHook as _;
-        let auth = LaneHooks::new();
-        let (script, _host) = crate::hooks::channel_with(crate::hooks::never());
-        let (a, s) = crate::lane::mem_pair();
-        auth.attach(a);
-        tokio::spawn(serve(s, script));
+        // Not configured, no lane (the services child is down): admitted without step 4.
+        let auth = LaneHooks::new(false);
         let r = tokio::time::timeout(
             Duration::from_secs(5),
             auth.on_request(req(5, "1"), crate::hooks::tests::pending()),
@@ -519,8 +534,37 @@ mod tests {
         .unwrap();
         assert_eq!(rank, Err(HookError::NotConfigured));
 
+        // Configured, and the services node says "not configured": the named handler is missing, a failure.
+        let auth = LaneHooks::new(true);
+        let (script, _host) = crate::hooks::channel_with(crate::hooks::never());
+        let (a, s) = crate::lane::mem_pair();
+        auth.attach(a);
+        tokio::spawn(serve(s, script));
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            auth.on_request(req(5, "1"), crate::hooks::tests::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r, Err(HookError::Failed(_))), "{r:?}");
+        let rank = tokio::time::timeout(
+            Duration::from_secs(5),
+            auth.on_waitlist(PlayerId::new(7).unwrap(), UnixMillis::new(1)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rank, Err(HookError::Failed(_))), "{rank:?}");
+        // Configured and no lane (the services child down or restarting): a failure (`retry` under fail = closed).
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            LaneHooks::new(true).on_request(req(5, "1"), crate::hooks::tests::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r, Err(HookError::Failed(_))), "{r:?}");
+
         // Configured, but the script side is gone (its host dropped): a failure, never "not configured".
-        let auth = LaneHooks::new();
+        let auth = LaneHooks::new(true);
         let (script, host) = crate::hooks::channel_with(crate::hooks::always());
         drop(host);
         let (a, s) = crate::lane::mem_pair();

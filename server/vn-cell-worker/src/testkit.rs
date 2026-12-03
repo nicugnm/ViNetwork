@@ -23,7 +23,7 @@ use std::sync::Arc;
 use vn_repl::{
     AuthorityRecord, AuthorityRecordBody, AuthorityView, BatchRules, CheckpointBatch, DecisionId,
     Digest32, Kinematics, LiveReport, Outcome, Resolve, ResolveBody, Signature64, StreamMirror,
-    ViewConfig, Winner, sweep, validate_batch,
+    SweepStep, ViewConfig, validate_batch,
 };
 use vn_spatial::{CellLease, PartitionMap, SequentialIds, Vec2, WorldData, WorldMap};
 use vn_types::{
@@ -36,7 +36,8 @@ use crate::config::WorkerConfig;
 use crate::ctx::{ClusterView, KeyRing};
 use crate::events::SecurityEvent;
 use crate::msg::{
-    Endpoint, Envelope, GrantMode, LeaseGrant, Message, OwnerUpdate, StoreRefusal, SweepAction,
+    Endpoint, Envelope, EscalateSide, GrantMode, LeaseGrant, Message, OwnerUpdate, RelayVerdict,
+    StoreRefusal, SweepAction,
 };
 use crate::quarantine::QuarantineAction;
 use crate::worker::CellWorker;
@@ -209,9 +210,29 @@ fn unreachable_partition(e: vn_spatial::PartitionError) -> PartitionMap {
 struct StoredCell {
     floor: LeaseEpoch,
     last: Option<CheckpointBatch>,
+    /// Batches replaced by a later lease's write, kept for a pinned (fenced, unclosed) lease (rev 4.3 §9.2).
+    kept: BTreeMap<LeaseEpoch, CheckpointBatch>,
+    /// Fenced leases not closed yet.
+    pinned: BTreeSet<LeaseEpoch>,
+    /// Writes under a lease above this are refused `Recovering` until opened (rev 4.2 §2.3, H6-12b).
+    gate: Option<LeaseEpoch>,
 }
 
-/// The framework store fake: fence floors, `(lease_epoch, tick)` ordering and C6 validation (ADR-0008 §D4).
+impl StoredCell {
+    fn latest_at(&self, lease: LeaseEpoch) -> Option<&CheckpointBatch> {
+        self.last
+            .iter()
+            .chain(self.kept.values())
+            .filter(|b| b.lease_epoch <= lease)
+            .max_by_key(|b| b.stamp())
+    }
+    fn needed(&self, p: LeaseEpoch, newer: LeaseEpoch) -> bool {
+        self.pinned.range(p..newer).next().is_some()
+    }
+}
+
+/// The framework store fake: fence floors, `(lease_epoch, tick)` ordering, C6 validation (ADR-0008 §D4), the dead-proof
+/// skip (rev 4.3 §9.1), kept fenced-lease batches (rev 4.3 §9.2) and the write gate (rev 4.2 §2.3), as `vn-store`.
 pub struct FakeStore {
     cells: BTreeMap<CellId, StoredCell>,
     view: ClusterView,
@@ -222,6 +243,12 @@ pub struct FakeStore {
     pub refusals: Vec<(CellId, StoreRefusal)>,
     /// Committed batches.
     pub commits: u64,
+    /// Records and copies skipped for a dead proof `(cell, entity)` (rev 4.3 §9.1).
+    pub skipped: Vec<(CellId, EntityId)>,
+    /// `SweepClosed` received `(tick, cell, lease)` (rev 4.3 §9.2 item 4).
+    pub closed: Vec<(Tick, CellId, LeaseEpoch)>,
+    /// `CheckpointOpen` received `(cell, lease)`.
+    pub opened: Vec<(CellId, LeaseEpoch)>,
 }
 
 impl FakeStore {
@@ -233,6 +260,9 @@ impl FakeStore {
             ever_committed: BTreeSet::new(),
             refusals: Vec::new(),
             commits: 0,
+            skipped: Vec::new(),
+            closed: Vec::new(),
+            opened: Vec::new(),
         }
     }
 
@@ -241,9 +271,68 @@ impl FakeStore {
         self.cells.get(&cell).and_then(|c| c.last.as_ref())
     }
 
+    /// The newest committed batch of `cell` at a lease ≤ `lease` (`CheckpointLatest{cell, lease}`), kept batches
+    /// included.
+    pub fn latest_at(&self, cell: CellId, lease: LeaseEpoch) -> Option<&CheckpointBatch> {
+        self.cells.get(&cell).and_then(|c| c.latest_at(lease))
+    }
+
+    /// The lease epochs of `cell`'s kept batches (rev 4.3 §9.2).
+    pub fn kept(&self, cell: CellId) -> Vec<LeaseEpoch> {
+        self.cells
+            .get(&cell)
+            .map(|c| c.kept.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The cell manager's fenced read (`CheckpointLatest{cell, lease, fenced: true}`): pin the lease, close the gate.
+    fn fence_lease(&mut self, cell: CellId, lease: LeaseEpoch) {
+        let c = self.cells.entry(cell).or_default();
+        c.pinned.insert(lease);
+        c.gate = Some(c.gate.map_or(lease, |g| g.max(lease)));
+    }
+
+    /// `CheckpointOpen{cell, lease}`.
+    fn open(&mut self, cell: CellId, lease: LeaseEpoch) {
+        self.opened.push((cell, lease));
+        if let Some(c) = self.cells.get_mut(&cell)
+            && c.gate.is_some_and(|g| lease > g)
+        {
+            c.gate = None;
+        }
+    }
+
+    /// `SweepClosed{cell, lease}`: unpin, drop kept batches no pinned lease needs.
+    fn close(&mut self, now: Tick, cell: CellId, lease: LeaseEpoch) {
+        self.closed.push((now, cell, lease));
+        let Some(c) = self.cells.get_mut(&cell) else {
+            return;
+        };
+        c.pinned.remove(&lease);
+        let leases: Vec<LeaseEpoch> = c.kept.keys().copied().collect();
+        for (i, p) in leases.iter().enumerate() {
+            let newer = leases
+                .get(i.saturating_add(1))
+                .copied()
+                .or_else(|| c.last.as_ref().map(|b| b.lease_epoch))
+                .unwrap_or(LeaseEpoch::new(u32::MAX));
+            if !c.needed(*p, newer) {
+                c.kept.remove(p);
+            }
+        }
+    }
+
     fn handle(&mut self, env: Envelope, now: Tick, out: &mut Vec<Envelope>) {
         match env.body {
-            Message::LeaseInfo { cell, lease, .. } => self.view.set_lease(cell, lease),
+            Message::LeaseInfo {
+                cell,
+                lease,
+                continuity,
+            } => {
+                // The store's lease table follows continuity too (rev 4.3 §9.1: a proof below it is dead).
+                self.view.set_lease(cell, lease);
+                self.view.set_continuity(cell, continuity);
+            }
             Message::IdBlock(b) => self.view.add_block(b, now),
             Message::CheckpointWrite(batch) => {
                 let cell = batch.cell;
@@ -258,6 +347,9 @@ impl FakeStore {
                     || current != Some(batch.lease_epoch)
                 {
                     Some(StoreRefusal::Fenced)
+                } else if st.gate.is_some_and(|g| batch.lease_epoch > g) {
+                    // H6-12b: a fenced Cell's replacement writes nothing before its sweep result.
+                    Some(StoreRefusal::Recovering)
                 } else if st.last.as_ref().is_some_and(|l| stamp <= l.stamp()) {
                     Some(StoreRefusal::Stale)
                 } else {
@@ -265,6 +357,15 @@ impl FakeStore {
                         .err()
                         .map(|e| StoreRefusal::Invalid(e.event_kind()))
                 };
+                // Rev 4.3 §9.1 (N1-1): records and copies whose proof comes from a dead lease are left out, the rest
+                // is committed, and the answer names them (no security event).
+                let mut batch = batch;
+                let mut skipped = Vec::new();
+                if reason.is_none() {
+                    skipped = vn_repl::dead_proofs(&batch, st.last.as_ref(), &self.view);
+                    vn_repl::strip_skipped(&mut batch, &skipped);
+                    self.skipped.extend(skipped.iter().map(|e| (cell, *e)));
+                }
                 let body = match reason {
                     Some(r) => {
                         self.refusals.push((cell, r));
@@ -281,9 +382,22 @@ impl FakeStore {
                         for c in batch.offer_copies.iter() {
                             self.ever_committed.insert(c.record.id);
                         }
-                        st.last = Some(*batch);
+                        // Rev 4.3 §9.2: the replaced batch is kept while a fenced, unclosed lease needs it.
+                        let new_lease = batch.lease_epoch;
+                        let keep = st.last.as_ref().and_then(|old| {
+                            let p = old.lease_epoch;
+                            (p < new_lease && st.needed(p, new_lease)).then_some(p)
+                        });
+                        let old = st.last.replace(*batch);
+                        if let (Some(p), Some(old)) = (keep, old) {
+                            st.kept.insert(p, old);
+                        }
                         self.commits = self.commits.saturating_add(1);
-                        Message::CheckpointWritten { cell, stamp }
+                        Message::CheckpointWritten {
+                            cell,
+                            stamp,
+                            skipped,
+                        }
                     }
                 };
                 out.push(Envelope {
@@ -324,6 +438,8 @@ impl FakeStore {
 #[derive(Debug)]
 struct PendingSweep {
     fenced: BTreeSet<CellId>,
+    /// The fenced lease of each fenced Cell.
+    leases: BTreeMap<CellId, LeaseEpoch>,
     started: Tick,
     awaiting: BTreeMap<CellId, BTreeSet<NodeId>>,
     reports: Vec<LiveReport>,
@@ -348,6 +464,30 @@ pub struct CmStats {
     pub decisions: Vec<(Tick, Vec<CellId>, vn_repl::SweepDecision)>,
     /// The live reports each sweep used, with its tick (diagnostics).
     pub reports: Vec<(Tick, Vec<LiveReport>)>,
+    /// Sweep results sent (first sends) and re-sent (rev 4.3 §9.5).
+    pub results: u64,
+    /// Sweep results re-sent because no acknowledgement arrived.
+    pub resends: u64,
+    /// Acknowledgements received, and nacked actions among them.
+    pub acks: u64,
+    /// Nacked actions (re-decided).
+    pub nacks: u64,
+    /// `repl.sweep_stalled`: a Cell fenced for never acknowledging, or an entity re-decided above the cap.
+    pub stalled: u64,
+    /// Relay answers sent `(tick, cell, entity, verdict)` (rev 4.2 §3.9 item 3).
+    pub relays: Vec<(Tick, CellId, EntityId, RelayVerdict)>,
+    /// Escalations by side `(source, target)`.
+    pub escalations_by_side: (u64, u64),
+    /// Unsettled entries settled by a watched Cell's batch (rev 4.3 §9.2 item 3).
+    pub settled: u64,
+    /// Decisions withdrawn from an earlier run because a later sweep decided the entity again (item 5).
+    pub withdrawn: u64,
+    /// Contests that alert the operator (`SweepDecision::alert`).
+    pub alerts: u64,
+    /// `repl.equivocation`: (rule, equivocating node).
+    pub equivocations: Vec<(vn_repl::ProofKind, NodeId)>,
+    /// `repl.transfer_conflict`: a second target without a proof.
+    pub transfer_conflicts: u64,
 }
 
 /// The cell-manager fake (lease authority, node sessions, id blocks, sweep, Resolve).
@@ -360,8 +500,36 @@ pub struct FakeCellManager {
     next_decision: u64,
     sweeps: Vec<PendingSweep>,
     max_seen: BTreeMap<EntityId, AuthorityEpoch>,
+    /// Decided sweeps still in their compare-and-set lifecycle (rev 4.2 §3.9 item 7).
+    runs: BTreeMap<u64, vn_repl::SweepRun>,
+    next_run: u64,
+    /// Sweep results not yet acknowledged: `(cell, seq)` → the result.
+    outstanding: BTreeMap<(CellId, u32), SentResult>,
+    next_seq: BTreeMap<(CellId, LeaseEpoch), u32>,
+    /// From M3 on a Cell that nacks one entity above the cap is fenced (rev 4.3 §9.5 item 3); until then it is only
+    /// reported (`CmStats::stalled`).
+    pub m3_fence_on_stall: bool,
+    /// Decided, not yet settled entities (rev 4.3 §9.2).
+    pub unsettled: vn_repl::Unsettled,
+    /// Fenced leases whose `SweepClosed` is not sent yet.
+    pub unclosed: BTreeSet<(CellId, LeaseEpoch)>,
+    /// Equivocation proofs over every verified link the fake sees (ADR-0003 rev 4.2 §3.8).
+    pub equivocation: vn_repl::EquivocationIndex,
+    /// Nodes proven to equivocate (deny-listed: cut off, their Cells fenced).
+    pub equivocators: BTreeSet<NodeId>,
+    last_settle: Tick,
     /// Statistics.
     pub stats: CmStats,
+}
+
+/// A sweep result waiting for its `SweepAck` (rev 4.3 §9.5).
+#[derive(Debug, Clone)]
+struct SentResult {
+    run: u64,
+    token: CellLeaseToken,
+    actions: Vec<SweepAction>,
+    first: Tick,
+    last: Tick,
 }
 
 /// Node-session TTL before fencing (contracts §5.4: reassignment ≥6 s after the last acknowledged heartbeat).
@@ -380,6 +548,16 @@ impl FakeCellManager {
             next_decision: 1,
             sweeps: Vec::new(),
             max_seen: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            next_run: 1,
+            outstanding: BTreeMap::new(),
+            next_seq: BTreeMap::new(),
+            m3_fence_on_stall: false,
+            unsettled: vn_repl::Unsettled::new(),
+            unclosed: BTreeSet::new(),
+            equivocation: vn_repl::EquivocationIndex::new(),
+            equivocators: BTreeSet::new(),
+            last_settle: Tick::ZERO,
             stats: CmStats::default(),
         }
     }
@@ -509,7 +687,21 @@ pub enum Violation {
         /// Copies found.
         copies: usize,
     },
+    /// A protected entity is held (OFFERING or ARRIVING) but ACTIVE nowhere, and has been for longer than the
+    /// handoff bound (W6code-15: a handoff stuck for ever is a loss, not "present").
+    StuckInHandoff {
+        /// The entity.
+        entity: EntityId,
+        /// When its handoff began.
+        since: Tick,
+        /// Ticks spent in it.
+        ticks: u64,
+    },
 }
+
+/// How long [`Sim::check_no_loss`] lets an entity be in a handoff (held, ACTIVE nowhere), recovery included
+/// `[INVENTED]` 10 s (the slowest honest path: a target kill, its sweep and the Resolve; tests settle ≥ this).
+pub const HANDOFF_BOUND: TickSpan = TickSpan::from_secs(10);
 
 /// The deterministic cluster simulator.
 pub struct Sim {
@@ -551,6 +743,8 @@ pub struct Sim {
     /// not filtered again.
     pub fault: Option<FaultHook>,
     delayed: Vec<(Tick, Envelope)>,
+    /// Entities held somewhere but ACTIVE nowhere, and since when (W6code-15).
+    handoff_since: BTreeMap<EntityId, Tick>,
 }
 
 /// What the fault hook does with one envelope.
@@ -620,6 +814,7 @@ impl Sim {
             tick_ns: Vec::new(),
             fault: None,
             delayed: Vec::new(),
+            handoff_since: BTreeMap::new(),
         };
         for _ in 0..s.sim.workers {
             s.add_worker();
@@ -863,8 +1058,36 @@ impl Sim {
                 }
             }
             Message::Fetch(f) => self.answer_fetch(env.from, f),
-            Message::Escalate { .. } => {
-                self.cm.stats.escalations = self.cm.stats.escalations.saturating_add(1)
+            Message::Escalate { offer, side } => {
+                self.cm.stats.escalations = self.cm.stats.escalations.saturating_add(1);
+                // ADR-0003 rev 4.2 §3.8: the escalated Offer is evidence once it verifies; a second target without a
+                // proof is a transfer conflict (the relay settles it).
+                if TestKeys.verify_node(offer.signer, &offer.header.digest(), &offer.signature) {
+                    let conflict = self.cm.equivocation.conflicting(&offer.header);
+                    self.observe_links(vec![vn_repl::Artefact::Offer(offer)]);
+                    if conflict && !self.cm.equivocators.contains(&offer.signer) {
+                        self.cm.stats.transfer_conflicts =
+                            self.cm.stats.transfer_conflicts.saturating_add(1);
+                    }
+                    if self.cm.equivocators.contains(&offer.signer) {
+                        return;
+                    }
+                }
+                match side {
+                    EscalateSide::Source => {
+                        self.cm.stats.escalations_by_side.0 += 1;
+                        self.relay_source(offer);
+                    }
+                    EscalateSide::Target => {
+                        self.cm.stats.escalations_by_side.1 += 1;
+                        self.relay_target(offer);
+                    }
+                }
+            }
+            Message::SweepAck { cell, seq, nacks } => {
+                if env.lease == Some(cell) {
+                    self.on_sweep_ack(cell, seq, nacks);
+                }
             }
             Message::RtjReport {
                 fenced, reports, ..
@@ -904,6 +1127,36 @@ impl Sim {
         }
     }
 
+    /// ADR-0003 rev 4.2 §3.8: feeds verified links into the equivocation index; a proof deny-lists the signer (here:
+    /// its worker is cut off) and fences every Cell it holds into one sweep, once per node.
+    fn observe_links(&mut self, arts: Vec<vn_repl::Artefact>) {
+        let now = self.now;
+        let mut proven = Vec::new();
+        for a in arts {
+            if let Some(p) = self.cm.equivocation.observe(a, now)
+                && self.cm.equivocators.insert(p.signer)
+            {
+                tracing::warn!(kind = ?p.kind, node = %p.signer, "repl.equivocation");
+                self.cm.stats.equivocations.push((p.kind, p.signer));
+                proven.push(p.signer);
+            }
+        }
+        for n in proven {
+            self.cm.dead.insert(n);
+            self.workers.remove(&n);
+            let cells: BTreeSet<CellId> = self
+                .cm
+                .leases
+                .iter()
+                .filter(|(_, (h, _))| *h == n)
+                .map(|(c, _)| *c)
+                .collect();
+            if !cells.is_empty() {
+                self.fence(cells);
+            }
+        }
+    }
+
     /// Fences `cells` together (one sweep, rule (d)), re-grants them to live workers and collects C4 reports.
     fn fence(&mut self, cells: BTreeSet<CellId>) {
         let alive: Vec<NodeId> = self
@@ -916,22 +1169,31 @@ impl Sim {
             return;
         }
         let mut awaiting = BTreeMap::new();
+        let mut leases = BTreeMap::new();
+        // Rev 4.3 §9.2 item 5: the unsettled entities this sweep decides again (their watched Cell is fenced here, or they
+        // watch none) go into `named`.
+        let unsettled: Vec<EntityId> = self.cm.unsettled.due(&cells).into_keys().collect();
         for c in &cells {
             let Some((_, e)) = self.cm.leases.get(c).copied() else {
                 continue;
             };
+            // The sweep's fenced read (rev 4.2 §2.3): the store keeps the lease's batch and gates later leases.
+            self.store.fence_lease(*c, e);
+            self.cm.unclosed.insert((*c, e));
+            leases.insert(*c, e);
             let named: Vec<EntityId> = self
                 .store
-                .last(*c)
+                .latest_at(*c, e)
                 .map(|b| {
                     let mut v: Vec<EntityId> = b.entities.iter().map(|x| x.record.id).collect();
                     v.extend(b.offer_copies.iter().map(|x| x.record.id));
                     v.extend(b.tombstones.iter().map(|t| t.entity));
+                    v.extend(unsettled.iter().copied());
                     v.sort_unstable();
                     v.dedup();
                     v
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| unsettled.clone());
             let next = LeaseEpoch::new(e.get().saturating_add(1));
             let node = alive
                 .get(self.rng.below(alive.len() as u64) as usize)
@@ -963,6 +1225,7 @@ impl Sim {
         }
         self.cm.sweeps.push(PendingSweep {
             fenced: cells,
+            leases,
             started: self.now,
             awaiting,
             reports: Vec::new(),
@@ -986,20 +1249,71 @@ impl Sim {
             .collect();
         for i in ready.into_iter().rev() {
             let s = self.cm.sweeps.remove(i);
-            let batches: Vec<CheckpointBatch> = s
-                .fenced
+            // The fenced leases' batches (each the newest at or below the fenced lease), then the batches the unsettled
+            // entries keep (rev 4.3 §9.2 item 5: decided again with their kept evidence, fenced for that entity only).
+            let mut read: Vec<(vn_repl::KeptLease, CheckpointBatch)> = s
+                .leases
                 .iter()
-                .filter_map(|c| self.store.last(*c).cloned())
+                .filter_map(|(c, e)| self.store.latest_at(*c, *e).cloned().map(|b| ((*c, *e), b)))
                 .collect();
+            let extra = self.cm.unsettled.due(&s.fenced);
+            let due: BTreeSet<EntityId> = extra.keys().copied().collect();
+            for k in self.cm.unsettled.kept_leases_of(&due) {
+                if s.leases.get(&k.0) == Some(&k.1) {
+                    continue;
+                }
+                if let Some(b) = self.store.latest_at(k.0, k.1).cloned() {
+                    read.push((k, b));
+                }
+            }
+            // ADR-0003 rev 4.2 §3.8: the batches' and reports' links are evidence.
+            let mut arts: Vec<vn_repl::Artefact> = Vec::new();
+            for (_, b) in &read {
+                for x in b.entities.iter() {
+                    match x.inbound {
+                        vn_repl::InboundLink::Offer(o) => arts.push(vn_repl::Artefact::Offer(o)),
+                        vn_repl::InboundLink::Committed(l) => {
+                            arts.push(vn_repl::Artefact::Commit(l));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for r in &s.reports {
+                arts.extend(r.offers().into_iter().map(|o| vn_repl::Artefact::Offer(*o)));
+                arts.extend(r.commits().into_iter().map(vn_repl::Artefact::Commit));
+            }
+            let batches: Vec<CheckpointBatch> = read.iter().map(|(_, b)| b.clone()).collect();
+            let names = vn_repl::naming(&read);
             let max_seen = self.cm.max_seen.clone();
-            let decisions = sweep(&s.fenced, &batches, &s.reports, |e| {
-                max_seen.get(&e).copied()
-            });
             self.cm.stats.reports.push((now, s.reports.clone()));
             self.cm.stats.sweeps = self.cm.stats.sweeps.saturating_add(1);
-            let mut per_cell: BTreeMap<CellId, Vec<SweepAction>> =
-                s.fenced.iter().map(|c| (*c, Vec::new())).collect();
-            for d in decisions {
+            let (mut run, steps) =
+                vn_repl::SweepRun::start(s.fenced.clone(), extra, batches, s.reports, |e| {
+                    max_seen.get(&e).copied()
+                });
+            // An entity whose earlier Activate is out to a Cell this sweep does not fence stays with that run (it may
+            // still apply there); this sweep only adds the leases whose batches name it to its entry.
+            let busy: BTreeSet<EntityId> = run
+                .decisions()
+                .map(|d| d.entity)
+                .filter(|e| {
+                    self.cm.runs.values().any(|r| {
+                        r.activating_cell(*e)
+                            .is_some_and(|c| !s.fenced.contains(&c))
+                    })
+                })
+                .collect();
+            for e in &busy {
+                run.withdraw(*e);
+                let kept = names.get(e).cloned().unwrap_or_default();
+                self.cm.unsettled.keep_more(*e, kept);
+            }
+            let steps: Vec<SweepStep> = steps
+                .into_iter()
+                .filter(|st| !busy.contains(&st.entity()))
+                .collect();
+            for d in run.decisions() {
                 self.cm
                     .stats
                     .decisions
@@ -1007,29 +1321,98 @@ impl Sim {
                 if d.contested {
                     self.cm.stats.contested = self.cm.stats.contested.saturating_add(1);
                 }
-                for l in &d.losers {
-                    per_cell.entry(*l).or_default().push(SweepAction::Drop {
-                        entity: d.entity,
-                        upto: d.max_verified,
-                    });
+                if d.alert {
+                    self.cm.stats.alerts = self.cm.stats.alerts.saturating_add(1);
                 }
-                for r in &d.release_copies {
-                    per_cell
-                        .entry(*r)
-                        .or_default()
-                        .push(SweepAction::ReleaseCopy {
-                            entity: d.entity,
-                            upto: d.max_verified,
-                        });
+                // An earlier run's unacknowledged Activate for the entity is withdrawn (rev 4.3 §9.2 item 5).
+                for r in self.cm.runs.values_mut() {
+                    if r.withdraw(d.entity) {
+                        self.cm.stats.withdrawn = self.cm.stats.withdrawn.saturating_add(1);
+                    }
                 }
-                if let (Some(Winner::Restore { cell, record }), Some(epoch)) =
-                    (d.winner, d.resolve_epoch)
-                {
+                let kept = names.get(&d.entity).cloned().unwrap_or_default();
+                if !self.cm.unsettled.record(d, kept, now) {
+                    tracing::error!(entity = %d.entity, "unsettled table full; kept leases pinned");
+                }
+            }
+            let id = self.cm.next_run;
+            self.cm.next_run = self.cm.next_run.saturating_add(1);
+            self.cm.runs.insert(id, run);
+            // Every fenced Cell's replacement gets a result (possibly empty) so it leaves RECOVERING.
+            self.execute(id, steps, &s.fenced);
+            self.observe_links(arts);
+        }
+        self.resend_results();
+        self.settle_open();
+    }
+
+    /// Rev 4.3 §9.2 items 3-4: once per checkpoint interval, read each watched Cell's batch under its current lease and
+    /// settle the entries it shows; then close every fenced lease that no entry keeps and no pending sweep decides.
+    fn settle_open(&mut self) {
+        let now = self.now;
+        if now
+            .checked_since(self.cm.last_settle)
+            .is_some_and(|d| d < self.cfg.checkpoint_interval)
+        {
+            return;
+        }
+        self.cm.last_settle = now;
+        for w in self.cm.unsettled.watched() {
+            let Some((_, lease)) = self.cm.leases.get(&w).copied() else {
+                continue;
+            };
+            if let Some(b) = self.store.latest_at(w, lease).cloned() {
+                let done = self.cm.unsettled.settle(w, lease, &b);
+                self.cm.stats.settled = self
+                    .cm
+                    .stats
+                    .settled
+                    .saturating_add(u64::try_from(done.len()).unwrap_or(u64::MAX));
+            }
+        }
+        let deciding: BTreeSet<(CellId, LeaseEpoch)> = self
+            .cm
+            .sweeps
+            .iter()
+            .flat_map(|s| s.leases.iter().map(|(c, e)| (*c, *e)))
+            .collect();
+        let closable: Vec<(CellId, LeaseEpoch)> = self
+            .cm
+            .unclosed
+            .iter()
+            .filter(|k| !deciding.contains(k) && !self.cm.unsettled.keeps(**k))
+            .copied()
+            .collect();
+        for (c, e) in closable {
+            self.cm.unclosed.remove(&(c, e));
+            self.store.close(now, c, e);
+        }
+    }
+
+    /// Executes a sweep run's steps: actions grouped per Cell into one result (with its `seq`), Activates signed
+    /// (Resolve for the winner's current lease), relays asked, stalls counted (and fenced from M3 on).
+    fn execute(&mut self, run: u64, steps: Vec<SweepStep>, must_answer: &BTreeSet<CellId>) {
+        let now = self.now;
+        let mut per_cell: BTreeMap<CellId, Vec<SweepAction>> =
+            must_answer.iter().map(|c| (*c, Vec::new())).collect();
+        let mut relays = Vec::new();
+        let mut stalled = BTreeSet::new();
+        for step in steps {
+            match step {
+                SweepStep::Plain { cell, action } => per_cell.entry(cell).or_default().push(action),
+                SweepStep::Activate {
+                    cell,
+                    entity,
+                    record,
+                    epoch,
+                    ack_to,
+                    was,
+                } => {
                     let Some(winner) = self.cm.token(cell) else {
                         continue;
                     };
                     let body = ResolveBody {
-                        entity: d.entity,
+                        entity,
                         epoch,
                         winner,
                         decision: DecisionId(self.cm.next_decision),
@@ -1039,31 +1422,244 @@ impl Sim {
                         body,
                         signature: cm_sign(&body.digest()),
                     };
-                    self.cm.max_seen.insert(d.entity, epoch);
+                    let seen = self.cm.max_seen.entry(entity).or_insert(epoch);
+                    *seen = (*seen).max(epoch);
                     self.cm.stats.resolves = self.cm.stats.resolves.saturating_add(1);
                     per_cell
                         .entry(cell)
                         .or_default()
                         .push(SweepAction::Activate {
-                            record: Box::new(record),
+                            record,
                             resolve,
-                            ack_to: vn_types::BoundedVec::new(d.copy_source.into_iter().collect())
-                                .unwrap_or_default(),
+                            ack_to: vn_types::BoundedVec::new(ack_to).unwrap_or_default(),
+                            was,
                         });
                 }
-            }
-            for (cell, actions) in per_cell {
-                if actions.is_empty() && !s.fenced.contains(&cell) {
-                    continue;
+                SweepStep::Relay { offer, .. } => relays.push(offer),
+                SweepStep::Stalled { entity, cell } => {
+                    self.cm.stats.stalled = self.cm.stats.stalled.saturating_add(1);
+                    tracing::warn!(%cell, %entity, "repl.sweep_stalled: re-decided above the cap");
+                    if self.cm.m3_fence_on_stall {
+                        stalled.insert(cell);
+                    }
                 }
-                self.bus.push_back(Envelope {
-                    from: Endpoint::CellManager,
-                    to: Endpoint::Cell(cell),
-                    lease: None,
-                    body: Message::Sweep { cell, actions },
-                });
             }
         }
+        for (cell, actions) in per_cell {
+            let Some(token) = self.cm.token(cell) else {
+                continue;
+            };
+            // Rev 4.2 §2.3: a fenced Cell's replacement lease opens for writes with its sweep result.
+            if must_answer.contains(&cell) {
+                self.store.open(cell, token.lease_epoch);
+            }
+            let seq = self
+                .cm
+                .next_seq
+                .entry((token.cell, token.lease_epoch))
+                .or_insert(0);
+            *seq = seq.saturating_add(1);
+            let seq = *seq;
+            self.cm.stats.results = self.cm.stats.results.saturating_add(1);
+            self.cm.outstanding.insert(
+                (cell, seq),
+                SentResult {
+                    run,
+                    token,
+                    actions: actions.clone(),
+                    first: now,
+                    last: now,
+                },
+            );
+            self.bus.push_back(Envelope {
+                from: Endpoint::CellManager,
+                to: Endpoint::Cell(cell),
+                lease: None,
+                body: Message::Sweep { cell, seq, actions },
+            });
+        }
+        for offer in relays {
+            self.relay_target(offer);
+        }
+        if !stalled.is_empty() {
+            self.fence(stalled);
+        }
+    }
+
+    /// A `SweepAck`: every action of that result not nacked was applied; nacked entities are decided again.
+    fn on_sweep_ack(&mut self, token: CellLeaseToken, seq: u32, nacks: Vec<LiveReport>) {
+        let Some(sent) = self.cm.outstanding.remove(&(token.cell, seq)) else {
+            return;
+        };
+        if sent.token != token {
+            return;
+        }
+        self.cm.stats.acks = self.cm.stats.acks.saturating_add(1);
+        let max_seen = self.cm.max_seen.clone();
+        let mut steps = Vec::new();
+        let Some(run) = self.cm.runs.get_mut(&sent.run) else {
+            return;
+        };
+        for a in &sent.actions {
+            let e = a.entity();
+            let mine: Vec<LiveReport> = nacks.iter().filter(|r| r.entity == e).cloned().collect();
+            let nacked = !mine.is_empty();
+            if nacked {
+                self.cm.stats.nacks = self.cm.stats.nacks.saturating_add(1);
+                steps.extend(run.on_nack(token.cell, e, mine, |x| max_seen.get(&x).copied()));
+            } else {
+                steps.extend(run.on_applied(token.cell, a));
+            }
+        }
+        self.execute(sent.run, steps, &BTreeSet::new());
+        self.cm
+            .runs
+            .retain(|id, r| !r.is_settled() || self.cm.outstanding.values().any(|s| s.run == *id));
+    }
+
+    /// Rev 4.3 §9.5: a result is re-sent every `report_wait` until acknowledged; a Cell silent for 4 × `report_wait`
+    /// is fenced into the sweep (`repl.sweep_stalled`, a warning).
+    fn resend_results(&mut self) {
+        let now = self.now;
+        let mut fence = BTreeSet::new();
+        let mut resend = Vec::new();
+        for ((cell, seq), s) in self.cm.outstanding.iter_mut() {
+            let lease_now = self.cm.leases.get(cell).map(|(_, e)| *e);
+            if lease_now != Some(s.token.lease_epoch) {
+                continue;
+            }
+            if now
+                .checked_since(s.first)
+                .is_some_and(|d| d >= TickSpan::from_ticks(REPORT_WAIT.get().saturating_mul(4)))
+            {
+                fence.insert(*cell);
+                continue;
+            }
+            if now.checked_since(s.last).is_some_and(|d| d >= REPORT_WAIT) {
+                s.last = now;
+                resend.push((*cell, *seq, s.actions.clone()));
+            }
+        }
+        for (cell, seq, actions) in resend {
+            self.cm.stats.resends = self.cm.stats.resends.saturating_add(1);
+            self.bus.push_back(Envelope {
+                from: Endpoint::CellManager,
+                to: Endpoint::Cell(cell),
+                lease: None,
+                body: Message::Sweep { cell, seq, actions },
+            });
+        }
+        // Results to leases superseded since are dropped (the new lease is that sweep's business).
+        let leases = self.cm.leases.clone();
+        self.cm
+            .outstanding
+            .retain(|(c, _), s| leases.get(c).map(|(_, e)| *e) == Some(s.token.lease_epoch));
+        if !fence.is_empty() {
+            self.cm.stats.stalled = self
+                .cm
+                .stats
+                .stalled
+                .saturating_add(u64::try_from(fence.len()).unwrap_or(u64::MAX));
+            tracing::warn!(cells = ?fence, "repl.sweep_stalled: no acknowledgement; fencing into the sweep");
+            let mut steps = Vec::new();
+            let ids: Vec<u64> = self.cm.runs.keys().copied().collect();
+            for c in &fence {
+                for id in &ids {
+                    if let Some(run) = self.cm.runs.get_mut(id) {
+                        let s = run.on_fenced(*c);
+                        steps.push((*id, s));
+                    }
+                }
+            }
+            self.fence(fence);
+            for (id, s) in steps {
+                self.execute(id, s, &BTreeSet::new());
+            }
+        }
+    }
+
+    /// The Cell holding `token` now, if its lease is current.
+    fn cell_at(&self, token: CellLeaseToken) -> Option<&crate::Cell> {
+        let (node, lease) = self.cm.leases.get(&token.cell)?;
+        if *lease != token.lease_epoch {
+            return None;
+        }
+        self.workers.get(node)?.cell(token.cell)
+    }
+
+    fn relay(&mut self, to: CellId, offer: &vn_repl::SignedOffer, verdict: RelayVerdict) {
+        let h = offer.header;
+        self.cm.stats.relays.push((self.now, to, h.entity, verdict));
+        self.bus.push_back(Envelope {
+            from: Endpoint::CellManager,
+            to: Endpoint::Cell(to),
+            lease: None,
+            body: Message::Relay {
+                cell: to,
+                entity: h.entity,
+                epoch: h.epoch,
+                attempt: h.attempt,
+                verdict,
+            },
+        });
+    }
+
+    /// Relay of a source's escalation (rev 4.2 §3.9 item 3): ask the target (here: look at it); an arrival of that
+    /// attempt → the source gets `Have`; the target does not know it → the equivalent of `Refused`. A target whose
+    /// lease was superseded is left to that lease's sweep.
+    fn relay_source(&mut self, offer: vn_repl::SignedOffer) {
+        let h = offer.header;
+        let Some(target) = self.cell_at(h.target) else {
+            return;
+        };
+        let knows = target.entities().get(&h.entity).is_some_and(|x| {
+            x.inbound.offer_header().is_some_and(|o| {
+                o.attempt == h.attempt && o.source == h.source && o.epoch == h.epoch
+            })
+        }) || target
+            .rtj()
+            .incoming(h.entity)
+            .is_some_and(|i| i.offer.header == h);
+        let verdict = if knows {
+            RelayVerdict::Have
+        } else {
+            RelayVerdict::Refused
+        };
+        self.relay(h.source.cell, &offer, verdict);
+    }
+
+    /// Relay of a target's escalation or a pending arrival (rev 4.2 §3.9 item 3): ask the source; its Commit of that
+    /// attempt → the target gets it; still OFFERING that attempt → nothing (the repeated Accept reaches it); anything
+    /// else → `Discard`. A source whose lease was superseded is left to that lease's sweep.
+    fn relay_target(&mut self, offer: vn_repl::SignedOffer) {
+        let h = offer.header;
+        let Some(source) = self.cell_at(h.source) else {
+            return;
+        };
+        let offering = source.entities().get(&h.entity).is_some_and(|x| {
+            matches!(&x.state, crate::cell::EntityState::Offering(of) if of.offer.header.attempt == h.attempt)
+        });
+        if offering {
+            return;
+        }
+        let found = source.rtj().commit_of(h.entity, h.attempt);
+        let verdict = match found {
+            Some((o, commit)) if o.header == h => RelayVerdict::Commit(commit),
+            _ => RelayVerdict::Discard,
+        };
+        // ADR-0003 rev 4.2 §3.8: the source's Commit (of whichever Offer it committed) is evidence: P1/P2/P3 with an
+        // escalated Offer.
+        if let Some((o, commit)) = found {
+            self.observe_links(vec![vn_repl::Artefact::Commit(vn_repl::CommittedLink {
+                header: o.header,
+                signer: o.signer,
+                commit,
+            })]);
+            if self.cm.equivocators.contains(&offer.signer) {
+                return;
+            }
+        }
+        self.relay(h.target.cell, &offer, verdict);
     }
 
     fn check_sessions(&mut self) {
@@ -1320,13 +1916,24 @@ impl Sim {
 
     fn check_invariants(&mut self) {
         let mut active: BTreeMap<EntityId, Vec<CellId>> = BTreeMap::new();
+        let mut held: BTreeSet<EntityId> = BTreeSet::new();
         for w in self.workers.values() {
             for c in w.cells() {
                 for (e, h) in c.entities() {
+                    held.insert(*e);
                     if h.is_active() {
                         active.entry(*e).or_default().push(c.id());
                     }
                 }
+            }
+        }
+        // W6code-15: when each entity held somewhere but ACTIVE nowhere (OFFERING or ARRIVING) entered that handoff.
+        let now = self.now;
+        self.handoff_since
+            .retain(|e, _| held.contains(e) && !active.contains_key(e));
+        for e in &held {
+            if !active.contains_key(e) {
+                self.handoff_since.entry(*e).or_insert(now);
             }
         }
         for (e, cells) in active {
@@ -1518,9 +2125,33 @@ impl Sim {
 
     /// After settling: every entity that was ever committed exists exactly once (C5 "no lost entity").
     ///
-    /// An entity exists if some Cell holds it ACTIVE, or OFFERING (a transfer in flight is still held by its
-    /// source); more than one ACTIVE holder is a duplicate.
+    /// An entity exists if exactly one Cell holds it ACTIVE, or if it is in a handoff (OFFERING or ARRIVING, ACTIVE
+    /// nowhere) that began at most [`HANDOFF_BOUND`] ago; more than one ACTIVE holder is a duplicate. W6code-15:
+    /// before, any handoff counted as "present", so an entity stuck OFFERING or ARRIVING for ever passed.
     pub fn check_no_loss(&mut self) {
+        self.check_no_loss_within(HANDOFF_BOUND);
+    }
+
+    /// [`Sim::check_no_loss`] with the handoff bound `bound` (the bounded rule of `vn_it::loss::settle_and_check`).
+    pub fn check_no_loss_within(&mut self, bound: TickSpan) {
+        let now = self.now;
+        let stuck: Vec<(EntityId, Tick, u64)> = self
+            .handoff_since
+            .iter()
+            .filter_map(|(e, since)| {
+                let d = now.checked_since(*since)?;
+                (d > bound).then_some((*e, *since, d.get()))
+            })
+            .collect();
+        for (entity, since, ticks) in stuck {
+            if self.store.ever_committed.contains(&entity) {
+                self.violations.push(Violation::StuckInHandoff {
+                    entity,
+                    since,
+                    ticks,
+                });
+            }
+        }
         let mut active: BTreeMap<EntityId, usize> = BTreeMap::new();
         let mut offering: BTreeSet<EntityId> = BTreeSet::new();
         for w in self.workers.values() {
@@ -1597,6 +2228,8 @@ pub fn kind(m: &Message) -> &'static str {
         Message::HeartbeatAck { .. } => "HeartbeatAck",
         Message::Fetch(_) => "Fetch",
         Message::Escalate { .. } => "Escalate",
+        Message::SweepAck { .. } => "SweepAck",
+        Message::Relay { .. } => "Relay",
         Message::RtjReport { .. } => "RtjReport",
         Message::LeaseSurrender { .. } => "LeaseSurrender",
         Message::IdBlockRequest { .. } => "IdBlockRequest",

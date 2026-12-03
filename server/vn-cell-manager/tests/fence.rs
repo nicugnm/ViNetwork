@@ -24,7 +24,7 @@ use vn_cell_manager::session::ManualClock;
 use vn_cell_manager::{Assignments, CmBus, CmBusConfig, CmError};
 use vn_services::fence::{
     Actor, Admission, Answer, AuthorityConfig, GRANTS_PER_INCARNATION, Holder, HolderCheck,
-    LeaseAuthority, Mutation, Op, ScopedKey,
+    JournalRecord, LeaseAuthority, Mutation, Op, ScopedKey,
 };
 use vn_services::fence_host::{AuthorityClient, AuthorityRecheck, admit_fenced, recheck_verdict};
 use vn_types::{
@@ -170,6 +170,16 @@ struct Fx {
 
 impl Fx {
     async fn start(engines: &Engines, clock: Arc<ManualClock>, install: bool) -> Self {
+        Self::start_with(engines, clock, install, |_| {}).await
+    }
+
+    /// [`Fx::start`] with the cell manager's bus configuration changed by `tweak`.
+    async fn start_with(
+        engines: &Engines,
+        clock: Arc<ManualClock>,
+        install: bool,
+        tweak: impl FnOnce(&mut CmBusConfig),
+    ) -> Self {
         let cm = Arc::new(engines.open(clock.clone()).await);
         let assignments = Arc::new(Assignments::new());
         assert!(assignments.host(SIM, res()));
@@ -188,16 +198,14 @@ impl Fx {
         for n in [&sim, &store, &outsider] {
             inproc::connect(&cm_node.bus, &n.bus).unwrap();
         }
-        let cmb = CmBus::new(
-            cm.clone(),
-            cm_node.bus.clone(),
-            CmBusConfig {
-                auto_place: false,
-                fence_upkeep: Duration::from_millis(50),
-                fence_compact_every: Duration::ZERO,
-                ..CmBusConfig::default()
-            },
-        );
+        let mut bus_cfg = CmBusConfig {
+            auto_place: false,
+            fence_upkeep: Duration::from_millis(50),
+            fence_compact_every: Duration::ZERO,
+            ..CmBusConfig::default()
+        };
+        tweak(&mut bus_cfg);
+        let cmb = CmBus::new(cm.clone(), cm_node.bus.clone(), bus_cfg);
         if install {
             cmb.install_fence(Box::new(CmFence::new(cfg())));
         }
@@ -361,7 +369,18 @@ async fn a_lease_over_the_bus_admits_exactly_its_holder_in_its_active_space() {
             .await,
     );
     fx.clock.advance(Duration::from_secs(6));
-    assert_eq!(check(l2, actor(3, space)).await, Admission::Stale);
+    // W6code-12: never admitted after the deadline; reported ended (`Stale`) once the expiry is journaled, which the
+    // first check (or the upkeep pass) starts: `Unavailable` until then.
+    let mut verdict = check(l2.clone(), actor(3, space)).await;
+    for _ in 0..200 {
+        if verdict == Admission::Stale {
+            break;
+        }
+        assert_eq!(verdict, Admission::Unavailable);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        verdict = check(l2.clone(), actor(3, space)).await;
+    }
+    assert_eq!(verdict, Admission::Stale);
     assert!(
         fx.cmb
             .stats()
@@ -820,5 +839,272 @@ async fn the_wire_answer_names_the_call() {
         .await
         .unwrap();
     assert_eq!(v.verdict, FenceVerdict::Stale);
+    fx.stop().await;
+}
+
+/// The fenced-lease journal records of partition `p` that decode.
+fn journal_records(fx: &Fx, p: u16) -> Vec<JournalRecord> {
+    fx.cm
+        .fence_journal(p)
+        .map(|(_, r)| {
+            r.into_iter()
+                .filter_map(|(_, b)| JournalRecord::decode_from(&b).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Polls `check` (every 10 ms, at most `limit`) until it answers `want`; panics with the last answer otherwise.
+async fn until_verdict<F, Fut>(limit: Duration, want: Admission, check: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Admission>,
+{
+    let start = std::time::Instant::now();
+    loop {
+        let got = check().await;
+        if got == want {
+            return;
+        }
+        assert!(
+            got == Admission::Unavailable && start.elapsed() < limit,
+            "wanted {want:?}, got {got:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// W6code-12 regression (b), end to end: a lease left to expire is journaled as expired in the ConsensusLog and does
+/// not come back after a cell-manager restart. Before the fix an expiry changed the authority's memory only, so the
+/// restarted authority replayed the grant with a full new TTL: the holder was admitted again after it had been
+/// refused as stale, its view came back, and another acquirer was denied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_lease_does_not_come_back_after_a_cell_manager_restart() {
+    let engines = Engines::new();
+    let clock = clock();
+    let fx = Fx::start(&engines, clock.clone(), true).await;
+    let sim = fx.client(&fx.sim);
+    let store = fx.client(&fx.store);
+    let k = key("door/3");
+    let p = LeaseAuthority::new(cfg()).partition_of(&k).0;
+    let lease = granted(
+        sim.mutate(acquire(
+            &k,
+            actor(3, SpaceRef::BASE),
+            entity_holder(3, &[3]),
+            5,
+            0,
+        ))
+        .await,
+    );
+    clock.advance(Duration::from_secs(6));
+    until_verdict(Duration::from_secs(5), Admission::Stale, || {
+        store.admit(lease.clone(), actor(3, SpaceRef::BASE))
+    })
+    .await;
+    fx.stop().await;
+
+    let fx = Fx::start(&engines.crash(), clock, true).await;
+    let sim = fx.client(&fx.sim);
+    let store = fx.client(&fx.store);
+    assert_eq!(
+        store.admit(lease.clone(), actor(3, SpaceRef::BASE)).await,
+        Admission::Stale,
+        "the expired lease came back after the restart"
+    );
+    assert!(sim.view(k.clone()).await.unwrap().is_none());
+    assert!(
+        journal_records(&fx, p)
+            .iter()
+            .any(|r| matches!(r, JournalRecord::Expired { epoch, .. } if *epoch == lease.epoch)),
+        "the expiry is in the ConsensusLog"
+    );
+    let l2 = granted(
+        sim.mutate(acquire(
+            &k,
+            actor(8, SpaceRef::BASE),
+            entity_holder(8, &[8]),
+            30,
+            0,
+        ))
+        .await,
+    );
+    assert!(l2.epoch > lease.epoch);
+    fx.stop().await;
+}
+
+/// W6code-12 regression (a), end to end: keys acquired and left to expire leave the ConsensusLog. Before the fix
+/// compaction dropped a key only after a release, so each such key kept its grant record for ever (at 16,384 records
+/// a partition refuses every append, which the authority took as a lost partition).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_left_to_expire_are_compacted_out_of_the_journal() {
+    let engines = Engines::new();
+    let clock = clock();
+    let fx = Fx::start(&engines, clock.clone(), true).await;
+    let sim = fx.client(&fx.sim);
+    let p = 5u16;
+    let probe = LeaseAuthority::new(cfg());
+    let keys: Vec<ScopedKey> = (0..20_000)
+        .map(|i| key(&format!("crate/{i}")))
+        .filter(|k| probe.partition_of(k).0 == p)
+        .take(300)
+        .collect();
+    assert_eq!(keys.len(), 300);
+    for (i, k) in keys.iter().enumerate() {
+        let n = 1_000 + u64::try_from(i).unwrap();
+        granted(
+            sim.mutate(acquire(
+                k,
+                actor(n, SpaceRef::BASE),
+                entity_holder(n, &[n]),
+                1,
+                0,
+            ))
+            .await,
+        );
+    }
+    // A live lease in the same partition stays.
+    let live_key = key_in_partition(p, "live");
+    let live = granted(
+        sim.mutate(acquire(
+            &live_key,
+            actor(7, SpaceRef::BASE),
+            entity_holder(7, &[7]),
+            600,
+            0,
+        ))
+        .await,
+    );
+    assert!(fx.cm.fence_journal(p).unwrap().1.len() >= 301);
+    clock.advance(Duration::from_secs(2));
+    let start = std::time::Instant::now();
+    loop {
+        let left = journal_records(&fx, p);
+        if left.len() == 1 {
+            assert!(
+                matches!(&left[0], JournalRecord::Granted { key, epoch, .. } if *key == live_key && *epoch == live.epoch),
+                "{left:?}"
+            );
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{} records left; expected only the live grant",
+            left.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fx.stop().await;
+    // The compacted journal rebuilds the same state after a restart.
+    let fx = Fx::start(&engines.crash(), clock, true).await;
+    let store = fx.client(&fx.store);
+    assert_eq!(
+        store.admit(live.clone(), actor(7, SpaceRef::BASE)).await,
+        Admission::Admitted
+    );
+    let sim = fx.client(&fx.sim);
+    granted(
+        sim.mutate(acquire(
+            &keys[0],
+            actor(9, SpaceRef::BASE),
+            entity_holder(9, &[9]),
+            30,
+            0,
+        ))
+        .await,
+    );
+    fx.stop().await;
+}
+
+/// W6code-12 (a): a full partition journal is not a lost partition. With periodic compaction off, keys of one
+/// partition are acquired (64-member holders, ≈600 B per grant) and left to expire, batch after batch, until the
+/// partition's journal reaches its byte cap; the append that hits the cap compacts the partition (the expired keys)
+/// and is retried under the same partition epoch, so every acquire is granted and the partition keeps its epoch.
+/// Before the fix the refused append dropped the partition: the caller got `Unavailable`, and the re-granted
+/// partition refused the next append the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_partition_journal_is_compacted_and_the_append_retried() {
+    use vn_cell_manager::state::MAX_FENCE_PARTITION_BYTES;
+    let engines = Engines::new();
+    let clock = clock();
+    let fx = Fx::start_with(&engines, clock.clone(), true, |c| {
+        c.fence_compact_every = Duration::from_secs(3600);
+    })
+    .await;
+    let sim = fx.client(&fx.sim);
+    let p = 9u16;
+    let probe = LeaseAuthority::new(cfg());
+    let mut keys = (0u64..)
+        .map(|i| key(&format!("big/{i}")))
+        .filter(|k| probe.partition_of(k).0 == p);
+    let members: Vec<u64> = (1..=64).collect();
+    let bytes = |fx: &Fx| {
+        fx.cm
+            .read(|s| s.fence_partition(p).map(|fp| fp.bytes()))
+            .unwrap()
+    };
+    let epoch0 = fx.cm.fence_journal(p).unwrap().0;
+    let (mut acquired, mut peak) = (0usize, 0usize);
+    // Batches of 400 (below the per-resource quota), each left to expire before the next: about 250 KB per batch,
+    // so the fifth batch crosses the 1 MiB cap.
+    for _batch in 0..6 {
+        for _ in 0..400 {
+            let k = keys.next().unwrap();
+            let a = sim
+                .mutate(acquire(
+                    &k,
+                    actor(1, SpaceRef::BASE),
+                    entity_holder(1, &members),
+                    1,
+                    0,
+                ))
+                .await;
+            assert!(
+                matches!(a, Answer::Granted(_)),
+                "acquire #{acquired} at {} journal bytes: {a:?}",
+                bytes(&fx)
+            );
+            acquired += 1;
+            peak = peak.max(bytes(&fx));
+        }
+        clock.advance(Duration::from_secs(2));
+        let start = std::time::Instant::now();
+        while journal_records(&fx, p)
+            .iter()
+            .filter(|r| matches!(r, JournalRecord::Expired { .. }))
+            .count()
+            < journal_records(&fx, p)
+                .iter()
+                .filter(|r| matches!(r, JournalRecord::Granted { .. }))
+                .count()
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "expiries not journaled"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert!(
+        peak + 2 * 1024 > MAX_FENCE_PARTITION_BYTES,
+        "the journal never came near its cap: peak {peak}"
+    );
+    assert!(
+        bytes(&fx) < peak,
+        "the full journal was compacted: {} now, peak {peak}",
+        bytes(&fx)
+    );
+    assert_eq!(
+        fx.cm.fence_journal(p).unwrap().0,
+        epoch0,
+        "the partition was never dropped and re-granted"
+    );
+    assert_eq!(
+        fx.cmb
+            .stats()
+            .fence_appends_refused
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
     fx.stop().await;
 }

@@ -207,12 +207,15 @@ impl LocalAuthority {
         r
     }
 
-    fn flush(&self, auth: &mut LeaseAuthority, now: Now) {
+    /// Makes every queued journal write durable (or refused) and acknowledges it; true if there was any.
+    fn flush(&self, auth: &mut LeaseAuthority, now: Now) -> bool {
+        let mut any = false;
         loop {
             let writes = auth.take_journal();
             if writes.is_empty() {
-                return;
+                return any;
             }
+            any = true;
             for w in writes {
                 let ok = self.journal.append(&w);
                 auth.journaled(w.ticket, ok, now);
@@ -240,17 +243,31 @@ impl AuthorityClient for LocalAuthority {
     fn mutate(&self, m: Mutation) -> HostFuture<Answer> {
         ready(self.mutate_now(m))
     }
+    // Reads after a lease's deadline: its expiry is journaled first (W6code-12), synchronously here, so the read sees
+    // the committed end rather than `Unavailable`.
     fn view(&self, key: ScopedKey) -> HostFuture<Result<Option<View>, Answer>> {
         let now = self.clock.now();
-        ready(lock(&self.auth).view(&key, now))
+        let mut g = lock(&self.auth);
+        g.expire_now(&key, now);
+        self.flush(&mut g, now);
+        ready(g.view(&key, now))
     }
     fn admit(&self, lease: FencedLease, actor: Actor) -> HostFuture<Admission> {
         let now = self.clock.now();
-        ready(lock(&self.auth).admit(&lease, &actor, now))
+        let mut g = lock(&self.auth);
+        g.expire_now(&ScopedKey::of(&lease), now);
+        self.flush(&mut g, now);
+        ready(g.admit(&lease, &actor, now))
     }
     fn holder_check(&self, entity: EntityId, space: SpaceRef) -> HostFuture<HolderCheck> {
         let now = self.clock.now();
-        ready(lock(&self.auth).holder_check(entity, space, now))
+        let mut g = lock(&self.auth);
+        let check = g.holder_check(entity, space, now);
+        // An anchored lease past its deadline queued its expiry: commit it and check again.
+        if check == HolderCheck::Unavailable && self.flush(&mut g, now) {
+            return ready(g.holder_check(entity, space, now));
+        }
+        ready(check)
     }
 }
 

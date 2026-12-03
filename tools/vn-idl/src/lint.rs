@@ -53,6 +53,8 @@ impl fmt::Display for Diagnostic {
 pub const ATTEST_MAX_BYTES: u64 = 768;
 /// The `vn:types/core` path that defines the profile's well-known aliases.
 pub const CORE: &str = "vn:types/core";
+/// The management catalogue's package (ADR-0006 revision 4.2 §11): never reachable from a script world.
+pub const MGMT_PACKAGE: &str = "vn:mgmt";
 
 const SAFETY_CLASSES: &[&str] = &[
     "pure",
@@ -1583,6 +1585,25 @@ impl<'a> Linter<'a> {
                     .chain(&w.exports)
                     .map(|x| x.iface.as_str())
                     .collect();
+                // `vn:mgmt` is the management catalogue (`sdk/mgmt`, its own train), never a script API: train 0.2.0
+                // moved the script commands to `vn:runtime` (ADR-0006 revision 4.2 §11).
+                if p.name != MGMT_PACKAGE {
+                    for iface in &all {
+                        if iface
+                            .split_once('/')
+                            .is_some_and(|(pkg, _)| pkg == MGMT_PACKAGE)
+                        {
+                            self.err(
+                                "world-mgmt",
+                                &w.path,
+                                format!(
+                                    "`{iface}` is the management catalogue, which no script world may import or \
+                                     export (ADR-0006 revision 4.2 §11)"
+                                ),
+                            );
+                        }
+                    }
+                }
                 if w.name == "client" {
                     for iface in &all {
                         if self

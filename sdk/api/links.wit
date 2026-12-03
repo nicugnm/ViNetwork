@@ -2,7 +2,7 @@
 // ViNetwork v0 API: engagement links, locks and placement hints (P5; C§2.2 L0-L11; ADR-0004 §d.3).
 /// Inputs to the layer placer. Gamemodes influence placement only through these; they never choose a
 /// Space (L0, L3). Unstable until M4 (`vn-layers`, ADR-0006 §4.5).
-package vn:links@0.1.1;
+package vn:links@0.2.0;
 
 /// Typed links between entities (P5). Kinds are declared in data (hardness, TTL, cap, setters);
 /// `attach` and `combat` are framework-only. Acting on other players needs `links.others`.
@@ -10,7 +10,7 @@ package vn:links@0.1.1;
 @unstable(feature = vn-layers)
 interface links {
   @unstable(feature = vn-layers)
-  use vn:types/core@0.1.1.{entity-id};
+  use vn:types/core@0.2.0.{entity-id};
 
   /// `scene`, `party`, `interaction` or `custom:<name>`.
   /// @vn max-len=64
@@ -56,7 +56,7 @@ interface links {
 @unstable(feature = vn-layers)
 interface locks {
   @unstable(feature = vn-layers)
-  use vn:types/core@0.1.1.{entity-id};
+  use vn:types/core@0.2.0.{entity-id};
 
   /// @vn max-len=64
   @unstable(feature = vn-layers)
@@ -93,7 +93,7 @@ interface locks {
 @unstable(feature = vn-layers)
 interface placement {
   @unstable(feature = vn-layers)
-  use vn:types/core@0.1.1.{player-id};
+  use vn:types/core@0.2.0.{player-id};
 
   @unstable(feature = vn-layers)
   record affinity {

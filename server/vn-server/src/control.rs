@@ -56,6 +56,12 @@ pub const BACKUP_WRITE: u8 = 4;
 pub const BACKUP_RESULT: u8 = 5;
 /// [`Msg::Backup`] step: cm could not take its image (body: message).
 pub const BACKUP_FAILED: u8 = 6;
+/// [`Msg::KickResult`]: the session was live and is kicked.
+pub const KICK_DONE: u8 = 1;
+/// [`Msg::KickResult`]: no such live session.
+pub const KICK_NOT_FOUND: u8 = 2;
+/// [`Msg::KickResult`]: no `auth` could be asked.
+pub const KICK_UNAVAILABLE: u8 = 3;
 
 /// One row of the supervisor's child table, as the `mgmt` child receives it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +232,22 @@ pub enum Msg {
         /// The worker's pid.
         pid: u32,
     },
+    /// `vn admin kick` (J5, W6code-24): (from `mgmt`) kick `session`; (to `auth`) kick it: close it at once (receivers
+    /// despawn its avatar) and evict it from its gateway.
+    Kick {
+        /// Request id (echoed by [`Msg::KickResult`]).
+        req: u32,
+        /// The session.
+        session: u64,
+    },
+    /// The answer to [`Msg::Kick`] (from `auth`, then to `mgmt`): [`KICK_DONE`], [`KICK_NOT_FOUND`] or
+    /// [`KICK_UNAVAILABLE`].
+    KickResult {
+        /// The request.
+        req: u32,
+        /// The outcome.
+        outcome: u8,
+    },
     /// (to `mgmt`) the answer to its [`Msg::ReloadRequest`]: a `vn_mgmt::backend::ReloadOutcome` (JSON).
     ReloadResult {
         /// The request.
@@ -292,6 +314,9 @@ pub enum Msg {
         census_xor: u64,
         /// Wrapping sum of the same hashes.
         census_sum: u64,
+        /// Entities this worker is handing off (OFFERING holdings, not in its census: a census short by n while the
+        /// workers offer n is a handoff in flight, not a loss; A4).
+        offering: u64,
     },
     /// (from `sim-N`) the sim executor's script counters (fixed-format; the supervisor's run summary, M2).
     ScriptStats {
@@ -586,6 +611,16 @@ impl Msg {
                         .unwrap_or_default(),
                 );
             }
+            Msg::Kick { req, session } => {
+                o.push(35);
+                u32le(&mut o, *req);
+                u64le(&mut o, *session);
+            }
+            Msg::KickResult { req, outcome } => {
+                o.push(36);
+                u32le(&mut o, *req);
+                o.push(*outcome);
+            }
             Msg::ReloadResult { req, outcome } => {
                 o.push(15);
                 u32le(&mut o, *req);
@@ -664,13 +699,21 @@ impl Msg {
                 overruns,
                 census_xor,
                 census_sum,
+                offering,
             } => {
                 o.push(21);
                 u64le(&mut o, *ticks);
                 for v in [p50_us, p99_us, p999_us, max_us, entities] {
                     u32le(&mut o, *v);
                 }
-                for v in [avatars, cell_changes, overruns, census_xor, census_sum] {
+                for v in [
+                    avatars,
+                    cell_changes,
+                    overruns,
+                    census_xor,
+                    census_sum,
+                    offering,
+                ] {
                     u64le(&mut o, *v);
                 }
             }
@@ -799,6 +842,14 @@ impl Msg {
                 req: r.u32()?,
                 outcome: r.bytes(MAX_RELOAD_OUTCOME)?,
             },
+            35 => Msg::Kick {
+                req: r.u32()?,
+                session: r.u64()?,
+            },
+            36 => Msg::KickResult {
+                req: r.u32()?,
+                outcome: r.u8()?,
+            },
             16 => Msg::Csr {
                 node: r.u32()?,
                 der: r.bytes(MAX_BYTES)?,
@@ -835,6 +886,7 @@ impl Msg {
                 overruns: r.u64()?,
                 census_xor: r.u64()?,
                 census_sum: r.u64()?,
+                offering: r.u64()?,
             },
             22 => Msg::Listening { ok: r.bool()? },
             23 => Msg::Serving,
@@ -1093,6 +1145,14 @@ mod tests {
                 req: 7,
                 outcome: b"{}".to_vec(),
             },
+            Msg::Kick {
+                req: 11,
+                session: 1 << 40,
+            },
+            Msg::KickResult {
+                req: 11,
+                outcome: KICK_DONE,
+            },
             Msg::ReloadRequest {
                 req: 8,
                 only: Vec::new(),
@@ -1152,6 +1212,7 @@ mod tests {
                 overruns: 9,
                 census_xor: 10,
                 census_sum: 11,
+                offering: 12,
             },
         ]
     }

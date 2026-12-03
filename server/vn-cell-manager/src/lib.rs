@@ -15,6 +15,7 @@
 //! | [`manager`] | the runtime: one-voter openraft group and the cell-manager API | §3.2; ADR-0003 §D3, §D13 |
 //! | [`bus`] | the bus endpoint: lease/assignment views, heartbeats, id blocks, map publication, the A4 sweep, the A3 fetch chain walk | B4, B11, A3-A5, C4; ADR-0003 §D7 |
 //! | [`fence`] | the hosted P4 fenced-lease authority: partitions, ConsensusLog journal, bus requests | §5.3 P4, §5.4 |
+//! | [`surrender`] | lease surrenders owed to the log: recorded, applied once per Cell, retried until taken (W6code-2) | ADR-0001 I1; ADR-0003 §D3 |
 //! | [`clocks`] | per-node tick offset (warn at 5 ms) and drift refusal (>1,000 ppm) | B8 |
 //! | [`storage`] | re-export of `vn-storage`, the storage layer shared with `vn-store` | ADR-0008 §D1 |
 //!
@@ -46,6 +47,7 @@ pub mod resolve;
 pub mod security;
 pub mod session;
 pub mod state;
+pub mod surrender;
 
 pub use bus::{Assignments, CmBus, CmBusConfig, CmLeaseView};
 pub use manager::{

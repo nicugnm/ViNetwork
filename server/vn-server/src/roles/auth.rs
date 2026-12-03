@@ -147,6 +147,8 @@ pub struct Table {
     seq: u64,
     /// Changed since the last snapshot.
     dirty: bool,
+    /// The world boot this table belongs to (the supervisor's per-run id; 0: not persisted).
+    boot: u64,
 }
 
 fn now_us() -> u64 {
@@ -515,6 +517,8 @@ impl Table {
         Snapshot {
             v: SNAPSHOT_VERSION,
             seq: self.seq,
+            boot: self.boot,
+            join: None,
             sessions: self
                 .sessions
                 .iter()
@@ -554,14 +558,22 @@ impl Table {
 
     /// A table restored from `snap` at `now` (an `auth` child restart: the sessions, their avatars and the rejoin
     /// delays continue; W3code-3). Entries that do not decode are skipped; the bounds of a live table apply.
-    pub fn restore(snap: &Snapshot, now: Instant) -> Self {
+    ///
+    /// `boot` is this world boot (W6code-6): a snapshot of another boot (or one written before boots were recorded)
+    /// describes sessions whose gateways are gone, so every session comes back **lingering** with a full linger and
+    /// a new record version: no gateway's inputs are accepted for it, its client may bind it again through the new
+    /// edge (no new avatar), and otherwise it closes after the linger and receivers despawn its avatar. Rejoin
+    /// delays and tombstones carry over.
+    pub fn restore(snap: &Snapshot, now: Instant, boot: u64) -> Self {
         let mut t = Table {
             seq: snap.seq,
+            boot,
             ..Table::default()
         };
-        if snap.v != SNAPSHOT_VERSION {
+        if !(1..=SNAPSHOT_VERSION).contains(&snap.v) {
             return t;
         }
+        let foreign = snap.boot != boot || snap.boot == 0;
         for e in snap.sessions.iter().take(MAX_SESSIONS) {
             let (Ok(session), Ok(player)) = (SessionId::new(e.session), PlayerId::new(e.player))
             else {
@@ -620,17 +632,32 @@ impl Table {
                 now,
             ));
         }
+        if foreign && !t.sessions.is_empty() {
+            let all: Vec<SessionId> = t.sessions.keys().copied().collect();
+            for s in &all {
+                if let Some(b) = t.sessions.get_mut(s) {
+                    // `linger` below acts on ACTIVE sessions only.
+                    b.state = SessionState::Active;
+                }
+                t.linger(*s, now);
+            }
+            tracing::info!(
+                sessions = all.len(),
+                "auth: sessions of an earlier world boot restored lingering"
+            );
+        }
         t
     }
 }
 
-/// Snapshot format version.
-const SNAPSHOT_VERSION: u32 = 1;
-/// The snapshot file in `secrets/auth/` (auth's only writable directory, ADR-0001 I5; it holds no secret)
-/// `[INVENTED]` name. NEEDS: session metadata belongs in the store (ADR-0008 §D1) once `auth` can read it back.
+/// Snapshot format version (2: the world boot and `JoinService`'s state; 1 is read as another boot's).
+const SNAPSHOT_VERSION: u32 = 2;
+/// The snapshot file in `secrets/auth/` (auth's only writable directory, ADR-0001 I5; 0600). Since W6code-7 it holds
+/// key material of the current world boot (`JoinService`'s connect-token and resume-ticket rings) `[INVENTED]` name.
+/// NEEDS: session metadata belongs in the store (ADR-0008 §D1) once `auth` can read it back.
 pub const SNAPSHOT_FILE: &str = "sessions.snap";
-/// Largest snapshot read back `[INVENTED]`.
-const MAX_SNAPSHOT_BYTES: u64 = 32 << 20;
+/// Largest snapshot read back `[INVENTED]` (60,000 bus rows and as many `/join` records fit).
+const MAX_SNAPSHOT_BYTES: u64 = 64 << 20;
 
 /// `auth`'s table on disk (JSON).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -639,6 +666,12 @@ pub struct Snapshot {
     pub v: u32,
     /// Record version sequence.
     pub seq: u64,
+    /// The world boot it was written in (W6code-6; 0: unknown, read as another boot's).
+    #[serde(default)]
+    pub boot: u64,
+    /// `JoinService`'s state, restored only within the same boot (W6code-7).
+    #[serde(default)]
+    pub join: Option<JoinSnap>,
     /// Live sessions.
     pub sessions: Vec<SnapSession>,
     /// Rejoin delays.
@@ -677,9 +710,227 @@ pub struct SnapQuarantine {
     pub ago_ms: u64,
 }
 
+/// `JoinService`'s state in a [`Snapshot`] ([`vn_auth::JoinState`], W6code-7). Byte fields are lower-case hex.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinSnap {
+    /// The last SessionId issued.
+    pub high_water: u64,
+    /// The connect-token key ring.
+    pub token_keys: RingSnap,
+    /// The resume-ticket key ring.
+    pub resume_keys: RingSnap,
+    /// Every `/join` session.
+    pub sessions: Vec<JoinSessionSnap>,
+}
+
+/// A key ring in a [`JoinSnap`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RingSnap {
+    /// Sealing key (`at`: active since, ms).
+    pub current: RingKeySnap,
+    /// Distributed, not sealing yet.
+    pub prepared: Option<RingKeySnap>,
+    /// Overlapping previous key (`at`: accepted until, ms).
+    pub previous: Option<RingKeySnap>,
+}
+
+/// One key of a [`RingSnap`] (the hex is wiped when dropped).
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RingKeySnap {
+    /// Generation.
+    pub generation: u64,
+    /// The key, hex.
+    pub key: String,
+    /// See [`RingSnap`].
+    pub at: u64,
+}
+
+impl core::fmt::Debug for RingKeySnap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "RingKeySnap(gen {}, at {})", self.generation, self.at)
+    }
+}
+
+impl Drop for RingKeySnap {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
+/// One `/join` session in a [`JoinSnap`] ([`vn_auth::session::SessionRecord`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinSessionSnap {
+    /// SessionId.
+    pub session: u64,
+    /// PlayerId.
+    pub player: u64,
+    /// AccountId, hex (auth-internal).
+    pub account: String,
+    /// Client build.
+    pub build: String,
+    /// Created (ms).
+    pub created: u64,
+    /// The current token's private MAC, hex.
+    pub token_mac: String,
+    /// Bound or last bound gateway.
+    pub gateway: Option<u32>,
+    /// 0 issued, 1 active, 2 linger.
+    pub phase: u8,
+    /// Issued: bind-by; linger: until (ms).
+    pub phase_until: u64,
+    /// Resume public key, hex.
+    pub resume_key: String,
+    /// Current resume ticket id, hex.
+    pub ticket_id: String,
+    /// Record version.
+    pub version: u64,
+}
+
+fn hex(b: &[u8]) -> String {
+    use core::fmt::Write;
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    s
+}
+
+fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn ring_snap(r: &vn_auth::keys::RingState) -> RingSnap {
+    let k = |k: &vn_auth::keys::RingKey| RingKeySnap {
+        generation: k.generation.0,
+        key: hex(&k.key[..]),
+        at: k.at.get(),
+    };
+    RingSnap {
+        current: k(&r.current),
+        prepared: r.prepared.as_ref().map(k),
+        previous: r.previous.as_ref().map(k),
+    }
+}
+
+fn ring_state(r: &RingSnap) -> Option<vn_auth::keys::RingState> {
+    let k = |k: &RingKeySnap| -> Option<vn_auth::keys::RingKey> {
+        Some(vn_auth::keys::RingKey {
+            generation: vn_auth::keys::KeyGeneration(k.generation),
+            key: zeroize::Zeroizing::new(unhex::<32>(&k.key)?),
+            at: vn_types::UnixMillis::new(k.at),
+        })
+    };
+    Some(vn_auth::keys::RingState {
+        current: k(&r.current)?,
+        prepared: match &r.prepared {
+            Some(p) => Some(k(p)?),
+            None => None,
+        },
+        previous: match &r.previous {
+            Some(p) => Some(k(p)?),
+            None => None,
+        },
+    })
+}
+
+impl JoinSnap {
+    /// From the service's state.
+    pub fn of(s: &vn_auth::JoinState) -> Self {
+        use vn_auth::session::SessionPhase;
+        Self {
+            high_water: s.session_high_water,
+            token_keys: ring_snap(&s.token_keys),
+            resume_keys: ring_snap(&s.resume_keys),
+            sessions: s
+                .sessions
+                .iter()
+                .map(|r| {
+                    let (phase, until) = match r.phase {
+                        SessionPhase::Issued { bind_by } => (0, bind_by.get()),
+                        SessionPhase::Active => (1, 0),
+                        SessionPhase::Linger { until } => (2, until.get()),
+                    };
+                    JoinSessionSnap {
+                        session: r.session.get(),
+                        player: r.player.get(),
+                        account: hex(&r.account.0),
+                        build: r.build.clone(),
+                        created: r.created.get(),
+                        token_mac: hex(&r.token_mac),
+                        gateway: r.gateway.map(|g| g.0),
+                        phase,
+                        phase_until: until,
+                        resume_key: hex(&r.resume_key),
+                        ticket_id: hex(&r.ticket_id),
+                        version: r.version,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// The service's state (`None`: a key ring does not decode; sessions that do not decode are skipped, logged).
+    pub fn state(&self) -> Option<vn_auth::JoinState> {
+        use vn_auth::session::{SessionPhase, SessionRecord as JoinRecord};
+        let mut sessions = Vec::with_capacity(self.sessions.len().min(MAX_SESSIONS));
+        for e in self.sessions.iter().take(MAX_SESSIONS) {
+            let rec = (|| {
+                let phase = match e.phase {
+                    0 => SessionPhase::Issued {
+                        bind_by: vn_types::UnixMillis::new(e.phase_until),
+                    },
+                    1 => SessionPhase::Active,
+                    2 => SessionPhase::Linger {
+                        until: vn_types::UnixMillis::new(e.phase_until),
+                    },
+                    _ => return None,
+                };
+                Some(JoinRecord {
+                    session: SessionId::new(e.session).ok()?,
+                    player: PlayerId::new(e.player).ok()?,
+                    account: vn_auth::AccountId(unhex::<16>(&e.account)?),
+                    build: (e.build.len() <= 256).then(|| e.build.clone())?,
+                    created: vn_types::UnixMillis::new(e.created),
+                    token_mac: unhex::<{ vn_auth::netcode::MAC_BYTES }>(&e.token_mac)?,
+                    gateway: e.gateway.map(vn_auth::GatewayId),
+                    phase,
+                    resume_key: unhex::<32>(&e.resume_key)?,
+                    ticket_id: unhex::<16>(&e.ticket_id)?,
+                    version: e.version,
+                })
+            })();
+            match rec {
+                Some(r) => sessions.push(r),
+                None => tracing::error!(
+                    session = e.session,
+                    "auth: a /join session in the snapshot does not decode; dropped"
+                ),
+            }
+        }
+        Some(vn_auth::JoinState {
+            sessions,
+            session_high_water: self.high_water,
+            token_keys: ring_state(&self.token_keys)?,
+            resume_keys: ring_state(&self.resume_keys)?,
+        })
+    }
+}
+
 /// Writes `snap` to `path` atomically (a fresh 0600 temporary file, synced, renamed over the old one).
 pub fn write_snapshot(path: &std::path::Path, snap: &Snapshot) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec(snap).map_err(std::io::Error::other)?;
+    // It may hold the boot's key rings (W6code-7): the encoded copy is wiped too.
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(snap).map_err(std::io::Error::other)?);
     let dir = path.parent().unwrap_or(std::path::Path::new("."));
     let tmp = dir.join(format!(
         ".{SNAPSHOT_FILE}.{:016x}.tmp",
@@ -762,32 +1013,71 @@ pub struct AuthState {
     gateway_lanes: Mutex<Vec<(NodeId, crate::lane::LaneTx)>>,
     /// The P6 receipt key set `auth` signs under the attestation root (`crate::receipts`), once installed.
     receipts: Mutex<Option<crate::receipts::KeySetAuthority>>,
+    /// `JoinService`'s state read from this boot's snapshot, until the service is built from it (W6code-7).
+    restored_join: Mutex<Option<JoinSnap>>,
+    /// `JoinService`'s revision at the last snapshot (a change writes the snapshot again).
+    join_revision: Mutex<Option<vn_auth::JoinRevision>>,
 }
 
 impl AuthState {
     /// A state whose table is restored from `path` (if a snapshot is there) and snapshotted to it from now on;
-    /// `denied`: gateways that exited meanwhile (their sessions linger).
-    pub fn persistent(path: std::path::PathBuf, denied: &[NodeId]) -> Self {
+    /// `denied`: gateways that exited meanwhile (their sessions linger); `boot`: this world boot (W6code-6: a
+    /// snapshot of another boot restores every session lingering, and its `JoinService` state is not used).
+    pub fn persistent(path: std::path::PathBuf, denied: &[NodeId], boot: u64) -> Self {
         let now = Instant::now();
-        let table = match read_snapshot(&path) {
+        let (table, join) = match read_snapshot(&path) {
             Some(snap) => {
-                let mut t = Table::restore(&snap, now);
+                let mut t = Table::restore(&snap, now, boot);
                 let lingering = t.gateways_dead(denied, now);
+                let same_boot = snap.boot == boot && boot != 0;
                 tracing::info!(
                     sessions = t.len(),
                     lingering = lingering.len(),
+                    same_boot,
                     "auth: session table restored from the snapshot"
                 );
-                t
+                // The rewritten table (new boot, new versions) is written at the next pass.
+                t.dirty = true;
+                (t, snap.join.filter(|_| same_boot))
             }
-            None => Table::default(),
+            None => (
+                Table {
+                    boot,
+                    ..Table::default()
+                },
+                None,
+            ),
         };
         let s = Self {
             table: Mutex::new(table),
+            restored_join: Mutex::new(join),
             ..Self::default()
         };
         let _ = s.persist.set(path);
         s
+    }
+
+    /// `JoinService`'s state of this world boot from the snapshot, once (`None`: a fresh boot, or it did not decode).
+    pub fn take_join_state(&self) -> Option<vn_auth::JoinState> {
+        let snap = self
+            .restored_join
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        let st = snap.state();
+        if st.is_none() {
+            tracing::error!(
+                "auth: the join service state in the snapshot does not decode; starting it fresh"
+            );
+        }
+        st
+    }
+
+    /// Writes the snapshot now, whatever changed (blocking I/O): `auth` at start, once `JoinService` exists, so its
+    /// fresh key rings are on disk before any token is sealed with them.
+    pub fn persist_now(&self) {
+        self.with(|t| t.dirty = true);
+        self.persist_if_dirty();
     }
 
     /// Checks binds of `/join` sessions with `join` from now on (once; later calls are ignored).
@@ -877,12 +1167,34 @@ impl AuthState {
         let Some(path) = self.persist.get() else {
             return;
         };
-        let snap = self.with(|t| t.take_dirty().then(|| t.snapshot(Instant::now())));
-        if let Some(snap) = snap
-            && let Err(e) = write_snapshot(path, &snap)
-        {
-            tracing::error!(path = %path.display(), error = %e, "auth: session snapshot not written");
-            self.with(|t| t.dirty = true);
+        // `JoinService`'s state rides along whenever it or the table changed (W6code-7).
+        let join_rev = self.join().map(|j| j.state_revision());
+        let join_changed = {
+            let last = self
+                .join_revision
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            join_rev.is_some() && *last != join_rev
+        };
+        let snap = self.with(|t| {
+            let dirty = t.take_dirty();
+            (dirty || join_changed).then(|| t.snapshot(Instant::now()))
+        });
+        let Some(mut snap) = snap else {
+            return;
+        };
+        snap.join = self.join().map(|j| JoinSnap::of(&j.export_state()));
+        match write_snapshot(path, &snap) {
+            Ok(()) => {
+                *self
+                    .join_revision
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = join_rev;
+            }
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "auth: session snapshot not written");
+                self.with(|t| t.dirty = true);
+            }
         }
     }
 }
@@ -894,10 +1206,12 @@ pub struct AuthSpec {
     pub dev_tokens: bool,
 }
 
+/// True for a peer that receives `SessionRecord`: exactly the receivers of the bus rule (B4), so the two cannot
+/// drift. Wave 7 (F2): the hand-kept list here left out `plugin-host`, so the plugins node never learned a session's
+/// bound gateway and refused every honest receipt (`P6.bound_gateway`; evidence stripped).
 fn receives_records(roles: vn_types::RoleSet) -> bool {
-    [Role::CellWorker, Role::Services, Role::Store, Role::Gateway]
-        .iter()
-        .any(|r| roles.contains(*r))
+    let to = <SessionRecord as vn_bus::authz::Routed>::RULE.receivers;
+    roles.iter().any(|r| to.contains(r))
 }
 
 fn broadcast(bus: &Bus, records: &[SessionRecord]) {
@@ -944,6 +1258,31 @@ fn send_keysets(links: &[vn_bus::Link], state: &AuthState, now: Instant) {
     }
 }
 
+/// The cell manager's deny-list (`CertDenyList`: the children of `nodes` exited): their `/join` gateways are lost,
+/// their lanes dropped, their sessions linger (returned, for the caller to broadcast), and their P6 receipt keys are
+/// revoked (W6secu-4: the key set is re-signed without them at once and their later announcements are refused; the
+/// caller broadcasts it with [`send_keysets`]). Before wave 7 the revocation was never called here, so a killed
+/// gateway's key kept verifying receipts until it went silent for `KEY_LIVENESS`.
+fn deny_listed(state: &AuthState, nodes: &[NodeId], now: Instant) -> Vec<SessionRecord> {
+    if let Some(j) = state.join() {
+        for n in nodes {
+            let _ = j.gateway_lost(gateway_id(*n));
+        }
+    }
+    state.lanes().retain(|(n, _)| !nodes.contains(n));
+    if state.with_receipts(|ks| ks.revoke(nodes)) == Some(true) {
+        tracing::warn!(gateways = ?nodes, "auth: deny-listed gateways' receipt keys revoked; key set re-signed");
+    }
+    let lingering = state.with(|t| t.gateways_dead(nodes, now));
+    if !lingering.is_empty() {
+        tracing::info!(
+            sessions = lingering.len(),
+            "auth: a gateway exited; its sessions linger"
+        );
+    }
+    lingering
+}
+
 /// Q2 enforcement (the cell manager's crash-ring attribution in the cluster of one, relayed by the supervisor):
 /// closes the session (receivers despawn its avatars), evicts it from its gateway and starts its player's rejoin
 /// delay. Returns false if the session is not bound.
@@ -969,6 +1308,30 @@ pub fn quarantine(bus: &Bus, state: &AuthState, session: SessionId) -> bool {
             tracing::warn!(session = %session, %gateway, "auth: no link to the session's gateway for Evict")
         }
     }
+    true
+}
+
+/// `vn admin kick` (J5, W6code-24): closes `session` at once (its CLOSED record goes to every receiver, which
+/// despawns its avatar) and evicts it from its gateway. A `/join` session is kicked through `JoinService` (its
+/// record and eviction follow as its effects, published here at once); a dev-token session through the table.
+/// False if no such live session.
+pub fn kick(bus: &Bus, state: &AuthState, session: SessionId) -> bool {
+    if let Some(j) = state.join()
+        && j.kick(session)
+    {
+        apply_join_effects(bus, state, j.drain_effects());
+        // A session JoinService knew but the table had lingered already is closed there too.
+        if let Some(rec) = state.with(|t| t.close_now(session)) {
+            broadcast(bus, std::slice::from_ref(&rec));
+        }
+        return true;
+    }
+    let Some(rec) = state.with(|t| t.close_now(session)) else {
+        return false;
+    };
+    tracing::warn!(session = %session, player = %rec.player, "auth: session kicked");
+    broadcast(bus, std::slice::from_ref(&rec));
+    evict(bus, rec.gateway, session, EvictReason::Kick);
     true
 }
 
@@ -1390,20 +1753,11 @@ fn on_inbound(spec: &AuthSpec, bus: &Bus, state: &AuthState, mut inb: Inbound) {
     match &inb.message {
         BusMessage::CertDenyList(d) if peer.has_role(Role::CellManager) => {
             let nodes: Vec<NodeId> = d.nodes.iter().copied().collect();
-            if let Some(j) = state.join() {
-                for n in &nodes {
-                    let _ = j.gateway_lost(gateway_id(*n));
-                }
-            }
-            state.lanes().retain(|(n, _)| !nodes.contains(n));
-            let lingering = state.with(|t| t.gateways_dead(&nodes, Instant::now()));
-            if !lingering.is_empty() {
-                tracing::info!(
-                    sessions = lingering.len(),
-                    "auth: a gateway exited; its sessions linger"
-                );
-            }
+            let now = Instant::now();
+            let lingering = deny_listed(state, &nodes, now);
             broadcast(bus, &lingering);
+            // W6secu-4: the re-signed set without the deny-listed gateways' receipt keys goes out at once.
+            send_keysets(&bus.links(), state, now);
             return;
         }
         BusMessage::ReceiptKeyAnnounce(a) if peer.has_role(Role::Gateway) => {
@@ -1628,6 +1982,116 @@ mod tests {
         assert!(t.quarantine(sid(999), later).is_none());
     }
 
+    /// W6code-6 regression: the snapshot used to be restored as it was on every start, also a new world boot, with
+    /// ACTIVE rows on gateways that no longer exist: such sessions never ended and a rebind of the same SessionId
+    /// through the new edge was refused (T12, "bound to another live gateway"). Within the boot an `auth` restart
+    /// keeps them ACTIVE; another boot restores every session lingering: it may bind again through the new edge (no
+    /// new avatar), else it closes after the linger.
+    #[test]
+    fn a_snapshot_of_another_world_boot_restores_every_session_lingering() {
+        let now = Instant::now();
+        let (old_gw, new_gw) = (NodeId::new(5), NodeId::new(40));
+        let mut t = Table {
+            boot: 7,
+            ..Table::default()
+        };
+        t.bind(DEV, sid(1), old_gw, now);
+        t.bind(DEV, sid(2), old_gw, now);
+        let snap = t.snapshot(now);
+        assert_eq!(snap.boot, 7);
+        // The same boot (an auth child restart): ACTIVE as before.
+        let same = Table::restore(&snap, now, 7);
+        assert_eq!(same.get(sid(1)).unwrap().state, SessionState::Active);
+        // Another boot: lingering, with a new record version, and the client binds again through the new edge.
+        let mut other = Table::restore(&snap, now, 9);
+        let b = *other.get(sid(1)).unwrap();
+        assert_eq!(b.state, SessionState::Linger);
+        assert!(b.linger_until.is_some());
+        assert!(b.version > t.get(sid(1)).unwrap().version);
+        let (o, r) = other.bind(DEV, sid(1), new_gw, now);
+        assert!(matches!(o, BindOutcome::Bound { .. }), "{o:?}");
+        assert!(!wants_placement(&r.unwrap()), "its avatar is kept");
+        // The session nobody resumed closes after the linger.
+        let closed = other.expire(now + LINGER + Duration::from_secs(6));
+        assert_eq!(
+            closed.iter().map(|r| r.session).collect::<Vec<_>>(),
+            vec![sid(2)]
+        );
+        assert_eq!(other.len(), 1);
+        // A snapshot without a boot (written before boots were recorded) is another boot's.
+        let mut legacy = snap.clone();
+        legacy.boot = 0;
+        assert_eq!(
+            Table::restore(&legacy, now, 7).get(sid(1)).unwrap().state,
+            SessionState::Linger
+        );
+    }
+
+    /// W6code-7: `JoinService`'s state survives the snapshot's encoding (sessions, both rings), and a snapshot
+    /// written by another boot never hands it over.
+    #[test]
+    fn the_join_state_round_trips_through_the_snapshot_within_its_boot_only() {
+        use vn_auth::keys::{ConnectToken, KeyRing, ResumeTicket, RotationPolicy};
+        use vn_auth::session::{SessionPhase, SessionRecord as JoinRecord};
+        let t0 = vn_types::UnixMillis::new(1_800_000_000_000);
+        let mut tokens = KeyRing::<ConnectToken>::new(RotationPolicy::CONNECT_TOKEN, t0).unwrap();
+        tokens
+            .rotate_if_due(t0.saturating_add(Duration::from_secs(86_400 - 30)))
+            .unwrap();
+        let resume = KeyRing::<ResumeTicket>::new(RotationPolicy::CONNECT_TOKEN, t0).unwrap();
+        let rec = JoinRecord {
+            session: sid(crate::front::SESSION_FLOOR + 3),
+            player: PlayerId::new(77).unwrap(),
+            account: vn_auth::AccountId([9; 16]),
+            build: "vn-client/1.0.0".into(),
+            created: t0,
+            token_mac: [4; vn_auth::netcode::MAC_BYTES],
+            gateway: Some(vn_auth::GatewayId(12)),
+            phase: SessionPhase::Linger {
+                until: t0.saturating_add(Duration::from_secs(30)),
+            },
+            resume_key: [5; 32],
+            ticket_id: [6; 16],
+            version: 41,
+        };
+        let state = vn_auth::JoinState {
+            sessions: vec![rec.clone()],
+            session_high_water: 1 << 50,
+            token_keys: tokens.export_state(),
+            resume_keys: resume.export_state(),
+        };
+        let snap = JoinSnap::of(&state);
+        let text = serde_json::to_string(&snap).unwrap();
+        let back: JoinSnap = serde_json::from_str(&text).unwrap();
+        let st = back.state().unwrap();
+        assert_eq!(st.sessions, vec![rec]);
+        assert_eq!(st.session_high_water, 1 << 50);
+        let ring =
+            KeyRing::<ConnectToken>::from_state(RotationPolicy::CONNECT_TOKEN, &st.token_keys);
+        assert_eq!(ring.generations(), tokens.generations());
+        assert_eq!(*ring.current().export(), *tokens.current().export());
+        // In an AuthState: handed over within the boot only.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SNAPSHOT_FILE);
+        let mut s = Table {
+            boot: 7,
+            ..Table::default()
+        }
+        .snapshot(Instant::now());
+        s.join = Some(snap);
+        write_snapshot(&path, &s).unwrap();
+        assert!(
+            AuthState::persistent(path.clone(), &[], 7)
+                .take_join_state()
+                .is_some()
+        );
+        assert!(
+            AuthState::persistent(path, &[], 8)
+                .take_join_state()
+                .is_none()
+        );
+    }
+
     #[test]
     fn record_versions_are_monotonic_across_a_restart() {
         let mut a = Table::default();
@@ -1637,5 +2101,84 @@ mod tests {
         let mut b = Table::default(); // a restarted auth
         let (_, r2) = b.bind(DEV, sid(1), NodeId::new(6), now);
         assert!(r2.unwrap().version > r1.unwrap().version);
+    }
+
+    /// Wave 7 (F2, found by vn-it m3): `SessionRecord`s reach every role the bus lets receive them, the plugin host
+    /// included (it verifies receipts against the session's bound gateway, T12). Before, auth skipped it and every
+    /// honest receipt at a plugin was refused `P6.bound_gateway`.
+    #[test]
+    fn session_records_reach_every_receiver_of_the_bus_rule_including_the_plugin_host() {
+        assert!(receives_records(vn_types::RoleSet::single(
+            Role::PluginHost
+        )));
+        let to = <SessionRecord as vn_bus::authz::Routed>::RULE.receivers;
+        for r in Role::ALL {
+            assert_eq!(
+                receives_records(vn_types::RoleSet::single(r)),
+                to.contains(r),
+                "{r:?}"
+            );
+        }
+    }
+
+    /// W6secu-4 seam (wave 7, G3 → G4): the cell manager's deny-list (`CertDenyList`) revokes the gateway's receipt
+    /// keys. The next signed set (what `send_keysets` broadcasts at once) no longer lists the deny-listed gateway, the
+    /// other gateway keeps its key, and the dead gateway's later announcements are refused. Before the fix the deny
+    /// list only lingered sessions: the set was not re-signed and the dead gateway's key kept verifying receipts.
+    #[test]
+    fn a_deny_listed_gateways_receipt_key_is_absent_from_the_next_signed_set() {
+        use ed25519_dalek::SigningKey;
+        let root = SigningKey::from_bytes(&[5u8; 32]);
+        let state = AuthState::default();
+        state.set_receipts(crate::receipts::KeySetAuthority::new(root.clone(), None));
+        let (dead, alive) = (NodeId::new(20), NodeId::new(21));
+        let now_ms = vn_types::UnixMillis::now().get();
+        let key = |n: u8| vn_bus::msg::ReceiptKeyAnnounce {
+            public_key: SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes(),
+            not_before: vn_types::UnixMillis::new(now_ms.saturating_sub(1_000)),
+            not_after: vn_types::UnixMillis::new(now_ms + 3_600_000),
+        };
+        let t0 = Instant::now();
+        assert_eq!(
+            state.with_receipts(|ks| ks.announce_at(dead, &key(1), t0)),
+            Some(Ok(true))
+        );
+        assert_eq!(
+            state.with_receipts(|ks| ks.announce_at(alive, &key(2), t0)),
+            Some(Ok(true))
+        );
+        let listed = |m: &vn_bus::msg::ReceiptKeySet, gw: NodeId| {
+            vn_receipt::KeySet::verify_message(m, &root.verifying_key().to_bytes())
+                .unwrap()
+                .keys
+                .iter()
+                .any(|k| k.gateway == gw)
+        };
+        let first = state.with_receipts(|ks| ks.due(t0)).flatten().unwrap();
+        assert!(listed(&first, dead) && listed(&first, alive));
+        // A session on the dead gateway, so the deny-list's other effects are seen too.
+        let (_, rec) = state.with(|t| t.bind(DEV, sid(9), dead, t0));
+        assert!(rec.is_some());
+        let lingering = deny_listed(&state, &[dead], t0 + Duration::from_secs(1));
+        assert_eq!(lingering.len(), 1, "the dead gateway's session lingers");
+        // The set `send_keysets` hands every verifier link next (`KeySetAuthority::pass` sends the current set to a
+        // link that has not had its version): re-signed at once, without the dead gateway.
+        let next = state
+            .with_receipts(crate::receipts::KeySetAuthority::current)
+            .flatten()
+            .unwrap();
+        assert!(
+            next.version > first.version,
+            "the deny-list re-signs the set at once"
+        );
+        assert!(
+            !listed(&next, dead),
+            "the deny-listed gateway's key is gone"
+        );
+        assert!(listed(&next, alive), "the other gateway keeps its key");
+        assert_eq!(
+            state.with_receipts(|ks| ks.announce_at(dead, &key(1), t0 + Duration::from_secs(2))),
+            Some(Err(crate::receipts::AnnounceError::Revoked))
+        );
     }
 }

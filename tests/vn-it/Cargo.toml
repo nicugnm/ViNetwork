@@ -49,6 +49,12 @@ seccompiler = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# m2_carried_receipt: the service runtime's receipt check at a method without `receipt=` (W6secu-6), with real
+# receipts (vn-receipt, an Ed25519 key-set root) and the security-event writer the events reach (vn-seclog).
+vn-services = { workspace = true }
+vn-receipt = { workspace = true }
+vn-seclog = { workspace = true }
+ed25519-dalek = { workspace = true }
 # m3_plugins: the pinned IR of the plugin-rust template (WIT front end) and the library's SHA-256 pin.
 vn-idl = { workspace = true }
 sha2 = { workspace = true }

@@ -372,3 +372,39 @@ async fn inherited_descriptor_path_works() {
         "vn://00000000000000ab/node/10/script/cell-worker"
     );
 }
+
+/// W6code-26 (net.md N-A2): the 57-byte frame header is a breaking change, so the bus ALPN is `vn-bus/2` and a
+/// `vn-bus/1` peer fails the TLS handshake (ALPN mismatch) instead of exchanging mis-parsed headers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vn_bus_1_peer_fails_the_handshake() {
+    assert_eq!(vn_bus::tls::ALPN, b"vn-bus/2");
+    let pki = Pki::new("w");
+    let srv = server_node(&pki);
+    let creds = pki.issue(&identity(10, &[Role::CellWorker]));
+    let (sa, sb) = UnixStream::pair().unwrap();
+    let old_client = async move {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut c = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAll))
+            .with_client_auth_cert(creds.chain, creds.key)
+            .unwrap();
+        c.alpn_protocols = vec![b"vn-bus/1".to_vec()];
+        tokio_rustls::TlsConnector::from(Arc::new(c))
+            .connect(ServerName::try_from("x").unwrap(), sa)
+            .await
+            .map(|_| ())
+    };
+    let (client, res) = tokio::join!(
+        old_client,
+        uds::connect(&srv.bus, &srv.tls, sb, TlsSide::Server, ExpectedPeer::any())
+    );
+    assert!(client.is_err(), "a vn-bus/1 client completed the handshake");
+    assert!(
+        matches!(res, Err(LinkError::Handshake(_) | LinkError::Alpn)),
+        "{res:?}"
+    );
+    assert!(srv.bus.links().is_empty());
+}

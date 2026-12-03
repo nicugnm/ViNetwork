@@ -33,10 +33,14 @@
 //! requests), re-read whenever the resources generation changes.
 //!
 //! **Gate** ([`Gate`]): `fenced` functions are admitted at the cell manager's lease authority for the TD5-bound entity
-//! (`vn_services::fence_host::admit_fenced`); `receipt=` functions verify the receipt with a `vn_receipt::Verifier`
-//! per `plugin:<id>/<interface>` audience against `auth`'s key set and the session's bound gateway (T12), spent under
-//! the CallId. Functions with `receipt-bind` are refused (fail closed) until the bind check over plugin arguments is
-//! built (NEEDS, see the wave-5 I2 report).
+//! (`vn_services::fence_host::admit_fenced`); `receipt=` functions spend the receipt with a `vn_receipt::Verifier` per
+//! `plugin:<id>/<interface>` audience (the declaring resource and the function's `receipt=` event checked, contracts
+//! revision 4.4) against `auth`'s key set and the session's bound gateway (T12), under the CallId; every verifier
+//! starts at the node's start (W6code-13). Any other function checks a carried receipt as **evidence** only, and the
+//! plugin sees `ctx.player`/`ctx.session` only from a receipt that passed either check and names the asserted player
+//! (P6 "Evidence", P8; W6secu-2). A `receipt=` function's `receipt-bind(...)` is checked after the spend: every bound
+//! argument (validated against the pinned IR) must equal its field of the attested record (`check_plugin_binds`;
+//! wave 7, before which such functions were refused outright).
 //!
 //! **Data and secrets directories** exist per plugin and only its worker reaches them; their delivery to the plugin
 //! (`LoadConfig`) is not built in `vn-plugin-host` yet, so a plugin finds them by convention (`data/plugins/<id>/`).
@@ -376,9 +380,9 @@ mod linux {
     use vn_idl_ir::validate::Value;
     use vn_plugin_host::{
         AttestedWire, CallCtxWire, CallError, CallRequest, Caller, Failure, Gatekeeper, PluginHost,
-        PluginSpec, Spawner, Status, WorkerProcess,
+        PluginSpec, Spawner, SpentReceipt, Status, WorkerProcess,
     };
-    use vn_receipt::{Expect, ReceiptEnvelope, Verifier, VerifierConfig, WallAndMono};
+    use vn_receipt::{ReceiptEnvelope, Spend, Verifier, VerifierConfig, WallAndMono};
     use vn_services::fence_host::AuthorityClient;
     use vn_types::{
         EntityId, FenceEpoch, FencedLease, LeaseKey, NodeId, PlayerId, ResourceId, Role, SessionId,
@@ -591,7 +595,13 @@ mod linux {
         rt: tokio::runtime::Handle,
         keyset: Mutex<Option<vn_bus::msg::ReceiptKeySet>>,
         verifiers: Mutex<HashMap<String, Verifier>>,
+        /// The evidence verifier (contracts P6 "Evidence": no audience, no state; its audience is unused).
+        evidence: Mutex<Verifier>,
         sessions: RwLock<HashMap<SessionId, NodeId>>,
+        /// When this plugins node started: the start of every audience's replay cache, also of verifiers created
+        /// later at first use (W6code-13: a verifier started at its first use refused that first receipt, which is
+        /// always issued before the call carrying it, as `IssuedBeforeStart`).
+        started: Instant,
     }
 
     impl core::fmt::Debug for Gate {
@@ -626,6 +636,138 @@ mod linux {
         (s.id().get(), kind)
     }
 
+    /// `-` → camelCase: the one script spelling of WIT names in bind paths and attested records (ADR-0006 revision
+    /// 4.3 §8; the rule `vn_runtime_core::receipt::parse_binds` applies to the paths). WIT identifiers have no `_`.
+    fn script_name(wit: &str) -> String {
+        let mut out = String::with_capacity(wit.len());
+        let mut up = false;
+        for c in wit.chars() {
+            if c == '-' {
+                up = true;
+            } else if up {
+                out.extend(c.to_uppercase());
+                up = false;
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// A validated plugin argument (or a part of one) as the script value it is compared with in the attested record:
+    /// booleans, numbers (integers within ±2^53), strings, buffers, lists, records and options. `None` for what a
+    /// binding cannot compare (variants, flags, tuples, handles, larger integers): such a bind is refused.
+    fn script_value(v: &Value) -> Option<vn_runtime_core::Value> {
+        use vn_runtime_core::Value as S;
+        const SAFE: i128 = 1 << 53;
+        Some(match v {
+            Value::Bool(b) => S::Bool(*b),
+            Value::Int(i) if (-SAFE..=SAFE).contains(i) => S::Number(*i as f64),
+            Value::Float(f) => S::Number(*f),
+            Value::Str(s) => S::String(s.clone()),
+            Value::Bytes(b) => S::Buffer(b.clone()),
+            Value::List(l) => S::Array(l.iter().map(script_value).collect::<Option<Vec<_>>>()?),
+            Value::Record(fields) => {
+                let conv = fields
+                    .iter()
+                    .map(|(k, v)| Some((script_name(k), script_value(v)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                S::record(conv.iter().map(|(k, v)| (k.as_str(), v.clone())))
+            }
+            Value::Opt(None) => S::Nil,
+            Value::Opt(Some(v)) => script_value(v)?,
+            Value::Case(..)
+            | Value::Flags(_)
+            | Value::Tuple(_)
+            | Value::Handle(_)
+            | Value::Int(_) => {
+                return None;
+            }
+        })
+    }
+
+    /// `receipt-bind` over plugin arguments (contracts P6: "every argument bound by `receipt-bind(...)` equal to its
+    /// attested field"; ADR-0006 §2), after the receipt verified: each bound argument path (first segment: the
+    /// parameter, by its script name) equals the attested record's field (`record`: the canonical script-wire payload
+    /// the gateway accepted); `$player` on the right is the verified player; `$key` binds nothing here (a plugin call
+    /// has no service key) and is refused. A missing argument or field compares as `nil`, so a bound field cannot be
+    /// dropped to escape the comparison. Before wave 7 every `receipt-bind` function was refused (fail closed).
+    pub(crate) fn check_plugin_binds(
+        binds: &[vn_runtime_core::receipt::Bind],
+        f: &vn_idl_ir::ir::Function,
+        args: &[Value],
+        record: &[u8],
+        player: u64,
+    ) -> Result<(), String> {
+        use vn_runtime_core::Value as S;
+        use vn_runtime_core::receipt::{KEY, PLAYER};
+        use vn_runtime_core::value::MapKey;
+        if binds.is_empty() {
+            return Ok(());
+        }
+        let rec = vn_runtime_core::wire::decode_value(record)
+            .map_err(|_| "undecodable attested record".to_owned())?;
+        for b in binds {
+            let (Some(first), Some(_)) = (b.arg.first(), b.field.first()) else {
+                return Err("empty bind path".into());
+            };
+            if first == KEY {
+                return Err("`$key` binds nothing in a plugin call".into());
+            }
+            // The argument: the parameter by its script name, then record fields by theirs.
+            let mut a: Option<&Value> = f
+                .params
+                .iter()
+                .position(|p| script_name(&p.name) == *first)
+                .and_then(|i| args.get(i));
+            for seg in b.arg.iter().skip(1) {
+                a = match a {
+                    Some(Value::Record(fields)) => fields
+                        .iter()
+                        .find(|(k, _)| script_name(k) == *seg)
+                        .map(|(_, v)| v),
+                    Some(Value::Opt(Some(inner))) => match inner.as_ref() {
+                        Value::Record(fields) => fields
+                            .iter()
+                            .find(|(k, _)| script_name(k) == *seg)
+                            .map(|(_, v)| v),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            }
+            let left = match a {
+                None => S::Nil,
+                Some(v) => script_value(v)
+                    .ok_or_else(|| format!("argument {} cannot be bound", b.arg.join(".")))?,
+            };
+            // The attested field (`$player`: the verified player).
+            let right = if b.field.first().is_some_and(|s| s == PLAYER) {
+                S::Number(player as f64)
+            } else {
+                let mut r: Option<&S> = Some(&rec);
+                for seg in &b.field {
+                    r = match r {
+                        Some(S::Map(m)) => {
+                            let k = MapKey::str(seg);
+                            m.iter().find(|(mk, _)| *mk == k).map(|(_, v)| v)
+                        }
+                        _ => None,
+                    };
+                }
+                r.cloned().unwrap_or(S::Nil)
+            };
+            if left != right {
+                return Err(format!(
+                    "argument {} differs from attested field {}",
+                    b.arg.join("."),
+                    b.field.join(".")
+                ));
+            }
+        }
+        Ok(())
+    }
+
     impl Gate {
         /// A gate for `world` (receipt key sets verify under `root`; fences go to `authority`).
         pub fn new(
@@ -635,6 +777,7 @@ mod linux {
             authority: Option<Arc<dyn AuthorityClient>>,
             rt: tokio::runtime::Handle,
         ) -> Self {
+            let started = Instant::now();
             Self {
                 world,
                 root,
@@ -643,14 +786,34 @@ mod linux {
                 rt,
                 keyset: Mutex::new(None),
                 verifiers: Mutex::new(HashMap::new()),
+                evidence: Mutex::new(Verifier::new(VerifierConfig::new(world, "", root), started)),
                 sessions: RwLock::new(HashMap::new()),
+                started,
             }
         }
 
-        /// `auth`'s receipt key set (every audience's verifier; newer versions only).
+        /// `auth`'s receipt key set (every audience's verifier; newer versions only, not older than 10 min).
         pub fn install_keyset(&self, m: &vn_bus::msg::ReceiptKeySet) {
-            if vn_receipt::KeySet::verify_message(m, &self.root).is_err() {
-                tracing::warn!(target: "vn::security", r#type = "val.attest_invalid", action = "reject", rule = "P6.keyset", "plugins: receipt key set refused");
+            let set = match vn_receipt::KeySet::verify_message(m, &self.root) {
+                Ok(s) => s,
+                Err(_) => {
+                    tracing::warn!(target: "vn::security", r#type = "val.attest_invalid", action = "reject", rule = "P6.keyset", "plugins: receipt key set refused");
+                    return;
+                }
+            };
+            let wall = vn_receipt::verify::wall_now_ms();
+            if set
+                .check_fresh(
+                    wall,
+                    vn_receipt::KEYSET_MAX_AGE_MS,
+                    vn_receipt::DEFAULT_SKEW_MS,
+                )
+                .is_err()
+            {
+                tracing::warn!(
+                    version = m.version,
+                    "plugins: stale receipt key set not installed (P6.keyset_stale)"
+                );
                 return;
             }
             let mut held = lock(&self.keyset);
@@ -658,9 +821,75 @@ mod linux {
                 return;
             }
             for v in lock(&self.verifiers).values_mut() {
-                let _ = v.install_keyset_message(m);
+                let _ = v.install_keyset_message(m, wall);
             }
+            let _ = lock(&self.evidence).install_keyset_message(m, wall);
             *held = Some(m.clone());
+        }
+
+        /// Spends `receipt` for `audience` expecting `event_type` (contracts P6 "Verification"): the verifier of the
+        /// audience is created at first use with the **node's** start instant (W6code-13).
+        fn spend(
+            &self,
+            audience: &str,
+            event_type: &str,
+            receipt: &[u8],
+            player: Option<PlayerId>,
+            spend_as: [u8; 16],
+            now: WallAndMono,
+        ) -> Result<vn_receipt::Verified, vn_receipt::ReceiptError> {
+            let env = ReceiptEnvelope::decode(receipt)
+                .map_err(|_| vn_receipt::ReceiptError::Malformed)?;
+            let bound = self
+                .sessions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&env.receipt.session)
+                .copied()
+                .ok_or(vn_receipt::ReceiptError::ForeignGateway)?;
+            let mut verifiers = lock(&self.verifiers);
+            if !verifiers.contains_key(audience) {
+                let mut v = Verifier::new(
+                    VerifierConfig::new(self.world, audience, self.root),
+                    self.started,
+                );
+                if let Some(k) = lock(&self.keyset).as_ref() {
+                    let _ = v.install_keyset_message(k, now.wall_ms);
+                }
+                verifiers.insert(audience.to_owned(), v);
+            }
+            let v = verifiers
+                .get_mut(audience)
+                .ok_or(vn_receipt::ReceiptError::NoKeySet)?;
+            v.verify(
+                receipt,
+                &Spend {
+                    event_type,
+                    bound_gateway: Some(bound),
+                    player,
+                    spend_as: Some(spend_as),
+                },
+                now,
+            )
+        }
+
+        /// The evidence check of a receipt carried to a function without `receipt=` (contracts P6 "Evidence").
+        fn check_evidence(
+            &self,
+            receipt: &[u8],
+            player: PlayerId,
+            now: WallAndMono,
+        ) -> Result<vn_receipt::Verified, vn_receipt::ReceiptError> {
+            let env = ReceiptEnvelope::decode(receipt)
+                .map_err(|_| vn_receipt::ReceiptError::Malformed)?;
+            let bound = self
+                .sessions
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&env.receipt.session)
+                .copied()
+                .ok_or(vn_receipt::ReceiptError::ForeignGateway)?;
+            lock(&self.evidence).evidence(receipt, Some(bound), Some(player), now)
         }
 
         /// `auth`'s session records: the gateway each live session is bound to (T12).
@@ -758,9 +987,9 @@ mod linux {
             plugin: &str,
             fn_path: &str,
             receipt: &[u8],
-            _args: &[Value],
+            args: &[Value],
             ctx: &CallCtxWire,
-        ) -> Result<AttestedWire, Status> {
+        ) -> Result<SpentReceipt, Status> {
             let refuse = |rule: &str, ty: &str| {
                 tracing::warn!(target: "vn::security", r#type = ty, action = "reject", rule, plugin, func = fn_path, "plugin call: receipt refused");
                 Status::DENIED
@@ -768,58 +997,76 @@ mod linux {
             let Some(f) = self.function(fn_path) else {
                 return Err(refuse("P6.function", "val.attest_invalid"));
             };
-            // Fail closed: the bind check over plugin arguments is not built (a receipt would cover any argument).
-            if f.tags.has("receipt-bind") || f.tags.value("receipt-bind").is_some() {
-                return Err(refuse("P6.bind_unsupported", "val.attest_invalid"));
-            }
-            let event_type = f.tags.value("receipt").map(str::to_owned);
+            // `receipt-bind(...)` (ADR-0006 §2, contracts P6): parsed before anything is spent; a malformed one
+            // refuses every call (fail closed).
+            let binds = match f.tags.args("receipt-bind") {
+                Some(spec) => match vn_runtime_core::receipt::parse_binds(spec) {
+                    Ok(b) => b,
+                    Err(_) => return Err(refuse("P6.bind", "val.attest_invalid")),
+                },
+                None if f.tags.has("receipt-bind") => {
+                    return Err(refuse("P6.bind", "val.attest_invalid"));
+                }
+                None => Vec::new(),
+            };
+            // The event type is required (ADR-0006 revision 4.3): the function's `receipt=` names it.
+            let Some(event_type) = f.tags.value("receipt").map(str::to_owned) else {
+                return Err(refuse("P6.event", "val.attest_invalid"));
+            };
             let iface = fn_path.split_once('#').map_or("", |(i, _)| i);
             let Some(name) = super::interface_name(iface) else {
                 return Err(refuse("P6.audience", "val.attest_invalid"));
             };
             let audience = format!("plugin:{plugin}/{name}");
-            let env = ReceiptEnvelope::decode(receipt)
-                .map_err(|_| refuse("P6.malformed", "val.attest_invalid"))?;
-            let bound = self
-                .sessions
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&env.receipt.session)
-                .copied()
-                .ok_or_else(|| refuse("P6.foreign_gateway", "val.attest_invalid"))?;
             let spend = call_id_bytes(&ctx.call_id)
                 .ok_or_else(|| refuse("P6.call_id", "val.attest_invalid"))?;
             let player = ctx.player.and_then(|p| PlayerId::new(p).ok());
-            let mut verifiers = lock(&self.verifiers);
-            if !verifiers.contains_key(&audience) {
-                let mut v = Verifier::new(
-                    VerifierConfig::new(self.world, &audience, self.root),
-                    Instant::now(),
-                );
-                if let Some(k) = lock(&self.keyset).as_ref() {
-                    let _ = v.install_keyset_message(k);
-                }
-                verifiers.insert(audience.clone(), v);
-            }
-            let Some(v) = verifiers.get_mut(&audience) else {
-                return Err(Status::DENIED);
-            };
-            match v.verify(
+            match self.spend(
+                &audience,
+                &event_type,
                 receipt,
-                &Expect {
-                    event_type: event_type.as_deref(),
-                    bound_gateway: Some(bound),
-                    player,
-                    spend_as: Some(spend),
-                },
+                player,
+                spend,
                 WallAndMono::now(),
             ) {
-                Ok(ok) => Ok(AttestedWire {
-                    player: ok.player.get(),
-                    event_type: ok.event_type,
-                    event: ok.record,
-                }),
+                Ok(ok) => {
+                    // Every bound argument equals its attested field (a substituted argument is refused).
+                    if let Err(why) =
+                        check_plugin_binds(&binds, f, args, &ok.record, ok.player.get())
+                    {
+                        tracing::warn!(target: "vn::security", r#type = "val.attest_invalid", action = "reject", rule = "P6.bind", plugin, func = fn_path, session = ok.session.get(), player = ok.player.get(), detail = %why, "plugin call: bound argument differs from the attested event");
+                        return Err(Status::DENIED);
+                    }
+                    Ok(SpentReceipt {
+                        attested: AttestedWire {
+                            player: ok.player.get(),
+                            event_type: ok.event_type,
+                            event: ok.record,
+                        },
+                        session: ok.session.get(),
+                    })
+                }
                 Err(e) => Err(refuse(e.rule(), e.event_type())),
+            }
+        }
+
+        fn evidence(
+            &self,
+            plugin: &str,
+            fn_path: &str,
+            receipt: &[u8],
+            player: u64,
+        ) -> Option<(u64, u64)> {
+            let asserted = PlayerId::new(player).ok()?;
+            match self.check_evidence(receipt, asserted, WallAndMono::now()) {
+                Ok(v) => Some((v.player.get(), v.session.get())),
+                Err(e) => {
+                    // A forgery is a security event; an expiry, a moved session or a missing key set only strips.
+                    if e.is_forgery() {
+                        tracing::warn!(target: "vn::security", r#type = "val.attest_invalid", action = "strip", rule = "P6.evidence", check = e.rule(), plugin, func = fn_path, "plugin call: carried receipt failed the evidence check; no acting player");
+                    }
+                    None
+                }
             }
         }
     }
@@ -863,6 +1110,9 @@ mod linux {
         pub ok: AtomicU64,
         /// Calls answered with an error.
         pub errors: AtomicU64,
+        /// Set once [`serve`] loaded the API and started the host, cleared when it ends: the child reports ready
+        /// only then (W6code-25).
+        pub running: std::sync::atomic::AtomicBool,
     }
 
     /// Builds and starts the plugin host (blocking: workers boot). Returns it with each plugin's state.
@@ -980,9 +1230,14 @@ mod linux {
                 entity,
                 space_id,
                 space_kind,
+                // A claim only: the host keeps it only if the receipt proves it (P6 "Evidence", `Gatekeeper::evidence`).
                 session: m.receipt.as_ref().map(|r| r.session.get()),
-                // The CallId is stable across the caller's retries: the plugin's default idempotency key (P3).
-                idem: call_id.clone(),
+                // P3: the caller's owner key when it sent one (`ServiceCall.idem`), else the CallId, which is stable
+                // across the caller's retries. Plugins dedupe on it in the owner's system.
+                idem: m
+                    .idem
+                    .as_ref()
+                    .map_or_else(|| call_id.clone(), |k| k.as_str().to_owned()),
                 call_id,
                 fence,
                 attested: None,
@@ -1022,6 +1277,7 @@ mod linux {
                 .map_err(|e| anyhow::anyhow!(e))?
         };
         tracing::info!(node = %spec.node, plugins = spec.section.plugin.len(), "plugins node running");
+        stats.running.store(true, Ordering::Release);
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
         let mut generation = spec.hub.as_ref().map_or(0, |h| h.generation());
         let mut every = tokio::time::interval(Duration::from_secs(1));
@@ -1047,6 +1303,7 @@ mod linux {
                 }
             }
         }
+        stats.running.store(false, Ordering::Release);
         let h = host.clone();
         let _ = tokio::task::spawn_blocking(move || h.shutdown()).await;
         tracing::info!(node = %spec.node, "plugins node stopped");
@@ -1184,6 +1441,380 @@ mod linux {
                 code::INVALID_ARGUMENTS
             );
             assert_eq!(code_of(Ok(vec![0])), 0);
+        }
+
+        /// The garage's `receipt=` functions as the template declares them (ADR-0006 rev 4.3: `park` binds the plate,
+        /// `model`/`fuel` are `unbound`; `take` binds its plate), in a pinned IR.
+        fn garage_api() -> Api {
+            let f =
+                |name: &str, event: &str, bind: &str, params: &[&str]| vn_idl_ir::ir::Function {
+                    name: name.into(),
+                    tags: vn_idl_ir::tags::Tags(vec![
+                        vn_idl_ir::tags::Tag {
+                            key: "mutating".into(),
+                            value: None,
+                            args: None,
+                        },
+                        vn_idl_ir::tags::Tag {
+                            key: "receipt".into(),
+                            value: Some(event.into()),
+                            args: None,
+                        },
+                        vn_idl_ir::tags::Tag {
+                            key: "receipt-bind".into(),
+                            value: None,
+                            args: Some(bind.into()),
+                        },
+                    ]),
+                    docs: String::new(),
+                    gate: vn_idl_ir::ir::Gate::default(),
+                    kind: vn_idl_ir::ir::FnKind::default(),
+                    is_async: true,
+                    result: None,
+                    params: params
+                        .iter()
+                        .map(|p| vn_idl_ir::ir::Param {
+                            name: (*p).into(),
+                            ty: vn_idl_ir::ir::Ty::String,
+                            tags: vn_idl_ir::tags::Tags::default(),
+                        })
+                        .collect(),
+                };
+            Api {
+                format: 1,
+                packages: vec![vn_idl_ir::ir::Package {
+                    name: "acme:garage".into(),
+                    namespace: "acme".into(),
+                    short: "garage".into(),
+                    interfaces: vec![vn_idl_ir::ir::Interface {
+                        name: "garage".into(),
+                        path: "acme:garage/garage".into(),
+                        functions: vec![
+                            f(
+                                "park",
+                                "acme:parking/types.park-request",
+                                "v.plate = plate",
+                                &["v"],
+                            ),
+                            f(
+                                "take",
+                                "acme:parking/types.take-request",
+                                "plate = plate",
+                                &["plate"],
+                            ),
+                            f(
+                                "lot",
+                                "acme:parking/types.park-request",
+                                "lot-id = lot-id",
+                                &["lot-id"],
+                            ),
+                            f(
+                                "keyed",
+                                "acme:parking/types.park-request",
+                                "$key = plate",
+                                &["v"],
+                            ),
+                        ],
+                        ..vn_idl_ir::ir::Interface::default()
+                    }],
+                    ..vn_idl_ir::ir::Package::default()
+                }],
+            }
+        }
+
+        /// A receipt of session 7 (player 70) for the garage, attesting `event` with `record`.
+        fn mint_event(
+            m: &mut vn_receipt::Minter,
+            event: &str,
+            record: &vn_runtime_core::Value,
+        ) -> Vec<u8> {
+            let record = vn_runtime_core::wire::encode_value(record, 512).unwrap();
+            m.mint(&vn_receipt::MintRequest {
+                session: SessionId::new(7).unwrap(),
+                player: PlayerId::new(70).unwrap(),
+                resource: &ResourceId::new("acme-parking").unwrap(),
+                event_type: event,
+                audience: "plugin:acme-garage/garage",
+                record: &record,
+                tick: vn_types::Tick::new(1),
+                now_wall_ms: vn_receipt::verify::wall_now_ms(),
+                lifetime_ms: 30_000,
+            })
+            .unwrap()
+        }
+
+        /// G4 follow-up (wave 7): `receipt-bind` over plugin arguments. A `receipt=` function with bindings runs only
+        /// when every bound argument equals its attested field: the honest call gets `ctx.attested`; a substituted
+        /// plate, a binding through a field the event lacks, and `$key` (no key in a plugin call) are refused.
+        /// Before, every function with `receipt-bind` was refused (`P6.bind_unsupported`), so the template's garage
+        /// could not bind its plate and acted for nobody (`no-player`).
+        #[test]
+        fn receipt_bind_admits_only_arguments_equal_to_the_attested_event() {
+            use vn_runtime_core::Value as S;
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let (gate, mut minter) = new_gate(&rt);
+            let gate = Gate {
+                api: garage_api(),
+                ..gate
+            };
+            // The bind check alone, on the attested record's script wire.
+            let api = garage_api();
+            let park_fn = &api.packages[0].interfaces[0].functions[0];
+            let binds = vn_runtime_core::receipt::parse_binds("v.plate = plate").unwrap();
+            let rec =
+                vn_runtime_core::wire::encode_value(&S::record([("plate", S::str("VN1"))]), 512)
+                    .unwrap();
+            let car = |p: &str| {
+                vec![Value::Record(vec![
+                    ("plate".into(), Value::Str(p.as_bytes().to_vec())),
+                    ("model".into(), Value::Int(42)),
+                ])]
+            };
+            assert_eq!(
+                check_plugin_binds(&binds, park_fn, &car("VN1"), &rec, 70),
+                Ok(())
+            );
+            assert!(check_plugin_binds(&binds, park_fn, &car("VN2"), &rec, 70).is_err());
+            // Receipts issued within the 2 s skew of the node's start are refused (W6code-13 test): wait past it.
+            std::thread::sleep(Duration::from_millis(2_500));
+            let ctx = |n: u8| CallCtxWire {
+                call_id: call_id_text(&[n; 16]),
+                player: Some(70),
+                session: Some(7),
+                ..CallCtxWire::default()
+            };
+            let vehicle = |plate: &str| {
+                vec![Value::Record(vec![
+                    ("plate".into(), Value::Str(plate.as_bytes().to_vec())),
+                    ("model".into(), Value::Int(42)),
+                    ("fuel".into(), Value::Int(500)),
+                ])]
+            };
+            let park = S::record([("plate", S::str("VN1"))]);
+            // Honest: the plate the player sent.
+            let r = mint_event(&mut minter, "acme:parking/types.park-request", &park);
+            let ok = Gatekeeper::verify_receipt(
+                &gate,
+                "acme-garage",
+                "acme:garage/garage#park",
+                &r,
+                &vehicle("VN1"),
+                &ctx(1),
+            )
+            .expect("the bound plate equals the attested one");
+            assert_eq!(ok.attested.player, 70);
+            // Substituted: another plate under the same kind of receipt.
+            let r = mint_event(&mut minter, "acme:parking/types.park-request", &park);
+            assert_eq!(
+                Gatekeeper::verify_receipt(
+                    &gate,
+                    "acme-garage",
+                    "acme:garage/garage#park",
+                    &r,
+                    &vehicle("XX9"),
+                    &ctx(2)
+                )
+                .err(),
+                Some(Status::DENIED)
+            );
+            // A scalar parameter bound to the event's field.
+            let take = S::record([("plate", S::str("VN1"))]);
+            let r = mint_event(&mut minter, "acme:parking/types.take-request", &take);
+            let plate = |p: &str| vec![Value::Str(p.as_bytes().to_vec())];
+            assert!(
+                Gatekeeper::verify_receipt(
+                    &gate,
+                    "acme-garage",
+                    "acme:garage/garage#take",
+                    &r,
+                    &plate("VN1"),
+                    &ctx(3)
+                )
+                .is_ok()
+            );
+            let r = mint_event(&mut minter, "acme:parking/types.take-request", &take);
+            assert!(
+                Gatekeeper::verify_receipt(
+                    &gate,
+                    "acme-garage",
+                    "acme:garage/garage#take",
+                    &r,
+                    &plate("VN2"),
+                    &ctx(4)
+                )
+                .is_err()
+            );
+            // Kebab-case names compare in their one script spelling (`lot-id` → `lotId`).
+            let lot = S::record([("lotId", S::str("L7"))]);
+            let r = mint_event(&mut minter, "acme:parking/types.park-request", &lot);
+            assert!(
+                Gatekeeper::verify_receipt(
+                    &gate,
+                    "acme-garage",
+                    "acme:garage/garage#lot",
+                    &r,
+                    &plate("L7"),
+                    &ctx(5)
+                )
+                .is_ok()
+            );
+            // The event has no `lotId` here: `nil` never equals the argument.
+            let r = mint_event(&mut minter, "acme:parking/types.park-request", &park);
+            assert!(
+                Gatekeeper::verify_receipt(
+                    &gate,
+                    "acme-garage",
+                    "acme:garage/garage#lot",
+                    &r,
+                    &plate("L7"),
+                    &ctx(6)
+                )
+                .is_err()
+            );
+            // `$key` binds nothing in a plugin call.
+            let r = mint_event(&mut minter, "acme:parking/types.park-request", &park);
+            assert!(
+                Gatekeeper::verify_receipt(
+                    &gate,
+                    "acme-garage",
+                    "acme:garage/garage#keyed",
+                    &r,
+                    &vehicle("VN1"),
+                    &ctx(7)
+                )
+                .is_err()
+            );
+        }
+
+        const W: WorldId = WorldId::new(42);
+        const GW: NodeId = NodeId::new(10);
+
+        /// A gate with a fresh key set for gateway 10 and session 7 bound to it; returns the gate and the gateway's
+        /// minter.
+        fn new_gate(rt: &tokio::runtime::Runtime) -> (Gate, vn_receipt::Minter) {
+            let root = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+            let gate = Gate::new(
+                W,
+                root.verifying_key().to_bytes(),
+                Api::default(),
+                None,
+                rt.handle().clone(),
+            );
+            let minter = vn_receipt::Minter::new(W, GW, &[10; 32]);
+            let now = vn_receipt::verify::wall_now_ms();
+            let set = vn_receipt::KeySet {
+                version: now,
+                keys: vec![vn_receipt::GatewayKey {
+                    gateway: GW,
+                    key: minter.public_key(),
+                    not_before_ms: now - 60_000,
+                    not_after_ms: now + 3_600_000,
+                }],
+            }
+            .sign_message(&root)
+            .unwrap();
+            gate.install_keyset(&set);
+            gate.session(&vn_bus::msg::SessionRecord {
+                session: SessionId::new(7).unwrap(),
+                player: PlayerId::new(70).unwrap(),
+                gateway: GW,
+                state: SessionState::Active,
+                version: 1,
+            });
+            (gate, minter)
+        }
+
+        fn mint(m: &mut vn_receipt::Minter, audience: &str) -> Vec<u8> {
+            m.mint(&vn_receipt::MintRequest {
+                session: SessionId::new(7).unwrap(),
+                player: PlayerId::new(70).unwrap(),
+                resource: &ResourceId::new("test-plug").unwrap(),
+                event_type: "test:plug/types.park",
+                audience,
+                record: b"x",
+                tick: vn_types::Tick::new(1),
+                now_wall_ms: vn_receipt::verify::wall_now_ms(),
+                lifetime_ms: 30_000,
+            })
+            .unwrap()
+        }
+
+        /// W6code-13: the first `receipt=` call of an audience after a plugins-node start is accepted. The audience's
+        /// verifier is created at first use; before the fix it started then, so the receipt (always issued before the
+        /// call carrying it) was refused `IssuedBeforeStart`.
+        #[test]
+        fn the_first_receipt_of_an_audience_after_a_node_start_is_accepted() {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let (gate, mut minter) = new_gate(&rt);
+            // Issued 2.5 s after the node started (beyond the 2 s skew), spent at the audience's first call later.
+            std::thread::sleep(Duration::from_millis(2_500));
+            let receipt = mint(&mut minter, "plugin:garage/garage");
+            std::thread::sleep(Duration::from_millis(200));
+            let ok = gate.spend(
+                "plugin:garage/garage",
+                "test:plug/types.park",
+                &receipt,
+                Some(PlayerId::new(70).unwrap()),
+                [1; 16],
+                WallAndMono::now(),
+            );
+            assert!(ok.is_ok(), "{ok:?}");
+            // A receipt issued before the node (re)started may have been spent by its previous incarnation: still
+            // refused (the in-memory replay cache rule is unchanged).
+            let old = mint(&mut minter, "plugin:garage/garage");
+            std::thread::sleep(Duration::from_millis(1_100));
+            let (restarted, _) = new_gate(&rt);
+            assert_eq!(
+                restarted.spend(
+                    "plugin:garage/garage",
+                    "test:plug/types.park",
+                    &old,
+                    None,
+                    [2; 16],
+                    WallAndMono::now(),
+                ),
+                Err(vn_receipt::ReceiptError::IssuedBeforeStart)
+            );
+        }
+
+        /// R0-3 / W6secu-2: a hand-built envelope naming another player with a zero signature proves nothing (the
+        /// plugin sees no player; `P6.evidence` logged); an honest receipt of another audience proves its player; an
+        /// expired one strips without being a forgery.
+        #[test]
+        fn evidence_sets_the_player_only_from_a_verified_receipt() {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let (gate, mut minter) = new_gate(&rt);
+            let honest = mint(&mut minter, "service:test-prim/vault");
+            assert_eq!(
+                Gatekeeper::evidence(&gate, "garage", "acme:garage/garage#list", &honest, 70),
+                Some((70, 7))
+            );
+            // Not the asserted player.
+            assert_eq!(
+                Gatekeeper::evidence(&gate, "garage", "acme:garage/garage#list", &honest, 71),
+                None
+            );
+            // R2's forgery: another player, zero signature.
+            let mut forged = ReceiptEnvelope::decode(&honest).unwrap();
+            forged.receipt.player = PlayerId::new(71).unwrap();
+            forged.receipt.sig = vn_bus::msg::Signature::ZERO;
+            let forged = forged.encode().unwrap();
+            assert_eq!(
+                Gatekeeper::evidence(&gate, "garage", "acme:garage/garage#list", &forged, 71),
+                None
+            );
+            assert_eq!(
+                gate.check_evidence(&forged, PlayerId::new(71).unwrap(), WallAndMono::now()),
+                Err(vn_receipt::ReceiptError::BadSignature)
+            );
+            // Expired: stripped, not a forgery.
+            let mut later = WallAndMono::now();
+            later.wall_ms += 40_000;
+            let e = gate
+                .check_evidence(&honest, PlayerId::new(70).unwrap(), later)
+                .unwrap_err();
+            assert_eq!(e, vn_receipt::ReceiptError::Expired);
+            assert!(!e.is_forgery());
         }
     }
 }

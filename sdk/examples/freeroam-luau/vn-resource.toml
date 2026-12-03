@@ -4,7 +4,7 @@
 [resource]
 name = "example-freeroam-luau"
 version = "0.1.0"
-api = "0.1"
+api = "0.2"
 publisher = "example"
 schema = "schema.wit"
 

@@ -50,11 +50,18 @@ std::vector<std::uint8_t> enc(const T& v) {
     return std::vector<std::uint8_t>(b.begin(), b.end());
 }
 
+// `attested`: the host spent a receipt of `player` for the call (ctx.attested); otherwise ctx.player is only evidence.
 template <class T>
 T call(std::uint64_t token, std::uint32_t fn, std::uint64_t player, const std::string& idem,
-       const std::vector<std::uint8_t>& args) {
+       const std::vector<std::uint8_t>& args, bool attested = true) {
     vn::CallCtx ctx;
     ctx.player = player;
+    if (attested) {
+        vn::Attested a;
+        a.player = player;
+        a.event_type = "acme:garage-ui/types.garage-op";
+        ctx.attested = a;
+    }
     ctx.idem = idem;
     ctx.call_id = idem;
     const vn_call_ctx raw = ctx.raw();
@@ -88,6 +95,11 @@ int main() {
     CHECK(call<TakeR>(6, g::kFnTake, 42, "k3", enc(std::string("AB12"))).value() == car);
     CHECK(call<TakeR>(12, g::kFnTake, 42, "k3", enc(std::string("AB12"))).value() == car); // retried take
     CHECK(call<TakeR>(7, g::kFnTake, 42, "k4", enc(std::string("AB12"))) == TakeR(std::unexpected(GarageError::NotFound)));
+    // R0-3 / W6secu-2: a mutating call never acts for ctx.player alone; a read may.
+    CHECK(call<ParkR>(20, g::kFnPark, 77, "e1", enc(car), false) == ParkR(std::unexpected(GarageError::NoPlayer)));
+    CHECK(call<TakeR>(21, g::kFnTake, 77, "e2", enc(std::string("AB12")), false) ==
+          TakeR(std::unexpected(GarageError::NoPlayer)));
+    CHECK(call<ListR>(22, g::kFnVehicles, 77, "", {}, false).value().empty());
 
     // A malformed argument is refused by the generated decoder and never completed.
     const vn_service_v1* s = service();

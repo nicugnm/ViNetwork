@@ -25,7 +25,7 @@
 //! Messages between two Cells of this node loop back locally (no frame). `Quarantine` has no catalogue type yet: it
 //! is counted in [`BindingStats::unmapped`] and traced (`TODO(M2)`: Q2 enforcement through the cell manager).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +36,8 @@ use vn_bus::msg::{
     CheckpointWrite, ClientBatch, ClientItem, Correction as BusCorrection, EntityIdBlockRequest,
     ForwardedOwner, GhostDrop, Have, Kick as BusKick, MapChange,
     OwnershipGrant as BusOwnershipGrant, OwnershipRevoke as BusOwnershipRevoke, Query,
-    RefuseReason, Refused, ReleaseReason, SessionRecord, SessionState, SweepResult, WriteOutcome,
+    RefuseReason, Refused, ReleaseReason, SessionRecord, SessionState, SweepAck, SweepResult,
+    WriteOutcome,
 };
 use vn_bus::{
     Bus, BusMessage, Inbound, Inbox, Link, MapMirror, Message as BusMsg, PeerKeys, Request,
@@ -45,8 +46,8 @@ use vn_bus::{
 use vn_repl::{Digest32, ReplEventKind, Signature64};
 use vn_spatial::CellLease;
 use vn_types::{
-    BoundedString, BoundedVec, CellId, CellLeaseToken, NodeId, PlayerId, Role, SessionId, Tick,
-    UnixMillis,
+    BoundedString, BoundedVec, CellId, CellLeaseToken, LeaseEpoch, NodeId, PlayerId, Role,
+    SessionId, Tick, UnixMillis,
 };
 
 use crate::ctx::KeyRing;
@@ -196,6 +197,67 @@ pub struct BindingStats {
     pub queries_answered: u64,
     /// Client script events queued for the sim executor.
     pub client_events: u64,
+    /// `CellLeaseRelease` frames sent again because the map still showed this node holding the surrendered lease
+    /// (W6code-2 residual: a lost surrender).
+    pub surrenders_resent: u64,
+}
+
+/// How often a surrender is sent again while the map still shows the surrendered lease held here `[INVENTED]` 1 s.
+pub const SURRENDER_RESEND_EVERY: vn_types::TickSpan = vn_types::TickSpan::from_secs(1);
+/// Most surrenders remembered for re-sending (one per Cell; a worker hosts far fewer Cells) `[INVENTED]`.
+pub const MAX_PENDING_SURRENDERS: usize = 4096;
+
+/// Lease surrenders sent to the cell manager and not yet visible in the partition map (W6code-2 residual). The
+/// surrender is a one-way frame: when it is lost the cell manager keeps the Cell granted to a worker that dropped
+/// it. The worker sends the same `CellLeaseRelease` again every [`SURRENDER_RESEND_EVERY`] while its map mirror still
+/// shows **this node** holding **that** lease epoch, and forgets it as soon as the mirror shows anything else (a
+/// re-send after the release committed would fail the bus lease check: a `StaleLease` event). The cell manager
+/// treats repeats as duplicates.
+#[derive(Debug, Default)]
+pub struct PendingSurrenders {
+    by_cell: BTreeMap<CellId, (CellLeaseRelease, Tick)>,
+}
+
+impl PendingSurrenders {
+    /// Remembers a surrender sent at `now` (replacing an older one of the same Cell).
+    pub fn sent(&mut self, release: CellLeaseRelease, now: Tick) {
+        if self.by_cell.len() >= MAX_PENDING_SURRENDERS && !self.by_cell.contains_key(&release.cell)
+        {
+            return;
+        }
+        self.by_cell.insert(release.cell, (release, now));
+    }
+
+    /// Surrenders to send again at `now`: forgets every one whose lease `held(cell, lease_epoch)` no longer shows
+    /// held by this node, and returns those whose last send is [`SURRENDER_RESEND_EVERY`] old (marked sent now).
+    pub fn due(
+        &mut self,
+        now: Tick,
+        held: impl Fn(CellId, LeaseEpoch) -> bool,
+    ) -> Vec<CellLeaseRelease> {
+        self.by_cell.retain(|_, (r, _)| held(r.cell, r.lease_epoch));
+        let mut out = Vec::new();
+        for (r, at) in self.by_cell.values_mut() {
+            if now
+                .checked_since(*at)
+                .is_some_and(|d| d >= SURRENDER_RESEND_EVERY)
+            {
+                *at = now;
+                out.push(r.clone());
+            }
+        }
+        out
+    }
+
+    /// Surrenders remembered.
+    pub fn len(&self) -> usize {
+        self.by_cell.len()
+    }
+
+    /// True if none is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.by_cell.is_empty()
+    }
 }
 
 /// Client script events queued for the host between two polls `[INVENTED]`.
@@ -268,6 +330,8 @@ pub struct WorkerBinding {
     sessions: Option<Arc<SessionTable>>,
     session_events: VecDeque<SessionRecord>,
     client_events: VecDeque<ClientScriptEvent>,
+    /// Surrenders not yet visible in the map (re-sent, W6code-2 residual).
+    surrenders: PendingSurrenders,
     stats: BindingStats,
 }
 
@@ -367,6 +431,7 @@ impl WorkerBinding {
             sessions: None,
             session_events: VecDeque::new(),
             client_events: VecDeque::new(),
+            surrenders: PendingSurrenders::default(),
             stats: BindingStats::default(),
         })
     }
@@ -447,6 +512,7 @@ impl WorkerBinding {
     /// Delivers everything that arrived (frames, request answers, loopback) to `worker`.
     pub fn poll(&mut self, worker: &mut CellWorker, now: Tick) {
         self.probe_if_held(now);
+        self.resend_surrenders(now);
         let mut ready: Vec<Envelope> = self.loopback.drain(..).collect();
         while let Ok(env) = self.results_rx.try_recv() {
             ready.push(env);
@@ -600,7 +666,37 @@ impl WorkerBinding {
             BusMessage::EntityIdBlockNotice(n) if from_cm => {
                 ready.push(cm(Message::IdBlock(n.block)))
             }
-            BusMessage::SweepResult(SweepResult { cell, actions }) if from_cm => {
+            BusMessage::AuthorityRelay(r) if from_cm => {
+                // Only for a lease this node holds now (a superseded lease's relay is that lease's sweep's business).
+                if worker.cell(r.cell.cell).map(crate::Cell::token) == Some(r.cell) {
+                    ready.push(Envelope {
+                        from: Endpoint::CellManager,
+                        to: Endpoint::Cell(r.cell.cell),
+                        lease: None,
+                        body: Message::Relay {
+                            cell: r.cell.cell,
+                            entity: r.entity,
+                            epoch: r.epoch,
+                            attempt: r.attempt,
+                            verdict: match r.verdict {
+                                vn_bus::msg::RelayVerdict::Have => crate::msg::RelayVerdict::Have,
+                                vn_bus::msg::RelayVerdict::Refused => {
+                                    crate::msg::RelayVerdict::Refused
+                                }
+                                vn_bus::msg::RelayVerdict::Commit { commit } => {
+                                    crate::msg::RelayVerdict::Commit(commit)
+                                }
+                                vn_bus::msg::RelayVerdict::Discard => {
+                                    crate::msg::RelayVerdict::Discard
+                                }
+                            },
+                        },
+                    });
+                } else {
+                    self.stats.inbound_dropped = self.stats.inbound_dropped.saturating_add(1);
+                }
+            }
+            BusMessage::SweepResult(SweepResult { cell, seq, actions }) if from_cm => {
                 // The replacement's grant may be in this same poll (its Cell is created when the worker applies
                 // the grant), so the lease the mirror records counts as well as a hosted Cell's token.
                 let held_here = worker.cell(cell.cell).map(crate::Cell::token) == Some(cell)
@@ -614,6 +710,7 @@ impl WorkerBinding {
                         lease: None,
                         body: Message::Sweep {
                             cell: cell.cell,
+                            seq,
                             actions: actions.into_vec(),
                         },
                     });
@@ -1267,6 +1364,27 @@ impl WorkerBinding {
         }
     }
 
+    /// Sends every remembered surrender again whose lease the map mirror still shows held by this node (W6code-2
+    /// residual); forgets the others.
+    fn resend_surrenders(&mut self, now: Tick) {
+        if self.surrenders.is_empty() {
+            return;
+        }
+        let (mirror, me) = (self.mirror.clone(), self.node);
+        let due = self.surrenders.due(now, |cell, lease| {
+            mirror
+                .cell(cell)
+                .is_some_and(|c| c.holder == me && c.lease_epoch == lease)
+        });
+        let cm = self.cfg.cell_manager;
+        for m in due {
+            let token = cell_token(m.cell, m.lease_epoch);
+            tracing::info!(node = %me, cell = %m.cell, lease = %m.lease_epoch, reason = ?m.reason, "lease surrender not yet applied by the cell manager; sent again");
+            self.stats.surrenders_resent = self.stats.surrenders_resent.saturating_add(1);
+            self.oneway(Some(cm), &m, SendMeta::at(now).with_lease(token));
+        }
+    }
+
     fn send_to_cm(&mut self, env: Envelope, meta: SendMeta) {
         let cm = self.cfg.cell_manager;
         let me = self.node;
@@ -1301,8 +1419,20 @@ impl WorkerBinding {
                     },
                 );
             }
-            Message::Escalate { offer } => {
-                self.oneway(Some(cm), &AuthorityEscalate { offer }, meta);
+            Message::Escalate { offer, side } => {
+                let side = match side {
+                    crate::msg::EscalateSide::Source => vn_bus::msg::EscalateSide::Source,
+                    crate::msg::EscalateSide::Target => vn_bus::msg::EscalateSide::Target,
+                };
+                self.oneway(Some(cm), &AuthorityEscalate { offer, side }, meta);
+            }
+            Message::SweepAck { cell, seq, nacks } => {
+                let m = SweepAck {
+                    cell,
+                    seq,
+                    nacks: BoundedVec::new(nacks).unwrap_or_default(),
+                };
+                self.oneway(Some(cm), &m, SendMeta::at(meta.tick).with_lease(cell));
             }
             Message::RtjReport {
                 fenced,
@@ -1340,6 +1470,8 @@ impl WorkerBinding {
                         (false, _) => ReleaseReason::Faulted,
                     },
                 };
+                // Remembered whether or not this send gets out: a one-way frame can be lost (W6code-2 residual).
+                self.surrenders.sent(m.clone(), meta.tick);
                 self.oneway(
                     Some(cm),
                     &m,
@@ -1367,9 +1499,17 @@ impl WorkerBinding {
                     timeout,
                     move |r| {
                         let body = match r.map(|r| r.outcome) {
-                            Some(WriteOutcome::Applied) => {
-                                Message::CheckpointWritten { cell, stamp }
-                            }
+                            Some(WriteOutcome::Applied { skipped }) => Message::CheckpointWritten {
+                                cell,
+                                stamp,
+                                skipped: skipped.into_vec(),
+                            },
+                            // H6-12b: the lease is not open before its sweep result; retried next interval.
+                            Some(WriteOutcome::Recovering) => Message::CheckpointRefused {
+                                cell,
+                                stamp,
+                                reason: StoreRefusal::Recovering,
+                            },
                             Some(WriteOutcome::Fenced { .. }) => Message::CheckpointRefused {
                                 cell,
                                 stamp,
@@ -1504,6 +1644,28 @@ mod tests {
             t.player_of(SessionId::new(2).unwrap()),
             PlayerId::new(2).ok()
         );
+    }
+
+    /// W6code-2 residual: a surrender is sent again every second while the map still shows this node holding the
+    /// surrendered lease, and forgotten as soon as it shows anything else (a re-send then would be a stale lease).
+    #[test]
+    fn a_surrender_is_resent_until_the_map_shows_it() {
+        let mut p = PendingSurrenders::default();
+        let c = CellId::new(5);
+        let release = CellLeaseRelease {
+            cell: c,
+            lease_epoch: LeaseEpoch::new(3),
+            reason: ReleaseReason::Faulted,
+        };
+        p.sent(release.clone(), Tick::new(100));
+        let held = |cell: CellId, lease: LeaseEpoch| cell == c && lease == LeaseEpoch::new(3);
+        assert!(p.due(Tick::new(110), held).is_empty(), "not before 1 s");
+        assert_eq!(p.due(Tick::new(130), held), vec![release.clone()]);
+        assert!(p.due(Tick::new(140), held).is_empty(), "once per second");
+        assert_eq!(p.due(Tick::new(160), held), vec![release]);
+        // The map moved on (released, re-granted, fenced): forgotten, never sent again.
+        assert!(p.due(Tick::new(400), |_, _| false).is_empty());
+        assert!(p.is_empty());
     }
 
     #[test]

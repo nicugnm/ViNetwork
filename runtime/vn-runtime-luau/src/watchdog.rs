@@ -96,15 +96,15 @@ pub(crate) struct Token(Instant, u64);
 struct Reg {
     flag: Arc<ExpiryFlag>,
     seq: u64,
-    /// `(who, deadline, started)` when the entry escalates past its deadline.
-    overrun: Option<(Arc<OverrunInfo>, Duration, Instant)>,
+    /// `(who, deadline, timer base, entry start)` when the entry escalates past its deadline.
+    overrun: Option<(Arc<OverrunInfo>, Duration, Instant, Instant)>,
 }
 
 #[derive(Default)]
 struct State {
     next: u64,
     regs: BTreeMap<Token, Reg>,
-    /// Overrun checks, keyed by their time and the registration number.
+    /// Overrun checks, keyed by their time and the registration number: `(who, deadline, entry start)`.
     escalate: BTreeMap<Token, (Arc<OverrunInfo>, Duration, Instant)>,
 }
 
@@ -135,11 +135,15 @@ impl Watchdog {
     }
 
     /// Arms `flag` to receive `seq` at `at`; with `overrun`, also reports the entry if it is still running at
-    /// `UNENFORCEABLE_FACTOR` times `deadline` after `at - deadline`.
+    /// `UNENFORCEABLE_FACTOR` times `deadline` after `at - deadline`. The timer is per registration: a re-armed
+    /// (preempted) entry keeps running interrupts and is not stuck in a builtin, and the VM's wall-clock backstop
+    /// bounds its re-arms (`vm::WALL_BACKSTOP_FACTOR`). The report's `running_for` counts from `entry_started` (the
+    /// entry's real start; `at - deadline` when `None`).
     pub(crate) fn register(
         &self,
         at: Instant,
         deadline: Duration,
+        entry_started: Option<Instant>,
         flag: Arc<ExpiryFlag>,
         seq: u64,
         overrun: Option<Arc<OverrunInfo>>,
@@ -149,12 +153,13 @@ impl Watchdog {
         let token = Token(at, st.next);
         let earliest = st.regs.keys().next().is_none_or(|first| token < *first);
         let started = at.checked_sub(deadline).unwrap_or(at);
+        let entry = entry_started.unwrap_or(started);
         st.regs.insert(
             token,
             Reg {
                 flag,
                 seq,
-                overrun: overrun.map(|o| (o, deadline, started)),
+                overrun: overrun.map(|o| (o, deadline, started, entry)),
             },
         );
         drop(st);
@@ -181,12 +186,12 @@ impl Watchdog {
                 }
                 if let Some(reg) = st.regs.remove(&token) {
                     reg.flag.fire(reg.seq);
-                    if let Some((who, deadline, started)) = reg.overrun {
+                    if let Some((who, deadline, started, entry)) = reg.overrun {
                         let at = started
                             .checked_add(deadline.saturating_mul(UNENFORCEABLE_FACTOR))
                             .unwrap_or(token.0);
                         st.escalate
-                            .insert(Token(at, token.1), (who, deadline, started));
+                            .insert(Token(at, token.1), (who, deadline, entry));
                     }
                 }
             }
@@ -250,6 +255,7 @@ mod tests {
         let t = dog.register(
             Instant::now() + Duration::from_millis(1),
             Duration::from_millis(1),
+            None,
             flag.clone(),
             7,
             None,
@@ -264,6 +270,7 @@ mod tests {
         let t2 = dog.register(
             Instant::now() + Duration::from_secs(3600),
             Duration::from_secs(3600),
+            None,
             flag.clone(),
             9,
             None,

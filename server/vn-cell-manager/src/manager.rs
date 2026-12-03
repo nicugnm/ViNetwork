@@ -1318,6 +1318,35 @@ impl CellManager {
         self.map_rx.clone()
     }
 
+    // ---- open sweep leases (ADR-0003 rev 4.3 §9.2 item 7) -----------------------------------------------------------
+
+    /// Logs that a sweep fenced `(cell, lease_epoch)` and read its batch (the store keeps it until closed).
+    pub async fn log_sweep_fenced(
+        &self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<(), CmError> {
+        self.propose(CmCommand::SweepFenced { cell, lease_epoch })
+            .await
+            .map(|_| ())
+    }
+
+    /// Logs that the store acknowledged `SweepClosed{cell, lease_epoch}`.
+    pub async fn log_sweep_closed(
+        &self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<(), CmError> {
+        self.propose(CmCommand::SweepClosed { cell, lease_epoch })
+            .await
+            .map(|_| ())
+    }
+
+    /// The fenced leases whose sweep is not closed (after a restart the cm sweeps each again).
+    pub fn open_sweeps(&self) -> Vec<(CellId, LeaseEpoch)> {
+        self.sm.read(|s| s.sweep_open().copied().collect())
+    }
+
     // ---- Resolve ---------------------------------------------------------------------------------------------------
 
     /// Records and signs `Resolve{entity, epoch, winner, winner's current lease epoch, decision id}`.

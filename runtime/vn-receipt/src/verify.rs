@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The reference receipt verifier (contracts P6 "Verification, before invoking"): the key set `auth` signs under the
-//! pinned attestation root; signer = the session's bound gateway; audience = self; `exp`; single use per (session,
-//! `attest_seq`), refusing receipts older than the verifier's start unless its replay cache persists; the payload
-//! digest recomputed from the carried record. The bound-argument check (`receipt-bind`) follows in the caller with
-//! the verified record (`vn_runtime_core::receipt::check_binds`).
+//! The reference receipt verifier (contracts revision 4.4 P6 "Verification, before invoking", "Key-set freshness",
+//! "Evidence, without spending"; ADR-0006 revision 4.3 "Verifier").
+//!
+//! **Spend** ([`Verifier::verify`]; a `receipt=` function, an owner backend), in order: decode (envelope v2, else
+//! `P6.malformed`); world; a key set installed (`P6.keyset`) and fresh (`P6.keyset_stale`); a valid key of the
+//! signing gateway (`P6.signer`) and a strict signature (`P6.signature`); the declaring resource = the resource of
+//! the event type's package (`P6.resource`, the package rule); the bound gateway where the host knows it
+//! (`P6.bound_gateway`); audience = self (`P6.audience`); event type = the callee's `receipt=` event, which is
+//! **required** ([`Spend::event_type`], `P6.event`); the player if asserted (`P6.player`); `exp` and lifetime; the
+//! payload digest recomputed from the carried record; issued-before-start; single use per (gateway, session,
+//! `attest_seq`). The bound-argument check (`receipt-bind`) follows in the caller with the verified record
+//! (`vn_runtime_core::receipt::check_binds`).
+//!
+//! **Evidence** ([`Verifier::evidence`]; a callee that does not spend the receipt): the same checks up to the
+//! signature and resource, the bound gateway, the asserted player, `exp`, lifetime and digest; never audience, event,
+//! issued-before-start or single use, and nothing is recorded. A host sets the callee's `ctx.player`/`ctx.session`
+//! only from a receipt that passed the spend or this check.
 //!
 //! One [`Verifier`] serves one audience (a service, a plugin service or an owner backend), so "single use per
 //! audience" is the per-verifier replay cache. Checks run in a fixed order and nothing is recorded unless every check
@@ -13,11 +25,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use vn_types::{NodeId, PlayerId, SessionId, WorldId};
+use vn_types::{NodeId, PlayerId, ResourceId, SessionId, WorldId};
 
 use crate::envelope::{ReceiptEnvelope, payload_digest};
 use crate::keyset::{KeySet, KeySetError};
-use crate::{DEFAULT_SKEW_MS, MAX_LIFETIME_MS};
+use crate::{DEFAULT_SKEW_MS, KEYSET_MAX_AGE_LIMIT_MS, KEYSET_MAX_AGE_MS, MAX_LIFETIME_MS};
 
 /// Verifier configuration.
 #[derive(Debug, Clone)]
@@ -25,7 +37,7 @@ pub struct VerifierConfig {
     /// This world.
     pub world: WorldId,
     /// This verifier's audience: `plugin:<p>/<svc>`, `service:<resource>/<service>` `[INVENTED]` for resource
-    /// services, or `https://<host>` for an owner backend.
+    /// services, or `https://<host>` for an owner backend. Evidence checks ignore it.
     pub audience: String,
     /// The pinned attestation root (Ed25519 public key).
     pub root: [u8; 32],
@@ -37,10 +49,14 @@ pub struct VerifierConfig {
     pub replay_capacity: usize,
     /// True if the replay cache survives restarts (then receipts issued before this verifier started are accepted).
     pub persistent_replay: bool,
+    /// The oldest key set (by its `version` = signing instant) this verifier installs or verifies under (contracts
+    /// P6: 10 min `[INVENTED]`, at most 1 h; larger values are clamped).
+    pub keyset_max_age_ms: u64,
 }
 
 impl VerifierConfig {
-    /// Defaults: 2 s skew, 30 s lifetime, 1,000,000 replay entries `[INVENTED]`, in-memory replay cache.
+    /// Defaults: 2 s skew, 30 s lifetime, 1,000,000 replay entries `[INVENTED]`, in-memory replay cache, key sets at
+    /// most 10 min old.
     pub fn new(world: WorldId, audience: &str, root: [u8; 32]) -> Self {
         Self {
             world,
@@ -50,7 +66,12 @@ impl VerifierConfig {
             max_lifetime_ms: MAX_LIFETIME_MS,
             replay_capacity: 1_000_000,
             persistent_replay: false,
+            keyset_max_age_ms: KEYSET_MAX_AGE_MS,
         }
+    }
+
+    fn max_age(&self) -> u64 {
+        self.keyset_max_age_ms.min(KEYSET_MAX_AGE_LIMIT_MS)
     }
 }
 
@@ -66,22 +87,27 @@ pub struct WallAndMono {
 impl WallAndMono {
     /// Reads both clocks now.
     pub fn now() -> Self {
-        let wall_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0);
         Self {
-            wall_ms,
+            wall_ms: wall_now_ms(),
             mono: Instant::now(),
         }
     }
 }
 
-/// What the caller expects of the receipt (beyond the verifier's own world and audience).
-#[derive(Debug, Clone, Default)]
-pub struct Expect<'a> {
-    /// The `receipt=<event>` of the callee function: the attested event type must equal it.
-    pub event_type: Option<&'a str>,
+/// The UTC wall clock in Unix milliseconds (0 before 1970).
+pub fn wall_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// What a spending callee expects of the receipt (beyond the verifier's own world and audience).
+#[derive(Debug, Clone)]
+pub struct Spend<'a> {
+    /// The `receipt=<event>` of the callee function (an owner backend names the one it accepts): the attested event
+    /// type must equal it. Required (ADR-0006 revision 4.3).
+    pub event_type: &'a str,
     /// The gateway the session is bound to (T12), when the verifier can see the session table (the service runtime
     /// and the plugin host can; owner backends cannot and rely on RES-4's bound).
     pub bound_gateway: Option<NodeId>,
@@ -90,6 +116,18 @@ pub struct Expect<'a> {
     /// The CallId spending the receipt. A receipt may be presented again only under the CallId that first spent it
     /// (an at-least-once retry); `None` means "spend once, no retries".
     pub spend_as: Option<[u8; 16]>,
+}
+
+impl<'a> Spend<'a> {
+    /// A spend of `event_type` with nothing else asserted.
+    pub fn of(event_type: &'a str) -> Self {
+        Self {
+            event_type,
+            bound_gateway: None,
+            player: None,
+            spend_as: None,
+        }
+    }
 }
 
 /// A verified receipt: the player and the event the callee may act on (`ctx.attested`).
@@ -101,6 +139,8 @@ pub struct Verified {
     pub session: SessionId,
     /// The verified player.
     pub player: PlayerId,
+    /// The declaring resource (= the resource of the event type's package).
+    pub resource: ResourceId,
     /// The attested event type.
     pub event_type: String,
     /// The attested record (canonical payload bytes).
@@ -114,19 +154,23 @@ pub struct Verified {
 }
 
 /// Why a receipt was refused. Every variant except [`ReceiptError::Replayed`] and [`ReceiptError::ReplayCacheFull`]
-/// maps to the security event `val.attest_invalid` with the variant's [`ReceiptError::rule`]; a replay maps to
-/// `val.attest_replay`.
+/// maps to the security event `val.attest_invalid` with the variant's [`ReceiptError::rule`] when a spend fails; a
+/// replay maps to `val.attest_replay`. A failed **evidence** check raises an event only for
+/// [`ReceiptError::is_forgery`] (rule `P6.evidence`); the others only count.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReceiptError {
     /// No receipt where the callee requires one.
     #[error("missing receipt")]
     Missing,
-    /// Malformed envelope.
+    /// Malformed envelope (also: an envelope of another version).
     #[error("malformed receipt")]
     Malformed,
     /// No key set installed yet.
     #[error("no receipt key set")]
     NoKeySet,
+    /// The installed key set is older than the verifier's maximum age.
+    #[error("the receipt key set is stale")]
+    KeySetStale,
     /// Another world.
     #[error("receipt of another world")]
     WrongWorld,
@@ -136,6 +180,9 @@ pub enum ReceiptError {
     /// Signature does not verify.
     #[error("bad receipt signature")]
     BadSignature,
+    /// The declaring resource is not the resource of the event type's package (receipt v2).
+    #[error("receipt names a resource other than its event's package")]
+    WrongResource,
     /// The session is bound to another gateway (T12).
     #[error("receipt signed by a gateway the session is not bound to")]
     ForeignGateway,
@@ -175,9 +222,11 @@ impl ReceiptError {
             ReceiptError::Missing => "P6.missing",
             ReceiptError::Malformed => "P6.malformed",
             ReceiptError::NoKeySet => "P6.keyset",
+            ReceiptError::KeySetStale => "P6.keyset_stale",
             ReceiptError::WrongWorld => "P6.world",
             ReceiptError::UnknownGateway => "P6.signer",
             ReceiptError::BadSignature => "P6.signature",
+            ReceiptError::WrongResource => "P6.resource",
             ReceiptError::ForeignGateway => "P6.bound_gateway",
             ReceiptError::WrongAudience => "P6.audience",
             ReceiptError::WrongEvent => "P6.event",
@@ -197,6 +246,23 @@ impl ReceiptError {
             ReceiptError::Replayed => "val.attest_replay",
             _ => "val.attest_invalid",
         }
+    }
+
+    /// True if no honest call chain produces this failure (a hand-built, altered or foreign-world receipt): a failed
+    /// evidence check of this kind raises `val.attest_invalid` rule `P6.evidence` (contracts P6 "Evidence"); every
+    /// other evidence failure (expired, moved session, stale or missing key set) only counts.
+    pub fn is_forgery(&self) -> bool {
+        matches!(
+            self,
+            ReceiptError::Malformed
+                | ReceiptError::WrongWorld
+                | ReceiptError::UnknownGateway
+                | ReceiptError::BadSignature
+                | ReceiptError::WrongResource
+                | ReceiptError::ForeignPlayer
+                | ReceiptError::LifetimeTooLong
+                | ReceiptError::DigestMismatch
+        )
     }
 }
 
@@ -252,7 +318,9 @@ pub struct Verifier {
 }
 
 impl Verifier {
-    /// A verifier that started at `started` (monotonic).
+    /// A verifier whose replay cache started at `started` (monotonic). A host that creates verifiers lazily (one
+    /// per audience at first use) passes **its own** start instant, not the first use: a receipt is always issued
+    /// before the call that carries it, so a start taken at first use refuses every first receipt (W6code-13).
     pub fn new(cfg: VerifierConfig, started: Instant) -> Self {
         Self {
             cfg,
@@ -267,22 +335,24 @@ impl Verifier {
         &self.cfg
     }
 
-    /// Installs a signed key set fetched from `auth` (verified against the pinned per-world root; no rollback).
-    pub fn install_keyset(&mut self, signed: &[u8]) -> Result<u64, KeySetError> {
+    /// Installs a signed key set fetched from `auth` (verified against the pinned per-world root; no rollback, not
+    /// older than the maximum age at `now_wall_ms`). Returns the installed version (owner backends persist it).
+    pub fn install_keyset(&mut self, signed: &[u8], now_wall_ms: u64) -> Result<u64, KeySetError> {
         let set = KeySet::verify(signed, &self.cfg.root)?;
-        self.install(set)
+        self.install(set, now_wall_ms)
     }
 
     /// Installs a key set that arrived as the bus message `ReceiptKeySet` from `auth` (same checks).
     pub fn install_keyset_message(
         &mut self,
         msg: &vn_bus::msg::ReceiptKeySet,
+        now_wall_ms: u64,
     ) -> Result<u64, KeySetError> {
         let set = KeySet::verify_message(msg, &self.cfg.root)?;
-        self.install(set)
+        self.install(set, now_wall_ms)
     }
 
-    fn install(&mut self, set: KeySet) -> Result<u64, KeySetError> {
+    fn install(&mut self, set: KeySet, now_wall_ms: u64) -> Result<u64, KeySetError> {
         if let Some(held) = &self.keys
             && set.version <= held.version
         {
@@ -291,6 +361,7 @@ impl Verifier {
                 held: held.version,
             });
         }
+        set.check_fresh(now_wall_ms, self.cfg.max_age(), self.cfg.skew_ms)?;
         let v = set.version;
         self.keys = Some(set);
         Ok(v)
@@ -306,13 +377,14 @@ impl Verifier {
         self.replay.spent.len()
     }
 
-    /// Verifies `envelope` and, if every check passes, spends it. `now` is one fresh reading of both clocks.
-    pub fn verify(
-        &mut self,
+    /// The checks shared by spend and evidence, in the ADR-0006 revision 4.3 order: decode, world, key set (installed
+    /// and fresh), signer key, signature, declaring resource, bound gateway.
+    fn head(
+        &self,
         envelope: &[u8],
-        expect: &Expect<'_>,
+        bound_gateway: Option<NodeId>,
         now: WallAndMono,
-    ) -> Result<Verified, ReceiptError> {
+    ) -> Result<(ReceiptEnvelope, ResourceId), ReceiptError> {
         let cfg = &self.cfg;
         let env = ReceiptEnvelope::decode(envelope).map_err(|_| ReceiptError::Malformed)?;
         let r = &env.receipt;
@@ -320,6 +392,12 @@ impl Verifier {
             return Err(ReceiptError::WrongWorld);
         }
         let keys = self.keys.as_ref().ok_or(ReceiptError::NoKeySet)?;
+        if keys
+            .check_fresh(now.wall_ms, cfg.max_age(), cfg.skew_ms)
+            .is_err()
+        {
+            return Err(ReceiptError::KeySetStale);
+        }
         let input = r.signing_input().map_err(|_| ReceiptError::Malformed)?;
         let sig = Signature::from_bytes(&r.sig.0);
         let mut any_key = false;
@@ -339,19 +417,28 @@ impl Verifier {
         if !verified {
             return Err(ReceiptError::BadSignature);
         }
-        if expect.bound_gateway.is_some_and(|g| g != r.gateway) {
+        // Receipt v2: the declaring resource is the event's package resource (the package rule).
+        let package = vn_runtime_core::schema::package_resource(r.event_type.as_str());
+        if package.as_ref() != Some(&r.resource) {
+            return Err(ReceiptError::WrongResource);
+        }
+        if bound_gateway.is_some_and(|g| g != r.gateway) {
             return Err(ReceiptError::ForeignGateway);
         }
-        if r.audience.as_str() != cfg.audience {
-            return Err(ReceiptError::WrongAudience);
-        }
-        if expect
-            .event_type
-            .is_some_and(|e| e != r.event_type.as_str())
-        {
-            return Err(ReceiptError::WrongEvent);
-        }
-        if expect.player.is_some_and(|p| p != r.player) {
+        let resource = r.resource.clone();
+        Ok((env, resource))
+    }
+
+    /// Player, `exp`, lifetime and digest.
+    fn tail(
+        &self,
+        env: &ReceiptEnvelope,
+        player: Option<PlayerId>,
+        now: WallAndMono,
+    ) -> Result<(), ReceiptError> {
+        let cfg = &self.cfg;
+        let r = &env.receipt;
+        if player.is_some_and(|p| p != r.player) {
             return Err(ReceiptError::ForeignPlayer);
         }
         let exp = r.exp.get();
@@ -369,58 +456,99 @@ impl Verifier {
         if payload_digest(&env.record) != r.payload_digest {
             return Err(ReceiptError::DigestMismatch);
         }
-        if !cfg.persistent_replay {
+        Ok(())
+    }
+
+    fn verified(env: ReceiptEnvelope, resource: ResourceId, retry: bool) -> Verified {
+        let r = env.receipt;
+        Verified {
+            gateway: r.gateway,
+            session: r.session,
+            player: r.player,
+            resource,
+            event_type: r.event_type.as_str().to_owned(),
+            record: env.record,
+            attest_seq: r.attest_seq,
+            exp_ms: r.exp.get(),
+            retry,
+        }
+    }
+
+    /// Evidence (contracts revision 4.4 P6 "Evidence, without spending"): verifies `envelope` as proof of its player
+    /// for a callee that does not spend it — decode, world, fresh key set, signer key, strict signature, declaring
+    /// resource, bound gateway, the asserted player, `exp`, lifetime and digest — and records nothing. Audience, event
+    /// type, issued-before-start and single use are not checked: a foreign audience is no failure.
+    pub fn evidence(
+        &self,
+        envelope: &[u8],
+        bound_gateway: Option<NodeId>,
+        asserted_player: Option<PlayerId>,
+        now: WallAndMono,
+    ) -> Result<Verified, ReceiptError> {
+        let (env, resource) = self.head(envelope, bound_gateway, now)?;
+        self.tail(&env, asserted_player, now)?;
+        Ok(Self::verified(env, resource, false))
+    }
+
+    /// Verifies `envelope` and, if every check passes, spends it. `now` is one fresh reading of both clocks.
+    pub fn verify(
+        &mut self,
+        envelope: &[u8],
+        spend: &Spend<'_>,
+        now: WallAndMono,
+    ) -> Result<Verified, ReceiptError> {
+        let (env, resource) = self.head(envelope, spend.bound_gateway, now)?;
+        let r = &env.receipt;
+        if r.audience.as_str() != self.cfg.audience {
+            return Err(ReceiptError::WrongAudience);
+        }
+        if spend.event_type != r.event_type.as_str() {
+            return Err(ReceiptError::WrongEvent);
+        }
+        self.tail(&env, spend.player, now)?;
+        let (max_lifetime, skew) = (self.cfg.max_lifetime_ms, self.cfg.skew_ms);
+        let exp = r.exp.get();
+        if !self.cfg.persistent_replay {
             // A receipt issued before we started may have been spent by our previous incarnation. Issued before
             // start ⇒ exp − max_lifetime < start; refuse those (with skew), re-deriving start from this reading.
             let elapsed =
                 u64::try_from(now.mono.saturating_duration_since(self.started).as_millis())
                     .unwrap_or(u64::MAX);
-            let window = cfg
-                .max_lifetime_ms
-                .saturating_add(cfg.skew_ms.saturating_mul(2));
+            let window = max_lifetime.saturating_add(skew.saturating_mul(2));
             if elapsed < window {
                 let start_wall = now.wall_ms.saturating_sub(elapsed);
-                if exp.saturating_sub(cfg.max_lifetime_ms) < start_wall.saturating_add(cfg.skew_ms)
-                {
+                if exp.saturating_sub(max_lifetime) < start_wall.saturating_add(skew) {
                     return Err(ReceiptError::IssuedBeforeStart);
                 }
             }
         }
         // Single use: checked last, recorded only after everything else passed.
         let key: SpendKey = (r.gateway.get(), r.session.get(), r.attest_seq);
-        self.replay.evict(now.wall_ms, cfg.skew_ms);
+        let capacity = self.cfg.replay_capacity;
+        self.replay.evict(now.wall_ms, skew);
         if exp <= self.replay.watermark {
             // Behind the eviction watermark: possibly spent and evicted; this reading must not revive it.
             return Err(ReceiptError::Expired);
         }
         let mut retry = false;
         match self.replay.spent.get(&key) {
-            Some(s) => match (s.token, expect.spend_as) {
+            Some(s) => match (s.token, spend.spend_as) {
                 (Some(a), Some(b)) if a == b => retry = true,
                 _ => return Err(ReceiptError::Replayed),
             },
             None => {
-                if self.replay.spent.len() >= cfg.replay_capacity {
+                if self.replay.spent.len() >= capacity {
                     return Err(ReceiptError::ReplayCacheFull);
                 }
                 self.replay.spent.insert(
                     key,
                     Spent {
-                        token: expect.spend_as,
+                        token: spend.spend_as,
                     },
                 );
                 self.replay.by_exp.insert((exp, key));
             }
         }
-        Ok(Verified {
-            gateway: r.gateway,
-            session: r.session,
-            player: r.player,
-            event_type: r.event_type.as_str().to_owned(),
-            record: env.record,
-            attest_seq: r.attest_seq,
-            exp_ms: exp,
-            retry,
-        })
+        Ok(Self::verified(env, resource, retry))
     }
 }

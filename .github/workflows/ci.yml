@@ -39,6 +39,9 @@ jobs:
       VN_CI_REQUIRE_DEPLOY: "1"
       # The sdk/receipt Node verifier tests (run-all.sh step receipt-ts) must run here too (Node from the step below).
       VN_CI_REQUIRE_NODE: "1"
+      # The vn-cli round trip's TypeScript cases fail instead of skipping when vn-tsc is missing or stale (W6code-14;
+      # vn-tsc is built before the gate, below).
+      VN_REQUIRE_TSC: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,19 +75,22 @@ jobs:
         with:
           node-version: "22.21.1"
 
+      # Before the gate: its vn-cli round trip compiles the TypeScript templates and examples with it.
+      - name: vn-tsc
+        run: node tools/vn-tsc/scripts/build.mjs --quiet
+
       - name: Tier-0 gate
         run: sh tools/ci/run-all.sh
 
-      # Mirrors of tests/ci/exit-suites.sh m2 steps that need no vn-server (they run even when the gate failed).
+      # Mirrors of tests/ci/exit-suites.sh m2 steps that need no vn-server (they run even when the gate failed). The
+      # binary-level exit suites run nightly (.github/workflows/nightly.yml).
       - name: m2-service-turns
         if: ${{ !cancelled() }}
         run: cargo test --locked -p vn-runtime-luau --test ts_runtime --test embedding
 
       - name: m2-ts-fixtures
         if: ${{ !cancelled() }}
-        run: |
-          node tools/vn-tsc/scripts/build.mjs --quiet
-          node runtime/vn-runtime-luau/tests/ts/build.mjs --check
+        run: node runtime/vn-runtime-luau/tests/ts/build.mjs --check
 
   windows-client:
     # TODO(M1): Windows x86_64 job for the client FFI spike (ADR-0001 rev 4 follow-up 4):

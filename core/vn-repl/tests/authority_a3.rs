@@ -1066,3 +1066,126 @@ fn bare_offer_and_bare_decision_links_do_not_decode() {
         assert!(AuthorityLink::decode(&mut r).is_err(), "tag {tag}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// QA5 P2 (wave 7): a genuine Resolve restated after the receiver verified its epoch is no security event
+// ---------------------------------------------------------------------------------------------------------------
+
+fn resolve_change(
+    w: &World,
+    epoch: u32,
+    winner: u32,
+    decision: u64,
+    tick: u64,
+) -> AuthorityChanged {
+    AuthorityChanged {
+        entity: ent(),
+        epoch: AuthorityEpoch::new(epoch),
+        holder: w.token(winner),
+        previous: None,
+        position: center(winner),
+        tick: Tick::new(tick),
+        link: AuthorityLink::Resolve(w.resolve(ent(), epoch, winner, decision)),
+    }
+}
+
+/// The m1_rtj_chaos_bus race (`inproc_chaos_target_kill_at_half_c`, Cell 2 lease 2, entity 65537): a replacement
+/// Cell with an empty view is offered an entity the sweep restored by Resolve in its neighbour; it refuses, fetches,
+/// and the cm's `AuthorityRecord` (epoch E, the winner) arrives **before** the winner's ghost carrying the Resolve
+/// announcement at E. The announcement restates the verified record: no `repl.resolve_fail`, nothing changes, and
+/// the view keeps following the holder.
+#[test]
+fn p2_a_resolve_restated_after_the_fetch_answer_is_no_event() {
+    let w = World::new();
+    let mut v = AuthorityView::new(ViewConfig::default());
+    // Cell 3 offers the entity at epoch 4 to Cell 2, which cannot place it: refused, a gap and a fetch.
+    let offer = offer_of(&w, ent(), 4, 3, 2);
+    let f = match v.check_offer(&w, w.token(3), &offer, w.token(2), Tick::new(100)) {
+        Err(OfferRefusal::NotVerified(Some(f))) => f,
+        other => panic!("expected a refusal with a fetch, got {other:?}"),
+    };
+    // The fetch answer: the Resolve's winner, Cell 3, at epoch 4.
+    let verdict = v.on_record(&w, &w.record(ent(), 4, 3, f), Tick::new(101));
+    assert_eq!(verdict.outcome, Outcome::Accepted);
+    // The winner's ghost with its Resolve announcement at 4 arrives afterwards.
+    let verdict = v.on_authority_changed(
+        &w,
+        w.token(3),
+        &resolve_change(&w, 4, 3, 4, 102),
+        Tick::new(102),
+    );
+    assert!(
+        verdict.event.is_none(),
+        "honest restatement raised {:?}",
+        verdict.event
+    );
+    assert_eq!(verdict.outcome, Outcome::Unchanged);
+    let r = *v.verified(ent()).unwrap();
+    assert_eq!((r.epoch, r.holder), (AuthorityEpoch::new(4), w.token(3)));
+    assert_eq!(
+        r.position,
+        Some(center(3)),
+        "the restatement refreshes the position"
+    );
+    // The view follows the holder's next committed handoff.
+    let next = transfer(&w, ent(), 4, 3, 2, Vec3::new(195.0, 50.0, 0.0), 110);
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(2), &next, Tick::new(110))
+            .outcome,
+        Outcome::Accepted
+    );
+    // A replay of the very same decision after it was seen stays a failed Resolve.
+    let verdict = v.on_authority_changed(
+        &w,
+        w.token(3),
+        &resolve_change(&w, 4, 3, 4, 111),
+        Tick::new(111),
+    );
+    assert_eq!(
+        verdict.event.map(|e| e.kind),
+        Some(ReplEventKind::ResolveFail)
+    );
+}
+
+/// A genuine Resolve overtaken by a later verified transfer (another link, another ordering) is stale: no event and
+/// no change. A genuine Resolve at the verified epoch naming another holder is a conflict for the cm: a gap, no
+/// event. A forged one is still a failed Resolve.
+#[test]
+fn p2_a_stale_or_conflicting_resolve_is_a_gap_or_unchanged_never_an_event() {
+    let w = World::new();
+    let mut v = view_at(&w, 3); // epoch 2 at Cell 3
+    let ch = transfer(&w, ent(), 2, 3, 4, Vec3::new(305.0, 50.0, 0.0), 40);
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(4), &ch, Tick::new(40))
+            .outcome,
+        Outcome::Accepted
+    );
+    // Cell 3's Resolve at 2 arrives late.
+    let verdict = v.on_authority_changed(
+        &w,
+        w.token(3),
+        &resolve_change(&w, 2, 3, 50, 41),
+        Tick::new(41),
+    );
+    assert_eq!((verdict.outcome, verdict.event), (Outcome::Unchanged, None));
+    assert_eq!(v.verified(ent()).unwrap().holder, w.token(4));
+    // A Resolve at 3 (the verified epoch) for Cell 2: a conflict between two verified claims, fetched.
+    let verdict = v.on_authority_changed(
+        &w,
+        w.token(2),
+        &resolve_change(&w, 3, 2, 51, 42),
+        Tick::new(42),
+    );
+    assert_eq!(verdict.outcome, Outcome::Gap);
+    assert!(verdict.event.is_none());
+    // A forged Resolve at the verified epoch is still refused with an event.
+    let mut forged = resolve_change(&w, 3, 4, 52, 43);
+    if let AuthorityLink::Resolve(r) = &mut forged.link {
+        r.signature = mac(1, &r.body.digest());
+    }
+    let verdict = v.on_authority_changed(&w, w.token(4), &forged, Tick::new(43));
+    assert_eq!(
+        verdict.event.map(|e| e.kind),
+        Some(ReplEventKind::ResolveFail)
+    );
+}

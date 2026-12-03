@@ -447,6 +447,7 @@ async fn caller_context_is_bound_to_assignment_td5() {
             args: BoundedBytes::empty(),
             key: None,
             attempt: 0,
+            idem: None,
         };
         let script = |actor| CallerContext {
             resource: Some(ResourceId::new("shop-ui").unwrap()),
@@ -546,4 +547,18 @@ async fn identities_from_different_worlds_never_share_a_bus() {
         inproc::connect(&a.bus, &bus),
         Err(PeerRefused::WorldMismatch { .. })
     ));
+}
+
+/// G4 (contracts B12, rev 4.4 R0-6): a caller-side denial whose detail starts `B12:` is logged under rule `B12`,
+/// every other assignment denial under `TD5`.
+#[test]
+fn b12_assignment_denials_name_rule_b12() {
+    let b12 = Denial::Assignment {
+        what: "B12: side not given by the sender's roles",
+    };
+    assert_eq!(b12.clause(), "B12");
+    let td5 = Denial::Assignment {
+        what: "resource not hosted by the sender",
+    };
+    assert_eq!(td5.clause(), "TD5");
 }

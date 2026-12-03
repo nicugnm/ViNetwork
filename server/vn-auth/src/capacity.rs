@@ -245,6 +245,14 @@ impl CapacityGate {
         }
     }
 
+    /// Counts a session that holds a slot already (restored after an `auth` restart within one world boot,
+    /// W6code-7): it occupies its slot until [`CapacityGate::session_ended`].
+    pub fn adopt(&mut self, session: SessionId) {
+        if self.live.insert(session, ()).is_none() {
+            self.sessions = self.sessions.saturating_add(1);
+        }
+    }
+
     /// Releases a reservation that will not be used (denied by the hook, failed issuance).
     pub fn release(&mut self, id: ReservationId, now: UnixMillis) {
         if self.reservations.remove(&id).is_some() {

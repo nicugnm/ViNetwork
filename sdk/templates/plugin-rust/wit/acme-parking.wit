@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative owner package (D11, contracts §1 F4): the net events of the owner's resource `acme-parking`, whose
+// players park and take vehicles through the garage plugin. A resource declares its events in its own schema
+// (package `<ns>:<name>` belongs to resource `<ns>-<name>`); the plugin's WIT names them in `receipt=`, so this copy
+// of the resource's event records is loaded with the plugin's package. Keep it equal to the resource's schema.
+/// The parking resource's net events (a copy of its schema's `types` interface).
+package acme:parking@0.1.0;
+
+/// Net events of `acme-parking`, attested for the garage plugin: the session's gateway signs a receipt per accepted
+/// event for `plugin:acme-garage/garage`, and the garage's `receipt=` function spends it (P6).
+interface types {
+  /// The player parks the vehicle with `plate`: `garage.park` spends the receipt and binds its plate.
+  /// @vn net-event dir=client->sim rate=1/s burst=4 max-bytes=32 attest audience=plugin:acme-garage/garage
+  record park-request {
+    /// Licence plate (the garage's own `vehicle.plate` limit is checked by the plugin host).
+    /// @vn max-len=16
+    plate: string,
+  }
+
+  /// The player takes the vehicle with `plate` out: `garage.take` spends the receipt and binds its plate.
+  /// @vn net-event dir=client->sim rate=1/s burst=4 max-bytes=32 attest audience=plugin:acme-garage/garage
+  record take-request {
+    /// Licence plate.
+    /// @vn max-len=16
+    plate: string,
+  }
+}

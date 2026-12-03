@@ -5,15 +5,15 @@
 /// only if, at one linearization point in the lease authority, (key, epoch) is current, the actor
 /// is in the holder and the actor's Space is the lease's active Space (P4); the receiving host
 /// requests admission, never the caller.
-package vn:leases@0.1.1;
+package vn:leases@0.2.0;
 
 /// @vn capability=leases server-only
 @since(version = 0.1.0)
 interface leases {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{entity-id, lease, lease-key, time-ms};
+  use vn:types/core@0.2.0.{entity-id, lease, lease-key, time-ms};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.1.{space-ref};
+  use vn:types/server@0.2.0.{space-ref};
 
   /// Exactly one field is set (host-checked), so TS and Luau write `{ scene = members }`.
   @since(version = 0.1.0)

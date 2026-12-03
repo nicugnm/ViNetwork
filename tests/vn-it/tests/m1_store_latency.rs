@@ -279,7 +279,7 @@ async fn write(r: &Rig, i: u32, n: u32) -> Duration {
     let d = t.elapsed();
     assert_eq!(
         res.outcome,
-        WriteOutcome::Applied,
+        WriteOutcome::applied(),
         "cell {i} tick {tick:?}: {:?}",
         res.outcome
     );

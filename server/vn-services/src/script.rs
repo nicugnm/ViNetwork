@@ -13,15 +13,25 @@
 //!   VM (async handlers). A turn is the script's `services.serve(name, fn)` handler, delivered through the generated
 //!   `services-dispatch.on-call`. No turn starts after the 20 s deadline; a turn still running at the deadline is
 //!   cancelled and answered `DeadlineExceeded` (nothing commits after the deadline).
-//! - **At-least-once with dedupe (P3):** completed turns are cached by CallId (bounded, 10 min `[INVENTED]` in
-//!   memory; the ≥24 h durable dedupe is the KV and owner side's job); a retry of a queued or running call attaches
-//!   to it.
-//! - **P6, before invoking:** a `receipt=` method needs a receipt that the service's own verifier (audience
-//!   `service:<resource>/<service>` `[INVENTED]`) accepts: the key set signed under the pinned attestation root,
-//!   signer = the session's bound gateway (T12, [`SessionDirectory`]), audience, `exp`, single use, the payload
-//!   digest, the event type, and the asserted player. Then every `receipt-bind` argument must equal its attested
-//!   field (`vn_runtime_core::receipt`). The handler gets `ctx.attested`. A service child asserts a player only with
-//!   that player's verified receipt; without one the call is service-originated (`ctx.player = nil`, F-5).
+//! - **At-least-once with dedupe (P3, contracts revision 4.4):** completed turns are cached by CallId (bounded, 10 min
+//!   `[INVENTED]` in memory, no durable record); a retry of a queued or running call attaches to it; a retry (attempt
+//!   ≥1) of an unknown CallId is refused. A call carrying an **owner key** (`ServiceCall.idem`) claims it durably
+//!   ([`OwnerKeys`], scoped to (calling resource, target service, key)) as the **last** check before the turn — after
+//!   method lookup, `callers` and grants, argument validation, the partition holder check, the receipt spend and
+//!   `receipt-bind`, and P4 fence admission — at most (Q − 1,000)/H claims per second per calling resource with a
+//!   1,000 burst ([`IdemPolicy`]); `Seen` → [`ServiceError::Duplicate`]; a claim whose call ends "not run" before its
+//!   turn started is released.
+//! - **Arguments (ADR-0006 revision 4.3 §8):** validated against the method's IR in the one script-wire spelling
+//!   (camelCase, at every depth); the handler and `receipt-bind` get the validated value re-encoded, never the raw
+//!   bytes.
+//! - **P6, before invoking:** a `receipt=` method **spends** a receipt that the service's own verifier (audience
+//!   `service:<resource>/<service>` `[INVENTED]`) accepts: the key set signed under the pinned attestation root and
+//!   fresh, signer = the session's bound gateway (T12, [`SessionDirectory`]), the declaring resource, audience,
+//!   event type, `exp`, single use, the payload digest, and the asserted player. Then every `receipt-bind` argument
+//!   must equal its attested field (`vn_runtime_core::receipt`). The handler gets `ctx.attested`. Any other method
+//!   checks a carried receipt as **evidence** only (`vn_receipt::Verifier::evidence`: no audience, event or single
+//!   use). `ctx.player`/`ctx.session` come only from a receipt that passed either check and names the asserted
+//!   player; otherwise both are absent and the call is resource-originated (contracts P6 "Evidence", F-5).
 //! - **P4, before invoking:** a `fenced` method needs `fence: lease` and a TD5-bound acting entity; the service
 //!   runtime (the receiving host) asks the lease authority for admission and refuses the call unless admitted.
 //! - Refused receipts are security events (`val.attest_invalid` / `val.attest_replay`, threat model §9) on the
@@ -36,7 +46,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use vn_receipt::{Expect, ReceiptEnvelope, ReceiptError, Verifier, VerifierConfig, WallAndMono};
+use vn_receipt::{ReceiptEnvelope, ReceiptError, Spend, Verifier, VerifierConfig, WallAndMono};
 use vn_runtime_core::executor::{EntryContext, Executor};
 use vn_runtime_core::host::{Attested, Receipt};
 use vn_runtime_core::manifest::{Manifest, Placement};
@@ -419,17 +429,49 @@ pub fn declarations_from_schema(
     Ok((out, Arc::new(schema)))
 }
 
+/// Refuses any record field spelled other than the script wire spells it (ADR-0006 revision 4.3 §8 "one spelling"):
+/// the camelCase of a WIT name never contains `-`, so a key with `-` is the WIT spelling of a multi-word name (or no
+/// name at all) and is an unknown field, at every depth. With it, the IR validator's name match (`name` or its
+/// camelCase) accepts exactly the camelCase spelling, and `{toAccount, "to-account"}` can no longer pass as one
+/// argument while the handler sees two (W6secu-7).
+fn check_spelling(v: &vn_runtime_core::Value, path: &str) -> Result<(), String> {
+    use vn_runtime_core::Value as V;
+    match v {
+        V::Map(entries) => {
+            for (k, x) in entries {
+                if let vn_runtime_core::value::MapKey::Str(s) = k {
+                    let name = String::from_utf8_lossy(s);
+                    if s.contains(&b'-') {
+                        return Err(format!(
+                            "unknown argument field {path}{name:?} (the script spelling is camelCase)"
+                        ));
+                    }
+                    check_spelling(x, &format!("{path}{name}."))?;
+                }
+            }
+            Ok(())
+        }
+        V::Array(items) => items.iter().try_for_each(|x| check_spelling(x, path)),
+        _ => Ok(()),
+    }
+}
+
 /// Validates a call's wire arguments (a record of parameter name → value, `vn_runtime_core::wire`) against the IR
-/// function `path` of `schema` (ADR-0006 §8; RA ruling 5: every service call, before the turn and `receipt-bind`).
+/// function `path` of `schema` (ADR-0006 §8; RA ruling 5: every service call, before the turn and `receipt-bind`),
+/// accepting only the script spelling (camelCase) of every parameter and record field, and returns the **validated
+/// value re-encoded** (ADR-0006 revision 4.3 §8: the handler and `receipt-bind` get it, never the raw bytes).
 pub fn validate_call_args(
     schema: &vn_idl_ir::bundle::SchemaFile,
     path: &str,
     args: &[u8],
     client_input: bool,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     use vn_idl_ir::validate::Validator;
     let decoded =
         vn_runtime_core::wire::decode_value(args).map_err(|e| format!("arguments: {e}"))?;
+    check_spelling(&decoded, "")?;
+    let canonical = vn_runtime_core::wire::encode_value(&decoded, crate::call::MAX_ARGS)
+        .map_err(|e| format!("arguments: {e}"))?;
     let (iface, fname) = path.split_once('#').ok_or("bad function path")?;
     let f = schema
         .api
@@ -450,11 +492,8 @@ pub fn validate_call_args(
         vn_runtime_core::Value::Nil if f.params.is_empty() => Vec::new(),
         _ => return Err("arguments are not a record of parameters".into()),
     };
-    let known = |k: &str| {
-        f.params
-            .iter()
-            .any(|p| p.name == k || kebab_to_camel(&p.name) == k)
-    };
+    // One spelling: a parameter is known only by the camelCase of its WIT name.
+    let known = |k: &str| f.params.iter().any(|p| kebab_to_camel(&p.name) == k);
     if let Some((k, _)) = fields.iter().find(|(k, _)| !known(k)) {
         return Err(format!("unknown argument {k:?}"));
     }
@@ -463,13 +502,14 @@ pub fn validate_call_args(
         let camel = kebab_to_camel(&p.name);
         let v = fields
             .iter()
-            .find(|(k, _)| *k == p.name || *k == camel)
+            .find(|(k, _)| *k == camel)
             .map(|(_, v)| to_ir(v));
         values.push(v.unwrap_or(vn_idl_ir::validate::Value::Opt(None)));
     }
     Validator::new(&schema.api)
         .validate_args(path, &values, client_input)
-        .map_err(|r| format!("{} {}: {}", r.path, r.rule, r.detail))
+        .map_err(|r| format!("{} {}: {}", r.path, r.rule, r.detail))?;
+    Ok(canonical)
 }
 
 fn kebab_to_camel(s: &str) -> String {
@@ -522,6 +562,102 @@ pub trait SessionDirectory {
     fn bound_gateway(&self, session: SessionId) -> Option<NodeId>;
 }
 
+/// The store's answer to an owner-key claim (contracts P3 revision 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerClaim {
+    /// First claim within the horizon: the call runs.
+    Fresh,
+    /// Claimed before (the effect may have happened): `duplicate`, never run twice.
+    Seen,
+    /// The calling resource's table is full: refused (that resource only).
+    Full,
+    /// Not durable (store down, lane closed, I/O): "not run", the caller retries.
+    Failed,
+}
+
+/// The store's durable owner-key table as the services runtime sees it (vn-server implements it over the store lane,
+/// `vn_store::idem`). Claims are scoped to (calling resource, target service, key).
+pub trait OwnerKeys {
+    /// Claims `key` for `resource` calling `target`, with that resource's quota and horizon.
+    fn claim(
+        &self,
+        resource: &str,
+        target: &str,
+        key: &str,
+        quota: usize,
+        horizon_ms: u64,
+    ) -> HostFuture<OwnerClaim>;
+    /// Releases a claim whose call was answered "not run" before its turn started; sent before the answer and not
+    /// awaited (a crash before it is durable leaves the key claimed: refused, never twice).
+    fn release(&self, resource: &str, target: &str, key: &str);
+}
+
+/// Owner-key quotas, horizons and claim rates per calling resource (contracts P3 revision 4.4: Q = 100,000 keys, H =
+/// 24 h, H ≥ 1 h, burst B = 1,000 `[INVENTED]`; world config `[resources.<r>] idem_keys`, `idem_horizon_h`).
+#[derive(Debug, Clone)]
+pub struct IdemPolicy {
+    /// Default quota Q.
+    pub quota: usize,
+    /// Default horizon H (ms).
+    pub horizon_ms: u64,
+    /// Burst B of the claim rate (Q − B)/H.
+    pub burst: usize,
+    /// Per calling resource: (quota, horizon ms).
+    pub per_resource: HashMap<String, (usize, u64)>,
+}
+
+impl Default for IdemPolicy {
+    fn default() -> Self {
+        Self {
+            quota: vn_store_defaults::QUOTA,
+            horizon_ms: vn_store_defaults::HORIZON_MS,
+            burst: 1_000,
+            per_resource: HashMap::new(),
+        }
+    }
+}
+
+/// The P3 defaults (kept here so this crate does not depend on the store; equal to `vn_store::idem`'s).
+mod vn_store_defaults {
+    /// Q.
+    pub const QUOTA: usize = 100_000;
+    /// H.
+    pub const HORIZON_MS: u64 = 24 * 3600 * 1000;
+    /// The shortest H.
+    pub const MIN_HORIZON_MS: u64 = 3600 * 1000;
+}
+
+impl IdemPolicy {
+    /// (quota, horizon ms) of `resource`, H clamped to ≥ 1 h.
+    pub fn of(&self, resource: &str) -> (usize, u64) {
+        let (q, h) = self
+            .per_resource
+            .get(resource)
+            .copied()
+            .unwrap_or((self.quota, self.horizon_ms));
+        (q.max(1), h.max(vn_store_defaults::MIN_HORIZON_MS))
+    }
+
+    /// The claim rate (Q − B)/H per second and the burst B of `resource` (a quota at or below the burst gets a rate
+    /// of one claim per horizon over the quota, so the table cannot fill).
+    pub fn rate(&self, resource: &str) -> (f64, f64) {
+        let (q, h) = self.of(resource);
+        let burst = self.burst.min(q);
+        #[allow(clippy::cast_precision_loss)]
+        let per_s = (q.saturating_sub(burst).max(1) as f64) / ((h as f64) / 1000.0);
+        #[allow(clippy::cast_precision_loss)]
+        let b = burst.max(1) as f64;
+        (per_s, b)
+    }
+}
+
+/// A token bucket of one calling resource's owner-key claims.
+#[derive(Debug, Clone, Copy)]
+struct ClaimBucket {
+    tokens: f64,
+    at: Instant,
+}
+
 /// Configuration.
 #[derive(Clone)]
 pub struct ScriptConfig {
@@ -543,6 +679,8 @@ pub struct ScriptConfig {
     pub mailbox: usize,
     /// One fresh reading of the wall and monotonic clocks per receipt verification.
     pub clock: Rc<dyn Fn() -> WallAndMono>,
+    /// Owner-key quotas, horizons and claim rates (P3).
+    pub idem: IdemPolicy,
 }
 
 impl core::fmt::Debug for ScriptConfig {
@@ -567,6 +705,7 @@ impl ScriptConfig {
             max_queued: 100_000,
             mailbox: 64,
             clock: Rc::new(WallAndMono::now),
+            idem: IdemPolicy::default(),
         }
     }
 }
@@ -584,6 +723,16 @@ pub struct ScriptStats {
     pub deadline_misses: u64,
     /// Dedupe hits.
     pub dedupe_hits: u64,
+    /// Carried receipts that failed the evidence check (the call ran without an acting player).
+    pub evidence_stripped: u64,
+    /// Owner-key claims made.
+    pub idem_claims: u64,
+    /// Calls refused `duplicate` (owner key seen).
+    pub idem_duplicates: u64,
+    /// Calls refused over the claim rate or with a full table.
+    pub idem_refused: u64,
+    /// Claims released (call not run).
+    pub idem_released: u64,
 }
 
 /// Why registration failed.
@@ -606,7 +755,17 @@ struct Slot {
 
 enum Stage {
     Admit(HostFuture<Admission>, Box<Invocation>),
+    /// The owner-key claim, the last check before the turn (P3 revision 4.4).
+    Claim(HostFuture<OwnerClaim>, Box<Invocation>),
     Invoke(HostFuture<Option<Result<Vec<u8>, CallError>>>),
+}
+
+/// An owner key a turn claims (or claimed): released if the call ends "not run" before its turn started.
+#[derive(Debug, Clone)]
+struct OwnerKey {
+    resource: String,
+    target: String,
+    key: String,
 }
 
 struct Invocation {
@@ -624,6 +783,8 @@ struct Turn {
     partition: PartitionId,
     deadline: Instant,
     stage: Stage,
+    /// The owner key this turn claims, if any.
+    owner: Option<OwnerKey>,
 }
 
 /// The script-service host of one service executor.
@@ -647,6 +808,12 @@ pub struct ScriptServices {
     schemas: HashMap<ResourceId, Arc<vn_idl_ir::bundle::SchemaFile>>,
     /// Dependencies and `svc:` grants for the `dependents` / `granted` resource ACLs.
     policy: Option<Rc<dyn ResourcePolicy>>,
+    /// The store's owner-key table (none: every owner-keyed call is refused `unavailable`, fail closed).
+    owner_keys: Option<Rc<dyn OwnerKeys>>,
+    /// Claim-rate buckets per calling resource (bounded by the resources of the world).
+    buckets: HashMap<String, ClaimBucket>,
+    /// When `svc.idem_full` was last logged per calling resource (≤ 1 per minute).
+    full_logged: HashMap<String, Instant>,
 }
 
 impl core::fmt::Debug for ScriptServices {
@@ -684,6 +851,9 @@ impl ScriptServices {
             stats: ScriptStats::default(),
             schemas: HashMap::new(),
             policy: None,
+            owner_keys: None,
+            buckets: HashMap::new(),
+            full_logged: HashMap::new(),
         }
     }
 
@@ -720,6 +890,11 @@ impl ScriptServices {
     /// [`MethodDecl::args_path`] name. A method with an `args_path` whose schema is missing is refused.
     pub fn set_schema(&mut self, resource: ResourceId, schema: Arc<vn_idl_ir::bundle::SchemaFile>) {
         self.schemas.insert(resource, schema);
+    }
+
+    /// The store's owner-key table (P3 revision 4.4; none: owner-keyed calls are refused `unavailable`).
+    pub fn set_owner_keys(&mut self, keys: Rc<dyn OwnerKeys>) {
+        self.owner_keys = Some(keys);
     }
 
     /// The lease authority client for `fenced` methods (none: every fenced call is refused).
@@ -759,8 +934,8 @@ impl ScriptServices {
             (self.cfg.clock)().mono,
         );
         if let Some(ks) = &self.keyset {
-            // A key set refused here (bad signature) is refused for every service alike.
-            let _ = v.install_keyset_message(ks);
+            // A key set refused here (bad signature, stale) is refused for every service alike.
+            let _ = v.install_keyset_message(ks, (self.cfg.clock)().wall_ms);
         }
         self.verifiers.insert(name.clone(), v);
         tracing::info!(target: "vn::services", service = %name, partitions = decl.partitions, "script service registered");
@@ -773,7 +948,7 @@ impl ScriptServices {
     ///
     /// Versions only grow: a set that is not newer than the installed one is refused (`Rollback`) and changes
     /// nothing, so a replayed older set that still lists a revoked gateway never comes back, also not for services
-    /// registered later.
+    /// registered later. A set signed more than 10 min ago is refused (`Stale`, contracts P6 "Key-set freshness").
     pub fn install_keyset(
         &mut self,
         msg: &vn_bus::msg::ReceiptKeySet,
@@ -787,8 +962,14 @@ impl ScriptServices {
                 held: held.version,
             });
         }
+        let wall = (self.cfg.clock)().wall_ms;
+        set.check_fresh(
+            wall,
+            vn_receipt::KEYSET_MAX_AGE_MS,
+            vn_receipt::DEFAULT_SKEW_MS,
+        )?;
         for v in self.verifiers.values_mut() {
-            let _ = v.install_keyset_message(msg);
+            let _ = v.install_keyset_message(msg, wall);
         }
         self.keyset = Some(msg.clone());
         Ok(set.version)
@@ -881,6 +1062,12 @@ impl ScriptServices {
             .partition(|t| &t.slot.0 == service && t.partition == partition);
         self.turns = keep;
         for t in gone {
+            // A turn waiting for its owner-key claim never started: release the key before answering "not run".
+            if matches!(t.stage, Stage::Claim(..))
+                && let Some(o) = t.owner.clone()
+            {
+                self.release_owner(&o);
+            }
             // Dropping the future cancels the turn's pending host calls.
             self.inflight.remove(&t.call_id);
             self.completions.push(Completion {
@@ -1055,28 +1242,38 @@ impl ScriptServices {
         };
 
         // ---- ADR-0006 §8: the arguments against the method's IDL types, before the turn and `receipt-bind` ----
-        if let Some(path) = &method.args_path {
-            let checked = match self.schemas.get(&decl.resource) {
-                Some(s) => {
-                    validate_call_args(s, path, &call.args, call.caller.kind == CallerKind::Client)
+        // Revision 4.3 §8: one spelling (camelCase) at every depth; the handler gets the validated value re-encoded.
+        let args: Vec<u8> = match &method.args_path {
+            Some(path) => {
+                let checked = match self.schemas.get(&decl.resource) {
+                    Some(s) => validate_call_args(
+                        s,
+                        path,
+                        &call.args,
+                        call.caller.kind == CallerKind::Client,
+                    ),
+                    None => Err("no schema for the resource".to_owned()),
+                };
+                match checked {
+                    Ok(canonical) => canonical,
+                    Err(why) => {
+                        tracing::warn!(
+                            target: "vn::security",
+                            r#type = "val.idl_reject",
+                            rule = "ADR-0006.8",
+                            action = "reject",
+                            resource = decl.resource.as_str(),
+                            detail = %why,
+                            "service call arguments refused"
+                        );
+                        return fail(self, ServiceError::InvalidArguments, &key);
+                    }
                 }
-                None => Err("no schema for the resource".to_owned()),
-            };
-            if let Err(why) = checked {
-                tracing::warn!(
-                    target: "vn::security",
-                    r#type = "val.idl_reject",
-                    rule = "ADR-0006.8",
-                    action = "reject",
-                    resource = decl.resource.as_str(),
-                    detail = %why,
-                    "service call arguments refused"
-                );
-                return fail(self, ServiceError::InvalidArguments, &key);
             }
-        }
+            None => call.args.clone(),
+        };
 
-        // ---- P6: the receipt (required for `receipt=` methods; it asserts the player for any method) ----
+        // ---- P6: a `receipt=` method spends the receipt; any other method checks a carried one as evidence ----
         let mut entry = EntryContext {
             entity: call.caller.entity,
             space: call.caller.space,
@@ -1090,8 +1287,40 @@ impl ScriptServices {
                 return fail(self, ServiceError::ReceiptRejected { rule: e.rule() }, &key);
             }
             (None, None) => {}
-            (Some(env), expected) => {
-                let verified = self.verify_receipt(&call, env, expected.as_deref());
+            (Some(env), None) => {
+                // Evidence only (contracts P6 revision 4.4): `ctx.player`/`ctx.session` from a receipt that passes
+                // and names the asserted player; otherwise both stay absent (resource-originated call). A forgery is
+                // a security event (`P6.evidence`); an expiry, a moved session or a foreign audience is not.
+                match self.evidence_receipt(&call, env) {
+                    Ok(v) if call.caller.player == Some(v.player) => {
+                        entry.player = Some(v.player);
+                        entry.session = Some(v.session);
+                        entry.receipt = Receipt::new(env.clone());
+                    }
+                    Ok(_) => {
+                        self.stats.evidence_stripped =
+                            self.stats.evidence_stripped.saturating_add(1);
+                    }
+                    Err(e) => {
+                        self.stats.evidence_stripped =
+                            self.stats.evidence_stripped.saturating_add(1);
+                        if e.is_forgery() {
+                            tracing::warn!(
+                                target: "vn::security",
+                                r#type = "val.attest_invalid",
+                                rule = "P6.evidence",
+                                action = "strip",
+                                resource = decl.resource.as_str(),
+                                caller = call.caller.resource.as_deref().unwrap_or(""),
+                                check = e.rule(),
+                                "carried receipt failed the evidence check: the call runs without an acting player"
+                            );
+                        }
+                    }
+                }
+            }
+            (Some(env), Some(expected)) => {
+                let verified = self.spend_receipt(&call, env, expected);
                 match verified {
                     Ok(v) => {
                         // `$key` is the keyed activation's key, `$player` the verified PlayerId.
@@ -1100,13 +1329,8 @@ impl ScriptServices {
                                 .then_some(call.key.as_slice()),
                             player: Some(v.player.get()),
                         };
-                        if expected.is_some()
-                            && let Err(e) = check_binds_wire_with(
-                                &method.binds,
-                                &call.args,
-                                &v.record,
-                                &subjects,
-                            )
+                        if let Err(e) =
+                            check_binds_wire_with(&method.binds, &args, &v.record, &subjects)
                         {
                             self.stats.receipts_refused =
                                 self.stats.receipts_refused.saturating_add(1);
@@ -1139,19 +1363,34 @@ impl ScriptServices {
                         attested = Some(a);
                     }
                     Err(e) => {
+                        // A `receipt=` method: every refusal is an event and refuses the call. (W6secu-6's honest
+                        // failures at other methods cannot occur here any more: those methods only check evidence.)
                         self.refuse_receipt(&decl, &e, call.caller.session);
-                        if expected.is_some() {
-                            return fail(
-                                self,
-                                ServiceError::ReceiptRejected { rule: e.rule() },
-                                &key,
-                            );
-                        }
-                        // Not required: the call runs service-originated (no asserted player, F-5).
+                        return fail(self, ServiceError::ReceiptRejected { rule: e.rule() }, &key);
                     }
                 }
             }
         }
+
+        // ---- P3 (revision 4.4): the owner key, claimed last (after P4 admission below), immediately before the turn
+        let owner = match call.idem.as_deref() {
+            None => None,
+            Some(k) => {
+                let Some(resource) = call.caller.resource.clone() else {
+                    // Only a resource chooses an owner key (the bus refuses one on a gateway-relayed client call).
+                    return fail(self, ServiceError::InvalidArguments, &key);
+                };
+                if self.owner_keys.is_none() {
+                    self.stats.idem_refused = self.stats.idem_refused.saturating_add(1);
+                    return fail(self, ServiceError::IdemUnavailable, &key);
+                }
+                Some(OwnerKey {
+                    resource,
+                    target: call.service.as_str().to_owned(),
+                    key: k.to_owned(),
+                })
+            }
+        };
 
         let ctx = vserver::CallerContext {
             resource: call.caller.resource.clone().unwrap_or_default(),
@@ -1166,7 +1405,12 @@ impl ScriptServices {
             space: space_ref_out(call.caller.space.unwrap_or(SpaceRef::BASE)),
             session: entry.session.map(|s| vcore::SessionId(s.get())),
             call_id: vcore::CallId(hex(&call.call_id.bytes())),
-            idem: vcore::IdemKey(hex(&call.call_id.bytes())),
+            // P3: the caller's owner key when it sent one, else the CallId.
+            idem: vcore::IdemKey(
+                call.idem
+                    .clone()
+                    .unwrap_or_else(|| hex(&call.call_id.bytes())),
+            ),
             // Only a `fenced` method's fence was admitted (below); any other method never sees an unadmitted one.
             fence: call
                 .fence
@@ -1190,7 +1434,7 @@ impl ScriptServices {
             resource: decl.resource.clone(),
             service: decl.service.clone(),
             method: call.method.clone(),
-            args: call.args.clone(),
+            args,
             ctx,
             entry,
         });
@@ -1212,6 +1456,11 @@ impl ScriptServices {
                 return fail(self, ServiceError::FenceRefused, &key);
             }
             Stage::Admit(client.admit(lease, Actor { entity, space }), inv)
+        } else if let Some(o) = &owner {
+            match self.claim(o, now) {
+                Ok(fut) => Stage::Claim(fut, inv),
+                Err(e) => return fail(self, e, &key),
+            }
         } else {
             Stage::Invoke(invoke(exec, *inv))
         };
@@ -1222,48 +1471,141 @@ impl ScriptServices {
             partition,
             deadline: call.deadline,
             stage,
+            owner,
         });
         true
     }
 
-    fn verify_receipt(
+    /// Takes a claim-rate token of the calling resource and sends the owner-key claim (contracts P3 revision 4.4:
+    /// (Q − 1,000)/H per second, burst 1,000; over the rate → `IdemUnavailable` at once, nothing claimed).
+    fn claim(
+        &mut self,
+        o: &OwnerKey,
+        now: Instant,
+    ) -> Result<HostFuture<OwnerClaim>, ServiceError> {
+        let Some(keys) = self.owner_keys.clone() else {
+            self.stats.idem_refused = self.stats.idem_refused.saturating_add(1);
+            return Err(ServiceError::IdemUnavailable);
+        };
+        let (rate, burst) = self.cfg.idem.rate(&o.resource);
+        let b = self
+            .buckets
+            .entry(o.resource.clone())
+            .or_insert(ClaimBucket {
+                tokens: burst,
+                at: now,
+            });
+        let dt = now.saturating_duration_since(b.at).as_secs_f64();
+        b.tokens = (b.tokens + dt * rate).min(burst);
+        b.at = now;
+        if b.tokens < 1.0 {
+            self.stats.idem_refused = self.stats.idem_refused.saturating_add(1);
+            tracing::debug!(target: "vn::services", resource = %o.resource, "owner-key claim over the resource's rate: refused at once");
+            return Err(ServiceError::IdemUnavailable);
+        }
+        b.tokens -= 1.0;
+        let (quota, horizon) = self.cfg.idem.of(&o.resource);
+        self.stats.idem_claims = self.stats.idem_claims.saturating_add(1);
+        Ok(keys.claim(&o.resource, &o.target, &o.key, quota, horizon))
+    }
+
+    /// Releases the owner key of a turn that ends "not run" before its turn started (sent before the answer).
+    fn release_owner(&mut self, o: &OwnerKey) {
+        if let Some(keys) = &self.owner_keys {
+            keys.release(&o.resource, &o.target, &o.key);
+            self.stats.idem_released = self.stats.idem_released.saturating_add(1);
+        }
+    }
+
+    /// The store's answer to an owner-key claim: run, or the refusal (and its security event).
+    fn claimed(&mut self, o: &OwnerKey, c: OwnerClaim, now: Instant) -> Result<(), ServiceError> {
+        match c {
+            OwnerClaim::Fresh => Ok(()),
+            OwnerClaim::Seen => {
+                self.stats.idem_duplicates = self.stats.idem_duplicates.saturating_add(1);
+                tracing::warn!(target: "vn::security", r#type = "svc.idem_replay", action = "refuse", rule = "P3", resource = %o.resource, service = %o.target, "owner idempotency key already claimed: refused, never run twice");
+                Err(ServiceError::Duplicate)
+            }
+            OwnerClaim::Full => {
+                self.stats.idem_refused = self.stats.idem_refused.saturating_add(1);
+                let last = self.full_logged.get(&o.resource).copied();
+                if last.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60))
+                {
+                    self.full_logged.insert(o.resource.clone(), now);
+                    tracing::warn!(target: "vn::security", r#type = "svc.idem_full", action = "refuse", rule = "P3", resource = %o.resource, "the calling resource's owner-key table is full: its owner-keyed calls are refused");
+                }
+                Err(ServiceError::IdemUnavailable)
+            }
+            // Not durable: "not run", the caller retries under the same CallId and attempt.
+            OwnerClaim::Failed => Err(ServiceError::Overloaded),
+        }
+    }
+
+    /// The bound gateway of a receipt's session (T12). Unknown session: refused as foreign.
+    fn bound_gateway(&self, env: &[u8]) -> Result<NodeId, ReceiptError> {
+        let decoded = ReceiptEnvelope::decode(env).map_err(|_| ReceiptError::Malformed)?;
+        self.sessions
+            .as_ref()
+            .and_then(|s| s.bound_gateway(decoded.receipt.session))
+            .ok_or(ReceiptError::ForeignGateway)
+    }
+
+    /// Spends `env` for a `receipt=` method expecting `expected` (contracts P6 "Verification").
+    fn spend_receipt(
         &mut self,
         call: &ServiceCall,
         env: &[u8],
-        expected: Option<&str>,
+        expected: &str,
     ) -> Result<vn_receipt::Verified, ReceiptError> {
-        let decoded = ReceiptEnvelope::decode(env).map_err(|_| ReceiptError::Malformed)?;
-        // T12: only the gateway the session is bound to may sign for it. Unknown session: refused as foreign.
-        let bound = self
-            .sessions
-            .as_ref()
-            .and_then(|s| s.bound_gateway(decoded.receipt.session))
-            .ok_or(ReceiptError::ForeignGateway)?;
+        let bound = self.bound_gateway(env)?;
+        let now = (self.cfg.clock)();
         let v = self
             .verifiers
             .get_mut(&call.service)
             .ok_or(ReceiptError::NoKeySet)?;
         v.verify(
             env,
-            &Expect {
+            &Spend {
                 event_type: expected,
                 bound_gateway: Some(bound),
                 player: call.caller.player,
                 spend_as: Some(call.call_id.bytes()),
             },
-            (self.cfg.clock)(),
+            now,
         )
+    }
+
+    /// Checks a carried receipt as evidence (contracts P6 "Evidence, without spending"; nothing recorded).
+    fn evidence_receipt(
+        &self,
+        call: &ServiceCall,
+        env: &[u8],
+    ) -> Result<vn_receipt::Verified, ReceiptError> {
+        let bound = self.bound_gateway(env)?;
+        let v = self
+            .verifiers
+            .get(&call.service)
+            .ok_or(ReceiptError::NoKeySet)?;
+        v.evidence(env, Some(bound), call.caller.player, (self.cfg.clock)())
     }
 
     fn poll_turns(&mut self, exec: &Executor, now: Instant) {
         let mut cx = Context::from_waker(Waker::noop());
         let turns = std::mem::take(&mut self.turns);
         let mut keep = Vec::with_capacity(turns.len());
-        let mut done: Vec<(Turn, Result<CallResult, ()>)> = Vec::new();
+        // (turn, result, true if the turn ran: its result is cached for CallId dedupe)
+        let mut done: Vec<(Turn, CallResult, bool)> = Vec::new();
         for mut t in turns {
             if now >= t.deadline {
                 self.stats.deadline_misses = self.stats.deadline_misses.saturating_add(1);
-                done.push((t, Ok(Err(ServiceError::DeadlineExceeded))));
+                // A turn still waiting for its owner-key claim never started: release the key (P3 revision 4.4; the
+                // release follows the claim on the store lane, so it lands after it).
+                if matches!(t.stage, Stage::Claim(..))
+                    && let Some(o) = t.owner.clone()
+                {
+                    self.release_owner(&o);
+                }
+                done.push((t, Err(ServiceError::DeadlineExceeded), false));
                 continue;
             }
             loop {
@@ -1280,12 +1622,52 @@ impl ScriptServices {
                             ) else {
                                 break;
                             };
-                            t.stage = Stage::Invoke(invoke(exec, *inv));
+                            // P3: the owner-key claim is the last check, after P4 admission.
+                            match t.owner.clone() {
+                                Some(o) => match self.claim(&o, now) {
+                                    Ok(fut) => t.stage = Stage::Claim(fut, inv),
+                                    Err(e) => {
+                                        done.push((t, Err(e), false));
+                                        break;
+                                    }
+                                },
+                                None => t.stage = Stage::Invoke(invoke(exec, *inv)),
+                            }
                         }
                         Poll::Ready(_) => {
                             self.stats.fences_refused = self.stats.fences_refused.saturating_add(1);
-                            done.push((t, Err(())));
+                            done.push((t, Err(ServiceError::FenceRefused), false));
                             break;
+                        }
+                    },
+                    Stage::Claim(fut, _) => match fut.as_mut().poll(&mut cx) {
+                        Poll::Pending => {
+                            keep.push(t);
+                            break;
+                        }
+                        Poll::Ready(c) => {
+                            let Some(o) = t.owner.clone() else {
+                                break;
+                            };
+                            match self.claimed(&o, c, now) {
+                                Ok(()) => {
+                                    let Stage::Claim(_, inv) = std::mem::replace(
+                                        &mut t.stage,
+                                        Stage::Invoke(Box::pin(std::future::pending())),
+                                    ) else {
+                                        break;
+                                    };
+                                    t.stage = Stage::Invoke(invoke(exec, *inv));
+                                }
+                                Err(e) => {
+                                    if c == OwnerClaim::Failed {
+                                        // Possibly durable with its answer lost: release so the retry can run once.
+                                        self.release_owner(&o);
+                                    }
+                                    done.push((t, Err(e), false));
+                                    break;
+                                }
+                            }
                         }
                     },
                     Stage::Invoke(fut) => match fut.as_mut().poll(&mut cx) {
@@ -1299,7 +1681,9 @@ impl ScriptServices {
                                 Some(Err(e)) => Err(ServiceError::App(e.case().to_owned())),
                                 None => Err(ServiceError::Faulted),
                             };
-                            done.push((t, Ok(r)));
+                            // A turn that ran (success or the handler's own error) commits; a VM fault does not.
+                            let ran = !matches!(r, Err(ServiceError::Faulted));
+                            done.push((t, r, ran));
                             break;
                         }
                     },
@@ -1307,18 +1691,8 @@ impl ScriptServices {
             }
         }
         self.turns = keep;
-        for (t, r) in done {
-            match r {
-                Err(()) => self.complete(t.call_id, Err(ServiceError::FenceRefused), now, false),
-                Ok(r) => {
-                    // A turn that ran (success or the handler's own error) commits; no handler (VM fault) does not.
-                    let cache = !matches!(
-                        r,
-                        Err(ServiceError::Faulted | ServiceError::DeadlineExceeded)
-                    );
-                    self.complete(t.call_id, r, now, cache);
-                }
-            }
+        for (t, r, cache) in done {
+            self.complete(t.call_id, r, now, cache);
             self.release_slot(&t.slot);
         }
     }

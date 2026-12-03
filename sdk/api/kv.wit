@@ -3,13 +3,13 @@
 /// One namespace per resource; keys <= 256 B, values <= 16 KB, 64 MB and <= 200 writes/s per
 /// resource with a 2 s burst [INVENTED, config]. Single-key, linearizable, durable on ack; no lock
 /// spans a script yield. Owners MAY disable it. Not a ledger: a restore rolls KV back (SR8, S6).
-package vn:kv@0.1.1;
+package vn:kv@0.2.0;
 
 /// @vn capability=kv server-only
 @since(version = 0.1.0)
 interface kv {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{idem-key, lease, resource-name};
+  use vn:types/core@0.2.0.{idem-key, lease, resource-name};
 
   /// @vn max-len=256
   @since(version = 0.1.0)

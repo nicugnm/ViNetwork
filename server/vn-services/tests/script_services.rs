@@ -41,13 +41,14 @@ use vn_types::{
 
 const WORLD: WorldId = WorldId::new(42);
 const T0: u64 = 1_800_000_000_000;
-const EVENT: &str = "acme-shop/types.buy-request";
+// The package rule (contracts revision 4.4 P6): `acme:shop` is resource `acme-shop`.
+const EVENT: &str = "acme:shop/types.buy-request";
 
 const MANIFEST: &str = r#"
 [resource]
 name = "acme-shop"
 version = "1.0.0"
-api = "0.1"
+api = "0.2"
 [sides.service.orders]
 entry = "orders.luau"
 placement = "keyed"
@@ -62,7 +63,7 @@ const DECLS: &str = r#"{ "version": 1, "services": {
     { "name": "slow", "callers": ["sim"] },
     { "name": "echo", "callers": ["sim", "client"] },
     { "name": "buy", "callers": ["sim", "client"], "mutating": true,
-      "receipt": "acme-shop/types.buy-request", "bind": "p.item = item, p.count = count" }
+      "receipt": "acme:shop/types.buy-request", "bind": "p.item = item, p.count = count" }
   ] },
   "bank": { "methods": [
     { "name": "collect", "callers": ["sim"], "mutating": true, "fenced": true },
@@ -179,8 +180,9 @@ fn world() -> World {
     assert!(names.contains(&orders) && names.contains(&bank));
     let gw_a = Minter::new(WORLD, NodeId::new(10), &[10; 32]);
     let gw_b = Minter::new(WORLD, NodeId::new(11), &[11; 32]);
+    // Key-set versions are signing instants (contracts P6 "Key-set freshness"): signed a minute before T0.
     let ks = KeySet {
-        version: 1,
+        version: T0 - 60_000,
         keys: [&gw_a, &gw_b]
             .iter()
             .zip([10u32, 11])
@@ -194,7 +196,7 @@ fn world() -> World {
     }
     .sign_message(&root)
     .unwrap();
-    assert_eq!(host.install_keyset(&ks), Ok(1));
+    assert_eq!(host.install_keyset(&ks), Ok(T0 - 60_000));
     host.set_sessions(Rc::new(Sessions(HashMap::from([
         (7, NodeId::new(10)),
         (8, NodeId::new(10)),
@@ -306,6 +308,7 @@ impl World {
             fence: None,
             receipt: None,
             attempt: 0,
+            idem: None,
         }
     }
     /// Runs the host and the executor until `id` completes (or `rounds` pass).
@@ -341,6 +344,7 @@ impl World {
         m.mint(&MintRequest {
             session: SessionId::new(session).unwrap(),
             player: PlayerId::new(player).unwrap(),
+            resource: &ResourceId::new("acme-shop").unwrap(),
             event_type: EVENT,
             audience,
             record: &rec,
@@ -680,12 +684,12 @@ fn p6_key_set_rotation_revokes_a_gateway_and_never_rolls_back() {
     };
     // auth publishes version 2 without gateway 10.
     let v2 = KeySet {
-        version: 2,
+        version: T0 - 30_000,
         keys: vec![key_of(&w.gw_b, 11)],
     }
     .sign_message(&w.root)
     .unwrap();
-    assert_eq!(w.host.install_keyset(&v2), Ok(2));
+    assert_eq!(w.host.install_keyset(&v2), Ok(T0 - 30_000));
     let r = w.mint('a', 7, 70, AUD, &buy_record("apple", 1.0), w.wall.get());
     let c = client_buy(&mut w, Some(r), buy_args("apple", 1.0), 70);
     assert_eq!(
@@ -694,17 +698,20 @@ fn p6_key_set_rotation_revokes_a_gateway_and_never_rolls_back() {
     );
     // A replayed older set that still lists gateway 10 is refused, and so is a set signed by another key.
     let v1 = KeySet {
-        version: 1,
+        version: T0 - 45_000,
         keys: vec![key_of(&w.gw_a, 10), key_of(&w.gw_b, 11)],
     }
     .sign_message(&w.root)
     .unwrap();
     assert!(matches!(
         w.host.install_keyset(&v1),
-        Err(KeySetError::Rollback { got: 1, held: 2 })
+        Err(KeySetError::Rollback {
+            got: 1_799_999_955_000,
+            held: 1_799_999_970_000
+        })
     ));
     let forged = KeySet {
-        version: 9,
+        version: T0,
         keys: vec![key_of(&w.gw_a, 10)],
     }
     .sign_message(&SigningKey::from_bytes(&[9; 32]))
@@ -737,7 +744,7 @@ fn p6_key_set_rotation_revokes_a_gateway_and_never_rolls_back() {
         }],
     };
     w.host.register(late).unwrap();
-    assert_eq!(w.host.keyset_version(), Some(2));
+    assert_eq!(w.host.keyset_version(), Some(T0 - 30_000));
     // gateway 11 (still listed) keeps working.
     let r = w.mint('b', 9, 90, AUD, &buy_record("apple", 1.0), w.wall.get());
     w.host
@@ -873,7 +880,7 @@ fn declarations_must_match_the_manifest_and_stay_bounded() {
     );
     let extra = DECLS.replace("\"bank\"", "\"vault\"");
     assert!(parse_declarations(&m, extra.as_bytes(), 8).is_err());
-    let bind_without_receipt = DECLS.replace("\"receipt\": \"acme-shop/types.buy-request\", ", "");
+    let bind_without_receipt = DECLS.replace("\"receipt\": \"acme:shop/types.buy-request\", ", "");
     assert!(parse_declarations(&m, bind_without_receipt.as_bytes(), 8).is_err());
     let no_callers = DECLS.replace("\"callers\": [\"sim\"] },", "\"callers\": [] },");
     assert!(parse_declarations(&m, no_callers.as_bytes(), 8).is_err());

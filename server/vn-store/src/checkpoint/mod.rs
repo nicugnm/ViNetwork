@@ -16,5 +16,6 @@ pub use schema::{
     decode_batch, encode_batch,
 };
 pub use validate::{
-    IdBlocks, LeaseHistory, LeaseView, LinkVerifier, Rejection, ValidationInput, validate_batch,
+    IdBlocks, LeaseHistory, LeaseView, LinkVerifier, Rejection, ValidationInput, validate_and_skip,
+    validate_batch,
 };

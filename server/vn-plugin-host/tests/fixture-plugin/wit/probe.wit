@@ -62,4 +62,13 @@ interface probe {
   /// Accepts up to 1 MiB and answers its length.
   /// @vn param=data max-len=1048576
   sink: async func(data: list<u8>) -> u32;
+
+  /// The acting player and session the host exposed (0 when absent; contracts P6 "Evidence").
+  record player-view {
+    player: u32,
+    session: u32,
+  }
+
+  /// Answers the acting player and session it got.
+  player-echo: async func() -> player-view;
 }

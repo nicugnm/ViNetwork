@@ -9,7 +9,12 @@
 //!
 //! What the host already did before a method runs: checked the caller's grant, validated the arguments against the
 //! WIT (`max-len`, `range`), and verified the receipt if the call carries one. What this plugin still owes:
-//! - act only for the acting player ([`acting_player`]: the verified player of a receipt, else the asserted one);
+//! - act only for the acting player: a **mutating** method only for the player of a receipt the host spent for it
+//!   ([`attested_player`]: `park` and `take` declare `@vn receipt=` the parking resource's `park-request` /
+//!   `take-request` events (`wit/acme-parking.wit`, a copy of that resource's schema) and `receipt-bind` the plate, so
+//!   the host runs them only with the plate the player sent; without `receipt=` they would answer `no-player`); a read
+//!   may use [`reading_player`], whose `ctx.player` the host sets only from a receipt it verified as evidence ("a player
+//!   who sent some attested event in the last 30 s in this call chain", contracts P6 revision 4.4);
 //! - answer retries with the same idempotency key once (calls are at-least-once; see [`Garage`]);
 //! - never block `invoke` for long (the host's watchdog restarts a worker that stops answering).
 //!
@@ -94,9 +99,17 @@ impl Driver for MemoryDriver {
     }
 }
 
-/// The player a call acts for: the host-verified player of a receipt, else the player the caller's runtime asserted.
-pub fn acting_player(ctx: &Ctx) -> Option<u64> {
-    ctx.attested.as_ref().map(|a| a.player).or(ctx.player)
+/// The player a **mutating** call acts for: only the host-verified player of the receipt the call spent (`receipt=`,
+/// `ctx.attested`). Never `ctx.player`: that is evidence of *some* attested event, not consent to this change (W6secu-2,
+/// contracts P6 revision 4.4 "Evidence", P8).
+pub fn attested_player(ctx: &Ctx) -> Option<u64> {
+    ctx.attested.as_ref().map(|a| a.player)
+}
+
+/// The player a **read** acts for: the attested player, else `ctx.player`, which the host sets only from a receipt it
+/// verified as evidence (never from what the caller asserted).
+pub fn reading_player(ctx: &Ctx) -> Option<u64> {
+    attested_player(ctx).or(ctx.player)
 }
 
 #[derive(Clone, Debug)]
@@ -166,7 +179,7 @@ impl<D: Driver> Garage<D> {
 
 impl<D: Driver> bindings::garage::Garage for Garage<D> {
     fn park(&self, ctx: rt::Ctx, v: Vehicle, reply: Reply<Result<(), GarageError>>) {
-        let Some(player) = acting_player(&ctx) else {
+        let Some(player) = attested_player(&ctx) else {
             return reply.send(Err(GarageError::NoPlayer));
         };
         match self.once(player, "park", &ctx.idem, || {
@@ -178,14 +191,14 @@ impl<D: Driver> bindings::garage::Garage for Garage<D> {
     }
 
     fn vehicles(&self, ctx: rt::Ctx, reply: Reply<Result<Vec<Vehicle>, GarageError>>) {
-        match acting_player(&ctx) {
+        match reading_player(&ctx) {
             Some(player) => reply.send(self.db.select(player)),
             None => reply.send(Err(GarageError::NoPlayer)),
         }
     }
 
     fn take(&self, ctx: rt::Ctx, plate: String, reply: Reply<Result<Vehicle, GarageError>>) {
-        let Some(player) = acting_player(&ctx) else {
+        let Some(player) = attested_player(&ctx) else {
             return reply.send(Err(GarageError::NoPlayer));
         };
         match self.once(player, "take", &ctx.idem, || {
@@ -283,9 +296,15 @@ mod tests {
         (s, b)
     }
 
+    /// A call the host verified: the player of a spent receipt (`ctx.attested`) and the evidence player.
     fn ctx(player: u64, idem: &str) -> Ctx {
         Ctx {
             player: Some(player),
+            attested: Some(rt::Attested {
+                player,
+                event_type: "acme:garage-ui/types.garage-op".into(),
+                event: Vec::new(),
+            }),
             idem: idem.into(),
             call_id: idem.into(),
             ..Ctx::default()
@@ -369,6 +388,46 @@ mod tests {
         assert_eq!(
             from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(),
             Err(GarageError::NoPlayer)
+        );
+    }
+
+    /// R0-3 / W6secu-2: a mutating method never acts for `ctx.player` alone (evidence of some attested event, not of
+    /// this change); only `ctx.attested` (a receipt the host spent for a `receipt=` function) lets it act. Before the
+    /// fix `acting_player` fell back to `ctx.player`, and a forged envelope reached here as another player.
+    #[test]
+    fn mutating_methods_act_only_for_the_attested_player() {
+        use bindings::garage::{FN_PARK, FN_TAKE, FN_VEHICLES};
+        let evidence_only = Ctx {
+            player: Some(77),
+            idem: "e1".into(),
+            call_id: "e1".into(),
+            ..Ctx::default()
+        };
+        let (_, b) = call(
+            20,
+            FN_PARK,
+            &evidence_only,
+            &to_bytes(&car("EV01")).unwrap(),
+        );
+        assert_eq!(
+            from_bytes::<Result<(), GarageError>>(&b).unwrap(),
+            Err(GarageError::NoPlayer)
+        );
+        let (_, b) = call(
+            21,
+            FN_TAKE,
+            &evidence_only,
+            &to_bytes(&"EV01".to_string()).unwrap(),
+        );
+        assert_eq!(
+            from_bytes::<Result<Vehicle, GarageError>>(&b).unwrap(),
+            Err(GarageError::NoPlayer)
+        );
+        // A read may use the host-verified evidence player.
+        let (_, b) = call(22, FN_VEHICLES, &evidence_only, &[]);
+        assert_eq!(
+            from_bytes::<Result<Vec<Vehicle>, GarageError>>(&b).unwrap(),
+            Ok(vec![])
         );
     }
 

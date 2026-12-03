@@ -825,7 +825,8 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             };
             let (b, _) = enroll_bus(&ctx, node, &key, views, &mut rx, &mut backlog).await?;
             // The session table survives this child's restarts (W3code-3: live sessions continue, avatars stay):
-            // restored from and snapshotted to `secrets/auth/`; gateways that exited meanwhile linger theirs.
+            // restored from and snapshotted to `secrets/auth/`; gateways that exited meanwhile linger theirs. A
+            // snapshot of an earlier world boot restores every session lingering (W6code-6).
             let denied: Vec<NodeId> = ctx.spec.denied.iter().map(|n| NodeId::new(*n)).collect();
             let state = Arc::new(crate::roles::auth::AuthState::persistent(
                 ctx.world_dir
@@ -833,14 +834,24 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                     .join("auth")
                     .join(crate::roles::auth::SNAPSHOT_FILE),
                 &denied,
+                ctx.spec.boot,
             ));
-            // J3/J4: the owner's login hooks run in the services child, reached over a hook lane.
-            let lane_hooks = crate::hook_lane::LaneHooks::new();
-            if let Some(api) =
-                crate::front::child_api(&ctx.world_dir, &ctx.spec, lane_hooks.owner_hooks())?
-            {
+            // J3/J4: the owner's login hooks run in the services child, reached over a hook lane. R0-5: whether a hook
+            // is configured comes from `[connection]` in this child's spec, never from the services child.
+            let connection = ctx.spec.resources.connection.clone().unwrap_or_default();
+            crate::hooks::log_unconfigured(&connection, "start");
+            let lane_hooks = crate::hook_lane::LaneHooks::new(connection.configured());
+            // W6code-7: within one boot `JoinService` continues (sessions, capacity, key rings).
+            if let Some(api) = crate::front::child_api(
+                &ctx.world_dir,
+                &ctx.spec,
+                lane_hooks.owner_hooks(),
+                state.take_join_state(),
+            )? {
                 state.set_front_api(api);
             }
+            // The table as restored, and a fresh boot's key rings, are on disk before any token is sealed.
+            state.persist_now();
             // P6: the receipt key set, signed under the world's attestation root (`secrets/auth/`).
             let (root, _) = crate::receipts::attestation_root(&ctx.world_dir)?;
             state.set_receipts(crate::receipts::KeySetAuthority::new(
@@ -880,6 +891,19 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                             }
                             Err(_) => tracing::warn!("auth: quarantine of session 0 ignored"),
                         }
+                    }
+                    Some(Some((Msg::Kick { req, session }, _))) => {
+                        // W6code-24: `vn admin kick`, relayed by the supervisor from mgmt.
+                        let kicked = vn_types::SessionId::new(session)
+                            .is_ok_and(|s| crate::roles::auth::kick(&bus, &state, s));
+                        ctx.send(&Msg::KickResult {
+                            req,
+                            outcome: if kicked {
+                                crate::control::KICK_DONE
+                            } else {
+                                crate::control::KICK_NOT_FOUND
+                            },
+                        });
                     }
                     Some(Some((Msg::Lane { peer, peer_kind }, fds))) => {
                         let peer = match ChildKind::from_code(peer_kind) {
@@ -1242,15 +1266,18 @@ async fn run_plugins(
     // Its own stop: set when the control loop ends (the caller's stop is set only after this returns).
     let (stop_tx, nstop) = watch::channel(false);
     let bus = b.bus.clone();
-    let serve = tokio::spawn(async move {
+    let serving = stats.clone();
+    let mut serve = tokio::spawn(async move {
         let r = crate::plugins::serve(spec, bus, nstop, stats).await;
         if let Err(e) = &r {
             tracing::error!(error = %e, "plugins node failed: plugin calls are not served");
         }
         r
     });
-    ctx.ready(node.get(), 0);
-    control_loop(ctx, Some(&b), rx, backlog, |m| {
+    // W6code-25: ready only once `serve` loaded the API and started the host (its workers' spawns are answered by
+    // the control loop meanwhile); a `serve` that ends ends this child, so a supervisor never counts a plugins
+    // child that serves nothing as ready.
+    let lp = control_loop(ctx, Some(&b), rx, backlog, |m| {
         match m {
             Msg::PluginSpawned { req, pid } => spawner.answer(req, Ok(pid)),
             Msg::Failed { req, message, .. } => {
@@ -1260,8 +1287,30 @@ async fn run_plugins(
             _ => {}
         }
         None
-    })
-    .await;
+    });
+    tokio::pin!(lp);
+    let mut poll = tokio::time::interval(Duration::from_millis(20));
+    let mut ready = false;
+    let ended = loop {
+        tokio::select! {
+            () = &mut lp => break None,
+            r = &mut serve => break Some(r),
+            _ = poll.tick(), if !ready => {
+                if serving.running.load(Ordering::Acquire) {
+                    ready = true;
+                    ctx.ready(node.get(), 0);
+                }
+            }
+        }
+    };
+    if let Some(r) = ended {
+        let why = match r {
+            Ok(Ok(())) => "the plugins node stopped".to_owned(),
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => format!("the plugins node task: {e}"),
+        };
+        anyhow::bail!("plugins: {why}");
+    }
     let _ = stop_tx.send(true);
     // The host stops its workers (they also end with this process: end of their IPC stream).
     match tokio::time::timeout(Duration::from_secs(5), serve).await {
@@ -1310,6 +1359,7 @@ fn tick_stats(w: &crate::roles::worker::WorkerStats) -> Msg {
         overruns: w.overruns.load(Ordering::Relaxed),
         census_xor: w.census_xor.load(Ordering::Relaxed),
         census_sum: w.census_sum.load(Ordering::Relaxed),
+        offering: w.offering.load(Ordering::Relaxed),
     }
 }
 
@@ -1456,6 +1506,70 @@ async fn run_mgmt(
             })
         })
     };
+    // `kick` (W6code-24) goes to the supervisor, which asks `auth` and relays its answer.
+    let kicks: ReloadWaiters = Arc::new(std::sync::Mutex::new((1, HashMap::new())));
+    let kick: crate::roles::mgmt::Kicker = {
+        let kicks = kicks.clone();
+        let sender = ctx.ctl.clone();
+        Arc::new(move |session| {
+            use vn_mgmt::backend::BackendError;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let req = {
+                let mut g = kicks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if g.1.len() >= MAX_RELOAD_WAITERS {
+                    None
+                } else {
+                    let req = g.0;
+                    g.0 = g.0.wrapping_add(1).max(1);
+                    g.1.insert(req, tx);
+                    Some(req)
+                }
+            };
+            let sent = req.map(|req| {
+                sender.send(
+                    &Msg::Kick {
+                        req,
+                        session: session.get(),
+                    },
+                    &[],
+                )
+            });
+            let kicks = kicks.clone();
+            Box::pin(async move {
+                let Some(req) = req else {
+                    return Err(BackendError::Unavailable("too many kicks in flight".into()));
+                };
+                let forget = || {
+                    kicks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .1
+                        .remove(&req);
+                };
+                if let Some(Err(e)) = sent {
+                    forget();
+                    return Err(BackendError::Unavailable(format!(
+                        "supervisor unreachable: {e}"
+                    )));
+                }
+                match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                    Ok(Ok(b)) => match b.first().copied() {
+                        Some(crate::control::KICK_DONE) => Ok(true),
+                        Some(crate::control::KICK_NOT_FOUND) => Ok(false),
+                        _ => Err(BackendError::Unavailable("auth".into())),
+                    },
+                    _ => {
+                        forget();
+                        Err(BackendError::Unavailable(
+                            "no kick answer from the supervisor".into(),
+                        ))
+                    }
+                }
+            })
+        })
+    };
     let backend = Arc::new(crate::roles::mgmt::LocalBackend::new(
         crate::roles::mgmt::LocalView {
             world: ctx.world(),
@@ -1473,6 +1587,7 @@ async fn run_mgmt(
             children: Arc::new(move || children.statuses()),
             capacity: 10_000,
             reload: Some(reload),
+            kick: Some(kick),
         },
     ));
     crate::roles::mgmt::spawn(
@@ -1510,6 +1625,16 @@ async fn run_mgmt(
                     .remove(&req);
                 if let Some(tx) = w {
                     let _ = tx.send(outcome);
+                }
+            }
+            Msg::KickResult { req, outcome } => {
+                let w = kicks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .1
+                    .remove(&req);
+                if let Some(tx) = w {
+                    let _ = tx.send(vec![outcome]);
                 }
             }
             _ => {}
@@ -1760,26 +1885,129 @@ fn issuance_log_path(ctx: &Ctx) -> PathBuf {
         .join("issuance.jsonl")
 }
 
+/// The issuance chain's anchor next to the log (W6code-22, `[INVENTED]` name): the genesis record's hash and the
+/// highest sequence number a `ca` start or issuance saw. A log that is missing, shorter, or of another chain while the
+/// anchor exists is refused instead of silently starting a new chain.
+const ISSUANCE_ANCHOR: &str = "issuance.anchor";
+
+/// [`ISSUANCE_ANCHOR`]'s content.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssuanceAnchor {
+    v: u32,
+    genesis: String,
+    seq: u64,
+}
+
+fn read_anchor(log: &std::path::Path) -> anyhow::Result<Option<IssuanceAnchor>> {
+    let p = log.with_file_name(ISSUANCE_ANCHOR);
+    match std::fs::read(&p) {
+        Ok(b) if b.len() <= 4096 => serde_json::from_slice(&b)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", p.display())),
+        Ok(_) => Err(anyhow::anyhow!("{}: too large", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("{}: {e}", p.display())),
+    }
+}
+
+/// Records the chain's genesis and its highest sequence number seen (never lowered).
+fn write_anchor(log: &std::path::Path, genesis: &str, seq: u64) -> std::io::Result<()> {
+    let seq = match read_anchor(log) {
+        Ok(Some(a)) if a.genesis == genesis => a.seq.max(seq),
+        _ => seq,
+    };
+    let text = serde_json::to_string(&IssuanceAnchor {
+        v: 1,
+        genesis: genesis.to_owned(),
+        seq,
+    })
+    .map_err(std::io::Error::other)?;
+    crate::roles::auth::write_text_0600(&log.with_file_name(ISSUANCE_ANCHOR), &text)
+}
+
+/// The genesis record's hash of a verified log's first line.
+fn genesis_hash(first: &str) -> Option<String> {
+    serde_json::from_str::<vn_ca::log::LogRecord>(first)
+        .ok()
+        .map(|r| r.hash)
+}
+
 /// Reads the durable issuance log, drops a torn final line (a write `fsync` never acknowledged, so nothing was
 /// issued for it) and verifies the whole chain from its genesis record. Fails closed: a log that does not verify
-/// stops the `ca`, so enrollment stops instead of continuing an unprovable chain.
+/// stops the `ca`, so enrollment stops instead of continuing an unprovable chain. W6code-22: so does a log that is
+/// missing (or empty), shorter than, or another chain than its [`ISSUANCE_ANCHOR`] records (`log.chain_broken`); the
+/// operator restores the log, or removes the anchor to start a new chain on purpose.
 fn issuance_resume_point(path: &std::path::Path) -> anyhow::Result<Option<vn_ca::log::LogRecord>> {
+    let anchor = read_anchor(path)?;
+    let broken = |why: &str| -> anyhow::Error {
+        tracing::error!(target: "vn::security", r#type = "log.chain_broken", action = "refuse", rule = "W3code-9", log = %path.display(), detail = why, "ca: the issuance log does not match its anchor");
+        anyhow::anyhow!(
+            "issuance log {}: {why}. Restore the log from a backup of secrets/ca/, or remove secrets/ca/{ISSUANCE_ANCHOR} \
+             to start a new chain (the old chain's evidence is then lost)",
+            path.display()
+        )
+    };
     let text = match std::fs::read(path) {
         Ok(b) => String::from_utf8(b)
             .map_err(|_| anyhow::anyhow!("issuance log {} is not UTF-8", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(anyhow::anyhow!("issuance log {}: {e}", path.display())),
     };
     let (lines, complete) = vn_ca::log::complete_lines(&text);
     let last = vn_ca::log::last_verified(lines.iter().copied())
         .map_err(|e| anyhow::anyhow!("issuance log {} does not verify: {e}", path.display()))?;
+    match (&anchor, lines.first()) {
+        (Some(a), None) => {
+            return Err(broken(&format!(
+                "missing or empty, but its anchor records a chain up to record {}",
+                a.seq
+            )));
+        }
+        (Some(a), Some(first)) => {
+            if genesis_hash(first).as_deref() != Some(a.genesis.as_str()) {
+                return Err(broken("another chain than its anchor records"));
+            }
+            if last.as_ref().is_none_or(|l| l.seq < a.seq) {
+                return Err(broken(&format!(
+                    "shorter than its anchor records (record {} was seen)",
+                    a.seq
+                )));
+            }
+        }
+        (None, None) => {
+            tracing::info!(log = %path.display(), "ca: no issuance log yet: a new chain starts");
+        }
+        (None, Some(_)) => {}
+    }
     if complete < text.len() {
         tracing::warn!(log = %path.display(), dropped = text.len() - complete, "issuance log: torn final line dropped");
         let f = std::fs::OpenOptions::new().write(true).open(path)?;
         f.set_len(u64::try_from(complete).unwrap_or(u64::MAX))?;
         f.sync_all()?;
     }
+    if let (Some(first), Some(l)) = (lines.first().and_then(|f| genesis_hash(f)), &last) {
+        write_anchor(path, &first, l.seq).map_err(|e| anyhow::anyhow!("{ISSUANCE_ANCHOR}: {e}"))?;
+    }
     Ok(last)
+}
+
+/// After an issuance: the anchor follows the chain to `last_seq` (the chain's first record creates it).
+fn anchor_after_issue(path: &std::path::Path, last_seq: u64) {
+    let first = std::fs::File::open(path).ok().and_then(|f| {
+        use std::io::{BufRead, Read};
+        let mut line = String::new();
+        std::io::BufReader::new(f.take(64 * 1024))
+            .read_line(&mut line)
+            .ok()?;
+        Some(line)
+    });
+    let Some(genesis) = first.as_deref().map(str::trim_end).and_then(genesis_hash) else {
+        return;
+    };
+    if let Err(e) = write_anchor(path, &genesis, last_seq) {
+        tracing::warn!(error = %e, "ca: issuance anchor not updated");
+    }
 }
 
 async fn run_ca(ctx: &Ctx, rx: &mut CtlRx) -> anyhow::Result<()> {
@@ -1822,7 +2050,10 @@ async fn run_ca(ctx: &Ctx, rx: &mut CtlRx) -> anyhow::Result<()> {
                     Msg::Stop => break,
                     Msg::Issue { req, node, kind, csr } => {
                         let reply = match issue(&mut ca, req, node, kind, csr) {
-                            Ok(m) => m,
+                            Ok(m) => {
+                                anchor_after_issue(&log, ca.log().next_seq().saturating_sub(1));
+                                m
+                            }
                             Err(e) => Msg::Failed {
                                 req,
                                 code: 2,
@@ -2061,4 +2292,83 @@ async fn run_edge(
         a.remove_files();
     }
     result
+}
+
+#[cfg(test)]
+mod issuance_tests {
+    use super::*;
+    use vn_ca::log::{FileSink, IssuanceLog, LogEvent};
+
+    fn append(
+        log: &std::path::Path,
+        n: u64,
+        last: Option<&vn_ca::log::LogRecord>,
+        base: u64,
+    ) -> vn_ca::log::LogRecord {
+        let sink = Box::new(FileSink::open(log).unwrap());
+        let world = WorldId::new(7);
+        let mut l = match last {
+            Some(r) => IssuanceLog::resume(world, sink, r).unwrap(),
+            None => IssuanceLog::new(world, sink),
+        };
+        let mut rec = None;
+        for i in 0..n {
+            rec = Some(
+                l.append(
+                    UnixMillis::new(base + i),
+                    LogEvent::Revoked {
+                        node: u32::try_from(i).unwrap(),
+                        reason: "child-exit".into(),
+                        horizon: 0,
+                    },
+                )
+                .unwrap(),
+            );
+        }
+        rec.unwrap()
+    }
+
+    /// W6code-22 regression: a missing issuance log used to start a new chain silently (`NotFound => Ok(None)`).
+    /// Once a chain exists, a missing, shortened or replaced log stops the `ca`; removing the anchor on purpose
+    /// starts a new chain.
+    #[test]
+    fn a_missing_shortened_or_replaced_issuance_log_is_refused_once_a_chain_exists() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("issuance.jsonl");
+        assert!(
+            issuance_resume_point(&log).unwrap().is_none(),
+            "a world's first chain"
+        );
+        let last = append(&log, 3, None, 1_000);
+        anchor_after_issue(&log, last.seq);
+        assert_eq!(issuance_resume_point(&log).unwrap(), Some(last.clone()));
+        // Continued across a restart: still fine, the anchor follows.
+        let last = append(&log, 2, Some(&last), 2_000);
+        assert_eq!(issuance_resume_point(&log).unwrap().map(|r| r.seq), Some(4));
+        let full = std::fs::read_to_string(&log).unwrap();
+        // Missing.
+        std::fs::remove_file(&log).unwrap();
+        let e = issuance_resume_point(&log).unwrap_err().to_string();
+        assert!(e.contains("missing"), "{e}");
+        // Empty.
+        std::fs::write(&log, "").unwrap();
+        assert!(issuance_resume_point(&log).is_err());
+        // Shortened (its tail cut at a record boundary: it still verifies from genesis).
+        let keep: String = full.lines().take(2).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&log, keep).unwrap();
+        let e = issuance_resume_point(&log).unwrap_err().to_string();
+        assert!(e.contains("shorter"), "{e}");
+        // Another chain.
+        std::fs::remove_file(&log).unwrap();
+        let other = append(&log, 6, None, 9_000);
+        let e = issuance_resume_point(&log).unwrap_err().to_string();
+        assert!(e.contains("another chain"), "{e}");
+        // The operator removes the anchor on purpose: the present log becomes the chain.
+        std::fs::remove_file(d.path().join(ISSUANCE_ANCHOR)).unwrap();
+        assert_eq!(issuance_resume_point(&log).unwrap(), Some(other));
+        // The original log restored is refused now too (the anchor names the new chain).
+        std::fs::write(&log, &full).unwrap();
+        assert!(issuance_resume_point(&log).is_err());
+        let _ = last;
+    }
 }

@@ -2,7 +2,8 @@
 # sdk/api: the ViNetwork v0 API in WIT
 
 The single source of the framework API (ADR-0006 rev 4.1, contracts §5.3 and §5.13). The `vn:*`
-packages share one version train (`0.1.1`), and every item carries `@since` or `@unstable`.
+packages share one version train (`0.2.0`; resources declare `api = "0.2"`), and every item carries `@since` or
+`@unstable`. In 0.x a new minor is breaking: a host serves exactly its own minor.
 `tools/vn-idl` turns these files into the IR (`api.json`), Rust host traits and validators,
 TypeScript typings for TSTL, Luau types and glue, Markdown docs and `api.lock.json`. The generated
 output is checked in under `sdk/types/`.
@@ -10,14 +11,18 @@ output is checked in under `sdk/types/`.
 | Package | Contents |
 |---|---|
 | `vn:types` | ids (`entity-id`, `player-id`, ...), `lease`, `receipt`, `vec3`, `subscription`; server-only `space-ref`, `caller-context`, `attested` |
-| `vn:runtime` | log, time, call ids and `durable-key` (P3), config, resource lifecycle hooks, `script.eval` |
+| `vn:runtime` | log, time, call ids and `durable-key` (P3), config, resource lifecycle hooks, `script.eval`, command registration (`commands`, `commands-dispatch`; moved from `vn:mgmt` in 0.2.0, ADR-0006 revision 4.2 §11) |
 | `vn:events`, `vn:net` | local events, cluster messages, client/server network events (P1, P2, P6) |
 | `vn:entities`, `vn:state`, `vn:timers` | entities and components, replicated state records, timers |
 | `vn:spatial`, `vn:players` | queries, area sets, Spaces; players, sessions, identity claims |
 | `vn:leases`, `vn:links`, `vn:instances` | fenced leases (P4); links, locks and placement hints (P5); Instances |
 | `vn:kv`, `vn:http`, `vn:services` | KV (P9), HTTP via egress (P7), exports, resource services and plugin services (P8) |
-| `vn:connect`, `vn:mgmt`, `vn:client`, `vn:diag` | connection hooks and identity providers, command registration (deprecated in 0.1.1: it moves to `vn:runtime/commands` at 0.2.0, ADR-0006 revision 4.2 §11), client storage, the client error report |
+| `vn:connect`, `vn:client`, `vn:diag` | connection hooks and identity providers, client storage, the client error report |
 | `vn:api` | the side worlds `client`, `sim`, `service` and `shared` |
+
+`vn:mgmt` is not a script package. It is reserved for the management catalogue (`sdk/mgmt`, its own train and
+lock, ADR-0006 revision 4.2 §11; not written yet). The lint rule `world-mgmt` refuses any world that imports or
+exports a `vn:mgmt` interface, directly or through a `use`.
 
 There are no gameplay, money, item or database APIs (D11, contracts F2). Owners build those on
 these primitives.

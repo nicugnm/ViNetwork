@@ -51,6 +51,9 @@ pub struct StreamStats {
     pub bad_links: u64,
     /// Offer links under a source lease this edge never saw (dropped without an event: the gateway fetches).
     pub unknown_leases: u64,
+    /// Committed links whose target lease does not serve the announcing holder (dropped without an event: the gateway
+    /// fetches; W6code-20).
+    pub stale_targets: u64,
     /// Upserts without decodable metadata (kept as updates of mirrored entities, else dropped).
     pub no_meta: u64,
 }
@@ -79,11 +82,12 @@ pub const LEASE_HISTORY: usize = 16;
 /// Most Cells whose lease history is kept (`[INVENTED]`; the map has ≤ 4,096 entries per publication).
 pub const MAX_HISTORY_CELLS: usize = 65_536;
 
-/// `(cell, lease_epoch) → holder` for the leases the edge saw in partition-map deltas (T4code-4). Bounded:
-/// [`LEASE_HISTORY`] epochs per Cell, [`MAX_HISTORY_CELLS`] Cells.
+/// `(cell, lease_epoch) → (holder, continuity_epoch)` for the leases the edge saw in partition-map deltas (T4code-4;
+/// continuity: ADR-0003 §D3 rev 4.2, W6code-20). Bounded: [`LEASE_HISTORY`] epochs per Cell, [`MAX_HISTORY_CELLS`]
+/// Cells.
 #[derive(Debug, Default, Clone)]
 pub struct LeaseHistory {
-    cells: HashMap<CellId, VecDeque<(LeaseEpoch, NodeId)>>,
+    cells: HashMap<CellId, VecDeque<(LeaseEpoch, NodeId, LeaseEpoch)>>,
 }
 
 impl LeaseHistory {
@@ -92,20 +96,27 @@ impl LeaseHistory {
         Self::default()
     }
 
-    /// Records that `holder` holds `cell` at `lease_epoch` (a map delta or the map mirror).
-    pub fn note(&mut self, cell: CellId, lease_epoch: LeaseEpoch, holder: NodeId) {
+    /// Records that `holder` holds `cell` at `lease_epoch`, whose `continuity_epoch` is `continuity` (a map delta or
+    /// the map mirror; a continuity above the lease is clamped to it).
+    pub fn note(
+        &mut self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+        holder: NodeId,
+        continuity: LeaseEpoch,
+    ) {
         if !self.cells.contains_key(&cell) && self.cells.len() >= MAX_HISTORY_CELLS {
             return;
         }
         let h = self.cells.entry(cell).or_default();
-        if h.iter().any(|(e, _)| *e == lease_epoch) {
+        if h.iter().any(|(e, _, _)| *e == lease_epoch) {
             // A lease epoch has one holder for ever (the cell manager never reissues one): the first wins.
             return;
         }
         if h.len() >= LEASE_HISTORY {
             h.pop_front();
         }
-        h.push_back((lease_epoch, holder));
+        h.push_back((lease_epoch, holder, continuity.min(lease_epoch)));
     }
 
     /// The node that held `cell` at `lease_epoch`, if the edge saw that lease.
@@ -113,8 +124,24 @@ impl LeaseHistory {
         self.cells
             .get(&cell)?
             .iter()
-            .find(|(e, _)| *e == lease_epoch)
-            .map(|(_, n)| *n)
+            .find(|(e, _, _)| *e == lease_epoch)
+            .map(|(_, n, _)| *n)
+    }
+
+    /// True if a link naming `target` serves `holder` (W6code-20; the rule of `vn_repl::serves`): the same lease, or
+    /// an earlier lease of the same continuity (planned migrations in between, never a fence). A holder lease this
+    /// edge never saw serves only itself.
+    pub fn serves(&self, target: CellLeaseToken, holder: CellLeaseToken) -> bool {
+        if target.cell != holder.cell || target.lease_epoch > holder.lease_epoch {
+            return false;
+        }
+        if target.lease_epoch == holder.lease_epoch {
+            return true;
+        }
+        self.cells.get(&holder.cell).is_some_and(|h| {
+            h.iter()
+                .any(|(e, _, c)| *e == holder.lease_epoch && *c <= target.lease_epoch)
+        })
     }
 }
 
@@ -139,6 +166,9 @@ enum OfferCheck {
     UnknownLease,
     /// Inconsistent, signed by a node that did not hold the source lease, or a bad signature.
     Invalid,
+    /// Verified, but its target lease does not serve the announcing holder (a lease of another continuity, after a
+    /// fence): not this holder's link, a gap without an event (W6code-20; `vn_repl` third-party rule).
+    StaleTarget,
 }
 
 impl LinkKeys<'_> {
@@ -154,25 +184,29 @@ impl LinkKeys<'_> {
         if !shaped {
             return OfferCheck::Invalid;
         }
-        match self.leases.holder_at(h.source.cell, h.source.lease_epoch) {
-            None => OfferCheck::UnknownLease,
-            Some(holder) if holder != o.signer => OfferCheck::Invalid,
-            Some(_) => {
-                let ok = self.peers.get(o.signer).is_some_and(|k| {
-                    vn_repl::authority::ed25519::verify(&k, &h.commit_digest(), &o.commit)
-                });
-                if ok {
-                    OfferCheck::Valid
-                } else {
-                    OfferCheck::Invalid
-                }
-            }
+        let verified = match self.leases.holder_at(h.source.cell, h.source.lease_epoch) {
+            None => return OfferCheck::UnknownLease,
+            Some(holder) if holder != o.signer => false,
+            Some(_) => self.peers.get(o.signer).is_some_and(|k| {
+                vn_repl::authority::ed25519::verify(&k, &h.commit_digest(), &o.commit)
+            }),
+        };
+        if !verified {
+            return OfferCheck::Invalid;
+        }
+        // W6code-20: the Commit names the holder's lease or an earlier lease of the **same continuity** (keyframes
+        // after a planned migration restate the link); an earlier lease from before a fence is another holder's.
+        if self.leases.serves(h.target, ch.holder) {
+            OfferCheck::Valid
+        } else {
+            OfferCheck::StaleTarget
         }
     }
 
     fn resolve_ok(&self, r: &Resolve, entity: EntityId, holder: CellLeaseToken) -> bool {
+        // The winner lease: the holder's, or an earlier one of its continuity (brief §3.2 item 6, as for links).
         r.body.entity == entity
-            && r.body.winner == holder
+            && self.leases.serves(r.body.winner, holder)
             && self.peers.get(self.cm).is_some_and(|k| {
                 vn_repl::authority::ed25519::verify(&k, &r.body.digest(), &r.signature)
             })
@@ -215,13 +249,21 @@ impl StreamDecoder {
         keys: &LinkKeys<'_>,
         accepted: &mut Accepted,
     ) -> Option<GwChanged> {
-        if let AuthorityLink::Committed(o) = &ch.link
-            && keys.offer_check(o, ch) == OfferCheck::UnknownLease
-        {
-            // Not verifiable here (the source lease predates what this edge saw): dropped silently, so the gateway
-            // sees a gap and fetches the signed record.
-            self.stats.unknown_leases = self.stats.unknown_leases.saturating_add(1);
-            return None;
+        if let AuthorityLink::Committed(o) = &ch.link {
+            match keys.offer_check(o, ch) {
+                OfferCheck::UnknownLease => {
+                    // Not verifiable here (the source lease predates what this edge saw): dropped silently, so the
+                    // gateway sees a gap and fetches the signed record.
+                    self.stats.unknown_leases = self.stats.unknown_leases.saturating_add(1);
+                    return None;
+                }
+                OfferCheck::StaleTarget => {
+                    // W6code-20: a real Commit, but for an earlier holder of this Cell (another continuity): a gap.
+                    self.stats.stale_targets = self.stats.stale_targets.saturating_add(1);
+                    return None;
+                }
+                OfferCheck::Valid | OfferCheck::Invalid => {}
+            }
         }
         let link = match &ch.link {
             AuthorityLink::Committed(o) if keys.offer_check(o, ch) == OfferCheck::Valid => {
@@ -547,8 +589,8 @@ mod tests {
         assert!(peers.insert(NODE_X, x.public()));
         assert!(peers.insert(NODE_Y, y.public()));
         let mut leases = LeaseHistory::new();
-        leases.note(X, LeaseEpoch::new(1), NODE_X);
-        leases.note(Y, LeaseEpoch::new(1), NODE_Y);
+        leases.note(X, LeaseEpoch::new(1), NODE_X, LeaseEpoch::new(1));
+        leases.note(Y, LeaseEpoch::new(1), NODE_Y, LeaseEpoch::new(1));
         let keys = LinkKeys {
             peers: &peers,
             cm: NodeId::new(1),
@@ -602,8 +644,8 @@ mod tests {
         let x = Ed25519Signer::from_secret(NODE_X, [1; 32]);
         assert!(peers.insert(NODE_X, x.public()));
         let mut leases = LeaseHistory::new();
-        leases.note(X, LeaseEpoch::new(1), NODE_X);
-        leases.note(Y, LeaseEpoch::new(1), NODE_Y);
+        leases.note(X, LeaseEpoch::new(1), NODE_X, LeaseEpoch::new(1));
+        leases.note(Y, LeaseEpoch::new(1), NODE_Y, LeaseEpoch::new(1));
         let keys = LinkKeys {
             peers: &peers,
             cm: NodeId::new(1),
@@ -645,11 +687,53 @@ mod tests {
         assert_eq!(out.authority.len(), 1, "the real Commit is handed on");
     }
 
+    /// W6code-20: the edge took a Commit naming **any** earlier target lease of the holder's Cell. Now the target lease
+    /// must serve the announcing holder: the same lease, or an earlier one of the same continuity (a planned migration;
+    /// keyframes restate the link). Y re-granted at lease 2 after a fence (continuity 2) restating X's Commit to Y@1:
+    /// another holder's link, dropped without an event (a gap: the gateway fetches). Y at lease 2 after a planned
+    /// migration (continuity 1): the same link is handed on.
+    #[test]
+    fn a_commit_for_an_earlier_holder_of_the_cell_is_not_accepted_at_the_edge() {
+        let quant = KinematicQuant::standard(0.0, 0.0).unwrap();
+        let peers = PeerKeys::new();
+        let x = Ed25519Signer::from_secret(NODE_X, [1; 32]);
+        assert!(peers.insert(NODE_X, x.public()));
+        let e = EntityId::new(42).unwrap();
+        // The keyframe of Y at lease 2, restating X's committed link to Y@1.
+        let mut k = keyframe(&quant, e, &x);
+        k.lease_epoch = LeaseEpoch::new(2);
+        for (continuity, handed_on) in [(2, false), (1, true)] {
+            let mut leases = LeaseHistory::new();
+            leases.note(X, LeaseEpoch::new(1), NODE_X, LeaseEpoch::new(1));
+            leases.note(Y, LeaseEpoch::new(1), NODE_Y, LeaseEpoch::new(1));
+            leases.note(Y, LeaseEpoch::new(2), NODE_Y, LeaseEpoch::new(continuity));
+            let keys = LinkKeys {
+                peers: &peers,
+                cm: NodeId::new(1),
+                leases: &leases,
+            };
+            let mut dec = StreamDecoder::new(quant);
+            let mut acc = Accepted::default();
+            let out = dec.on_keyframe(&k, NODE_Y, &keys, &mut acc).unwrap();
+            assert_eq!(
+                out.authority.len(),
+                usize::from(handed_on),
+                "continuity {continuity}"
+            );
+            let s = dec.stats();
+            assert_eq!(
+                s.bad_links, 0,
+                "no security event (continuity {continuity})"
+            );
+            assert_eq!(s.stale_targets, u64::from(!handed_on));
+        }
+    }
+
     #[test]
     fn lease_history_is_bounded_and_first_holder_wins() {
         let mut h = LeaseHistory::new();
         for e in 1..=(LEASE_HISTORY as u32 + 4) {
-            h.note(X, LeaseEpoch::new(e), NodeId::new(e));
+            h.note(X, LeaseEpoch::new(e), NodeId::new(e), LeaseEpoch::new(e));
         }
         assert_eq!(h.holder_at(X, LeaseEpoch::new(1)), None, "oldest evicted");
         let last = LeaseEpoch::new(LEASE_HISTORY as u32 + 4);
@@ -657,7 +741,7 @@ mod tests {
             h.holder_at(X, last),
             Some(NodeId::new(LEASE_HISTORY as u32 + 4))
         );
-        h.note(X, last, NodeId::new(99));
+        h.note(X, last, NodeId::new(99), last);
         assert_eq!(
             h.holder_at(X, last),
             Some(NodeId::new(LEASE_HISTORY as u32 + 4))

@@ -78,8 +78,18 @@ private:
     std::map<std::uint64_t, std::map<std::string, Vehicle>> rows_;
 };
 
-// The player a call acts for: the host-verified player of a receipt, else the asserted one.
-std::optional<std::uint64_t> acting_player(const vn::CallCtx& ctx) {
+// The player a MUTATING call acts for: only the host-verified player of the receipt it spent (`@vn receipt=` on the
+// function, `ctx.attested`). Never ctx.player: that is evidence of some attested event, not of this change (contracts P6
+// revision 4.4 "Evidence", P8; W6secu-2). The WIT declares `@vn receipt=` the parking resource's park-request /
+// take-request events (wit/acme-parking.wit) on park and take and binds the plate (`receipt-bind`).
+std::optional<std::uint64_t> attested_player(const vn::CallCtx& ctx) {
+    if (ctx.attested) return ctx.attested->player;
+    return std::nullopt;
+}
+
+// The player a READ acts for: the attested player, else ctx.player, which the host sets only from a receipt it verified
+// as evidence (never from what the caller asserted).
+std::optional<std::uint64_t> reading_player(const vn::CallCtx& ctx) {
     if (ctx.attested) return ctx.attested->player;
     return ctx.player;
 }
@@ -100,19 +110,19 @@ public:
     explicit Garage(Driver& db) : db_(db) {}
 
     void park(vn::CallCtx ctx, Vehicle v, vn::Reply<ParkResult> reply) override {
-        const auto player = acting_player(ctx);
+        const auto player = attested_player(ctx);
         if (!player) return reply.send(std::unexpected(GarageError::NoPlayer));
         reply.send(once<ParkResult>(*player, "park", ctx.idem, [&] { return db_.insert(*player, v); }));
     }
 
     void vehicles(vn::CallCtx ctx, vn::Reply<vn::Result<std::vector<Vehicle>, GarageError>> reply) override {
-        const auto player = acting_player(ctx);
+        const auto player = reading_player(ctx);
         if (!player) return reply.send(std::unexpected(GarageError::NoPlayer));
         reply.send(db_.select(*player));
     }
 
     void take(vn::CallCtx ctx, std::string plate, vn::Reply<TakeResult> reply) override {
-        const auto player = acting_player(ctx);
+        const auto player = attested_player(ctx);
         if (!player) return reply.send(std::unexpected(GarageError::NoPlayer));
         reply.send(once<TakeResult>(*player, "take", ctx.idem, [&] { return db_.remove(*player, plate); }));
     }

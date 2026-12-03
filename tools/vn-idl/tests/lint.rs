@@ -8,7 +8,7 @@ mod common;
 /// A resource package `t:t` (`sdk/api` as dependency) with `body` inside `interface i { ... }`.
 fn res(body: &str) -> String {
     format!(
-        "package t:t@1.0.0;\ninterface i {{\n  use vn:types/core@0.1.1.{{entity-id, player-id, lease}};\n{body}\n}}\n"
+        "package t:t@1.0.0;\ninterface i {{\n  use vn:types/core@0.2.0.{{entity-id, player-id, lease}};\n{body}\n}}\n"
     )
 }
 
@@ -278,7 +278,7 @@ fn attest_and_reach() {
 
 fn plugin(body: &str) -> String {
     format!(
-        "package t:p@1.0.0;\ninterface types {{\n  use vn:types/core@0.1.1.{{player-id}};\n  record p {{ item: u16, count: u8 }}\n  record q {{ item: u16, who: player-id }}\n}}\n/// @vn plugin-service\ninterface s {{\n  use types.{{p, q}};\n{body}\n}}\n"
+        "package t:p@1.0.0;\ninterface types {{\n  use vn:types/core@0.2.0.{{player-id}};\n  record p {{ item: u16, count: u8 }}\n  record q {{ item: u16, who: player-id }}\n}}\n/// @vn plugin-service\ninterface s {{\n  use types.{{p, q}};\n{body}\n}}\n"
     )
 }
 
@@ -367,7 +367,7 @@ fn receipt_bind() {
 /// A resource service `t:s/shops` with `placement` tags `place` (ADR-0006 rev 4.2: `$key` / `$player`).
 fn service(place: &str, body: &str) -> String {
     format!(
-        "package t:s@1.0.0;\n/// @vn service {place}\ninterface shops {{\n  use vn:types/core@0.1.1.{{player-id}};\n  /// @vn max-len=32\n  type shop-id = string;\n  type item-key = u16;\n  record p {{ item: u16, count: u8 }}\n{body}\n}}\n"
+        "package t:s@1.0.0;\n/// @vn service {place}\ninterface shops {{\n  use vn:types/core@0.2.0.{{player-id}};\n  /// @vn max-len=32\n  type shop-id = string;\n  type item-key = u16;\n  record p {{ item: u16, count: u8 }}\n{body}\n}}\n"
     )
 }
 
@@ -541,7 +541,7 @@ fn records_and_open_types() {
 /// A `vn:*` package (gated) with interfaces and a client world.
 fn fw(iface_tags: &str, extra: &str) -> String {
     format!(
-        "package vn:t@0.1.1;\n{iface_tags}\n@since(version = 0.1.0)\ninterface a {{\n  @since(version = 0.1.0)\n  f: func();\n}}\n{extra}\n@since(version = 0.1.0)\nworld client {{\n  @since(version = 0.1.0)\n  import a;\n}}\n"
+        "package vn:t@0.2.0;\n{iface_tags}\n@since(version = 0.1.0)\ninterface a {{\n  @since(version = 0.1.0)\n  f: func();\n}}\n{extra}\n@since(version = 0.1.0)\nworld client {{\n  @since(version = 0.1.0)\n  import a;\n}}\n"
     )
 }
 
@@ -619,12 +619,68 @@ fn clean_alone(what: &str, text: &str) {
     assert!(diags.is_empty(), "{what}: {diags:#?}");
 }
 
+/// `vn:mgmt` is the management catalogue, never a script API (ADR-0006 revision 4.2 §11): a world that imports or
+/// exports one of its interfaces, directly or through a `use` (wit-parser adds it implicitly), is refused; the
+/// catalogue's own package may reference itself; sdk/api has no `vn:mgmt` left.
+#[test]
+fn no_script_world_reaches_the_management_catalogue() {
+    const MGMT: &str = "package vn:mgmt@0.2.0;\n@since(version = 0.2.0)\ninterface sessions {\n  \
+                        @since(version = 0.2.0)\n  record kick-args { session: u64 }\n  \
+                        @since(version = 0.2.0)\n  kick: func(a: kick-args);\n}\n\
+                        @since(version = 0.2.0)\ninterface sessions-dispatch {\n  @since(version = 0.2.0)\n  \
+                        on-kick: func();\n}\n";
+    let world = |item: &str| {
+        format!(
+            "package vn:t@0.2.0;\n@since(version = 0.2.0)\ninterface a {{\n  @since(version = 0.2.0)\n  \
+             use vn:mgmt/sessions@0.2.0.{{kick-args}};\n  @since(version = 0.2.0)\n  f: func(k: kick-args);\n}}\n\
+             @since(version = 0.2.0)\ninterface b {{\n  @since(version = 0.2.0)\n  g: func();\n}}\n\
+             @since(version = 0.2.0)\nworld sim {{\n{item}}}\n"
+        )
+    };
+    let codes = |text: &str| {
+        let loaded = common::sources(&[("mgmt.wit", MGMT), ("t.wit", text)])
+            .unwrap_or_else(|e| panic!("{e}\n{text}"));
+        common::error_codes(&loaded)
+    };
+    for (what, item) in [
+        (
+            "import",
+            "  @since(version = 0.2.0)\n  import vn:mgmt/sessions@0.2.0;\n",
+        ),
+        (
+            "export",
+            "  @since(version = 0.2.0)\n  export vn:mgmt/sessions-dispatch@0.2.0;\n",
+        ),
+        ("through a use", "  @since(version = 0.2.0)\n  import a;\n"),
+    ] {
+        let found = codes(&world(item));
+        assert!(found.contains("world-mgmt"), "{what}: {found:?}");
+    }
+    let found = codes(&world("  @since(version = 0.2.0)\n  import b;\n"));
+    assert!(!found.contains("world-mgmt"), "{found:?}");
+    // The catalogue's own worlds are not script worlds.
+    let own = format!(
+        "{MGMT}@since(version = 0.2.0)\nworld sim {{\n  @since(version = 0.2.0)\n  import sessions;\n}}\n"
+    );
+    let loaded = common::sources(&[("mgmt.wit", &own)]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !common::error_codes(&loaded).contains("world-mgmt"),
+        "{own}"
+    );
+    // sdk/api itself: script commands live in vn:runtime since 0.2.0.
+    let api = common::sdk_api();
+    assert!(
+        api.api.packages.iter().all(|p| p.name != "vn:mgmt"),
+        "sdk/api still has vn:mgmt"
+    );
+}
+
 #[test]
 fn one_version_train() {
     // a vn:* package on another train than sdk/api's
     expect(
         "two trains",
-        "package vn:t@0.2.0;\n@since(version = 0.1.0)\ninterface a {\n  @since(version = 0.1.0)\n  f: func();\n}\n",
+        "package vn:t@0.1.1;\n@since(version = 0.1.0)\ninterface a {\n  @since(version = 0.1.0)\n  f: func();\n}\n",
         "train-version",
     );
 }

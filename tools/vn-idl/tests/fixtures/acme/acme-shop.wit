@@ -5,7 +5,7 @@ package acme:shop@1.0.0;
 
 /// Shop schemas.
 interface types {
-  use vn:types/core@0.1.1.{entity-id};
+  use vn:types/core@0.2.0.{entity-id};
 
   /// A purchase click; the gateway attests it for the bank plugin (P6).
   /// @vn net-event dir=client->sim rate=1/s burst=2 max-bytes=8 attest audience=plugin:acme-bank/shop

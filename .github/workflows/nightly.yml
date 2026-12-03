@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Nightly exit suites (W6code-14; W3code-7 parts 3 and 4): the binary-level M1, M2 and M3-plugin exit tests are
+# `#[ignore]` (they need the vn, vn-server, vn-mock-client and vn-bot binaries and minutes of wall time), so the
+# per-PR tier-0 gate (ci.yml) cannot run them. This workflow runs them every night and on demand:
+#
+#   sh tests/ci/exit-suites.sh m1 m2 plugins      (Linux x86_64, debug builds, one job)
+#
+# plus the vn-cli round trip with VN_REQUIRE_TSC=1, so a missing or stale vn-tsc fails instead of skipping the
+# TypeScript cases. Not here: `perf` (release numbers need a quiet, dedicated host: run it there),
+# `fuzz` (nightly toolchain and minutes per target), `simstress` (30 runs per binary) and `known` (expected failures).
+# A failure is a red run on main; it never blocks a PR (the tier-0 gate does that).
+#
+# Same rules as ci.yml (ADR-0001 rev 4 §5): actions pinned by commit SHA, tool binaries SHA-256-pinned in
+# tools/ci/install-tools.sh, read-only token, no secrets, no signing, no publishing.
+name: nightly
+
+on:
+  schedule:
+    # 02:17 UTC every day (off the hour, as GitHub asks of scheduled workflows).
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  # Debug info is not needed to read a failing assertion; line tables keep backtraces useful and the target small.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  exit-suites:
+    name: exit suites m1 m2 plugins (Linux x86_64)
+    runs-on: ubuntu-24.04
+    # m1 (vn-it + process tests) ≈ 60 min, m2 (examples, demo, primitives in both layouts) ≈ 60 min, plugins
+    # ≈ 20 min on a 4-core runner, plus the builds.
+    timeout-minutes: 240
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # vn-tsc stage outside the checkout (tools/vn-tsc/scripts/build.mjs refuses one inside it).
+      VN_TSC_HOME: ${{ runner.temp }}/vn-tsc
+      # The vn-cli round trip fails instead of skipping its TypeScript cases.
+      VN_REQUIRE_TSC: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: nightly-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            nightly-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Install pinned toolchain
+        run: sh tools/ci/install-tools.sh toolchain
+
+      # vn-tsc needs Node >= 22 (package.json engines); the version the M2 suites ran with.
+      - name: Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.21.1"
+
+      # The plugins step builds `vn new plugin-cpp` projects: CMake and g++-14 (C++23) from the runner image.
+      - name: Check the C++ toolchain of the plugins step
+        run: |
+          cmake --version | head -n 1
+          g++-14 --version | head -n 1
+
+      - name: Exit suites (m1 m2 plugins)
+        run: sh tests/ci/exit-suites.sh m1 m2 plugins
+
+      - name: vn-cli round trip with TypeScript required
+        if: ${{ !cancelled() }}
+        run: |
+          node tools/vn-tsc/scripts/build.mjs --quiet
+          cargo test --locked -p vn-cli --test roundtrip
+
+      - name: Host load at the end (exit-suite timings depend on it)
+        if: ${{ always() }}
+        run: cat /proc/loadavg

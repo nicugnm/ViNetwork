@@ -33,6 +33,7 @@ fn call(id: u8) -> ServiceCall {
         args: BoundedBytes::from_slice(b"{\"sku\":1}").unwrap(),
         key: None,
         attempt: 0,
+        idem: None,
     }
 }
 

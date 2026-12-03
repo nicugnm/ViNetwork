@@ -24,7 +24,7 @@ const MANIFEST: &str = r#"
 [resource]
 name = "test-prim"
 version = "0.1.0"
-api = "0.1"
+api = "0.2"
 schema = "schema.wit"
 [sides.service.vault]
 entry = "vault.luau"
@@ -71,6 +71,18 @@ interface vault {
   /// @vn mutating fenced callers=self-sim
   /// @vn param=n range=0..100
   collect: async func(n: u8) -> result<string, vault-error>;
+
+  /// Multi-word names (R0-4: one spelling on the script wire).
+  record transfer-req {
+    /// @vn max-len=8
+    to-account: string,
+    /// @vn range=0..9
+    max-count: u8,
+  }
+
+  /// @vn mutating callers=self-sim
+  /// @vn param=to-account max-len=8
+  transfer: async func(to-account: string, req: transfer-req) -> result<string, vault-error>;
 }
 
 /// @vn service placement=keyed key=shop-id
@@ -100,7 +112,7 @@ interface shared {
 /// One activation per player; a deposit receipt spends only in its own player's activation.
 /// @vn service placement=keyed key=player-id
 interface wallets {
-  use vn:types/core@0.1.1.{player-id};
+  use vn:types/core@0.2.0.{player-id};
 
   record put-req {
     /// @vn max-len=8
@@ -184,7 +196,7 @@ fn every_call_argument_is_validated_against_the_methods_idl_types() {
     let (_decls, schema) = declarations_from_schema(&manifest, &schema_json(), 16).unwrap();
     let put = "test:prim/vault#put";
     let ok = args(&[("req", Value::record([("item", Value::str("apple"))]))]);
-    assert_eq!(validate_call_args(&schema, put, &ok, false), Ok(()));
+    assert!(validate_call_args(&schema, put, &ok, false).is_ok());
     // Over `max-len=8`, a wrong type, a missing field, an unknown argument, undecodable bytes: refused.
     for bad in [
         args(&[(
@@ -206,9 +218,8 @@ fn every_call_argument_is_validated_against_the_methods_idl_types() {
     }
     // `param=n range=0..100` on an integer parameter.
     let collect = "test:prim/vault#collect";
-    assert_eq!(
-        validate_call_args(&schema, collect, &args(&[("n", Value::Number(3.0))]), false),
-        Ok(())
+    assert!(
+        validate_call_args(&schema, collect, &args(&[("n", Value::Number(3.0))]), false).is_ok()
     );
     for bad in [
         args(&[("n", Value::Number(101.0))]),
@@ -221,6 +232,58 @@ fn every_call_argument_is_validated_against_the_methods_idl_types() {
     assert!(validate_call_args(&schema, "test:prim/vault#nope", &ok, false).is_err());
     // The error the host answers is not retryable (a retry with the same arguments would fail again).
     assert!(!ServiceError::InvalidArguments.retryable());
+}
+
+/// R0-4 (W6secu-7, ADR-0006 revision 4.3 §8): the script wire has one spelling, the camelCase of the WIT name, at
+/// every depth. Before the fix `{toAccount, "to-account"}` validated the first while the handler received both, and
+/// `"to-account"` alone passed; now both are `invalid-arguments`, a nested WIT spelling too, and what the handler gets
+/// is the validated value re-encoded.
+#[test]
+fn only_the_camel_case_spelling_passes_and_the_handler_gets_the_validated_value() {
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    let (_decls, schema) = declarations_from_schema(&manifest, &schema_json(), 16).unwrap();
+    let transfer = "test:prim/vault#transfer";
+    let req =
+        |to: &str, max: &str| Value::record([(to, Value::str("bob")), (max, Value::Number(3.0))]);
+    let ok = args(&[
+        ("toAccount", Value::str("bob")),
+        ("req", req("toAccount", "maxCount")),
+    ]);
+    let canonical = validate_call_args(&schema, transfer, &ok, false).unwrap();
+    assert_eq!(
+        wire::decode_value(&canonical).unwrap(),
+        wire::decode_value(&ok).unwrap(),
+        "the handler gets the validated value"
+    );
+    for (why, bad) in [
+        (
+            "both spellings of one parameter",
+            args(&[
+                ("toAccount", Value::str("bob")),
+                ("to-account", Value::str("mallory")),
+                ("req", req("toAccount", "maxCount")),
+            ]),
+        ),
+        (
+            "the WIT spelling alone",
+            args(&[
+                ("to-account", Value::str("bob")),
+                ("req", req("toAccount", "maxCount")),
+            ]),
+        ),
+        (
+            "a nested record field in WIT spelling",
+            args(&[
+                ("toAccount", Value::str("bob")),
+                ("req", req("toAccount", "max-count")),
+            ]),
+        ),
+    ] {
+        assert!(
+            validate_call_args(&schema, transfer, &bad, false).is_err(),
+            "{why}"
+        );
+    }
 }
 
 /// R1 routed item 1: keyed `receipt=` methods must bind `$key` (ADR-0006 rev 4.2); before the fix in
@@ -286,6 +349,7 @@ fn submit_from(host: &mut ScriptServices, resource: &str, method: &str, n: u64) 
             fence: None,
             receipt: None,
             attempt: 0,
+            idem: None,
         },
         Instant::now(),
     )

@@ -79,15 +79,18 @@ pub trait FenceAuthority: Send + 'static {
     fn journaled(&mut self, ticket: u64, committed: bool, now: FenceNow);
     /// Answers completed since the last call: (CallId bytes, outcome).
     fn take_answers(&mut self) -> Vec<([u8; 16], LeaseOutcome)>;
-    /// The admission check of a fenced operation (a linearizable read).
+    /// The admission check of a fenced operation (a linearizable read). A lease past its deadline answers
+    /// `Unavailable` until its expiry is journaled (W6code-12); the check may queue that write, so the host drains
+    /// [`Self::take_journal`] after it.
     fn admit(&mut self, check: &FenceCheck, now: FenceNow) -> FenceVerdict;
-    /// `leases.view`.
+    /// `leases.view` (`Unavailable` for a lease past its deadline whose expiry is not journaled yet).
     fn lookup(&self, key: &ScopedLeaseKey, now: FenceNow) -> LeaseLookupOutcome;
-    /// The re-check of a recovered entity copy.
+    /// The re-check of a recovered entity copy (may queue an expiry write, as [`Self::admit`]).
     fn holder_check(&mut self, entity: EntityId, space: SpaceRef, now: FenceNow) -> HolderVerdict;
     /// The placer moved `entities` (a whole holder component) to `to`.
     fn placer_moved(&mut self, entities: &[EntityId], to: SpaceRef, now: FenceNow);
-    /// Periodic upkeep (expiries, cooldowns, dedupe retention).
+    /// Periodic upkeep (expiries: journaled, so a cell-manager restart never brings an expired lease back; cooldowns,
+    /// dedupe retention).
     fn tick(&mut self, now: FenceNow);
     /// Journal compaction: of a partition's `records` (log order), which to keep (`true`) at world time
     /// `now_world_ms`. The kept records must rebuild the same state. The default keeps everything.

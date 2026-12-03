@@ -73,6 +73,7 @@ fn call(n: u8, method: &str, key: &[u8], args: &[u8], epoch: u32, now: Instant) 
         fence: None,
         receipt: None,
         attempt: 0,
+        idem: None,
     }
 }
 

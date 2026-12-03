@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn net_events_compile_to_runtime_declarations_and_glue() {
         let a = api(
-            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.1.1.{player-id};\n\
+            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.2.0.{player-id};\n\
              /// @vn net-event dir=client->sim rate=2/s burst=4 max-bytes=64\n  record say {\n    /// @vn max-len=40\n    text: string,\n\
                  /// @vn range=0..3\n    pick: u8,\n  }\n\
              /// @vn net-event dir=sim->client max-bytes=96\n  record line {\n    who: player-id,\n    loud: option<bool>,\n  }\n\
@@ -389,7 +389,7 @@ mod tests {
     /// A manifest with the service sides `services` (`name`, `placement`, `key`).
     fn manifest(services: &[(&str, &str, Option<&str>)]) -> Manifest {
         let mut t = String::from(
-            "[resource]\nname = \"acme-app\"\nversion = \"0.1.0\"\napi = \"0.1\"\nschema = \"schema.wit\"\n\
+            "[resource]\nname = \"acme-app\"\nversion = \"0.1.0\"\napi = \"0.2\"\nschema = \"schema.wit\"\n\
              [sides.sim]\nentry = \"src/sim/main.luau\"\n",
         );
         for (name, placement, key) in services {
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn unsupported_event_fields_are_build_errors() {
         let a = api(
-            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.1.1.{vec3};\n\
+            "package acme:app@0.1.0;\ninterface types {\n  use vn:types/core@0.2.0.{vec3};\n\
              /// @vn net-event dir=sim->client max-bytes=96\n  record at {\n    pos: vec3,\n  }\n}\n",
         );
         let e = compile(&a, &Grants::all()).unwrap_err();

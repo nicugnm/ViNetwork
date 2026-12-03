@@ -607,6 +607,21 @@ pub enum CmCommand {
         /// The record.
         record: Vec<u8>,
     },
+    /// A sweep fenced `(cell, lease_epoch)` and read its batch (ADR-0003 rev 4.3 §9.2 item 7): the lease stays open
+    /// (its batch kept at the store) until [`CmCommand::SweepClosed`]. After a restart the cm sweeps it again.
+    SweepFenced {
+        /// Cell.
+        cell: CellId,
+        /// The fenced lease.
+        lease_epoch: LeaseEpoch,
+    },
+    /// The store acknowledged `SweepClosed{cell, lease_epoch}`: no unsettled decision needs that batch.
+    SweepClosed {
+        /// Cell.
+        cell: CellId,
+        /// The closed lease.
+        lease_epoch: LeaseEpoch,
+    },
 }
 
 /// The response to a [`CmCommand`].
@@ -866,6 +881,16 @@ impl Encode for CmCommand {
                 expect.encode(w)?;
                 tick.encode(w)
             }
+            Self::SweepFenced { cell, lease_epoch } => {
+                w.write_u8(25)?;
+                cell.encode(w)?;
+                lease_epoch.encode(w)
+            }
+            Self::SweepClosed { cell, lease_epoch } => {
+                w.write_u8(26)?;
+                cell.encode(w)?;
+                lease_epoch.encode(w)
+            }
         }
     }
 }
@@ -992,6 +1017,14 @@ impl<'de> Decode<'de> for CmCommand {
                 expect: LeaseEpoch::decode(r)?,
                 tick: Tick::decode(r)?,
             },
+            25 => Self::SweepFenced {
+                cell: CellId::decode(r)?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+            },
+            26 => Self::SweepClosed {
+                cell: CellId::decode(r)?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+            },
             _ => return Err(DecodeError::InvalidValue { what: "CmCommand" }),
         })
     }
@@ -1107,6 +1140,8 @@ pub struct ConsensusState {
     fence: Vec<FencePartition>,
     /// Total journal bytes over `fence` (derived).
     fence_bytes: usize,
+    /// Fenced leases whose sweep read a batch and that are not closed yet (ADR-0003 rev 4.3 §9.2 item 7).
+    sweep_open: std::collections::BTreeSet<(CellId, LeaseEpoch)>,
     // ---- not replicated state ----
     publisher: Option<watch::Sender<SharedMap>>,
     published_version: Option<u64>,
@@ -1126,6 +1161,7 @@ impl PartialEq for ConsensusState {
             && self.floors == o.floors
             && self.map_version == o.map_version
             && self.fence_generation == o.fence_generation
+            && self.sweep_open == o.sweep_open
             && self.clock_mark == o.clock_mark
             && self.fence == o.fence
     }
@@ -1135,6 +1171,11 @@ impl ConsensusState {
     /// An empty state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fenced leases a sweep read and that are not closed yet (ADR-0003 rev 4.3 §9.2 item 7).
+    pub fn sweep_open(&self) -> impl Iterator<Item = &(CellId, LeaseEpoch)> {
+        self.sweep_open.iter()
     }
 
     /// An empty state that publishes its partition map on `publisher`.
@@ -1848,6 +1889,19 @@ impl ConsensusState {
                 self.decisions.retain(|_, d| d.tick >= before);
                 Ok(CmResponse::Ok)
             }
+            CmCommand::SweepFenced { cell, lease_epoch } => {
+                if self.sweep_open.len() >= MAX_SWEEP_OPEN
+                    && !self.sweep_open.contains(&(cell, lease_epoch))
+                {
+                    return Err(Refusal::Capacity);
+                }
+                self.sweep_open.insert((cell, lease_epoch));
+                Ok(CmResponse::Ok)
+            }
+            CmCommand::SweepClosed { cell, lease_epoch } => {
+                self.sweep_open.remove(&(cell, lease_epoch));
+                Ok(CmResponse::Ok)
+            }
         }
     }
 
@@ -1880,14 +1934,17 @@ impl ConsensusState {
 // Snapshot encoding (logical record stream)
 // ----------------------------------------------------------------------------------------------------------------
 
-/// Snapshot format: 4 adds each Cell's `continuity_epoch` (ADR-0003 rev 4.2, H6-11); 3 added the fenced-lease
+/// Snapshot format: 5 adds the open sweep leases (ADR-0003 rev 4.3 §9.2 item 7); 4 adds each Cell's `continuity_epoch` (ADR-0003 rev 4.2, H6-11); 3 added the fenced-lease
 /// authority journal (P4, wave 5); 2 added the cluster time mark (W3code-1). Format 1-3 snapshots still restore
 /// (mark zero; no journal; every Cell's continuity = its lease epoch, so nothing signed under an earlier lease is
 /// taken as continuous).
-const STATE_FORMAT: u8 = 4;
+const STATE_FORMAT: u8 = 5;
+const STATE_FORMAT_V4: u8 = 4;
 const STATE_FORMAT_V3: u8 = 3;
 const STATE_FORMAT_V2: u8 = 2;
 const STATE_FORMAT_V1: u8 = 1;
+/// Most open sweep leases in the log `[INVENTED]` (fenced leases awaiting `SweepClosed`; a few per crash).
+pub const MAX_SWEEP_OPEN: usize = 65_536;
 
 impl Encode for ConsensusState {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
@@ -1923,7 +1980,7 @@ impl ConsensusState {
             l.lease_epoch.encode(w)?;
             l.state.encode(w)?;
             l.since.encode(w)?;
-            if format >= STATE_FORMAT {
+            if format >= STATE_FORMAT_V4 {
                 l.continuity_epoch.encode(w)?;
             }
         }
@@ -1977,6 +2034,15 @@ impl ConsensusState {
                 w.write_bytes(rec, MAX_FENCE_RECORD)?;
             }
         }
+        if format < STATE_FORMAT {
+            return Ok(());
+        }
+        // Format 5: the open sweep leases (ADR-0003 rev 4.3 §9.2 item 7).
+        w.write_seq_len(self.sweep_open.len(), MAX_SWEEP_OPEN)?;
+        for (c, e) in &self.sweep_open {
+            c.encode(w)?;
+            e.encode(w)?;
+        }
         Ok(())
     }
 }
@@ -2014,6 +2080,7 @@ impl ConsensusState {
         let format = r.read_u8()?;
         if ![
             STATE_FORMAT,
+            STATE_FORMAT_V4,
             STATE_FORMAT_V3,
             STATE_FORMAT_V2,
             STATE_FORMAT_V1,
@@ -2055,7 +2122,7 @@ impl ConsensusState {
             let lease_epoch = LeaseEpoch::decode(r)?;
             let state = LeaseState::decode(r)?;
             let since = Tick::decode(r)?;
-            let continuity_epoch = if format == STATE_FORMAT {
+            let continuity_epoch = if format >= STATE_FORMAT_V4 {
                 LeaseEpoch::decode(r)?
             } else {
                 lease_epoch
@@ -2122,6 +2189,13 @@ impl ConsensusState {
         } else {
             (Vec::new(), 0)
         };
+        let mut sweep_open = std::collections::BTreeSet::new();
+        if format >= STATE_FORMAT {
+            let n = r.read_seq_len(MAX_SWEEP_OPEN)?;
+            for _ in 0..n {
+                sweep_open.insert((CellId::decode(r)?, LeaseEpoch::decode(r)?));
+            }
+        }
         let state = Self {
             world,
             nodes,
@@ -2138,6 +2212,7 @@ impl ConsensusState {
             clock_mark,
             fence,
             fence_bytes,
+            sweep_open,
             publisher: None,
             published_version: None,
         };

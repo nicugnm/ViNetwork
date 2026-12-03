@@ -124,6 +124,10 @@ impl rt::Dispatch for Probe {
             }
             "count" => Reply::<u32>::new(done).send(COUNT.load(Ordering::SeqCst)),
             "ctx-echo" => Reply::<CtxView>::new(done).send(view(&ctx)),
+            "player-echo" => Reply::<(u32, u32)>::new(done).send((
+                u32::try_from(ctx.player.unwrap_or(0)).unwrap_or(u32::MAX),
+                u32::try_from(ctx.session.unwrap_or(0)).unwrap_or(u32::MAX),
+            )),
             "crash-once" => {
                 if ctx.attempt == 0 {
                     std::process::abort();

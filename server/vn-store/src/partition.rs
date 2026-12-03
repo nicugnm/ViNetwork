@@ -25,7 +25,7 @@ use vn_types::{
 use crate::checkpoint::{
     CHECKPOINT_INTERVAL, CheckpointBatch, CheckpointCore, LeaseHistory, LeaseView, LinkVerifier,
     Rejection, StoreCommand, StoreResponse, StoredBatch, ValidationInput, decode_batch,
-    encode_batch, validate_batch,
+    encode_batch, validate_and_skip,
 };
 use crate::security;
 use crate::storage::network::SingleVoterNetwork;
@@ -50,6 +50,8 @@ const CONFLICT_RETRIES: usize = 3;
 const MAX_FOLLOWED_BLOCKS: usize = 4096;
 /// Lease epochs remembered per Cell for Offers signed under earlier leases (lineage, C6) `[INVENTED]`.
 const LEASE_HISTORY: usize = 8;
+/// Most Cells whose continuity the store follows `[INVENTED]` (the map's own cap).
+const MAX_CONTINUITY_CELLS: usize = 1 << 20;
 
 /// Errors of the store service.
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +96,19 @@ pub enum CheckpointError {
     /// The store is unavailable (Raft or storage failure); the writer keeps its Offer copies and retries (C3).
     #[error("store unavailable: {0}")]
     Unavailable(String),
+    /// The lease is not open: a fenced Cell's replacement before its sweep result (ADR-0003 rev 4.2 §2.3, H6-12b),
+    /// or the Cell keeps as many fenced batches as it may. Transient: the writer retries.
+    #[error("lease not open (recovering)")]
+    Recovering,
+}
+
+/// A durable write and the records and Offer copies it left out for a dead proof (ADR-0003 rev 4.3 §9.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointWritten {
+    /// The acknowledgement.
+    pub ack: CheckpointAck,
+    /// Entities whose record or Offer copy was skipped (ascending).
+    pub skipped: Vec<vn_types::EntityId>,
 }
 
 /// A durable checkpoint acknowledgement (what C3 waits for before releasing Offer copies).
@@ -131,9 +146,28 @@ pub struct ControlView {
     leases: RwLock<BTreeMap<CellId, LeaseView>>,
     history: RwLock<BTreeMap<CellId, std::collections::VecDeque<(LeaseEpoch, NodeId)>>>,
     blocks: RwLock<BTreeMap<u64, EntityIdBlock>>,
+    /// Each Cell's `continuity_epoch` (ADR-0003 rev 4.2): from the map, raised at once by a fence (rev 4.3 §9.1).
+    continuity: RwLock<BTreeMap<CellId, LeaseEpoch>>,
 }
 
 impl ControlView {
+    /// Raises `cell`'s continuity to `epoch` (never lowers it: a lease below it is dead for good).
+    pub fn raise_continuity(&self, cell: CellId, epoch: LeaseEpoch) {
+        let mut m = self
+            .continuity
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if m.len() >= MAX_CONTINUITY_CELLS && !m.contains_key(&cell) {
+            return;
+        }
+        let c = m.entry(cell).or_insert(epoch);
+        *c = (*c).max(epoch);
+    }
+    /// A fence of `(cell, lease_epoch)` (`CellFenced`, or the cell manager's fenced read): every link signed under
+    /// that lease or earlier is dead from now on (H6-11).
+    pub fn fenced(&self, cell: CellId, lease_epoch: LeaseEpoch) {
+        self.raise_continuity(cell, LeaseEpoch::new(lease_epoch.get().saturating_add(1)));
+    }
     /// Sets (or clears) the followed lease of `cell`; every lease ever set is remembered (bounded) as history.
     pub fn set_lease(&self, cell: CellId, lease: Option<LeaseView>) {
         if let Some(l) = &lease {
@@ -191,6 +225,13 @@ impl LeaseHistory for ControlView {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&cell)
             .and_then(|h| h.iter().find(|(e, _)| *e == lease_epoch).map(|(_, n)| *n))
+    }
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.continuity
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cell)
+            .copied()
     }
 }
 
@@ -441,6 +482,8 @@ pub struct Store {
     replica: u64,
     partitions: Vec<Partition>,
     view: ControlView,
+    /// `store.checkpoint_dead_proof_skipped` (rev 4.3 §9.1).
+    dead_proof_skipped: std::sync::atomic::AtomicU64,
     /// Waits for our engine handles to close at shutdown.
     engines: EngineReleaseGuard,
 }
@@ -514,6 +557,7 @@ impl Store {
             replica,
             partitions,
             view: ControlView::default(),
+            dead_proof_skipped: std::sync::atomic::AtomicU64::new(0),
             engines,
         })
     }
@@ -550,6 +594,23 @@ impl Store {
         links: &dyn LinkVerifier,
         now: Tick,
     ) -> Result<CheckpointAck, CheckpointError> {
+        self.write_checkpoint_skipping(writer, bytes, links, now)
+            .await
+            .map(|w| w.ack)
+    }
+
+    /// [`Store::write_checkpoint`] that also returns the records and Offer copies left out for a dead proof (ADR-0003
+    /// rev 4.3 §9.1, N1-1): the leader validates (step 1: a failure is a refusal and a `repl` event), then strips the
+    /// dead-proof entries (step 2: no event) and proposes the stripped batch, so every replica applies the same
+    /// bytes. More than [`vn_repl::checkpoint::MAX_SKIPPED`] skips: `Unavailable`, nothing stored. A write under a
+    /// lease the gate holds closed (rev 4.2 §2.3) is `Recovering`.
+    pub async fn write_checkpoint_skipping(
+        &self,
+        writer: NodeId,
+        bytes: &[u8],
+        links: &dyn LinkVerifier,
+        now: Tick,
+    ) -> Result<CheckpointWritten, CheckpointError> {
         let Ok(batch) = decode_batch(bytes) else {
             security::repl(
                 "pair_violation",
@@ -567,13 +628,19 @@ impl Store {
             .ok_or_else(|| CheckpointError::Unavailable("no partitions".into()))?;
         let lease = self.view.lease(batch.cell);
         for _ in 0..CONFLICT_RETRIES {
-            let (floor, prev) = partition.read(|core| {
+            let (floor, prev, gate) = partition.read(|core| {
                 let slot = core.cell(batch.cell);
                 (
                     slot.and_then(|s| s.floor),
                     slot.and_then(|s| s.latest.as_ref().map(|l| Arc::clone(&l.batch))),
+                    slot.and_then(|s| s.gate),
                 )
             });
+            // H6-12b: a fenced Cell's replacement writes nothing before its sweep result (no event: transient).
+            if gate.is_some_and(|g| batch.lease_epoch > g) {
+                tracing::debug!(cell = %batch.cell, lease = %batch.lease_epoch, "checkpoint refused: lease not open yet (rev 4.2 §2.3)");
+                return Err(CheckpointError::Recovering);
+            }
             let input = ValidationInput {
                 writer,
                 lease: lease.as_ref(),
@@ -584,14 +651,33 @@ impl Store {
                 links,
                 now,
             };
-            if let Err(rejection) = validate_batch(&batch, &input) {
-                security::repl(rejection.event(), batch.cell, writer, &rejection);
-                return Err(CheckpointError::Rejected(rejection));
-            }
+            let skipped = match validate_and_skip(&batch, &input) {
+                Ok(s) => s,
+                Err(rejection) => {
+                    security::repl(rejection.event(), batch.cell, writer, &rejection);
+                    return Err(CheckpointError::Rejected(rejection));
+                }
+            };
+            let body = if skipped.is_empty() {
+                payload.clone()
+            } else {
+                if skipped.len() > vn_repl::checkpoint::MAX_SKIPPED {
+                    tracing::warn!(cell = %batch.cell, skipped = skipped.len(), "checkpoint: too many dead-proof records to skip; nothing stored (rev 4.3 §9.1 item 2)");
+                    return Err(CheckpointError::Unavailable(
+                        "too many dead-proof records".into(),
+                    ));
+                }
+                let mut stripped = batch.clone();
+                vn_repl::checkpoint::strip_skipped(&mut stripped, &skipped);
+                encode_batch(&stripped)
+                    .ok()
+                    .and_then(|b| BoundedBytes::new(b).ok())
+                    .ok_or(CheckpointError::Undecodable)?
+            };
             let cmd = StoreCommand::Write {
                 writer,
                 prev: prev.as_ref().map(|b| b.stamp()),
-                batch: payload.clone(),
+                batch: body,
             };
             match partition.propose(cmd).await {
                 Ok(StoreResponse::Ack { stamp, index }) => {
@@ -600,10 +686,22 @@ impl Store {
                         ?stamp,
                         index,
                         bytes = bytes.len(),
+                        skipped = skipped.len(),
                         "checkpoint durable"
                     );
-                    return Ok(CheckpointAck { stamp, index });
+                    if !skipped.is_empty() {
+                        self.dead_proof_skipped.fetch_add(
+                            u64::try_from(skipped.len()).unwrap_or(u64::MAX),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        tracing::info!(cell = %batch.cell, lease = %batch.lease_epoch, skipped = ?skipped, "store.checkpoint_dead_proof_skipped: records with a dead proof left out (C6 liveness, rev 4.3 §9.1)");
+                    }
+                    return Ok(CheckpointWritten {
+                        ack: CheckpointAck { stamp, index },
+                        skipped,
+                    });
                 }
+                Ok(StoreResponse::Recovering) => return Err(CheckpointError::Recovering),
                 Ok(StoreResponse::Conflict) => continue,
                 Ok(StoreResponse::Fenced { floor }) => {
                     return Err(CheckpointError::Fenced { floor });
@@ -632,6 +730,92 @@ impl Store {
     ) -> Result<CheckpointAck, CheckpointError> {
         let bytes = encode_batch(batch).map_err(|_| CheckpointError::Undecodable)?;
         self.write_checkpoint(writer, &bytes, links, now).await
+    }
+
+    /// [`Store::write_batch`] returning the skipped entities too (ADR-0003 rev 4.3 §9.1).
+    pub async fn write_batch_skipping(
+        &self,
+        writer: NodeId,
+        batch: &CheckpointBatch,
+        links: &dyn LinkVerifier,
+        now: Tick,
+    ) -> Result<CheckpointWritten, CheckpointError> {
+        let bytes = encode_batch(batch).map_err(|_| CheckpointError::Undecodable)?;
+        self.write_checkpoint_skipping(writer, &bytes, links, now)
+            .await
+    }
+
+    /// Records written so far without their dead-proof records (`store.checkpoint_dead_proof_skipped`).
+    pub fn dead_proof_skipped(&self) -> u64 {
+        self.dead_proof_skipped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The newest committed batch of `cell` at a lease ≤ `lease_epoch`, kept batches included (rev 4.3 §9.2), and
+    /// the fence floor. With `fenced` the lease is first recorded as fenced (rev 4.2 §2.3; one replicated command):
+    /// its batch is kept until [`Store::close_lease`] and later leases are gated until [`Store::open_lease`]; the
+    /// store's continuity for the Cell rises above the lease at once.
+    pub async fn latest_at(
+        &self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+        fenced: bool,
+    ) -> Result<(Option<LeaseEpoch>, Option<Arc<CheckpointBatch>>), StoreError> {
+        let partition = self
+            .partition_of(cell)
+            .ok_or(StoreError::Options("no partitions"))?;
+        if fenced {
+            self.view.fenced(cell, lease_epoch);
+            match partition
+                .propose(StoreCommand::Fence { cell, lease_epoch })
+                .await?
+            {
+                StoreResponse::Ok => {}
+                other => {
+                    return Err(StoreError::Raft(format!(
+                        "fence of {cell}@{lease_epoch} not applied: {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(partition.read(|core| {
+            let slot = core.cell(cell);
+            (
+                slot.and_then(|s| s.floor),
+                slot.and_then(|s| s.latest_at(lease_epoch))
+                    .map(|l| Arc::clone(&l.batch)),
+            )
+        }))
+    }
+
+    /// `CheckpointOpen{cell, lease_epoch}` (rev 4.2 §2.3): writes under that lease are accepted again.
+    pub async fn open_lease(
+        &self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<(), StoreError> {
+        self.control(StoreCommand::Open { cell, lease_epoch }, cell)
+            .await
+    }
+
+    /// `SweepClosed{cell, lease_epoch}` (rev 4.3 §9.2 item 4): the fenced lease's kept batch may go.
+    pub async fn close_lease(
+        &self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+    ) -> Result<(), StoreError> {
+        self.control(StoreCommand::Close { cell, lease_epoch }, cell)
+            .await
+    }
+
+    async fn control(&self, cmd: StoreCommand, cell: CellId) -> Result<(), StoreError> {
+        let partition = self
+            .partition_of(cell)
+            .ok_or(StoreError::Options("no partitions"))?;
+        match partition.propose(cmd).await? {
+            StoreResponse::Ok => Ok(()),
+            other => Err(StoreError::Raft(format!("unexpected response {other:?}"))),
+        }
     }
 
     /// The latest committed batch and fence floor of `cell` (the cell manager's sweep evidence; no floor change).

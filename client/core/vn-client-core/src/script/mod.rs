@@ -23,7 +23,7 @@
 //! **World view:** `vn:entities/view` and `vn:state/client-view` are answered from the session: the local player
 //! (`[INVENTED]`: the SessionId, which is the PlayerId dev worlds assign) and its avatar's wire id, the mirrored
 //! entities; script components and replicated state records are not mirrored to clients yet (they read as absent).
-//! Client commands (`vn:mgmt/commands`) run through [`ClientScripts::run_command`].
+//! Client commands (`vn:runtime/commands`) run through [`ClientScripts::run_command`].
 
 pub mod consent;
 pub mod natives;
@@ -69,7 +69,7 @@ use self::natives::{AdapterNatives, AdapterSlot, NativeCatalog, parse_natives_fi
 pub const RESOURCE_MANIFEST: &str = "vn-resource.toml";
 /// The script API this client host offers (ADR-0006 §4; the resource's `api` must be supported by it): the generated
 /// SDK's train, the same as the server's executors (the wave-2 value 1.4 refused every resource built against
-/// `sdk/api`, which declares `api = "0.1"`).
+/// `sdk/api`, which declares `api = "0.2"`).
 pub const HOST_API: ApiVersion = vn_runtime_core::HOST_API;
 /// Contracts §5.10: client scripts 2 ms per frame (soft aggregate).
 pub const FRAME_SOFT_BUDGET: Duration = Duration::from_millis(2);
@@ -680,7 +680,7 @@ impl ClientScripts {
         let Some(exec) = &self.exec else {
             return;
         };
-        use vn_api::mgmt::commands_dispatch::{Dispatch as _, Invocation};
+        use vn_api::runtime::commands_dispatch::{Dispatch as _, Invocation};
         while let Some((name, args)) = self.commands.pop_front() {
             exec.deliver()
                 .matching("name", Val::str(&name))

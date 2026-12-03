@@ -3,11 +3,11 @@
 
 # `vn:runtime/commands-dispatch`
 
-> unstable (feature `vn-runtime-commands`) · capability baseline
+> since 0.2.0 · capability baseline · sides: client, service, sim · role: export
 
 Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).
 
-Scripts reach it as `commandsDispatch` from `@vn/sim` (TS: `import { commandsDispatch } from "@vn/sim"`).
+A dispatch interface: the host calls these into the VM; scripts register handlers through the matching import.
 
 ## Functions
 
@@ -16,26 +16,26 @@ Scripts reach it as `commandsDispatch` from `@vn/sim` (TS: `import { commandsDis
 | | |
 |---|---|
 | Script name | `commandsDispatch.onCommand` |
-| Gate | unstable (feature `vn-runtime-commands`) |
+| Gate | since 0.2.0 |
 | Capability | baseline (`commands-dispatch`) |
 
 **TypeScript**
 
 ```ts
-onCommand(inv: CommandsDispatchInvocation): void
+onCommand(inv: Invocation): void
 ```
 
 **Luau**
 
 ```luau
-onCommand: (inv: CommandsDispatchInvocation) -> ()
+onCommand: (inv: Invocation) -> ()
 ```
 
 ## Types
 
 ### `invocation` (record)
 
-unstable (feature `vn-runtime-commands`)
+since 0.2.0
 
 | Field | WIT type | Constraints | Notes |
 |---|---|---|---|
@@ -45,7 +45,7 @@ unstable (feature `vn-runtime-commands`)
 **TypeScript**
 
 ```ts
-export interface CommandsDispatchInvocation {
+export interface Invocation {
     readonly player?: PlayerId;
     readonly args: readonly string[];
 }
@@ -54,7 +54,7 @@ export interface CommandsDispatchInvocation {
 **Luau**
 
 ```luau
-export type CommandsDispatchInvocation = {
+export type Invocation = {
 	player: PlayerId?,
 	args: { string },
 }

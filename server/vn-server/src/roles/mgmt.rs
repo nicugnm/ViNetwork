@@ -134,6 +134,21 @@ pub struct LocalView {
     /// `backup`: whatever can cut the store (the dev profile's store handle; the supervisor in the child layout).
     /// `None`: `backup` is unsupported.
     pub backup: Option<Backuper>,
+    /// `kick` (J5, W6code-24): whatever reaches `auth` (the dev profile's `auth` state and bus; the supervisor in the
+    /// child layout). `None`: `kick` is unsupported.
+    pub kick: Option<Kicker>,
+}
+
+/// Runs `vn admin kick` for a session: `Ok(true)` kicked, `Ok(false)` no such live session.
+pub type Kicker =
+    Arc<dyn Fn(SessionId) -> BoxFuture<'static, Result<bool, BackendError>> + Send + Sync>;
+
+/// The [`Kicker`] of a process that runs `auth` itself (dev profile).
+pub fn auth_kicker(bus: vn_bus::Bus, auth: Arc<AuthState>) -> Kicker {
+    Arc::new(move |session| {
+        let kicked = crate::roles::auth::kick(&bus, &auth, session);
+        Box::pin(async move { Ok(kicked) })
+    })
 }
 
 /// Runs `vn admin backup` (the request already passed [`crate::backup::check`]).
@@ -159,6 +174,19 @@ pub fn hub_reloader(hub: Arc<crate::scripts::ResourceHub>) -> Reloader {
     Arc::new(move |only| {
         let hub = hub.clone();
         Box::pin(async move { hub.reload_and_wait(only.as_ref()).await.map_err(|e| e.0) })
+    })
+}
+
+/// [`hub_reloader`] that logs `auth.hook_unconfigured` at every reload of a world without a connection hook (R0-5;
+/// the reload itself applies `[connection]`'s rules, `crate::hooks::apply_connection`).
+pub fn hub_reloader_logged(
+    hub: Arc<crate::scripts::ResourceHub>,
+    connection: crate::hooks::ConnectionSection,
+) -> Reloader {
+    let inner = hub_reloader(hub);
+    Arc::new(move |only| {
+        crate::hooks::log_unconfigured(&connection, "reload");
+        inner(only)
     })
 }
 
@@ -306,11 +334,27 @@ impl MgmtBackend for LocalBackend {
 
     fn kick(
         &self,
-        _session: SessionId,
+        session: SessionId,
         _reason: Option<String>,
     ) -> BoxFuture<'_, Result<KickOutcome, BackendError>> {
-        // TODO(M1-edge): Evict to the gateway and the session end to auth (no catalogue path yet).
-        Box::pin(async { Err(BackendError::Unsupported) })
+        // W6code-24: `auth` closes the session (receivers despawn its avatar) and evicts it at its gateway; the
+        // management server audits the call (`mgmt.kick`).
+        Box::pin(async move {
+            let Some(k) = &self.view.kick else {
+                return Err(BackendError::Unsupported);
+            };
+            if k(session).await? {
+                Ok(KickOutcome {
+                    session: session.get(),
+                    kicked: true,
+                })
+            } else {
+                Err(BackendError::NotFound(format!(
+                    "no live session {}",
+                    session.get()
+                )))
+            }
+        })
     }
 
     fn leases(&self, cell: Option<CellId>) -> BoxFuture<'_, Result<LeaseReport, BackendError>> {

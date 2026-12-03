@@ -1,35 +1,41 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-// @vinetwork/receipt: verify ViNetwork gateway receipts (contracts §5.3 P6) in a Node owner backend.
+// @vinetwork/receipt: verify ViNetwork gateway receipts (contracts §5.3 P6, revision 4.4) in a Node owner backend.
 //
 // A mirror of the Rust reference verifier `vn_receipt::Verifier` (runtime/vn-receipt) for the `https://<host>`
 // audience, tested against the shared vectors in ../test/vectors.json, which the Rust minter and verifier produce
-// (sdk/receipt/vectors). It checks, in the reference order: the envelope encoding, the world, the key set signed under
-// the pinned per-world attestation root (no rollback), the signing gateway's key and its validity window, the Ed25519
-// signature (strict), the optional bound gateway, the audience, the optional event type and player, `exp` with a 2 s
-// skew, the ≤30 s lifetime and the payload digest of the carried record.
+// (sdk/receipt/vectors). It checks, in the reference order (ADR-0006 revision 4.3): the envelope encoding (version 2),
+// the world, the key set signed under the pinned per-world attestation root (no rollback, not older than `maxAgeMs`),
+// the signing gateway's key and its validity window, the Ed25519 signature (strict), the declaring resource against
+// the event type's package, the optional bound gateway, the audience, the event type (required), the optional player,
+// `exp` with a 2 s skew, the ≤30 s lifetime and the payload digest of the carried record.
 //
 // It does NOT remember spent receipts. Single use is the backend's job: store `Verified.spendKey` durably until
 // `Verified.spendUntilMs` and refuse a second use (README.md, "What your backend must do").
 //
-// Layouts ([INVENTED] in ADR-0002 §D3 / vn-receipt, vn-types codec): little-endian integers, LEB128 varint lengths
-// (canonical, ≤10 bytes), UTF-8 strings.
-//   envelope  = version u8 (1) ‖ receipt ‖ record (varint length ≤768, bytes); ≤1024 bytes in total
-//   receipt   = world u64 ‖ gateway u32 ‖ session u64 ‖ player u64 ‖ event_type str≤64 ‖ audience str≤128 ‖
-//               payload_digest [32] ‖ attest_seq u64 ‖ tick u64 ‖ exp u64 (UTC ms) ‖ sig [64]
-//   signed    = "vn-bus/receipt/v1\0" ‖ receipt without sig
-//   key set   = version u64 ‖ count varint ≤1024 ‖ count × (gateway u32 ‖ key [32] ‖ not_before u64 ‖ not_after u64) ‖
-//               sig [64]; signed = "vn-bus/receipt-key-set/v1\0" ‖ key set without sig; ≤65,664 bytes
+// Layouts ([INVENTED] in ADR-0006 revision 4.3 / spec/net.md N-A1, vn-types codec): little-endian integers, LEB128
+// varint lengths (canonical, ≤10 bytes), UTF-8 strings.
+//   envelope  = version u8 (2) ‖ receipt ‖ record (varint length ≤512, bytes); ≤1024 bytes in total
+//   receipt   = world u64 ‖ gateway u32 ‖ session u64 ‖ player u64 ‖ resource str≤64 ‖ event_type str≤160 ‖
+//               audience str≤128 ‖ payload_digest [32] ‖ attest_seq u64 ‖ tick u64 ‖ exp u64 (UTC ms) ‖ sig [64]
+//   signed    = "vn-bus/receipt/v2\0" ‖ receipt without sig
+//   key set   = version u64 (its signing instant, UTC ms) ‖ count varint ≤1024 ‖
+//               count × (gateway u32 ‖ key [32] ‖ not_before u64 ‖ not_after u64) ‖ sig [64];
+//               signed = "vn-bus/receipt-key-set/v1\0" ‖ key set without sig; ≤65,664 bytes
 
 import { createHash } from "node:crypto";
 
 import { verifyStrict } from "./ed25519.ts";
 
-/** Envelope version this verifier reads. */
-export const ENVELOPE_VERSION = 1;
+/** Envelope version this verifier reads (version 1 is refused: there is no version-1 reader). */
+export const ENVELOPE_VERSION = 2;
 /** Largest envelope (`vn:types/core.receipt`). */
 export const MAX_ENVELOPE = 1024;
-/** Largest attested record (`@vn attest` events are ≤768 B). */
-export const MAX_RECORD = 768;
+/** Largest attested record (`@vn attest` events are ≤512 B). */
+export const MAX_RECORD = 512;
+/** Longest event type (the event's schema id). */
+export const MAX_EVENT_TYPE = 160;
+/** Longest resource name. */
+export const MAX_RESOURCE = 64;
 /** Longest receipt lifetime, ms. */
 export const MAX_LIFETIME_MS = 30_000n;
 /** Default tolerated clock difference between a gateway and this verifier, ms ([INVENTED], ADR-0012 T13). */
@@ -40,21 +46,28 @@ export const MAX_KEYS = 1024;
 export const MAX_KEYSET_BYTES = 1024 * 64 + 128;
 /** Re-fetch the key set at least this often, ms (contracts P6). */
 export const KEYSET_REFRESH_MS = 60_000;
+/** Default oldest key set accepted, ms (contracts P6 "Key-set freshness": 10 min [INVENTED]). */
+export const DEFAULT_KEYSET_MAX_AGE_MS = 600_000n;
+/** The largest `maxAgeMs` an owner may configure (1 h). */
+export const KEYSET_MAX_AGE_LIMIT_MS = 3_600_000n;
 
 const ID53_MAX = (1n << 53n) - 1n;
 const U64_MAX = (1n << 64n) - 1n;
-const RECEIPT_DOMAIN = new TextEncoder().encode("vn-bus/receipt/v1\0");
+const RECEIPT_DOMAIN = new TextEncoder().encode("vn-bus/receipt/v2\0");
 const KEYSET_DOMAIN = new TextEncoder().encode("vn-bus/receipt-key-set/v1\0");
 // `ignoreBOM: true` keeps a leading U+FEFF in the string, as Rust's `str::from_utf8` does.
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const RESOURCE_ID = /^[a-z][a-z0-9_-]*$/;
 
 /** The rule of a refused receipt: the `rule` of the security event (`P6.<check>`, threat model §9). */
 export type ReceiptRule =
     | "P6.malformed"
     | "P6.keyset"
+    | "P6.keyset_stale"
     | "P6.world"
     | "P6.signer"
     | "P6.signature"
+    | "P6.resource"
     | "P6.bound_gateway"
     | "P6.audience"
     | "P6.event"
@@ -73,8 +86,16 @@ export class ReceiptError extends Error {
     }
 }
 
+/** A programming error in the caller (for example `verify` without the event type it accepts). Not a receipt verdict. */
+export class ConfigError extends Error {
+    constructor(message: string) {
+        super(message);
+        this.name = "ConfigError";
+    }
+}
+
 /** Why a key set was refused. */
-export type KeySetRule = "malformed" | "too_many_keys" | "bad_signature" | "rollback";
+export type KeySetRule = "malformed" | "too_many_keys" | "bad_signature" | "rollback" | "stale";
 
 /** A refused key set. */
 export class KeySetError extends Error {
@@ -94,7 +115,7 @@ export interface GatewayKey {
     readonly notAfterMs: bigint;
 }
 
-/** A verified key set. */
+/** A verified key set. `version` is its signing instant (UTC ms). */
 export interface KeySet {
     readonly version: bigint;
     readonly keys: readonly GatewayKey[];
@@ -106,6 +127,8 @@ export interface Receipt {
     readonly gateway: number;
     readonly session: number;
     readonly player: number;
+    /** The declaring resource (the resource the gateway found the event under). */
+    readonly resource: string;
     readonly eventType: string;
     readonly audience: string;
     readonly payloadDigest: Uint8Array;
@@ -129,6 +152,8 @@ export interface Verified {
     readonly gateway: number;
     readonly session: number;
     readonly player: number;
+    /** The declaring resource (= the resource of the event type's package). */
+    readonly resource: string;
     readonly eventType: string;
     readonly record: Uint8Array;
     readonly attestSeq: bigint;
@@ -151,11 +176,19 @@ export interface VerifierConfig {
     readonly skewMs?: bigint | number;
     /** Longest accepted lifetime, ms (default and maximum 30,000). */
     readonly maxLifetimeMs?: bigint | number;
+    /** Oldest key set accepted, by its signing instant, ms (default 600,000; at most 3,600,000). */
+    readonly maxAgeMs?: bigint | number;
+    /**
+     * The highest key-set version your backend installed before (persist `installKeySet`'s result). A set below it
+     * is refused, so a restarted backend never goes back to a set `auth` replaced (README, "What your backend must
+     * do").
+     */
+    readonly minVersion?: bigint | number | string;
 }
 
 /** What the caller expects of the receipt beyond world and audience. */
 export interface Expect {
-    /** The event type the call needs (`<package>/<interface>.<type>`). */
+    /** The event type the call accepts (`<ns>:<name>/<interface>.<record>`). Required by `verify`. */
     readonly eventType?: string;
     /** The player the call acts for, if the caller asserts one. */
     readonly player?: bigint | number;
@@ -306,6 +339,36 @@ function satSub(a: bigint, b: bigint): bigint {
     return a > b ? a - b : 0n;
 }
 
+function isResourceId(s: string): boolean {
+    return s.length >= 1 && s.length <= MAX_RESOURCE && RESOURCE_ID.test(s);
+}
+
+/**
+ * The resource a schema id belongs to by the package rule (contracts revision 4.4 P6): `<ns>:<name>/<path>` is
+ * resource `<ns>-<name>`. `undefined` for a versioned, package-less or malformed id.
+ */
+export function packageResource(schemaId: string): string | undefined {
+    const slash = schemaId.indexOf("/");
+    if (slash < 0) {
+        return undefined;
+    }
+    const pkg = schemaId.slice(0, slash);
+    const path = schemaId.slice(slash + 1);
+    if (path.length === 0 || path.includes("@") || pkg.includes("@")) {
+        return undefined;
+    }
+    const parts = pkg.split(":");
+    if (parts.length !== 2) {
+        return undefined;
+    }
+    const [ns, name] = parts;
+    if (!ns || !name) {
+        return undefined;
+    }
+    const id = `${ns}-${name}`;
+    return isResourceId(id) ? id : undefined;
+}
+
 /** SHA-256 of the attested record (the receipt's `payload_digest`). */
 export function payloadDigest(record: Uint8Array): Uint8Array {
     return new Uint8Array(createHash("sha256").update(record).digest());
@@ -325,7 +388,11 @@ export function decodeEnvelope(bytes: Uint8Array): Envelope {
         const gateway = r.u32();
         const session = r.id53();
         const player = r.id53();
-        const eventType = r.str(64);
+        const resource = r.str(MAX_RESOURCE);
+        if (!isResourceId(resource)) {
+            throw new Malformed("invalid resource");
+        }
+        const eventType = r.str(MAX_EVENT_TYPE);
         const audience = r.str(128);
         const payloadDigest = r.raw(32);
         const attestSeq = r.u64();
@@ -343,6 +410,7 @@ export function decodeEnvelope(bytes: Uint8Array): Envelope {
                 gateway,
                 session,
                 player,
+                resource,
                 eventType,
                 audience,
                 payloadDigest,
@@ -398,7 +466,8 @@ export function verifyKeySet(signed: Uint8Array, root: Uint8Array): KeySet {
 
 /**
  * Verifies receipts for one audience (an owner backend). Install the world's key set first and refresh it at least
- * every 60 s; then call `verify` once per incoming call with one fresh clock reading.
+ * every 60 s (persist the version `installKeySet` returns and pass it back as `minVersion` after a restart); then
+ * call `verify` once per incoming call with one fresh clock reading.
  */
 export class ReceiptVerifier {
     readonly #world: bigint;
@@ -406,6 +475,8 @@ export class ReceiptVerifier {
     readonly #root: Uint8Array;
     readonly #skew: bigint;
     readonly #maxLifetime: bigint;
+    readonly #maxAge: bigint;
+    readonly #minVersion: bigint | undefined;
     #keys: KeySet | undefined;
 
     constructor(cfg: VerifierConfig) {
@@ -420,38 +491,60 @@ export class ReceiptVerifier {
         if (this.#maxLifetime > MAX_LIFETIME_MS) {
             throw new RangeError("maxLifetimeMs is at most 30,000");
         }
+        this.#maxAge = u64(cfg.maxAgeMs ?? DEFAULT_KEYSET_MAX_AGE_MS, "maxAgeMs");
+        if (this.#maxAge > KEYSET_MAX_AGE_LIMIT_MS) {
+            throw new RangeError("maxAgeMs is at most 3,600,000");
+        }
+        this.#minVersion = cfg.minVersion === undefined ? undefined : u64(cfg.minVersion, "minVersion");
     }
 
-    /** The installed key-set version. */
+    /** The installed key-set version (persist it; pass it back as `minVersion` after a restart). */
     get keySetVersion(): bigint | undefined {
         return this.#keys?.version;
     }
 
-    /** Installs signed key-set bytes (as `auth` serves them); refuses a set not newer than the installed one. */
-    installKeySet(signed: Uint8Array): bigint {
+    #stale(set: KeySet, now: bigint): boolean {
+        return now > satAdd(satAdd(set.version, this.#maxAge), this.#skew);
+    }
+
+    /**
+     * Installs signed key-set bytes (as `auth` serves them) at `nowWallMs` (default `Date.now()`): refuses a set not
+     * newer than the installed one, below `minVersion`, or signed more than `maxAgeMs` ago. Returns the installed
+     * version, which a production backend MUST persist.
+     */
+    installKeySet(signed: Uint8Array, nowWallMs: bigint | number = Date.now()): bigint {
+        const now = u64(typeof nowWallMs === "number" ? Math.floor(nowWallMs) : nowWallMs, "nowWallMs");
         const set = verifyKeySet(signed, this.#root);
         const held = this.#keys;
         if (held !== undefined && set.version <= held.version) {
             throw new KeySetError("rollback", `receipt key set version ${set.version} is not newer than ${held.version}`);
         }
+        if (held === undefined && this.#minVersion !== undefined && set.version < this.#minVersion) {
+            throw new KeySetError(
+                "rollback",
+                `receipt key set version ${set.version} is below the persisted version ${this.#minVersion}`,
+            );
+        }
+        if (this.#stale(set, now)) {
+            throw new KeySetError("stale", `receipt key set version ${set.version} is older than ${this.#maxAge} ms`);
+        }
         this.#keys = set;
         return set.version;
     }
 
-    /**
-     * Verifies `envelope` (throws `ReceiptError`). `nowWallMs` is one fresh UTC wall-clock reading for this call
-     * (default `Date.now()`); never reuse an earlier one. A returned receipt is NOT yet spent: check and store
-     * `spendKey` before acting.
-     */
-    verify(envelope: Uint8Array, expect: Expect = {}, nowWallMs: bigint | number = Date.now()): Verified {
-        const now = u64(typeof nowWallMs === "number" ? Math.floor(nowWallMs) : nowWallMs, "nowWallMs");
-        const { receipt: r, record } = decodeEnvelope(envelope);
+    /** Decode, world, key set (installed and fresh), signer key, strict signature, declaring resource, bound gateway. */
+    #head(envelope: Uint8Array, boundGateway: number | undefined, now: bigint): Envelope {
+        const env = decodeEnvelope(envelope);
+        const r = env.receipt;
         if (r.world !== this.#world) {
             throw new ReceiptError("P6.world", "receipt of another world");
         }
         const keys = this.#keys;
         if (keys === undefined) {
             throw new ReceiptError("P6.keyset", "no receipt key set");
+        }
+        if (this.#stale(keys, now)) {
+            throw new ReceiptError("P6.keyset_stale", "the receipt key set is stale");
         }
         const grace = this.#maxLifetime;
         const candidates = keys.keys.filter(
@@ -466,16 +559,19 @@ export class ReceiptVerifier {
         if (!candidates.some((k) => verifyStrict(k.key, r.signingInput, r.signature))) {
             throw new ReceiptError("P6.signature", "bad receipt signature");
         }
-        if (expect.boundGateway !== undefined && expect.boundGateway !== r.gateway) {
+        if (packageResource(r.eventType) !== r.resource) {
+            throw new ReceiptError("P6.resource", "receipt names a resource other than its event's package");
+        }
+        if (boundGateway !== undefined && boundGateway !== r.gateway) {
             throw new ReceiptError("P6.bound_gateway", "receipt signed by a gateway the session is not bound to");
         }
-        if (r.audience !== this.#audience) {
-            throw new ReceiptError("P6.audience", "receipt for another audience");
-        }
-        if (expect.eventType !== undefined && expect.eventType !== r.eventType) {
-            throw new ReceiptError("P6.event", "receipt of another event");
-        }
-        if (expect.player !== undefined && BigInt(expect.player) !== BigInt(r.player)) {
+        return env;
+    }
+
+    /** Player, `exp`, lifetime, digest; then the result. */
+    #tail(env: Envelope, player: bigint | number | undefined, now: bigint): Verified {
+        const { receipt: r, record } = env;
+        if (player !== undefined && BigInt(player) !== BigInt(r.player)) {
             throw new ReceiptError("P6.player", "receipt of another player");
         }
         if (now > satAdd(r.expMs, this.#skew)) {
@@ -491,6 +587,7 @@ export class ReceiptVerifier {
             gateway: r.gateway,
             session: r.session,
             player: r.player,
+            resource: r.resource,
             eventType: r.eventType,
             record,
             attestSeq: r.attestSeq,
@@ -498,5 +595,41 @@ export class ReceiptVerifier {
             spendKey: `${r.gateway}/${r.session}/${r.attestSeq}`,
             spendUntilMs: satAdd(r.expMs, this.#skew),
         };
+    }
+
+    /**
+     * Verifies `envelope` for a spend (throws `ReceiptError`). `expect.eventType` is required: name the one event your
+     * endpoint accepts (a `ConfigError` is thrown without it). `nowWallMs` is one fresh UTC wall-clock reading for this
+     * call (default `Date.now()`); never reuse an earlier one. A returned receipt is NOT yet spent: check and store
+     * `spendKey` before acting.
+     */
+    verify(envelope: Uint8Array, expect: Expect, nowWallMs: bigint | number = Date.now()): Verified {
+        if (expect === undefined || expect === null || typeof expect.eventType !== "string") {
+            throw new ConfigError("verify needs expect.eventType: the event type this endpoint accepts");
+        }
+        const now = u64(typeof nowWallMs === "number" ? Math.floor(nowWallMs) : nowWallMs, "nowWallMs");
+        const env = this.#head(envelope, expect.boundGateway, now);
+        const r = env.receipt;
+        if (r.audience !== this.#audience) {
+            throw new ReceiptError("P6.audience", "receipt for another audience");
+        }
+        if (expect.eventType !== r.eventType) {
+            throw new ReceiptError("P6.event", "receipt of another event");
+        }
+        return this.#tail(env, expect.player, now);
+    }
+
+    /**
+     * Verifies `envelope` as evidence of its player only (contracts P6 "Evidence"): every check except audience,
+     * event type and single use. Use it to learn who acts on a call that spends nothing; never act on the record.
+     */
+    evidence(
+        envelope: Uint8Array,
+        expect: Omit<Expect, "eventType"> = {},
+        nowWallMs: bigint | number = Date.now(),
+    ): Verified {
+        const now = u64(typeof nowWallMs === "number" ? Math.floor(nowWallMs) : nowWallMs, "nowWallMs");
+        const env = this.#head(envelope, expect.boundGateway, now);
+        return this.#tail(env, expect.player, now);
     }
 }

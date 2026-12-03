@@ -171,6 +171,8 @@ pub fn remove_token_key(path: &std::path::Path, key: &[u8; 32]) {
 
 /// Starts every role in this process (call inside a multi-threaded tokio runtime).
 pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
+    // W6code-4: a world whose restore did not complete never starts.
+    crate::backup::refuse_incomplete_restore(&cfg.world_dir).map_err(|m| anyhow::anyhow!(m))?;
     let started = Instant::now();
     let world = Arc::new(World::build(cfg.map.clone())?);
     std::fs::create_dir_all(cfg.data_dir())?;
@@ -404,8 +406,12 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     let edge_counters = Arc::new(EdgeCounters::default());
     // The `/join` front (M2, `[front] bind`): `JoinService` with the world's identity providers; the edge accepts
     // its connect-token key next to the dev key, and `auth` checks its sessions' binds (T4).
-    // The hooks are configured while the hub's resources include a `connection.hook` resource (J3, `crate::hooks`).
-    let (script_hooks, hook_host) = crate::hooks::channel_with(crate::hooks::presence(hub.clone()));
+    // R0-5 (J3 "Configured"): the hooks are configured when `[connection] hook` names a handler; `auth` decides from
+    // that alone (a missing handler is then a failure under the fail policy).
+    let connection = cfg.resources.connection.clone().unwrap_or_default();
+    crate::hooks::log_unconfigured(&connection, "start");
+    let (script_hooks, hook_host) =
+        crate::hooks::channel_with(crate::hooks::configured_by(&connection));
     let front = match cfg.front_bind {
         Some(bind) => {
             let f = crate::front::start(crate::front::FrontStart {
@@ -418,6 +424,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
                 // J3/J4: the world's `connection.request` / `connection.waitlist` script handlers, served by the
                 // services node's executor (`crate::hooks`).
                 hooks: script_hooks.owner_hooks(),
+                fail_open: connection.fail_open(),
                 receipt_keys: Some({
                     let auth = auth.clone();
                     Arc::new(move || {
@@ -433,13 +440,14 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         }
         None => None,
     };
-    let mut token_keys = vec![token_key];
-    if let Some(k) = front
-        .as_ref()
-        .and_then(|f| crate::front::edge_token_key(&f.join))
-    {
-        token_keys.push(k);
-    }
+    // The dev key and `JoinService`'s whole accept set; `auth` replaces the latter at run time (W6code-9).
+    let token_keys = crate::edge::accept_set(
+        Some(token_key),
+        &front
+            .as_ref()
+            .map(|f| crate::front::edge_token_keys(&f.join))
+            .unwrap_or_default(),
+    );
     let spec = EdgeSpec {
         world: cfg.world,
         node: edge_node,
@@ -618,7 +626,10 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         map: Some(edge_mirror.clone()),
         children: Arc::new(move || children.clone()),
         capacity: 10_000,
-        reload: Some(roles::mgmt::hub_reloader(hub.clone())),
+        reload: Some(roles::mgmt::hub_reloader_logged(
+            hub.clone(),
+            cfg.resources.connection.clone().unwrap_or_default(),
+        )),
         load: None,
         backup: Some(crate::backup::local(
             store_handle,
@@ -627,6 +638,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
             cfg.world_dir.clone(),
             cfg.world,
         )),
+        kick: Some(roles::mgmt::auth_kicker(auth_bus.bus.clone(), auth.clone())),
     }));
     if let Err(e) = roles::mgmt::spawn(
         cfg.mgmt_socket(),
@@ -700,7 +712,13 @@ pub fn log_census(workers: &[(String, Arc<WorkerStats>)]) {
             )
         })
         .collect();
-    tracing::debug!(target: "vn_server::census", entities = c.entities, xor = c.xor, sum = c.sum, workers = c.workers, per_worker = %per.join(","), "census");
+    // Entities held OFFERING are in no census (a handoff waiting for its Accept): logged beside it, so a census short
+    // by n with `offering` = n reads as a handoff in flight, not a loss.
+    let offering: u64 = workers
+        .iter()
+        .map(|(_, w)| w.offering.load(Ordering::Relaxed))
+        .fold(0, u64::saturating_add);
+    tracing::debug!(target: "vn_server::census", entities = c.entities, xor = c.xor, sum = c.sum, workers = c.workers, offering, per_worker = %per.join(","), "census");
 }
 
 impl DevCluster {

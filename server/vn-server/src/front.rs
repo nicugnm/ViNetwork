@@ -26,9 +26,11 @@
 //!   `crate::lane`); the edge gets the connect-token keys over its own lane. `front`'s listener is bound before its
 //!   sandbox closes TCP binds; a public front listens only after `GoPublic` (TD4).
 //!
-//! **Scope `[INVENTED]`.** The connect-token keys the edge accepts are the ones current at its start (vn-net cannot
-//! take new keys at run time: NEEDS network-architect; keys rotate daily); `auth` keeps them in `secrets/auth/`
-//! for the world's boot so an `auth` restart does not strand the edge. A dev certificate per run unless
+//! **Scope `[INVENTED]`.** Connect-token keys rotate daily (T3); `auth` sends its accept set (current, prepared,
+//! previous) to every gateway on each rotation step and the edge replaces the transport's keys at run time
+//! (W6code-9). Within one world boot `auth` carries `JoinService` (sessions, key rings) across its own restarts in its
+//! snapshot (W6code-7); PlayerIds and AccountIds derive from the persisted `secrets/auth/k_pid` (W6code-8). A dev
+//! certificate per run unless
 //! `secrets/front/chain.pem` and `secrets/front/key.pem` exist. JoinService SessionIds start at [`SESSION_FLOOR`] so
 //! they never collide with dev-token sessions. OIDC `file` key sets are read from `secrets/front/` (one process) or
 //! `secrets/auth/` (child layout).
@@ -534,14 +536,36 @@ pub struct JoinBuild<'a> {
     pub identity: &'a IdentitySection,
     /// Where OIDC `file` key sets are read from (`secrets/front/` or `secrets/auth/`).
     pub key_sets: &'a Path,
+    /// `auth`'s secrets directory (`secrets/auth/`): the persisted PlayerId key `k_pid` (W6code-8).
+    pub auth_secrets: &'a Path,
     /// The edge's client address (written into connect tokens).
     pub edge: SocketAddr,
     /// The owner's J3/J4 handlers.
     pub hooks: OwnerHooks,
-    /// The connect-token key kept for this world boot (see [`child_api`]); `None`: a fresh one.
-    pub token_key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    /// The service's state of this world boot, carried over an `auth` restart (W6code-7); `None`: a fresh service
+    /// (fresh key rings, no session).
+    pub restore: Option<vn_auth::JoinState>,
     /// SessionIds start above this (a restore's floor, `crate::backup::session_floor`; 0: none).
     pub session_floor: u64,
+    /// `[connection] fail = "open"`: a failed configured hook admits (J3; default closed: deny with retry).
+    pub fail_open: bool,
+}
+
+/// The world's persisted PlayerId key `secrets/auth/k_pid` (created on first use, 0600; ADR-0008 §D3), so PlayerIds
+/// and AccountIds are stable across `auth` restarts and world starts (W6code-8).
+pub fn player_id_key(
+    auth_secrets: &Path,
+) -> anyhow::Result<vn_auth::keys::Key<vn_auth::keys::PlayerIdKey>> {
+    let enforcement = if cfg!(unix) {
+        vn_auth::secrets::Enforcement::Strict
+    } else {
+        vn_auth::secrets::Enforcement::DevUnchecked
+    };
+    vn_auth::secrets::AuthSecrets::open(auth_secrets, enforcement)
+        .and_then(|s| {
+            s.load_or_create_key::<vn_auth::keys::PlayerIdKey>(vn_auth::secrets::K_PID_FILE)
+        })
+        .map_err(|e| anyhow::anyhow!("PlayerId key: {e}"))
 }
 
 /// Builds `auth`'s `JoinService` with the world's providers and its `FrontApi`.
@@ -581,18 +605,21 @@ pub fn join_service(b: JoinBuild<'_>) -> anyhow::Result<(Arc<JoinService>, Arc<F
     let deps = JoinDeps {
         clock,
         providers,
-        directory: Arc::new(
-            MemoryDirectory::ephemeral(MAX_ACCOUNTS)
-                .map_err(|e| anyhow::anyhow!("identity directory: {e}"))?,
-        ),
+        directory: Arc::new(MemoryDirectory::new(
+            player_id_key(b.auth_secrets)?,
+            MAX_ACCOUNTS,
+        )),
         addresses: Arc::new(vn_auth::join::StaticAddresses(vec![(b.edge, b.edge)])),
         hook: b.hooks.request,
         waitlist_hook: b.hooks.waitlist,
         session_floor: SESSION_FLOOR.max(b.session_floor),
     };
-    let cfg = JoinConfig::new(b.world, profile);
-    let join = match &b.token_key {
-        Some(k) => JoinService::with_connect_token_key(cfg, deps, k),
+    let mut cfg = JoinConfig::new(b.world, profile);
+    if b.fail_open {
+        cfg.hook.fail = vn_auth::FailPolicy::Open;
+    }
+    let join = match &b.restore {
+        Some(state) => JoinService::restore(cfg, deps, state),
         None => JoinService::new(cfg, deps),
     }
     .map_err(|e| anyhow::anyhow!("join service: {e}"))?;
@@ -601,43 +628,29 @@ pub fn join_service(b: JoinBuild<'_>) -> anyhow::Result<(Arc<JoinService>, Arc<F
     Ok((join, api))
 }
 
-/// The connect-token key file of one world boot in `secrets/auth/` (`boot`: the supervisor's per-run id).
-fn token_key_file(boot: u64) -> String {
-    format!("connect-token-{boot:016x}.key")
-}
-
-/// `auth`'s `JoinService` in the production child layout, if `[front]` is set. The connect-token key is kept in
-/// `secrets/auth/` for this world boot only (files of earlier boots are removed), so a restarted `auth` seals with
-/// the key the running edge accepts (vn-net cannot change keys at run time) while every world start still gets a
-/// fresh key (contracts §5.7).
+/// `auth`'s `JoinService` in the production child layout, if `[front]` is set. Within one world boot it continues
+/// from `restore` (`auth`'s snapshot: sessions, capacity, both key rings; W6code-7); a new boot starts fresh (fresh
+/// keys, contracts §5.7). The edge takes the key set at run time (W6code-9), so a restarted `auth` never strands
+/// it. Per-boot `connect-token-*.key` files of earlier versions are removed.
 #[cfg(unix)]
 pub fn child_api(
     world_dir: &Path,
     spec: &crate::child::ChildSpec,
     hooks: OwnerHooks,
+    restore: Option<vn_auth::JoinState>,
 ) -> anyhow::Result<Option<Arc<FrontApi>>> {
     let Some(f) = &spec.front else {
         return Ok(None);
     };
     let secrets = world_dir.join("secrets").join("auth");
-    let wanted = token_key_file(spec.boot);
     if let Ok(rd) = std::fs::read_dir(&secrets) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("connect-token-") && name.ends_with(".key") && name != wanted {
+            if name.starts_with("connect-token-") && name.ends_with(".key") {
                 let _ = std::fs::remove_file(e.path());
             }
         }
     }
-    let enforcement = if cfg!(unix) {
-        vn_auth::secrets::Enforcement::Strict
-    } else {
-        vn_auth::secrets::Enforcement::DevUnchecked
-    };
-    let token_key = vn_auth::secrets::AuthSecrets::open(&secrets, enforcement)
-        .and_then(|s| s.load_or_create_key::<vn_auth::keys::ConnectToken>(&wanted))
-        .map_err(|e| anyhow::anyhow!("connect-token key: {e}"))?
-        .export();
     let mut edge: SocketAddr = spec
         .edge_bind
         .parse()
@@ -645,17 +658,24 @@ pub fn child_api(
     if edge.ip().is_unspecified() {
         edge.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
     }
+    let continued = restore.is_some();
     let (_, api) = join_service(JoinBuild {
         world: WorldId::new(spec.world),
         dev: spec.profile == "dev",
         identity: &f.identity,
         key_sets: &secrets,
+        auth_secrets: &secrets,
         edge,
         hooks,
-        token_key: Some(token_key),
+        restore,
         session_floor: crate::backup::session_floor(world_dir),
+        fail_open: spec
+            .resources
+            .connection
+            .as_ref()
+            .is_some_and(crate::hooks::ConnectionSection::fail_open),
     })?;
-    tracing::info!(providers = ?f.identity, "auth: join service ready for the front child");
+    tracing::info!(providers = ?f.identity, continued, "auth: join service ready for the front child");
     Ok(Some(api))
 }
 
@@ -787,6 +807,8 @@ pub struct FrontStart<'a> {
     pub hooks: OwnerHooks,
     /// The signed receipt key set served on `GET /v1/receipt-keys` (P6).
     pub receipt_keys: Option<ReceiptKeys>,
+    /// `[connection] fail = "open"` (J3).
+    pub fail_open: bool,
     /// Stop.
     pub stop: watch::Receiver<bool>,
 }
@@ -796,15 +818,18 @@ pub struct FrontStart<'a> {
 /// `AuthState::set_front_api`).
 pub async fn start(s: FrontStart<'_>) -> anyhow::Result<RunningFront> {
     let key_sets = s.world_dir.join("secrets").join("front");
+    let auth_secrets = s.world_dir.join("secrets").join("auth");
     let (join, api) = join_service(JoinBuild {
         world: s.world,
         dev: s.dev,
         identity: s.identity,
         key_sets: &key_sets,
+        auth_secrets: &auth_secrets,
         edge: s.edge,
         hooks: s.hooks,
-        token_key: None,
+        restore: None,
         session_floor: crate::backup::session_floor(s.world_dir),
+        fail_open: s.fail_open,
     })?;
     let listener = tokio::net::TcpListener::bind(s.bind).await?;
     let served = serve(
@@ -837,17 +862,65 @@ pub async fn start(s: FrontStart<'_>) -> anyhow::Result<RunningFront> {
     })
 }
 
-/// The connect-token key the edge must accept for `JoinService`'s tokens (the newest of its accept set).
-pub fn edge_token_key(join: &JoinService) -> Option<[u8; 32]> {
+/// The connect-token keys the edge must accept for `JoinService`'s tokens: its whole accept set in its order
+/// (current, prepared, previous; W6code-9: never only "the newest", which is the prepared key during the lead).
+pub fn edge_token_keys(join: &JoinService) -> Vec<[u8; 32]> {
     join.gateway_key_set()
         .into_iter()
-        .max_by_key(|(g, _)| g.0)
+        .take(crate::lane::MAX_TOKEN_KEYS)
         .map(|(_, k)| *k)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W6code-8 regression: the account directory used a random key per `auth` process (`MemoryDirectory::ephemeral`),
+    /// so the same identity got another PlayerId after every `auth` restart and world start. The key is now the
+    /// world's `secrets/auth/k_pid` (created once, 0600): the same identity derives the same PlayerId and AccountId in
+    /// every process of the world, and other worlds stay unlinkable.
+    #[test]
+    fn player_ids_derive_from_the_worlds_persisted_key() {
+        use vn_auth::accounts::{derive_account_id, derive_player_id};
+        let w = tempfile::tempdir().unwrap();
+        let dir = w.path().join("secrets").join("auth");
+        std::fs::create_dir_all(w.path().join("secrets")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                w.path().join("secrets"),
+                std::fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+        let first = player_id_key(&dir).unwrap();
+        let again = player_id_key(&dir).unwrap();
+        assert_eq!(
+            derive_player_id(&first, "device-key", "abc", 0),
+            derive_player_id(&again, "device-key", "abc", 0)
+        );
+        assert_eq!(
+            derive_account_id(&first, "device-key", "abc"),
+            derive_account_id(&again, "device-key", "abc")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(vn_auth::secrets::K_PID_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let other = tempfile::tempdir().unwrap();
+        let other_key = player_id_key(&other.path().join("secrets").join("auth")).unwrap();
+        assert_ne!(
+            derive_player_id(&first, "device-key", "abc", 0),
+            derive_player_id(&other_key, "device-key", "abc", 0)
+        );
+    }
 
     #[tokio::test]
     async fn lane_upstream_matches_answers_and_fails_requests_of_a_closed_lane() {

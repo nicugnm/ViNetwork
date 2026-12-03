@@ -201,6 +201,49 @@ fn token_under_wrong_key_and_packets_under_wrong_keys_are_dropped() {
     assert_eq!(w.server.connected_clients(), 1);
 }
 
+/// T3 at run time (W6code-9): the gateway takes `auth`'s rotated accept set without a restart. A token under the
+/// next key is refused until the key arrives, accepted after; once the old key leaves the set, a token under it is
+/// refused while the connected client stays; an empty or oversized set is refused and changes nothing.
+#[test]
+fn connect_token_keys_are_replaced_at_run_time() {
+    let next = vn_net::Key::from_bytes([0x42; 32]);
+    let mut w = World::new(lan(), 7);
+    w.add_client(7, token_for(&next, 70, vec![server_addr()], 7));
+    w.run(Duration::from_secs(1), MS);
+    assert_eq!(w.server.connected_clients(), 0, "not in the set yet");
+    w.server
+        .set_connect_token_keys(vec![token_key(), next.clone()])
+        .unwrap();
+    w.add_client(8, token_for(&next, 71, vec![server_addr()], 8));
+    w.run(Duration::from_secs(1), MS);
+    assert_eq!(
+        w.server.connected_clients(),
+        2,
+        "the added key opens: the waiting client's retry and a new one"
+    );
+    w.server.set_connect_token_keys(vec![next.clone()]).unwrap();
+    w.add_client(9, token_for(&token_key(), 72, vec![server_addr()], 9));
+    w.run(Duration::from_secs(1), MS);
+    assert_eq!(
+        w.server.connected_clients(),
+        2,
+        "the destroyed key no longer opens; the connected clients stay"
+    );
+    assert!(w.server.set_connect_token_keys(Vec::new()).is_err());
+    assert!(
+        w.server
+            .set_connect_token_keys(vec![next.clone(); vn_net::MAX_CONNECT_TOKEN_KEYS + 1])
+            .is_err()
+    );
+    w.add_client(10, token_for(&next, 73, vec![server_addr()], 10));
+    w.run(Duration::from_secs(1), MS);
+    assert_eq!(
+        w.server.connected_clients(),
+        3,
+        "a refused update kept the set"
+    );
+}
+
 #[test]
 fn replayed_token_is_refused_and_flagged() {
     let mut w = World::new(lan(), 7);

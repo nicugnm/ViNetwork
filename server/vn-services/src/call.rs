@@ -147,6 +147,10 @@ pub struct ServiceCall {
     /// know is refused ([`ServiceError::UnknownRetry`]): its first attempt may have run before a restart or a
     /// handoff (P3 "never twice", runtime-architect ruling wave 5; no wall clock involved).
     pub attempt: u32,
+    /// The caller's owner idempotency key (`ServiceCall.idem`, contracts P3 revision 4.4), present only when it differs
+    /// from the CallId: claimed durably, scoped to (calling resource, target service, key), as the last check before
+    /// the turn. `None`: the CallId is the key (in-memory dedupe only).
+    pub idem: Option<String>,
 }
 
 /// Why a call failed.
@@ -210,6 +214,14 @@ pub enum ServiceError {
     /// incarnation or partition holder, so it is refused, never run (P3). Not retryable.
     #[error("retry of an unknown call")]
     UnknownRetry,
+    /// The call's owner idempotency key was already claimed within its horizon (P3 revision 4.4; `svc.idem_replay`):
+    /// the effect may have happened, so the call is refused, never run twice. Not retryable (`call-error.duplicate`).
+    #[error("duplicate owner idempotency key")]
+    Duplicate,
+    /// The calling resource is over its owner-key claim rate, or its key table is full (`svc.idem_full`): refused at
+    /// once, not run. Not retryable (scripts see `unavailable`).
+    #[error("owner idempotency keys unavailable for the calling resource")]
+    IdemUnavailable,
 }
 
 /// The UUIDv7 Unix-ms time of a CallId.

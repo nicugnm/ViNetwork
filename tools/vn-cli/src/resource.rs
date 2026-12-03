@@ -228,7 +228,7 @@ fn walk(
 mod tests {
     use super::*;
 
-    const MANIFEST: &str = "[resource]\nname = \"acme-x\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\n[sides.sim]\nentry = \"src/sim/main.luau\"\n";
+    const MANIFEST: &str = "[resource]\nname = \"acme-x\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\n[sides.sim]\nentry = \"src/sim/main.luau\"\n";
 
     fn res(dir: &Path) {
         std::fs::create_dir_all(dir.join("src/sim")).unwrap();

@@ -238,6 +238,64 @@ fn bump(a: &AtomicU64) {
     a.fetch_add(1, Ordering::Relaxed);
 }
 
+/// What the transport did on a `net` security event (`vn_net::SecurityKind` docs).
+fn net_action(kind: vn_net::SecurityKind) -> &'static str {
+    use vn_net::SecurityKind as K;
+    match kind {
+        K::HandshakeReject | K::RebindReject | K::RebindSupersede | K::PathPromoteFail => "reject",
+        K::CapExceeded | K::DecodeError => "kick",
+    }
+}
+
+/// The clause of a `net` security event, where one is cited (threat model §6 input-rate row: contracts §5.11); the
+/// bridge records `unspecified` for the others (`rule` is required for the `net` family).
+fn net_rule(kind: vn_net::SecurityKind) -> Option<&'static str> {
+    matches!(kind, vn_net::SecurityKind::CapExceeded).then_some("§5.11")
+}
+
+/// Traces a vn-net transport security event on the security target with its catalogue type (threat model §9 rev
+/// 4.2), so the seclog bridge records it. Before wave 7 these were traced as `event = ?ev` without a type, which the
+/// bridge refuses (`log.dropped` `unknown_type`): every `net.*` event of the edge was lost (G5 finding).
+fn trace_net_event(ev: &vn_net::SecurityEvent) {
+    tracing::warn!(
+        target: "security",
+        r#type = ev.kind.name(),
+        action = net_action(ev.kind),
+        rule = net_rule(ev.kind),
+        session = ev.session,
+        addr = %ev.addr,
+        detail = ev.detail,
+        count = ev.count,
+        window_ms = ev.window_ms,
+        "edge transport security event"
+    );
+}
+
+/// Traces a closed gateway aggregation window. The window's first occurrence was traced when it happened
+/// (`vn_gateway::security::SecurityLog::emit`, typed), so a window of one adds nothing; a longer one is traced once
+/// more with its type and the window's count (`count` occurrences in `window_ms`, the first included). Before wave 7
+/// these were traced without a type and lost at the bridge (G5 finding).
+fn trace_gateway_window(w: &vn_gateway::security::AggregatedEvent) {
+    if w.count <= 1 {
+        return;
+    }
+    let ev = &w.event;
+    tracing::warn!(
+        target: "security",
+        r#type = ev.ty,
+        rule = ev.rule,
+        action = ?ev.action,
+        session = ev.session.map(|s| s.get()),
+        player = ev.player.map(|p| p.get()),
+        entity = ev.entity.map(|e| e.get()),
+        addr = ev.src.map(tracing::field::display),
+        detail = %ev.detail,
+        count = w.count,
+        window_ms = u64::try_from(w.window.as_millis()).unwrap_or(u64::MAX),
+        "gateway security window"
+    );
+}
+
 /// Binds the edge's UDP socket (non-blocking, large buffers).
 pub fn bind_udp(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
     let s = std::net::UdpSocket::bind(addr)?;
@@ -318,8 +376,8 @@ pub struct EdgeNode {
     /// The current `auth` and cell manager (by role, refreshed every second and on a changed link set).
     auth: NodeId,
     cm: NodeId,
-    /// A key update the transport could not take was reported (once).
-    key_warned: bool,
+    /// The edge's own connect-token key (dev tokens; the first of `spec.token_keys` at start): always accepted.
+    own_key: Option<[u8; 32]>,
 }
 
 impl core::fmt::Debug for EdgeNode {
@@ -360,6 +418,21 @@ fn peer_with(bus: &Bus, role: vn_types::Role, fallback: NodeId) -> NodeId {
         .unwrap_or(fallback)
 }
 
+/// The transport's connect-token accept set (W6code-9): the edge's own key first (dev tokens), then `auth`'s
+/// `/join` accept set in its order (current, prepared, previous; T3), without duplicates, at most
+/// [`vn_net::MAX_CONNECT_TOKEN_KEYS`]. Every key `auth` lists is kept: the current key seals now, the prepared one
+/// seals from the next activation (it is distributed ahead of it), the previous one still opens tokens sealed before
+/// the activation (the overlap).
+pub fn accept_set(own: Option<[u8; 32]>, join: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let mut v: Vec<[u8; 32]> = Vec::with_capacity(vn_net::MAX_CONNECT_TOKEN_KEYS);
+    for k in own.iter().chain(join) {
+        if v.len() < vn_net::MAX_CONNECT_TOKEN_KEYS && !v.contains(k) {
+            v.push(*k);
+        }
+    }
+    v
+}
+
 /// Waits for the first lane and its connect-token keys (bounded).
 async fn first_keys(
     lanes: &mut mpsc::Receiver<crate::lane::Lane>,
@@ -394,14 +467,14 @@ pub async fn run(
     let mut inbox = bus.take_inbox().ok_or(EdgeError::Inbox)?;
     let mut spec = spec;
     let mut lane: Option<crate::lane::Lane> = None;
+    let own_key = spec.token_keys.first().copied();
     if spec.wait_join_keys {
         match first_keys(&mut lanes).await {
             Some((l, keys)) => {
-                // vn-net accepts at most two keys and cannot change them at run time (NEEDS): the dev key (if any)
-                // and the newest `/join` key.
-                if let Some(k) = keys.last() {
-                    spec.token_keys.truncate(1);
-                    spec.token_keys.push(*k);
+                // W6code-9: the edge's own key and `auth`'s whole accept set (current, prepared, previous); the set
+                // is replaced at run time on every `TokenKeys` (`EdgeNode::replace_token_keys`).
+                if !keys.is_empty() {
+                    spec.token_keys = accept_set(own_key, &keys);
                     spec.recover_token_mac = true;
                 }
                 tracing::info!(
@@ -462,7 +535,7 @@ pub async fn run(
     let (done_tx, mut done_rx) = mpsc::channel::<Done>(4096);
     let mut leases = LeaseHistory::new();
     for (cell, c) in mirror.cells() {
-        leases.note(cell, c.lease_epoch, c.holder);
+        leases.note(cell, c.lease_epoch, c.holder, c.continuity_epoch);
     }
     let accepted_keys = spec.token_keys.clone();
     let (auth0, cm0) = (spec.auth, spec.cm);
@@ -473,7 +546,7 @@ pub async fn run(
         next_live: t0,
         auth: peer_with(&bus, vn_types::Role::Auth, auth0),
         cm: peer_with(&bus, vn_types::Role::CellManager, cm0),
-        key_warned: false,
+        own_key,
         leases,
         edge: Edge::new(gw, server, EdgeConfig::default(), t0),
         decoder: StreamDecoder::new(spec.worker_quant),
@@ -603,9 +676,7 @@ impl EdgeNode {
         for o in self.edge.drain() {
             match o {
                 EdgeOutput::Gateway(e) => self.effect(e, now),
-                EdgeOutput::Net(ev) => {
-                    tracing::warn!(target: "security", event = ?ev, "edge transport security event");
-                }
+                EdgeOutput::Net(ev) => trace_net_event(&ev),
             }
         }
         self.counters.sessions.store(
@@ -717,19 +788,37 @@ impl EdgeNode {
     /// A message from `auth` on the lane.
     fn lane_message(&mut self, m: crate::lane::LaneMsg) {
         match m {
-            crate::lane::LaneMsg::TokenKeys { keys } => {
-                let missing = keys.iter().any(|k| !self.accepted_keys.contains(k));
-                if missing && !self.key_warned {
-                    // vn-net cannot take new keys at run time (NEEDS network-architect): `/join` tokens sealed with
-                    // a key the transport does not hold are dropped until the edge restarts.
-                    self.key_warned = true;
-                    tracing::warn!(
-                        keys = keys.len(),
-                        "edge: auth sent connect-token keys the transport cannot adopt at run time; new /join tokens under them are refused until the edge restarts"
-                    );
-                }
-            }
+            crate::lane::LaneMsg::TokenKeys { keys } => self.replace_token_keys(&keys),
             other => tracing::debug!(msg = ?other, "edge: unexpected lane message"),
+        }
+    }
+
+    /// `auth`'s connect-token accept set changed (a rotation step, a restarted `auth`): the transport and the MAC
+    /// recovery take it now (W6code-9), with the edge's own key. An empty set keeps the current one (an `auth`
+    /// without a front sends none).
+    fn replace_token_keys(&mut self, keys: &[[u8; 32]]) {
+        if keys.is_empty() {
+            return;
+        }
+        let set = accept_set(self.own_key, keys);
+        if set == self.accepted_keys {
+            return;
+        }
+        let ks: Vec<Key> = set.iter().map(|k| Key::from_bytes(*k)).collect();
+        match self.edge.transport_mut().set_connect_token_keys(ks.clone()) {
+            Ok(()) => {
+                self.token_keys = ks;
+                self.accepted_keys = set;
+                self.spec.recover_token_mac = true;
+                tracing::info!(
+                    join_keys = keys.len(),
+                    accepted = self.accepted_keys.len(),
+                    "edge: connect-token keys replaced"
+                );
+            }
+            Err(e) => {
+                tracing::error!(error = %e, keys = keys.len(), "edge: auth's connect-token keys refused by the transport");
+            }
         }
     }
 
@@ -921,9 +1010,7 @@ impl EdgeNode {
             Effect::ToCell(b) => self.route_batch(b),
             Effect::AuthorityFetch(req) => self.fetch(req),
             Effect::ToService(_) => bump(&self.counters.unmapped),
-            Effect::Security(ev) => {
-                tracing::warn!(target: "security", event = ?ev, "gateway security window");
-            }
+            Effect::Security(ev) => trace_gateway_window(&ev),
             Effect::Send { .. } | Effect::Disconnect { .. } | Effect::TimeSync { .. } => {
                 // Transport work: Edge carries these itself.
             }
@@ -1277,9 +1364,11 @@ impl EdgeNode {
                     bounds,
                     holder,
                     lease_epoch,
+                    continuity_epoch,
                     ..
                 } => {
-                    self.leases.note(cell, lease_epoch, holder);
+                    self.leases
+                        .note(cell, lease_epoch, holder, continuity_epoch);
                     let (lo, hi) = (bounds.min(), bounds.max());
                     if let Some(b) = Aabb2::new(lo.x, lo.y, hi.x, hi.y) {
                         upsert.push(CellInfo {
@@ -1387,6 +1476,81 @@ mod token_mac_tests {
         assert!(m.by_addr.is_empty());
     }
 
+    /// True if a connection request sealed under `sealing` opens with the accept set `set` (the transport and the MAC
+    /// recovery open with the same key list, `vn_net::crypto::open_private_token`).
+    fn opens(set: &[[u8; 32]], sealing: [u8; 32], session: u64) -> bool {
+        let keys: Vec<Key> = set.iter().map(|k| Key::from_bytes(*k)).collect();
+        let (req, mac) = request(sealing, session);
+        let from: SocketAddr = "127.0.0.1:5001".parse().unwrap();
+        let mut m = TokenMacs::default();
+        m.note(from, &req);
+        m.mac(from, SessionId::new(session).unwrap(), &keys) == Some(mac)
+    }
+
+    /// W6code-9 regression: a whole connect-token rotation (prepare 60 s ahead, activation after 24 h, 5 min overlap,
+    /// destruction) as `auth`'s ring runs it. At every step the accept set the edge takes from `auth` (at start or on
+    /// a `TokenKeys` update) opens tokens under the key that seals now; during the overlap also tokens under the
+    /// previous key; after it, never again. The edge used to take `keys.last()`: the prepared key during the lead and
+    /// the previous key during the overlap, so new `/join` tokens were refused after 24 h.
+    #[test]
+    fn the_accept_set_follows_a_rotation_and_always_opens_the_sealing_key() {
+        use vn_auth::keys::{ConnectToken, KeyRing, RotationPolicy};
+        let p = RotationPolicy::CONNECT_TOKEN;
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap();
+        let t0 = vn_types::UnixMillis::new(1_800_000_000_000);
+        let mut ring = KeyRing::<ConnectToken>::new(p, t0).unwrap();
+        let own = [3u8; 32];
+        let from_auth = |ring: &KeyRing<ConnectToken>| -> Vec<[u8; 32]> {
+            ring.export_accept_set()
+                .into_iter()
+                .map(|(_, k)| *k)
+                .collect()
+        };
+        let sealing = |ring: &KeyRing<ConnectToken>| -> [u8; 32] { *ring.current().export() };
+        let first = sealing(&ring);
+        let set = accept_set(Some(own), &from_auth(&ring));
+        assert!(opens(&set, first, 1) && opens(&set, own, 2));
+        // The lead: the next key is prepared and distributed; the first key still seals.
+        let lead = t0.saturating_add(p.period - p.lead + Duration::from_secs(1));
+        assert!(!ring.rotate_if_due(lead).unwrap().is_empty());
+        let set = accept_set(Some(own), &from_auth(&ring));
+        assert_eq!(set.len(), 3, "own, current, prepared");
+        assert!(
+            opens(&set, sealing(&ring), 3),
+            "the sealing key opens during the lead"
+        );
+        // Activation: the prepared key seals; the first key opens for the overlap.
+        let active = t0.saturating_add(p.period + Duration::from_secs(1));
+        assert!(!ring.rotate_if_due(active).unwrap().is_empty());
+        let second = sealing(&ring);
+        assert_ne!(second, first);
+        let set = accept_set(Some(own), &from_auth(&ring));
+        assert!(
+            opens(&set, second, 4),
+            "the new sealing key opens during the overlap"
+        );
+        assert!(
+            opens(&set, first, 5),
+            "tokens sealed before the activation open during the overlap"
+        );
+        assert!(opens(&set, own, 6));
+        // After the overlap the first key is destroyed: its tokens no longer open, the second key's do.
+        let after = active.saturating_add(p.overlap + Duration::from_secs(1));
+        assert!(!ring.rotate_if_due(after).unwrap().is_empty());
+        let set = accept_set(Some(own), &from_auth(&ring));
+        assert!(opens(&set, second, 7));
+        assert!(!opens(&set, first, 8), "a destroyed key opens nothing");
+        // The next day's lead and activation again, with a full set (own + current + prepared + previous ≤ 4).
+        let lead2 = active.saturating_add(p.period - p.lead + Duration::from_secs(1));
+        ring.rotate_if_due(lead2).unwrap();
+        let act2 = active.saturating_add(p.period + Duration::from_secs(1));
+        ring.rotate_if_due(act2).unwrap();
+        let set = accept_set(Some(own), &from_auth(&ring));
+        assert!(set.len() <= vn_net::MAX_CONNECT_TOKEN_KEYS);
+        assert!(opens(&set, sealing(&ring), 9) && opens(&set, second, 10));
+        assert_eq!(ms(p.lead), 60_000, "the schedule this test walks");
+    }
+
     #[test]
     fn remembered_requests_are_bounded_oldest_out() {
         let key: [u8; 32] = rand::random();
@@ -1450,5 +1614,114 @@ mod horizon_tests {
             clamp_below_horizon(Tick::new(500), h.load(Ordering::Relaxed)),
             Tick::new(500)
         );
+    }
+}
+
+#[cfg(test)]
+mod security_trace_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use vn_gateway::security::{AggregatedEvent, SecurityAction, SecurityEvent, Severity};
+    use vn_seclog::{SecLog, SecLogConfig, SecLogLayer, Sink, SystemClock};
+
+    use super::*;
+
+    /// The security records `f` produces through the seclog bridge (what the edge child's security log receives).
+    fn records(f: impl FnOnce()) -> Vec<serde_json::Value> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (log, _t) = SecLog::open(
+            SecLogConfig::new(5, "edge-0", "gateway"),
+            Sink::Memory(lines.clone()),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let sub = tracing_subscriber::registry().with(SecLogLayer::new(log.clone()));
+        tracing::subscriber::with_default(sub, f);
+        log.flush();
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// G5 finding (wave 7): the edge traced vn-net transport events and closed gateway windows on target `security`
+    /// without a type; the bridge refuses such events (`log.dropped` `unknown_type`), so every `net.*` event of the
+    /// edge and every gateway aggregate was lost. Each now reaches the log with its catalogue type, action and rule.
+    #[test]
+    fn transport_events_and_gateway_windows_reach_the_security_log_with_their_type() {
+        use vn_net::SecurityKind as K;
+        let addr: SocketAddr = "192.0.2.7:4000".parse().unwrap();
+        let kinds = [
+            K::HandshakeReject,
+            K::RebindReject,
+            K::RebindSupersede,
+            K::PathPromoteFail,
+            K::CapExceeded,
+            K::DecodeError,
+        ];
+        let window = AggregatedEvent {
+            event: SecurityEvent::new(
+                "val.idl_reject",
+                Severity::Low,
+                SecurityAction::Reject,
+                "ADR-0006.8",
+            )
+            .session(SessionId::new(17).unwrap()),
+            count: 5,
+            window: Duration::from_secs(10),
+        };
+        let single = AggregatedEvent {
+            count: 1,
+            ..window.clone()
+        };
+        let recs = records(|| {
+            for (i, k) in kinds.iter().enumerate() {
+                trace_net_event(&vn_net::SecurityEvent {
+                    kind: *k,
+                    session: Some(40 + i as u64),
+                    addr,
+                    detail: "test",
+                    count: 1,
+                    window_ms: 0,
+                });
+            }
+            trace_gateway_window(&window);
+            trace_gateway_window(&single);
+        });
+        assert!(
+            !recs
+                .iter()
+                .any(|r| r["type"] == "log.dropped" || r["type"].as_str().is_none_or(str::is_empty)),
+            "an event was refused by the bridge: {recs:#?}"
+        );
+        for (i, k) in kinds.iter().enumerate() {
+            let r = recs
+                .iter()
+                .find(|r| r["type"] == k.name())
+                .unwrap_or_else(|| panic!("{} missing: {recs:#?}", k.name()));
+            assert_eq!(r["subject"]["session"], 40 + i as u64, "{r}");
+            assert_eq!(r["src"]["addr"], "192.0.2.7:4000", "{r}");
+            assert_eq!(r["action"], net_action(*k), "{r}");
+            assert!(r["rule"].is_string(), "the net family carries a rule: {r}");
+        }
+        assert_eq!(
+            recs.iter()
+                .find(|r| r["type"] == "net.cap_exceeded")
+                .unwrap()["rule"],
+            "§5.11"
+        );
+        // The window of five is recorded once with its type; the window of one is not repeated (its first
+        // occurrence was traced by the gateway when it happened).
+        let w: Vec<_> = recs
+            .iter()
+            .filter(|r| r["type"] == "val.idl_reject")
+            .collect();
+        assert_eq!(w.len(), 1, "{recs:#?}");
+        assert_eq!(w[0]["rule"], "ADR-0006.8");
+        assert_eq!(w[0]["action"], "reject");
+        assert_eq!(w[0]["subject"]["session"], 17);
     }
 }

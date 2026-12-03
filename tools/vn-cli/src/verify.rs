@@ -537,7 +537,7 @@ mod tests {
     use super::*;
     use crate::sign::tests::write_key;
 
-    const MANIFEST: &str = "[resource]\nname = \"acme-v\"\nversion = \"1.2.3\"\napi = \"0.1\"\npublisher = \"acme\"\n\n\
+    const MANIFEST: &str = "[resource]\nname = \"acme-v\"\nversion = \"1.2.3\"\napi = \"0.2\"\npublisher = \"acme\"\n\n\
                             [sides.sim]\nentry = \"src/sim/main.luau\"\n\n[sides.client]\nentry = \"src/client/main.luau\"\n";
 
     /// A Luau-only resource (no Node needed) in `dir`.

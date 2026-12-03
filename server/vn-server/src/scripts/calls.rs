@@ -78,6 +78,9 @@ fn map_code(c: u16, message: &str) -> CallError {
         }
         code::DEADLINE => CallError::Timeout,
         code::INVALID_ARGUMENTS => CallError::InvalidArguments,
+        // P3 revision 4.4: the owner key was used before (final), or the calling resource is over its claim rate.
+        code::DUPLICATE => CallError::Duplicate,
+        code::IDEM_UNAVAILABLE => CallError::Unavailable,
         code::RECEIPT_REJECTED => CallError::ReceiptRejected,
         code::FENCE_REFUSED => CallError::StaleLease,
         code::NOT_HOLDER | code::STALE_LEASE | code::OVERLOADED | code::FAULTED => {
@@ -92,6 +95,7 @@ fn map_code(c: u16, message: &str) -> CallError {
             "invalid-result" => CallError::InvalidResult,
             "stale-lease" => CallError::StaleLease,
             "receipt-rejected" => CallError::ReceiptRejected,
+            "duplicate" => CallError::Duplicate,
             _ => CallError::Other,
         },
         _ => CallError::Other,
@@ -209,14 +213,29 @@ impl ServiceCalls {
             },
             None => None,
         };
+        // The asserted actor is a claim the receiver verifies (contracts P6 revision 4.4 "Evidence"): the service runtime
+        // and the plugin host set `ctx.player` only from a receipt that passes their spend or evidence check and names
+        // this player; a hand-built envelope here gains nothing.
         let actor = if fence.is_some() {
             ctx.entity().map(Actor::Entity)
         } else {
             receipt.as_ref().map(|r| Actor::Player(r.player))
         };
         let tail: [u8; 10] = rand::random();
+        let call_id = vn_bus::msg::CallId::from_parts(now_ms(), tail);
+        // P3 (revision 4.4): an owner key (`opts.idem` other than this call's CallId) travels in the call; the
+        // receiving host claims it durably as the last check before the effect. The CallId itself is never sent as
+        // `idem` (`spec/net.md` N-A1: one spelling per key).
+        let idem = match opts.idem.map(|k| k.0) {
+            None => None,
+            Some(k) if k.is_empty() || k == vn_bus::msg::call_id_text(&call_id) => None,
+            Some(k) => match BoundedString::from_str_bounded(&k) {
+                Ok(b) => Some(b),
+                Err(_) => return ready(Err(CallError::InvalidArguments)),
+            },
+        };
         let msg = ServiceCall {
-            call_id: vn_bus::msg::CallId::from_parts(now_ms(), tail),
+            call_id,
             target: resource,
             service,
             method,
@@ -233,6 +252,7 @@ impl ServiceCalls {
             args,
             key,
             attempt: 0,
+            idem,
         };
         let Some(rt) = self.rt.clone() else {
             return ready(Err(CallError::Unavailable));

@@ -40,8 +40,9 @@ use crate::image::{ImageError, SealedImage, hex};
 use crate::table::{self, LoadedPlugin};
 use crate::worker::{ENV_FD, WORKER_FD};
 
-/// The tracing target of security events (refused grants, undeclared host calls, malformed results and frames).
-pub const SECURITY: &str = "vn_security";
+/// The tracing target of security events (refused grants, undeclared host calls, malformed results and frames): the
+/// one the vn-seclog bridge routes; every event carries a catalogue `type` (threat model §9 rev 4.2, W6secu-5).
+pub const SECURITY: &str = "vn::security";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -71,8 +72,9 @@ impl HostFunctions for NoHostFunctions {
 pub trait Gatekeeper: Send + Sync + 'static {
     /// Admits `ctx.fence` at the lease authority for the TD5-bound actor.
     fn admit_fence(&self, plugin: &str, fn_path: &str, ctx: &CallCtxWire) -> Result<(), Status>;
-    /// Verifies `receipt` (signature, bound gateway, audience, `exp`, single use, payload digest and every
-    /// `receipt-bind` argument against `args`) and returns the verified player and event.
+    /// Spends `receipt` for a `receipt=` function (signature, declaring resource, bound gateway, audience, event,
+    /// `exp`, single use, payload digest and every `receipt-bind` argument against `args`) and returns the verified
+    /// player and event and the receipt's session.
     fn verify_receipt(
         &self,
         plugin: &str,
@@ -80,7 +82,30 @@ pub trait Gatekeeper: Send + Sync + 'static {
         receipt: &[u8],
         args: &[Value],
         ctx: &CallCtxWire,
-    ) -> Result<AttestedWire, Status>;
+    ) -> Result<SpentReceipt, Status>;
+    /// Evidence (contracts revision 4.4 P6 "Evidence, without spending"): checks a receipt carried to a function
+    /// without `receipt=` (every check except audience, event and single use; nothing recorded) and returns the
+    /// `(player, session)` it proves when it passes and names `player`, the asserted one. `None` strips both from the
+    /// call (the default: an integrator without a verifier exposes no acting player).
+    fn evidence(
+        &self,
+        plugin: &str,
+        fn_path: &str,
+        receipt: &[u8],
+        player: u64,
+    ) -> Option<(u64, u64)> {
+        let _ = (plugin, fn_path, receipt, player);
+        None
+    }
+}
+
+/// A receipt a `receipt=` function spent: `ctx.attested` and the session it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpentReceipt {
+    /// The verified player and event.
+    pub attested: AttestedWire,
+    /// The receipt's session.
+    pub session: u64,
 }
 
 /// Refuses every fenced and receipt function (the default until the integrator wires the lease authority and the
@@ -99,7 +124,7 @@ impl Gatekeeper for FailClosed {
         _: &[u8],
         _: &[Value],
         _: &CallCtxWire,
-    ) -> Result<AttestedWire, Status> {
+    ) -> Result<SpentReceipt, Status> {
         Err(Status::DENIED)
     }
 }
@@ -424,7 +449,13 @@ impl Plugin {
     }
 
     fn refuse(&self, why: String) {
-        tracing::warn!(target: SECURITY, plugin = self.id(), reason = %why, "plugin refused at load");
+        if why.contains("SHA-256 mismatch") {
+            tracing::error!(target: SECURITY, r#type = "supply.plugin_hash_mismatch", action = "refuse_start",
+                rule = "P8.pin", plugin = self.id(), reason = %why, "plugin refused at load");
+        } else {
+            tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "refuse_start",
+                rule = "P8.load", plugin = self.id(), reason = %why, "plugin refused at load");
+        }
         *lock(&self.status) = PluginStatus::Refused(why);
     }
 
@@ -771,7 +802,8 @@ impl Group {
             Ok(_) => p.done.complete(Ok(data.to_vec())),
             Err(e) => {
                 p.plugin.malformed.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(target: SECURITY, plugin = p.plugin.id(), func = %p.fn_path, error = %e,
+                tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "reject",
+                    rule = "P8.result", plugin = p.plugin.id(), func = %p.fn_path, error = %e,
                     "plugin returned a malformed result");
                 fail(&p.done, Failure::MalformedResult(e.to_string()));
             }
@@ -795,14 +827,16 @@ impl Group {
         };
         if !plugin.spec.manifest.host_calls.iter().any(|h| h == iface) {
             plugin.denied.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: SECURITY, plugin = plugin.id(), func = %strip_controls(func),
+            tracing::warn!(target: SECURITY, r#type = "sbx.plugin_undeclared_call", action = "deny",
+                rule = "P8.host_calls", plugin = plugin.id(), func = %strip_controls(func),
                 "undeclared host call refused");
             return Err(Status::DENIED);
         }
         if self.shared.schema.function(func).is_some()
             && let Err(e) = self.shared.schema.check_args(func, args, false)
         {
-            tracing::warn!(target: SECURITY, plugin = plugin.id(), func, error = %e, "host call arguments refused");
+            tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "reject",
+                rule = "P8.host_call_args", plugin = plugin.id(), func, error = %e, "host call arguments refused");
             return Err(Status::INVALID);
         }
         self.shared.host_fns.call(plugin.id(), func, args)
@@ -1102,7 +1136,8 @@ impl Group {
                 Err(e) => {
                     if !conn.dead.load(Ordering::SeqCst) {
                         let fds = matches!(e, RecvError::Fds(_));
-                        tracing::warn!(target: SECURITY, group = %self.name, error = %e, descriptors = fds,
+                        tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "kill",
+                            rule = "P8.channel", group = %self.name, error = %e, descriptors = fds,
                             "plugin worker broke the channel; killing it");
                     }
                     break;
@@ -1111,7 +1146,8 @@ impl Group {
             let m = match FromWorker::decode(&body) {
                 Ok(m) => m,
                 Err(e) => {
-                    tracing::warn!(target: SECURITY, group = %self.name, error = %e,
+                    tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "kill",
+                        rule = "P8.frame", group = %self.name, error = %e,
                         "malformed frame from a plugin worker; killing it");
                     break;
                 }
@@ -1146,7 +1182,8 @@ impl Group {
                 }
                 FromWorker::Pong { .. } => *lock(&self.last_pong) = Instant::now(),
                 other => {
-                    tracing::warn!(target: SECURITY, group = %self.name, frame = frame_kind(&other),
+                    tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "kill",
+                        rule = "P8.frame", group = %self.name, frame = frame_kind(&other),
                         "unexpected frame from a plugin worker; killing it");
                     break;
                 }
@@ -1903,7 +1940,8 @@ impl PluginHost {
         };
         if !allowed {
             p.denied.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target: SECURITY, plugin = p.id(), caller = ?req.caller, func = %fn_path,
+            tracing::warn!(target: SECURITY, r#type = "sbx.capability_denied", action = "deny",
+                rule = "P8.grant", plugin = p.id(), caller = ?req.caller, func = %fn_path,
                 "plugin call refused: no grant");
             return Err(CallError::new(Failure::Denied));
         }
@@ -1955,17 +1993,34 @@ impl PluginHost {
                 .admit_fence(p.id(), &fn_path, &req.ctx)
                 .map_err(|s| CallError::new(Failure::Gate(format!("fence not admitted ({s})"))))?;
         }
+        // The acting player (contracts revision 4.4 P6 "Evidence", P8): `ctx.player` and `ctx.session` come only from a
+        // receipt the gatekeeper verified — spent by a `receipt=` function, or checked as evidence and naming the
+        // asserted player; otherwise both are stripped (W6secu-2: a hand-built envelope set them before).
+        let asserted_player = req.ctx.player;
         if tags.value("receipt").is_some() {
             let receipt = req
                 .receipt
                 .as_deref()
                 .ok_or_else(|| CallError::new(Failure::Gate("receipt required".into())))?;
-            let a = self
+            let spent = self
                 .shared
                 .gate
                 .verify_receipt(p.id(), &fn_path, receipt, &args, &req.ctx)
                 .map_err(|s| CallError::new(Failure::Gate(format!("receipt refused ({s})"))))?;
-            req.ctx.attested = Some(a);
+            req.ctx.player = Some(spent.attested.player);
+            req.ctx.session = Some(spent.session);
+            req.ctx.attested = Some(spent.attested);
+        } else {
+            let proven = match (asserted_player, req.receipt.as_deref()) {
+                (Some(player), Some(receipt)) => self
+                    .shared
+                    .gate
+                    .evidence(p.id(), &fn_path, receipt, player)
+                    .filter(|(p, _)| *p == player),
+                _ => None,
+            };
+            req.ctx.player = proven.map(|(p, _)| p);
+            req.ctx.session = proven.map(|(_, s)| s);
         }
         let limits = &self.shared.limits;
         if p.in_flight.fetch_add(1, Ordering::SeqCst) >= limits.max_in_flight {

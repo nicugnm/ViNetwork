@@ -230,6 +230,21 @@ impl ConnectTokenIssuer {
         })
     }
 
+    /// An issuer whose key ring is `state` (an `auth` restart within one world boot, W6code-7/9: the ring continues
+    /// with every key the gateways hold and its rotation schedule).
+    pub fn with_ring_state(
+        world: WorldId,
+        config: TokenIssuerConfig,
+        state: &crate::keys::RingState,
+    ) -> Result<Self, IssueError> {
+        Self::check(&config)?;
+        Ok(Self {
+            world,
+            config,
+            keys: KeyRing::from_state(config.rotation, state),
+        })
+    }
+
     fn check(config: &TokenIssuerConfig) -> Result<(), IssueError> {
         if config.timeout_seconds == 0 || i32::try_from(config.timeout_seconds).is_err() {
             return Err(IssueError::Config(

@@ -170,19 +170,68 @@ impl Census {
     }
 }
 
+/// The `node.*` audit types every child restart writes by design: enrollment and certificate issue, revocation of the
+/// dead child's certificate, child exit, membership change. Every other `node.*` type (clock drift, heartbeats from
+/// unknown or deny-listed nodes) is a violation the recovery tests must see (W6code-21).
+const RESTART_AUDIT: [&str; 4] = ["enroll", "cert_revoked", "child_exit", "membership_change"];
+
+/// True for a line that carries one of [`RESTART_AUDIT`], in any spelling the emitters use: `type="node.<t>"`, its
+/// escaped form inside a relayed line, or `family="node" event="<t>"` (vn-cell-manager).
+fn is_restart_audit(l: &str) -> bool {
+    RESTART_AUDIT.iter().any(|t| {
+        l.contains(&format!("type=\"node.{t}\""))
+            || l.contains(&format!("type=\\\"node.{t}\\\""))
+            || ((l.contains("family=\"node\"") || l.contains("family=\\\"node\\\""))
+                && (l.contains(&format!("event=\"{t}\""))
+                    || l.contains(&format!("event=\\\"{t}\\\""))))
+    })
+}
+
+/// The configuration notice `auth` writes at every start and reload by design (contracts J3, R0-5: no connection hook
+/// is configured, every identity is admitted): about the world's configuration, not against a client.
+const START_NOTICE: &str = "auth.hook_unconfigured";
+
 /// Security-event lines of a log slice (threat model §9): the `vn::security` / `security` targets and the Cells'
-/// events (`ty="…"`), without the audit records every child restart writes by design (the `node.*` family:
-/// enrollment, certificate issue and revocation, child exit) and the management socket's login audit (an operator).
-/// What remains are refusals and violations against clients or nodes.
+/// events (`ty="…"`), without the audit records every child restart writes by design ([`RESTART_AUDIT`],
+/// [`START_NOTICE`]) and the management socket's login audit (an operator). What remains are refusals and violations
+/// against clients or nodes, including the `node.*` clock and heartbeat events (W6code-21: every `type="node.` line
+/// used to be dropped).
 pub fn security_lines(log: &str) -> Vec<&str> {
     log.lines()
         .filter(|l| {
             (l.contains("vn::security") || l.contains(" security:") || l.contains(" ty=\""))
                 && !l.contains("mgmt.login")
-                && !l.contains("type=\"node.")
-                && !l.contains("type=\\\"node.")
+                && !l.contains(START_NOTICE)
+                && !is_restart_audit(l)
         })
         .collect()
+}
+
+/// W6code-21: the clock and heartbeat events stay in [`security_lines`]; only the restart audit records leave. Before
+/// the fix `node.clock_drift`, `node.denied_heartbeat` and `node.unknown_heartbeat` lines were dropped with them.
+#[test]
+fn security_lines_keep_clock_and_heartbeat_events_and_drop_only_restart_audit() {
+    let log = [
+        r#"WARN vn::security: security event type="node.clock_drift" node=7 detail="offset 1713588 us""#,
+        r#"WARN vn::security: security event family="node" event="clock_drift" node=Some(7)"#,
+        r#"WARN vn::security: security event family="node" event="unknown_heartbeat" node=Some(9)"#,
+        r#"[cm] {"msg":"WARN vn::security: x type=\"node.denied_heartbeat\" node=3"}"#,
+        r#"INFO vn::security: certificate issued type="node.enroll" node=4"#,
+        r#"WARN vn::security: node deny-listed type="node.cert_revoked" node=4"#,
+        r#"INFO vn::security: x type="node.child_exit" child="sim-0""#,
+        r#"[cm] {"msg":"INFO vn::security: x type=\"node.membership_change\""}"#,
+        r#"INFO vn::security: x family="node" event="enroll" node=Some(4)"#,
+        r#"INFO vn::security: operator type="mgmt.login""#,
+        r#"INFO vn_server::census: entities=12"#,
+        // Wave 7 (R0-5): written at every auth start and reload; an auth restart must not count it against clients.
+        r#"[auth] 2026-12-03T01:11:49Z  INFO vn::security: no connection hook is configured type="auth.hook_unconfigured" action="admit" rule="J3""#,
+    ]
+    .join("\n");
+    let kept = security_lines(&log);
+    assert_eq!(kept.len(), 4, "{kept:#?}");
+    for t in ["clock_drift", "unknown_heartbeat", "denied_heartbeat"] {
+        assert!(kept.iter().any(|l| l.contains(t)), "{t} dropped: {kept:#?}");
+    }
 }
 
 fn field(line: &str, key: &str) -> Option<String> {

@@ -620,12 +620,12 @@ declare module "@vn/service" {
     export const connection: ConnectionNamespace;
 
     /**
-     * Namespace `commands` (vn:mgmt/commands).
+     * Namespace `commands` (vn:runtime/commands).
      * @noSelf
      */
     export interface CommandsNamespace {
         /**
-         * `vn:mgmt/commands#register`, since 0.1.0; baseline (`commands`)
+         * `vn:runtime/commands#register`, since 0.2.0; baseline (`commands`)
          */
         register(this: void, name: CommandName, opts: CommandOpts, fn: (this: void, inv: Invocation) => void): Subscription;
     }

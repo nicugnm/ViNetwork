@@ -433,6 +433,93 @@ pub struct KeyRing<P: Purpose> {
     previous: Option<(Key<P>, UnixMillis)>,
 }
 
+/// One key of a [`RingState`]: its generation, its bytes (zeroized on drop; `Debug` never shows them) and a time
+/// (the current key: active since; the previous key: accepted until; the prepared key: unused, 0).
+pub struct RingKey {
+    /// Generation.
+    pub generation: KeyGeneration,
+    /// The key.
+    pub key: Zeroizing<[u8; KEY_BYTES]>,
+    /// See the type docs.
+    pub at: UnixMillis,
+}
+
+impl fmt::Debug for RingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "RingKey(gen {}, at {})",
+            self.generation.0,
+            self.at.get()
+        )
+    }
+}
+
+/// A [`KeyRing`]'s complete state, so its holder carries the ring across its own restart within one world boot
+/// (W6code-7, W6code-9: a restarted `auth` keeps sealing with the key its gateways accept, opens what it sealed
+/// before, and rotation continues on schedule instead of restarting at the boot key). The holder stores it like any
+/// persisted key (`secrets/auth/`, 0600) and drops it with the boot.
+#[derive(Debug)]
+pub struct RingState {
+    /// The sealing key, `at` = active since.
+    pub current: RingKey,
+    /// The distributed, not yet sealing key.
+    pub prepared: Option<RingKey>,
+    /// The overlapping previous key, `at` = accepted until.
+    pub previous: Option<RingKey>,
+}
+
+impl<P: Purpose> KeyRing<P> {
+    /// The ring's state (key copies are zeroized on drop).
+    pub fn export_state(&self) -> RingState {
+        RingState {
+            current: RingKey {
+                generation: self.current.generation(),
+                key: self.current.export(),
+                at: self.current_since,
+            },
+            prepared: self.prepared.as_ref().map(|k| RingKey {
+                generation: k.generation(),
+                key: k.export(),
+                at: UnixMillis::new(0),
+            }),
+            previous: self.previous.as_ref().map(|(k, until)| RingKey {
+                generation: k.generation(),
+                key: k.export(),
+                at: *until,
+            }),
+        }
+    }
+
+    /// The ring [`KeyRing::export_state`] described, under `policy`. Rotation continues from the restored times
+    /// ([`KeyRing::rotate_if_due`] catches up on anything that fell due meanwhile).
+    pub fn from_state(policy: RotationPolicy, s: &RingState) -> Self {
+        Self {
+            policy,
+            current: Key::from_bytes(*s.current.key, s.current.generation),
+            current_since: s.current.at,
+            prepared: s
+                .prepared
+                .as_ref()
+                .map(|k| Key::from_bytes(*k.key, k.generation)),
+            previous: s
+                .previous
+                .as_ref()
+                .map(|k| (Key::from_bytes(*k.key, k.generation), k.at)),
+        }
+    }
+
+    /// The generations of the ring now (current, prepared, previous): changes on every rotation step, so a holder
+    /// that persists the ring knows when to write it again.
+    pub fn generations(&self) -> (KeyGeneration, Option<KeyGeneration>, Option<KeyGeneration>) {
+        (
+            self.current.generation(),
+            self.prepared.as_ref().map(Key::generation),
+            self.previous.as_ref().map(|(k, _)| k.generation()),
+        )
+    }
+}
+
 impl<P: Purpose> KeyRing<P> {
     /// A ring with a fresh generation-1 key, active from `now`.
     pub fn new(policy: RotationPolicy, now: UnixMillis) -> Result<Self, RngError> {

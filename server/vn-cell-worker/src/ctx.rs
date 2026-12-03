@@ -217,6 +217,9 @@ impl BatchContext for ClusterView {
     fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool {
         self.keys.verify_cm(digest, signature)
     }
+    fn verify_commit(&self, link: &vn_repl::CommittedLink) -> bool {
+        AuthorityContext::verify_commit(self, link)
+    }
     fn id_block_admits(&self, entity: EntityId, node: NodeId, at: Tick) -> bool {
         self.blocks.iter().any(|b| {
             b.node == node && b.contains(entity) && at >= b.grant_tick && b.may_issue_at(at)

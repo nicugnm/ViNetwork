@@ -42,6 +42,28 @@ pub enum Endpoint {
     Store,
 }
 
+/// Which end of a transfer escalates (`AuthorityEscalate.side`, N-A4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EscalateSide {
+    /// The OFFERING source (no answer for `offer_escalate_after`).
+    Source,
+    /// The ARRIVING target (no Commit for `offer_escalate_after`).
+    Target,
+}
+
+/// The cell manager's relay answer (ADR-0003 rev 4.2 §3.9 item 3; N-A6 "Relay").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayVerdict {
+    /// To the source: the target holds an arrival of that attempt (as `Have`: commit).
+    Have,
+    /// To the source: the target does not know that attempt (as `Refused`, valid whatever the Offer's age, §9.4).
+    Refused,
+    /// To the target: the source's Commit of that attempt.
+    Commit(Signature64),
+    /// To the target: the source never committed that attempt; discard the arrival.
+    Discard,
+}
+
 /// One message with its routing header. `lease` is the B7 fencing token of authority-bearing messages; the bus
 /// authenticates it (mTLS identity + lease table) before delivery.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +131,9 @@ pub enum StoreRefusal {
     Fenced,
     /// `(lease_epoch, tick)` does not exceed the stored batch.
     Stale,
+    /// The lease is not open yet (a fenced Cell's replacement before its sweep result; ADR-0003 rev 4.2 §2.3,
+    /// H6-12b). Transient: written again at the next interval.
+    Recovering,
     /// C6 validation failed; the `repl` event type the store raised.
     Invalid(vn_repl::ReplEventKind),
 }
@@ -282,10 +307,23 @@ pub enum Message {
     },
     /// A3 gap: ask the cm for the authority record.
     Fetch(AuthorityFetch),
-    /// An Offer unanswered for 1 s (A4 escalation).
+    /// An Offer unanswered for 1 s (A4 escalation): by its source (OFFERING) or by its target (ARRIVING without the
+    /// Commit; ADR-0003 rev 4.2 §3.2 item 5). The cell manager relays (§3.9 item 3).
     Escalate {
         /// The Offer.
         offer: SignedOffer,
+        /// Which end escalates.
+        side: EscalateSide,
+    },
+    /// The acknowledgement of a sweep result (rev 4.3 §9.5, N1-5): echoes its `seq`; `nacks` are the current reports
+    /// of entities whose action was not applied because the Cell's state differed from the action's `was`.
+    SweepAck {
+        /// The Cell (and lease) the result was for.
+        cell: CellLeaseToken,
+        /// The result's sequence number.
+        seq: u32,
+        /// Fresh reports for the actions not applied.
+        nacks: Vec<LiveReport>,
     },
     /// C4: RTJ entries and live holdings naming a fenced Cell.
     RtjReport {
@@ -362,8 +400,23 @@ pub enum Message {
     Sweep {
         /// The Cell the actions are for.
         cell: CellId,
+        /// Its sequence number per (cell, lease) (rev 4.3 §9.5): a repeated `seq` is acknowledged again, applied once.
+        seq: u32,
         /// The actions.
         actions: Vec<SweepAction>,
+    },
+    /// The cell manager's relay answer for an escalated transfer (ADR-0003 rev 4.2 §3.9 item 3; rev 4.3 §9.4).
+    Relay {
+        /// The Cell the answer is for.
+        cell: CellId,
+        /// The entity.
+        entity: EntityId,
+        /// The Offer's *k*.
+        epoch: AuthorityEpoch,
+        /// The Offer's attempt.
+        attempt: u32,
+        /// What the other end signed or stated.
+        verdict: RelayVerdict,
     },
 
     // --- Cell ↔ store ---------------------------------------------------------------------------------------
@@ -382,6 +435,8 @@ pub enum Message {
         cell: CellId,
         /// The committed stamp.
         stamp: CheckpointStamp,
+        /// Records and Offer copies the store left out for a dead proof (rev 4.3 §9.1, `Applied{skipped}`).
+        skipped: Vec<EntityId>,
     },
     /// The write was refused.
     CheckpointRefused {

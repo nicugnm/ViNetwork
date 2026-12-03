@@ -71,6 +71,17 @@ fn kick(session: u64) -> SecurityEvent {
         .session(session)
 }
 
+/// A floodable (low-severity, non-audit) event: only the ordinary budget writes it.
+fn walk(session: u64) -> SecurityEvent {
+    SecurityEvent::new("val.move_reject", Action::Reject)
+        .rule("V8.vel")
+        .session(session)
+}
+
+fn login(uid: u64) -> SecurityEvent {
+    SecurityEvent::new("mgmt.login", Action::None).detail("uid", uid)
+}
+
 #[test]
 fn records_follow_the_v1_schema() {
     let clock = TestClock::new();
@@ -226,39 +237,44 @@ fn pre_auth_events_are_sampled_per_type() {
     assert_eq!(log.stats().sampled, 80);
 }
 
+/// The ordinary per-second quota, on a floodable type (a `high` type such as `val.kick` falls back to the reserve,
+/// see `high_severity_records_fall_back_to_the_reserve_but_leave_the_audit_floor`).
 #[test]
 fn the_per_second_quota_drops_and_log_dropped_reports_it() {
     let clock = TestClock::new();
     let (log, _t, lines) = memory(SecLogConfig::new(1, "sim-1", "cell-worker"), clock.clone());
     for s in 0..500 {
-        log.emit(kick(s + 1));
+        log.emit(walk(s + 1));
     }
     log.flush();
     let r = records(&lines);
-    assert_eq!(of_type(&r, "val.kick").len(), 200);
+    assert_eq!(of_type(&r, "val.move_reject").len(), 200);
     let d = of_type(&r, "log.dropped");
     assert_eq!(d.len(), 1);
     assert_eq!(d[0]["detail"]["rate"], 300);
+    assert_eq!(d[0]["detail"]["reserve"], 0);
     // A second later the bucket has refilled.
     clock.advance(1_000, 1_000);
-    log.emit(kick(9_999));
+    log.emit(walk(9_999));
     log.flush();
-    assert_eq!(of_type(&records(&lines), "val.kick").len(), 201);
+    assert_eq!(of_type(&records(&lines), "val.move_reject").len(), 201);
 }
 
+/// The ordinary daily byte quota, on a floodable type.
 #[test]
 fn the_daily_byte_quota_holds_until_a_monotonic_day_passed() {
     let clock = TestClock::new();
     let mut cfg = SecLogConfig::new(1, "sim-1", "cell-worker");
     cfg.max_bytes_per_day = 4_000;
     let (log, _t, lines) = memory(cfg, clock.clone());
+    let kick = walk;
     for s in 0..100 {
         log.emit(kick(s + 1));
         clock.advance(20, 20);
     }
     log.flush();
     let r = records(&lines);
-    let kicks = of_type(&r, "val.kick").len();
+    let kicks = of_type(&r, "val.move_reject").len();
     assert!((5..20).contains(&kicks), "{kicks}");
     let total_bytes: usize = lines.lock().unwrap().iter().map(|l| l.len() + 1).sum();
     let dropped = of_type(&r, "log.dropped");
@@ -281,11 +297,192 @@ fn the_daily_byte_quota_holds_until_a_monotonic_day_passed() {
     clock.advance(0, 86_400_000);
     log.emit(kick(5_000));
     log.flush();
-    assert_eq!(of_type(&records(&lines), "val.kick").len(), kicks);
+    assert_eq!(of_type(&records(&lines), "val.move_reject").len(), kicks);
     clock.advance(86_400_000, 0);
     log.emit(kick(5_001));
     log.flush();
-    assert_eq!(of_type(&records(&lines), "val.kick").len(), kicks + 1);
+    assert_eq!(
+        of_type(&records(&lines), "val.move_reject").len(),
+        kicks + 1
+    );
+}
+
+/// W6secu-6 (threat model §9 rev 4.2): `rule` is part of the aggregation key. Before the fix the key was (type,
+/// subject), so a first `P6.audience` refusal folded a later `P6.signature` and `P6.bind` of the same session into its
+/// 10 s window: the forged-signature record never appeared until the window closed, and then only as a count under
+/// the audience rule.
+#[test]
+fn a_first_event_never_hides_a_later_one_with_another_rule() {
+    let clock = TestClock::new();
+    let (log, _t, lines) = memory(SecLogConfig::new(1, "svc-0", "services"), clock.clone());
+    let refused = |rule: &str| {
+        SecurityEvent::new("val.attest_invalid", Action::Reject)
+            .rule(rule)
+            .session(7)
+            .player(70)
+    };
+    log.emit(refused("P6.audience"));
+    log.emit(refused("P6.audience"));
+    log.emit(refused("P6.signature"));
+    log.emit(refused("P6.bind"));
+    log.emit(refused("P6.bind"));
+    log.maintain_now();
+    let r = records(&lines);
+    let rules: Vec<&str> = of_type(&r, "val.attest_invalid")
+        .iter()
+        .map(|r| r["rule"].as_str().unwrap())
+        .collect();
+    assert_eq!(rules, ["P6.audience", "P6.signature", "P6.bind"]);
+    // The repeats are still aggregated, each under its own rule.
+    clock.advance(10_000, 10_000);
+    log.maintain_now();
+    let r = records(&lines);
+    let aggregates: Vec<(&str, u64)> = of_type(&r, "val.attest_invalid")
+        .iter()
+        .filter(|r| r["detail"]["aggregate"] == true)
+        .map(|r| (r["rule"].as_str().unwrap(), r["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(aggregates.len(), 2, "{aggregates:?}");
+    assert!(aggregates.contains(&("P6.audience", 1)) && aggregates.contains(&("P6.bind", 1)));
+    assert_eq!(log.stats().aggregated, 2);
+}
+
+/// `high` and `critical` types aggregate only on (type, subject, rule, action): a kick never hides a revocation of
+/// the same session under the same rule.
+#[test]
+fn high_severity_types_aggregate_on_type_subject_rule_and_action() {
+    let clock = TestClock::new();
+    let (log, _t, lines) = memory(SecLogConfig::new(1, "edge", "gateway"), clock);
+    log.emit(kick(9));
+    log.emit(kick(9));
+    log.emit(
+        SecurityEvent::new("val.kick", Action::Revoke)
+            .rule("ADR-0003 §D8")
+            .session(9),
+    );
+    log.maintain_now();
+    let r = records(&lines);
+    let actions: Vec<&str> = of_type(&r, "val.kick")
+        .iter()
+        .map(|r| r["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["kick", "revoke"]);
+    assert_eq!(log.stats().aggregated, 1);
+}
+
+/// W6secu-6 (threat model §9 rev 4.2 audit rule): audit records are never aggregated, sampled or rate-dropped; they
+/// are written one per event from a reserve that a flood of other types cannot spend. Before the fix 45 logins of one
+/// operator in a second were folded into one record plus a count, and logins after a flood of floodable events were
+/// rate-dropped with them.
+#[test]
+fn audit_records_are_never_aggregated_or_starved_by_a_flood() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let (log, _t) = SecLog::open(
+        SecLogConfig::new(1, "mgmt", "mgmt"),
+        Sink::Dir(dir.path().into()),
+        clock.clone(),
+    )
+    .unwrap();
+    // One operator, one subject, 45 logins within the same second.
+    for i in 0..45 {
+        assert_eq!(log.emit(login(1000).detail("i", i)), Emitted::Queued);
+    }
+    log.flush();
+    let text = fs::read_to_string(dir.path().join("security-mgmt.jsonl")).unwrap();
+    let recs: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let logins = of_type(&recs, "mgmt.login");
+    assert_eq!(logins.len(), 45, "one record per audit event");
+    assert!(
+        logins
+            .iter()
+            .all(|r| r["count"] == 1 && r["detail"].get("aggregate").is_none())
+    );
+    assert_eq!(log.stats().aggregated, 0);
+    // A flood of floodable events spends the ordinary budget; audit records keep their reserve.
+    clock.advance(1_000, 1_000);
+    for s in 0..500 {
+        log.emit(walk(s + 1));
+    }
+    for i in 0..30 {
+        log.emit(login(2000).detail("i", i));
+    }
+    log.flush();
+    let text = fs::read_to_string(dir.path().join("security-mgmt.jsonl")).unwrap();
+    let recs: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(of_type(&recs, "mgmt.login").len(), 75);
+    assert_eq!(
+        of_type(&recs, "val.move_reject").len(),
+        200,
+        "the flood itself is capped"
+    );
+    assert_eq!(log.stats().reserve_dropped, 0);
+    // Every audit record is in the chain.
+    assert_eq!(verify_dir(dir.path(), "mgmt").unwrap().audit_records, 75);
+}
+
+/// Only an exhausted reserve (and ordinary budget) drops an audit record, and `log.dropped` names the type.
+#[test]
+fn an_exhausted_reserve_drops_audit_records_and_log_dropped_names_the_types() {
+    let clock = TestClock::new();
+    let mut cfg = SecLogConfig::new(1, "mgmt", "mgmt");
+    cfg.reserve_per_s = 5;
+    cfg.max_per_s = 1;
+    let (log, _t, lines) = memory(cfg, clock);
+    for i in 0..20 {
+        log.emit(login(1000 + i));
+    }
+    log.flush();
+    let r = records(&lines);
+    assert_eq!(
+        of_type(&r, "mgmt.login").len(),
+        6,
+        "5 from the reserve, 1 from the ordinary budget"
+    );
+    let d = of_type(&r, "log.dropped");
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0]["detail"]["reserve"], 14);
+    assert_eq!(d[0]["detail"]["reserve_types"]["mgmt.login"], 14);
+    assert_eq!(d[0]["count"], 14);
+    let st = log.stats();
+    assert_eq!((st.reserve_written, st.reserve_dropped), (5, 14));
+}
+
+/// `high`/`critical` records of non-audit families fall back to the reserve once the ordinary budget is spent, but
+/// leave the reserve's audit floor: a flood of kicks cannot starve the audit records that follow it.
+#[test]
+fn high_severity_records_fall_back_to_the_reserve_but_leave_the_audit_floor() {
+    let clock = TestClock::new();
+    let mut cfg = SecLogConfig::new(1, "edge", "gateway");
+    cfg.max_per_s = 10;
+    let (log, _t, lines) = memory(cfg, clock);
+    for s in 0..100 {
+        log.emit(kick(s + 1));
+    }
+    log.flush();
+    let r = records(&lines);
+    // 10 ordinary + (50 - 10 floor) reserve.
+    assert_eq!(of_type(&r, "val.kick").len(), 50);
+    let d = of_type(&r, "log.dropped");
+    assert_eq!(d.last().unwrap()["detail"]["reserve_types"]["val.kick"], 50);
+    // The floor is still there for audit records.
+    for i in 0..10 {
+        log.emit(login(1000 + i));
+    }
+    log.flush();
+    assert_eq!(of_type(&records(&lines), "mgmt.login").len(), 10);
+    // A floodable type never touches the reserve.
+    for s in 0..10 {
+        log.emit(walk(s + 1));
+    }
+    log.flush();
+    assert_eq!(of_type(&records(&lines), "val.move_reject").len(), 0);
 }
 
 #[test]

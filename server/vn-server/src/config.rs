@@ -7,7 +7,7 @@
 //! <world>/world.toml   format 1: [world] id name profile created_unix_ms; [store] partitions; [edge] bind public
 //!                      + optional vn-server sections: [map] (crate::world::MapSpec), [cluster] workers,
 //!                      [resources] (crate::resources::ResourcesSection), [front] (crate::front::FrontSection),
-//!                      [identity] (vn_auth::IdentitySection)
+//!                      [identity] (vn_auth::IdentitySection), [connection] (crate::hooks::ConnectionSection, R0-5)
 //! <world>/resources/<name>/     built resource bundles (`vn build --out`; crate::resources)
 //! <world>/assets/               the vn-assets store of client bundles (crate::assets)
 //! <world>/data/{raft,store,privacy,backups,plugins}
@@ -97,6 +97,9 @@ pub struct WorldFile {
     /// `[plugins]`: approved native plugins (`crate::plugins`).
     #[serde(default)]
     pub plugins: crate::plugins::PluginsSection,
+    /// `[connection]`: the configured connection hook (contracts J3 "Configured", R0-5; `crate::hooks`).
+    #[serde(default)]
+    pub connection: crate::hooks::ConnectionSection,
 }
 
 /// `[world]`.
@@ -375,7 +378,7 @@ pub fn dev_world_id(world_dir: &Path) -> Result<WorldId, ConfigError> {
 /// the map defaults.
 pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError> {
     let file = read_world_file(world_dir)?;
-    let resources = file
+    let mut resources = file
         .as_ref()
         .map(|f| f.resources.clone())
         .unwrap_or_default();
@@ -387,6 +390,24 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
     plugins
         .check()
         .map_err(|e| ConfigError::Invalid(format!("[plugins]: {e}")))?;
+    // R0-5: `[connection]` is checked here and travels with `[resources]` to every load (start and reload, every
+    // child), where its resource rules apply (`crate::hooks::apply_connection`).
+    if resources.connection.is_some() {
+        return Err(ConfigError::Invalid(
+            "[resources] has no `connection` key: the connection hook is configured in [connection]".to_owned(),
+        ));
+    }
+    // `[resources.<r>] idem_keys` / `idem_horizon_h` (contracts P3 revision 4.4): ranges here, names at every load.
+    resources.check_limits().map_err(ConfigError::Invalid)?;
+    let connection = file
+        .as_ref()
+        .map(|f| f.connection.clone())
+        .unwrap_or_default();
+    let plugin_ids: Vec<String> = plugins.plugin.iter().map(|p| p.id.clone()).collect();
+    connection
+        .check(&plugin_ids)
+        .map_err(ConfigError::Invalid)?;
+    resources.connection = Some(connection);
     let front_bind = match file.as_ref().map(|f| f.front.bind.trim()) {
         None | Some("") => None,
         Some(b) => Some(

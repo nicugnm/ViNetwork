@@ -882,8 +882,10 @@ fn check_refuses_bad_manifests_api_versions_capabilities_and_luau() {
     let manifest = std::fs::read_to_string(&manifest_path).unwrap();
     vn(["check".as_ref(), p(&src)]).ok("vn check of the fresh template");
     for (from, to, needle) in [
-        ("api = \"0.1\"", "api = \"0.2\"", "not served by this SDK"),
-        ("api = \"0.1\"", "api = \"one\"", "manifest field"),
+        ("api = \"0.2\"", "api = \"0.3\"", "not served by this SDK"),
+        // A resource built for the previous train (0.1: commands in `vn:mgmt`) is refused too: 0.x minors break.
+        ("api = \"0.2\"", "api = \"0.1\"", "not served by this SDK"),
+        ("api = \"0.2\"", "api = \"one\"", "manifest field"),
         (
             "name = \"acme-neg\"",
             "name = \"Acme-Neg\"",

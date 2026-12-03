@@ -12,7 +12,9 @@
 //! - **forbidden**: removals and renames, reordering, type and signature changes, optional to
 //!   required, appended members on frozen shapes (W06), `@since` edits, narrowed ranges, lowered
 //!   limits and any other contract-tag change. At a breaking train bump (a new major, or a new
-//!   minor while the train is 0.x) items deprecated in the lock may be removed.
+//!   minor while the train is 0.x) items deprecated in the lock may be removed, together with
+//!   what a deprecation covers: the members of a deprecated interface or world and the world
+//!   imports/exports of a deprecated interface.
 //!
 //! Lock files are repository inputs, but a corrupt one must still fail cleanly, so nothing here
 //! panics on input.
@@ -488,7 +490,10 @@ pub fn diff(old: &Lock, api: &Api) -> Report {
 /// Compare two locks.
 pub fn diff_locks(old: &Lock, new: &Lock) -> Report {
     let breaking = is_breaking_bump(old.train.as_deref(), new.train.as_deref());
-    let mut d = Differ { out: Vec::new() };
+    let mut d = Differ {
+        out: Vec::new(),
+        deprecated: deprecated_paths(old),
+    };
     if let (Some(o), Some(n)) = (version(old.train.as_deref()), version(new.train.as_deref()))
         && n < o
     {
@@ -503,7 +508,7 @@ pub fn diff_locks(old: &Lock, new: &Lock) -> Report {
         match new.packages.get(name) {
             None => {
                 let all_unstable = op.items.values().all(|i| i.unstable.is_some());
-                let all_deprecated = op.items.values().all(|i| i.deprecated.is_some());
+                let all_deprecated = op.items.keys().all(|k| d.deprecated.contains(k));
                 let pkg_breaking = if op.framework { breaking } else { false };
                 if all_unstable {
                     d.push(
@@ -604,6 +609,8 @@ struct PkgCtx {
 
 struct Differ {
     out: Vec<Finding>,
+    /// Items the old lock deprecates, directly or by inheritance ([`deprecated_paths`]).
+    deprecated: BTreeSet<String>,
 }
 
 /// The interface or world an item belongs to (`pkg/iface` of `pkg/iface.t`, `pkg/iface#f`).
@@ -614,6 +621,36 @@ fn parent(path: &str) -> Option<&str> {
         path.get(..pkg.len().saturating_add(1).saturating_add(cut))
             .unwrap_or(path),
     )
+}
+
+/// The interface a world import or export names (`vn:api/sim>import:vn:old/cmds` -> `vn:old/cmds`).
+fn world_target(path: &str) -> Option<&str> {
+    let (_, entry) = path.split_once('>')?;
+    entry.split_once(':').map(|(_, iface)| iface)
+}
+
+/// Every item of `lock` that is deprecated: marked `@deprecated` itself, a member of a deprecated interface or world
+/// (its types, functions, methods, imports and exports), or a world import/export of a deprecated interface. A
+/// deprecation covers what the item carries, so a breaking bump may remove a deprecated interface together with its
+/// members and the world entries that name it (ADR-0006 §4.4; the `vn:mgmt/commands` move, revision 4.2 §11).
+fn deprecated_paths(lock: &Lock) -> BTreeSet<String> {
+    let direct: BTreeSet<&str> = lock
+        .packages
+        .values()
+        .flat_map(|p| p.items.iter())
+        .filter(|(_, item)| item.deprecated.is_some())
+        .map(|(path, _)| path.as_str())
+        .collect();
+    lock.packages
+        .values()
+        .flat_map(|p| p.items.keys())
+        .filter(|path| {
+            direct.contains(path.as_str())
+                || parent(path).is_some_and(|p| p != path.as_str() && direct.contains(p))
+                || world_target(path).is_some_and(|t| direct.contains(t))
+        })
+        .cloned()
+        .collect()
 }
 
 const DOC_TAGS: &[&str] = &["cost", "replaced-by", "yields"];
@@ -679,7 +716,7 @@ impl Differ {
                 path,
                 "unstable item removed".into(),
             );
-        } else if ctx.breaking && oi.deprecated.is_some() {
+        } else if ctx.breaking && self.deprecated.contains(path) {
             self.push(
                 Level::Allowed,
                 "removed-at-major",
@@ -687,7 +724,7 @@ impl Differ {
                 "deprecated item removed at a breaking bump".into(),
             );
         } else {
-            let hint = if oi.deprecated.is_some() {
+            let hint = if self.deprecated.contains(path) {
                 "deprecated items are removed only at the next major (ADR-0006 §4.4)"
             } else {
                 "removed or renamed; add a new item and deprecate this one (ADR-0006 §4.3)"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // ViNetwork v0 API: shared types (ADR-0006 rev 4.1 §3a; contracts rev 3 §2.5, §5.3).
 /// Types every side shares. No money or item type exists in any vn:* package (contracts F2, D11).
-package vn:types@0.1.1;
+package vn:types@0.2.0;
 
 /// Ids, time, idempotency keys, leases and receipts. Client-safe: no Space, Cell or layer type (L10).
 @since(version = 0.1.0)

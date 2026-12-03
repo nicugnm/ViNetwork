@@ -110,6 +110,7 @@ export type CallError =
 	| { tag: "invalid-result" }
 	| { tag: "stale-lease" }
 	| { tag: "receipt-rejected" }
+	| { tag: "duplicate" }
 
 -- exports of `acme:shop/catalog` (synchronous, one executor)
 export type CatalogExports = {

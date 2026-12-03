@@ -1,11 +1,11 @@
 {
   "format": 1,
-  "train": "0.1.1",
+  "train": "0.2.0",
   "packages": {
     "vn:api": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
-      "schema_hash": "sha256:b4355980a8899ccf1d3e561d6ec83cf703a1ba0979afbe690dc2c1483b851130",
+      "schema_hash": "sha256:cb097ae5387631a0bb4c44e1eb4c750f0cc421fd712a6df8d337dd45af9a1bc3",
       "items": {
         "vn:api/client": {
           "kind": "world",
@@ -15,13 +15,13 @@
           "kind": "world-export",
           "since": "0.1.0"
         },
-        "vn:api/client>export:vn:mgmt/commands-dispatch": {
-          "kind": "world-export",
-          "since": "0.1.0"
-        },
         "vn:api/client>export:vn:net/client-dispatch": {
           "kind": "world-export",
           "since": "0.1.0"
+        },
+        "vn:api/client>export:vn:runtime/commands-dispatch": {
+          "kind": "world-export",
+          "since": "0.2.0"
         },
         "vn:api/client>export:vn:runtime/lifecycle-dispatch": {
           "kind": "world-export",
@@ -55,13 +55,13 @@
           "kind": "world-import",
           "since": "0.1.0"
         },
-        "vn:api/client>import:vn:mgmt/commands": {
-          "kind": "world-import",
-          "since": "0.1.0"
-        },
         "vn:api/client>import:vn:net/client": {
           "kind": "world-import",
           "since": "0.1.0"
+        },
+        "vn:api/client>import:vn:runtime/commands": {
+          "kind": "world-import",
+          "since": "0.2.0"
         },
         "vn:api/client>import:vn:runtime/config": {
           "kind": "world-import",
@@ -119,10 +119,6 @@
           "kind": "world-export",
           "since": "0.1.0"
         },
-        "vn:api/service>export:vn:mgmt/commands-dispatch": {
-          "kind": "world-export",
-          "since": "0.1.0"
-        },
         "vn:api/service>export:vn:net/server-dispatch": {
           "kind": "world-export",
           "since": "0.1.0"
@@ -130,6 +126,10 @@
         "vn:api/service>export:vn:players/players-dispatch": {
           "kind": "world-export",
           "since": "0.1.0"
+        },
+        "vn:api/service>export:vn:runtime/commands-dispatch": {
+          "kind": "world-export",
+          "since": "0.2.0"
         },
         "vn:api/service>export:vn:runtime/lifecycle-dispatch": {
           "kind": "world-export",
@@ -207,10 +207,6 @@
           "kind": "world-import",
           "unstable": "vn-layers"
         },
-        "vn:api/service>import:vn:mgmt/commands": {
-          "kind": "world-import",
-          "since": "0.1.0"
-        },
         "vn:api/service>import:vn:net/server": {
           "kind": "world-import",
           "since": "0.1.0"
@@ -226,6 +222,10 @@
         "vn:api/service>import:vn:players/sessions": {
           "kind": "world-import",
           "since": "0.1.0"
+        },
+        "vn:api/service>import:vn:runtime/commands": {
+          "kind": "world-import",
+          "since": "0.2.0"
         },
         "vn:api/service>import:vn:runtime/config": {
           "kind": "world-import",
@@ -323,10 +323,6 @@
           "kind": "world-export",
           "since": "0.1.0"
         },
-        "vn:api/sim>export:vn:mgmt/commands-dispatch": {
-          "kind": "world-export",
-          "since": "0.1.0"
-        },
         "vn:api/sim>export:vn:net/server-dispatch": {
           "kind": "world-export",
           "since": "0.1.0"
@@ -334,6 +330,10 @@
         "vn:api/sim>export:vn:players/players-dispatch": {
           "kind": "world-export",
           "since": "0.1.0"
+        },
+        "vn:api/sim>export:vn:runtime/commands-dispatch": {
+          "kind": "world-export",
+          "since": "0.2.0"
         },
         "vn:api/sim>export:vn:runtime/lifecycle-dispatch": {
           "kind": "world-export",
@@ -423,10 +423,6 @@
           "kind": "world-import",
           "unstable": "vn-layers"
         },
-        "vn:api/sim>import:vn:mgmt/commands": {
-          "kind": "world-import",
-          "since": "0.1.0"
-        },
         "vn:api/sim>import:vn:net/server": {
           "kind": "world-import",
           "since": "0.1.0"
@@ -442,6 +438,10 @@
         "vn:api/sim>import:vn:players/sessions": {
           "kind": "world-import",
           "since": "0.1.0"
+        },
+        "vn:api/sim>import:vn:runtime/commands": {
+          "kind": "world-import",
+          "since": "0.2.0"
         },
         "vn:api/sim>import:vn:runtime/config": {
           "kind": "world-import",
@@ -518,7 +518,7 @@
       }
     },
     "vn:client": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:68a4a1ab8b9e90dc0edcb7d1839835d79621abde8f25e16057a46b6158bf1d69",
       "items": {
@@ -601,7 +601,7 @@
       }
     },
     "vn:connect": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:777786a8eeeae65582f98862bb80b34f777762d2e22550a5670909df79dfcc05",
       "items": {
@@ -824,7 +824,7 @@
       }
     },
     "vn:diag": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:19a9f04452e53788152416d1d74b7479c8116c94e35a90d1454ac2f15ce41764",
       "items": {
@@ -892,7 +892,7 @@
       }
     },
     "vn:entities": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:45690ee90b3c1632eb0f8292dbcb09aece9ca4369382b9ad43a917580d7af7d7",
       "items": {
@@ -1711,7 +1711,7 @@
       }
     },
     "vn:events": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:9ef34b0f8f5c4f02cfe4b486e8414946cc65c22af4c36348959ef8b497c5188a",
       "items": {
@@ -1846,7 +1846,7 @@
       }
     },
     "vn:http": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:30bede16a6989aa31ca7577923e946a07e472a90a90ed996e7edb19785fab72a",
       "items": {
@@ -2033,7 +2033,7 @@
       }
     },
     "vn:instances": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:b11dae233d1c46e377363414b56f9aaa4b3004f26fdda463de7686ea15a7e7e5",
       "items": {
@@ -2226,7 +2226,7 @@
       }
     },
     "vn:kv": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:5c17e2b5987816b1597d5a79a189324f2ddfaec11395c897543633c3f687b0c7",
       "items": {
@@ -2478,7 +2478,7 @@
       }
     },
     "vn:leases": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:7fd05e142a334b9fd972ba6b2710e218fe17523d4be67f83ff40365df7b852ea",
       "items": {
@@ -2647,7 +2647,7 @@
       }
     },
     "vn:links": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:4976dc191ba23761aaabef67fe3e464a2d53b8aa0a8646d25d44e126ca923b06",
       "items": {
@@ -2931,115 +2931,8 @@
         }
       }
     },
-    "vn:mgmt": {
-      "version": "0.1.1",
-      "framework": true,
-      "schema_hash": "sha256:7d0f19b47a63e00ae5e80af207beaf8e962e6fcaee2892e5af89d13b336515c7",
-      "items": {
-        "vn:mgmt/commands": {
-          "kind": "interface",
-          "since": "0.1.0",
-          "deprecated": "0.1.1",
-          "tags": {
-            "replaced-by": "replaced-by=vn:runtime/commands"
-          }
-        },
-        "vn:mgmt/commands#register": {
-          "kind": "function",
-          "since": "0.1.0",
-          "tags": {
-            "handler": "handler=fn:commands-dispatch.on-command"
-          },
-          "members": [
-            {
-              "name": "name",
-              "ty": "vn:mgmt/commands.command-name"
-            },
-            {
-              "name": "opts",
-              "ty": "vn:mgmt/commands.command-opts"
-            },
-            {
-              "name": "fn",
-              "ty": "vn:types/core.handler"
-            }
-          ],
-          "result": "own<vn:types/core.subscription>"
-        },
-        "vn:mgmt/commands-dispatch": {
-          "kind": "interface",
-          "since": "0.1.0",
-          "deprecated": "0.1.1",
-          "tags": {
-            "replaced-by": "replaced-by=vn:runtime/commands-dispatch"
-          }
-        },
-        "vn:mgmt/commands-dispatch#on-command": {
-          "kind": "function",
-          "since": "0.1.0",
-          "members": [
-            {
-              "name": "inv",
-              "ty": "vn:mgmt/commands-dispatch.invocation"
-            }
-          ]
-        },
-        "vn:mgmt/commands-dispatch.invocation": {
-          "kind": "record",
-          "since": "0.1.0",
-          "members": [
-            {
-              "name": "player",
-              "ty": "option<vn:types/core.player-id>"
-            },
-            {
-              "name": "args",
-              "ty": "list<string>",
-              "tags": {
-                "max-len": "max-len=16"
-              }
-            }
-          ]
-        },
-        "vn:mgmt/commands.command-name": {
-          "kind": "type",
-          "since": "0.1.0",
-          "tags": {
-            "max-len": "max-len=32"
-          },
-          "target": "string"
-        },
-        "vn:mgmt/commands.command-opts": {
-          "kind": "record",
-          "since": "0.1.0",
-          "tags": {
-            "options": "options"
-          },
-          "members": [
-            {
-              "name": "permission",
-              "ty": "option<string>",
-              "tags": {
-                "max-len": "max-len=64"
-              }
-            },
-            {
-              "name": "help",
-              "ty": "option<string>",
-              "tags": {
-                "max-len": "max-len=256"
-              }
-            },
-            {
-              "name": "console",
-              "ty": "option<bool>"
-            }
-          ]
-        }
-      }
-    },
     "vn:net": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:273570d9fece0a500fdad6886300bb13318e10202acc0db10fa74852849611f8",
       "items": {
@@ -3303,7 +3196,7 @@
       }
     },
     "vn:players": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:14e65347074497829645e6cf07badccfb822e0e7bd12c3943b00bcbb894f0de5",
       "items": {
@@ -3576,17 +3469,17 @@
       }
     },
     "vn:runtime": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
-      "schema_hash": "sha256:2f9752b5642832825530ef60dea45d9e6fdf129f786b8f2e601d87a11dc78e86",
+      "schema_hash": "sha256:1e47e3909ae3967da3d91a8cf32e905b3ddf8e749ab85b1ad0ec1f1e88cd3413",
       "items": {
         "vn:runtime/commands": {
           "kind": "interface",
-          "unstable": "vn-runtime-commands"
+          "since": "0.2.0"
         },
         "vn:runtime/commands#register": {
           "kind": "function",
-          "unstable": "vn-runtime-commands",
+          "since": "0.2.0",
           "tags": {
             "handler": "handler=fn:commands-dispatch.on-command"
           },
@@ -3608,11 +3501,11 @@
         },
         "vn:runtime/commands-dispatch": {
           "kind": "interface",
-          "unstable": "vn-runtime-commands"
+          "since": "0.2.0"
         },
         "vn:runtime/commands-dispatch#on-command": {
           "kind": "function",
-          "unstable": "vn-runtime-commands",
+          "since": "0.2.0",
           "members": [
             {
               "name": "inv",
@@ -3622,7 +3515,7 @@
         },
         "vn:runtime/commands-dispatch.invocation": {
           "kind": "record",
-          "unstable": "vn-runtime-commands",
+          "since": "0.2.0",
           "members": [
             {
               "name": "player",
@@ -3639,7 +3532,7 @@
         },
         "vn:runtime/commands.command-name": {
           "kind": "type",
-          "unstable": "vn-runtime-commands",
+          "since": "0.2.0",
           "tags": {
             "max-len": "max-len=32"
           },
@@ -3647,7 +3540,7 @@
         },
         "vn:runtime/commands.command-opts": {
           "kind": "record",
-          "unstable": "vn-runtime-commands",
+          "since": "0.2.0",
           "tags": {
             "options": "options"
           },
@@ -3994,9 +3887,9 @@
       }
     },
     "vn:services": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
-      "schema_hash": "sha256:b9fc74d7e1e1e6b89b2fd2c2ab427cf4642c81f73cd7abc0d130ca10059da511",
+      "schema_hash": "sha256:bcc7288857a2e28adef5201065b988090faae51eea42912b6616e581c93608cb",
       "items": {
         "vn:services/call": {
           "kind": "interface",
@@ -4032,6 +3925,9 @@
             },
             {
               "name": "receipt-rejected"
+            },
+            {
+              "name": "duplicate"
             }
           ]
         },
@@ -4323,7 +4219,7 @@
       }
     },
     "vn:spatial": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:9efb1e37fbd2e646e159587c5f997f89f21e780013b2322ea45fd82c4dd05acc",
       "items": {
@@ -4634,7 +4530,7 @@
       }
     },
     "vn:state": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:cd70546479755f91d2720f20f3031de092bea04ed3c11e5c37ca14b258ac0579",
       "items": {
@@ -4961,7 +4857,7 @@
       }
     },
     "vn:timers": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:4ae641ed977d9c2a4b23c8e97f569b23a62cf168ffe65beb7a94a673b8afa078",
       "items": {
@@ -5165,7 +5061,7 @@
       }
     },
     "vn:types": {
-      "version": "0.1.1",
+      "version": "0.2.0",
       "framework": true,
       "schema_hash": "sha256:4ecf4ee954339fd03dbc7c17c77c6538e4bb68a06521bf7e9249b3d93dd77e1c",
       "items": {

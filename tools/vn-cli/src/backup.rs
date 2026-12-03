@@ -11,10 +11,12 @@
 //!   server writes plaintext archives only and refuses `--secrets`; a world whose vn-mgmt does not serve `backup`
 //!   is reported as TODO(M2), exit 3.
 //! - `vn restore` checks its preconditions (the archive is a regular file, the world is **stopped**, the world
-//!   directory has its `world.toml`, and its `data/` is fresh: nothing but empty directories and `data/backups/`),
-//!   then runs `vn-server restore`, found like `vn dev` finds it (`--server-bin`, `$VN_SERVER_BIN`, next to `vn`,
-//!   `$PATH`). `--from-live` (ADR-0008 §D6: an old data directory whose marks also count) is checked and then
-//!   reported as TODO(M2): `vn-server restore` does not take old data directories yet.
+//!   directory has its `world.toml` or is a dev world with its `dev-world.id`, restored with `--profile dev`
+//!   (W6code-18), and its `data/` is fresh: nothing but empty directories and `data/backups/`, unless it holds an
+//!   incomplete restore, which `vn-server restore` clears and redoes), then runs `vn-server restore`, found like
+//!   `vn dev` finds it (`--server-bin`, `$VN_SERVER_BIN`, next to `vn`, `$PATH`). `--from-live` (ADR-0008 §D6: an
+//!   old data directory whose marks also count) is checked and then reported as TODO(M2): `vn-server restore` does
+//!   not take old data directories yet.
 
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
@@ -180,12 +182,21 @@ pub struct RestoreOptions {
     pub from_live: Option<PathBuf>,
     /// Profile passed to `vn-server restore` (default: the world's).
     pub profile: Option<String>,
+    /// `--trust-key` values passed to `vn-server restore` (hex public keys or files; W6secu-15).
+    pub trust_keys: Vec<String>,
+    /// `--force-older` passed to `vn-server restore` (W6secu-15).
+    pub force_older: bool,
     /// Explicit `vn-server` binary (else `$VN_SERVER_BIN`, next to `vn`, `$PATH`).
     pub server_bin: Option<PathBuf>,
 }
 
 /// Entries of `data/` that may hold files at restore time: the archives themselves.
 const RESTORE_KEEPS: &str = "backups";
+/// The marker `vn-server restore` keeps in `data/` until a restore completed (W6code-4; vn-server's
+/// `backup::MARKER_FILE`): the world does not start while it is there.
+const RESTORE_MARKER: &str = "RESTORE_INCOMPLETE";
+/// The WorldId file of a dev world without `world.toml` (vn-server's `config::DEV_WORLD_FILE`).
+const DEV_WORLD_FILE: &str = "dev-world.id";
 
 /// The first entry that makes `<world>/data` not fresh: anything but empty directories and `data/backups/` (what
 /// `vn world init` creates, plus the archives). A missing `data/` is fresh.
@@ -233,6 +244,27 @@ pub fn restore_server_args(world: &Path, from: &Path, profile: Option<&str>) -> 
     a
 }
 
+/// [`restore_server_args`] with the archive-trust flags (W6secu-15): one `--trust-key <value>` per key, in order, and
+/// `--force-older`.
+#[must_use]
+pub fn restore_server_args_with(
+    world: &Path,
+    from: &Path,
+    profile: Option<&str>,
+    trust_keys: &[String],
+    force_older: bool,
+) -> Vec<OsString> {
+    let mut a = restore_server_args(world, from, profile);
+    for k in trust_keys {
+        a.push("--trust-key".into());
+        a.push(k.into());
+    }
+    if force_older {
+        a.push("--force-older".into());
+    }
+    a
+}
+
 /// `vn restore`: preconditions, then `vn-server restore`.
 pub fn restore(o: &RestoreOptions) -> Result<String, BackupError> {
     let Some(from) = &o.from else {
@@ -270,16 +302,28 @@ pub fn restore(o: &RestoreOptions) -> Result<String, BackupError> {
             l.display()
         )));
     }
-    if !o.world.join(crate::world::CONFIG_FILE).is_file() {
+    // W6code-18: a world made by `vn world init` has its world.toml; a dev world that `vn-server run --profile dev`
+    // (or `vn dev`) created has none, only its WorldId file, and is restored with the dev profile.
+    let has_config = o.world.join(crate::world::CONFIG_FILE).is_file();
+    let dev_world = !has_config && o.world.join(DEV_WORLD_FILE).is_file();
+    if !has_config && !dev_world {
         return Err(BackupError::Usage(format!(
-            "vn restore: {} is not a world directory (no {})",
+            "vn restore: {} is not a world directory (no {} and no {DEV_WORLD_FILE})",
             o.world.display(),
             crate::world::CONFIG_FILE
         )));
     }
+    let profile = match (&o.profile, dev_world) {
+        (Some(p), _) => Some(p.as_str()),
+        (None, true) => Some("dev"),
+        (None, false) => None,
+    };
     let data = o.world.join("data");
+    // An incomplete restore (its marker in data/) is cleared and redone by vn-server restore itself (W6code-4).
+    let resuming = data.join(RESTORE_MARKER).exists();
     match first_stale_entry(&data) {
         Ok(None) => {}
+        Ok(Some(_)) if resuming => {}
         Ok(Some(p)) => {
             return Err(BackupError::Usage(format!(
                 "vn restore: {} is not fresh ({} exists): restore runs into fresh data directories (ADR-0008 §D6). \
@@ -314,18 +358,14 @@ pub fn restore(o: &RestoreOptions) -> Result<String, BackupError> {
                 .join(", ")
         )));
     };
-    run_server_restore(&bin, &o.world, from, o.profile.as_deref())
+    let args = restore_server_args_with(&o.world, from, profile, &o.trust_keys, o.force_older);
+    run_server_restore(&bin, &args)
 }
 
-/// Runs `bin restore ...`: its log goes to our stderr, its summary line (stdout) is returned.
-fn run_server_restore(
-    bin: &Path,
-    world: &Path,
-    from: &Path,
-    profile: Option<&str>,
-) -> Result<String, BackupError> {
+/// Runs `bin` with `args` (`restore ...`): its log goes to our stderr, its summary line (stdout) is returned.
+fn run_server_restore(bin: &Path, args: &[OsString]) -> Result<String, BackupError> {
     let out = Command::new(bin)
-        .args(restore_server_args(world, from, profile))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -346,8 +386,8 @@ fn run_server_restore(
             bin.display()
         ))),
         code => Err(BackupError::Failed(format!(
-            "vn restore: {} restore failed ({}; its message is above). The data directory may hold a partial \
-             restore: move it aside before retrying",
+            "vn restore: {} restore failed ({}; its message is above). The world does not start until a restore \
+             completes (data/{RESTORE_MARKER}): run vn restore again (it clears the partial restore and starts over)",
             bin.display(),
             code.map_or_else(|| format!("{}", out.status), |c| format!("exit code {c}"))
         ))),
@@ -470,6 +510,8 @@ mod tests {
             socket: live.path.clone(),
             from_live: None,
             profile: None,
+            trust_keys: Vec::new(),
+            force_older: false,
             server_bin: Some(bin),
         };
         assert!(matches!(restore(&o), Err(BackupError::Usage(m)) if m.contains("stopped world")));
@@ -506,6 +548,8 @@ mod tests {
             socket: tmp.path().join("gone.sock"),
             from_live: None,
             profile: None,
+            trust_keys: Vec::new(),
+            force_older: false,
             server_bin: Some(bin),
         };
         assert!(
@@ -535,6 +579,8 @@ mod tests {
             socket: tmp.path().join("gone.sock"),
             from_live: None,
             profile: Some("dev".into()),
+            trust_keys: Vec::new(),
+            force_older: false,
             server_bin: Some(bin.clone()),
         };
         assert_eq!(
@@ -565,6 +611,85 @@ mod tests {
         assert!(matches!(restore(&o1), Err(BackupError::Failed(m)) if m.contains("exit code 1")));
     }
 
+    /// G3 follow-up (W6secu-15): `--trust-key` (each, in order) and `--force-older` reach `vn-server restore`.
+    #[cfg(unix)]
+    #[test]
+    fn restore_passes_trust_keys_and_force_older_to_vn_server() {
+        let (tmp, world, archive) = stopped_world();
+        let bin = fake_server(tmp.path(), 0, "restored: 1 cells");
+        let key = "ab".repeat(32);
+        let o = RestoreOptions {
+            from: Some(archive.clone()),
+            world: world.clone(),
+            socket: tmp.path().join("gone.sock"),
+            from_live: None,
+            profile: Some("dev".into()),
+            trust_keys: vec![key.clone(), "/keys/old.pub".into()],
+            force_older: true,
+            server_bin: Some(bin),
+        };
+        assert_eq!(restore(&o), Ok("restored: 1 cells".to_owned()));
+        let args = std::fs::read_to_string(tmp.path().join("args")).unwrap();
+        let mut want: Vec<String> = restore_server_args(&world, &archive, Some("dev"))
+            .into_iter()
+            .map(|s| s.into_string().unwrap())
+            .collect();
+        want.extend([
+            "--trust-key".to_owned(),
+            key,
+            "--trust-key".to_owned(),
+            "/keys/old.pub".to_owned(),
+            "--force-older".to_owned(),
+        ]);
+        assert_eq!(args.lines().collect::<Vec<_>>(), want);
+    }
+
+    /// W6code-18 regression: `vn restore` refused a dev world without `world.toml` (one `vn-server run --profile dev`
+    /// made), although `vn backup` serves it and `vn-server restore --profile dev` restores it. It now runs
+    /// `vn-server restore --profile dev` for it; a directory that is neither kind of world is still refused. W6code-4:
+    /// a data directory holding an incomplete restore is handed to `vn-server restore`, which clears and redoes it.
+    #[cfg(unix)]
+    #[test]
+    fn restore_takes_a_dev_world_without_world_toml_and_resumes_an_incomplete_restore() {
+        let tmp = crate::admin::tests::live::short_tempdir();
+        let world = tmp.path().join("w");
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join(DEV_WORLD_FILE), "00000000000000aa\n").unwrap();
+        let archive = tmp.path().join("b.vnbak");
+        std::fs::write(&archive, b"x").unwrap();
+        let bin = fake_server(tmp.path(), 0, "restored: 1 cells");
+        let o = RestoreOptions {
+            from: Some(archive.clone()),
+            world: world.clone(),
+            socket: tmp.path().join("gone.sock"),
+            from_live: None,
+            profile: None,
+            trust_keys: Vec::new(),
+            force_older: false,
+            server_bin: Some(bin),
+        };
+        assert_eq!(restore(&o), Ok("restored: 1 cells".to_owned()));
+        let args = std::fs::read_to_string(tmp.path().join("args")).unwrap();
+        let want: Vec<String> = restore_server_args(&world, &archive, Some("dev"))
+            .into_iter()
+            .map(|s| s.into_string().unwrap())
+            .collect();
+        assert_eq!(args.lines().collect::<Vec<_>>(), want);
+        // A partial restore in data/: not "not fresh", vn-server redoes it.
+        std::fs::create_dir_all(world.join("data/store")).unwrap();
+        std::fs::write(world.join("data/store/p00.redb"), b"partial").unwrap();
+        std::fs::write(world.join("data").join(RESTORE_MARKER), b"{}").unwrap();
+        assert!(restore(&o).is_ok());
+        // Without the marker the same data directory is not fresh.
+        std::fs::remove_file(world.join("data").join(RESTORE_MARKER)).unwrap();
+        assert!(matches!(restore(&o), Err(BackupError::Usage(m)) if m.contains("not fresh")));
+        // Neither world.toml nor a dev world's id: not a world directory.
+        std::fs::remove_file(world.join(DEV_WORLD_FILE)).unwrap();
+        assert!(
+            matches!(restore(&o), Err(BackupError::Usage(m)) if m.contains("not a world directory"))
+        );
+    }
+
     #[test]
     fn restore_without_a_vn_server_binary_is_a_clear_failure() {
         let tmp = tempfile::tempdir().unwrap();
@@ -579,6 +704,8 @@ mod tests {
             socket: tmp.path().join("gone.sock"),
             from_live: None,
             profile: None,
+            trust_keys: Vec::new(),
+            force_older: false,
             server_bin: Some(tmp.path().join("no-such-vn-server")),
         };
         assert!(

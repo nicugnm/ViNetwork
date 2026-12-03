@@ -350,12 +350,13 @@ impl EventSchema {
             attest: None,
         })
     }
-    /// Marks the event `@vn attest audience=<a>` (≤768 B, ADR-0006 lint).
+    /// Marks the event `@vn attest audience=<a>` (≤512 B, ADR-0006 revision 4.3 lint: the attested record a receipt
+    /// digests is carried in an envelope of ≤1,024 B).
     pub fn with_attest(mut self, audience: &str) -> Result<Self, SchemaError> {
-        if !self.dir.from_client() || self.max_bytes > 768 {
+        if !self.dir.from_client() || self.max_bytes > 512 {
             return Err(SchemaError {
                 schema: self.name,
-                reason: "attest needs a client->* event of at most 768 bytes".into(),
+                reason: "attest needs a client->* event of at most 512 bytes".into(),
             });
         }
         self.attest = Some(audience.to_owned());
@@ -430,9 +431,165 @@ pub fn events_compat(old: &[EventSchema], new: &[EventSchema]) -> Compat {
     result
 }
 
+// ------------------------------------------------------------------------------------------- the package rule
+
+/// The resource a WIT package belongs to by the **package rule** (contracts revision 4.4 P6, ADR-0006 revision 4.3):
+/// package `<ns>:<name>` is resource `<ns>-<name>`. `None` for anything else (a version suffix, a missing or
+/// repeated `:`, empty parts, or a name that is no valid ResourceId).
+pub fn package_name_resource(package: &str) -> Option<vn_types::ResourceId> {
+    if package.contains('@') || package.contains('/') {
+        return None;
+    }
+    let (ns, name) = package.split_once(':')?;
+    if ns.is_empty() || name.is_empty() || name.contains(':') {
+        return None;
+    }
+    vn_types::ResourceId::new(&format!("{ns}-{name}")).ok()
+}
+
+/// The resource a schema id `<ns>:<name>/<path>` belongs to by the package rule (the one helper the world loader,
+/// the gateway registry, the services runtime and the receipt verifiers use). `None` if the id has no package part,
+/// an empty path or a version suffix.
+pub fn package_resource(schema_id: &str) -> Option<vn_types::ResourceId> {
+    let (package, path) = schema_id.split_once('/')?;
+    if path.is_empty() || path.contains('@') {
+        return None;
+    }
+    package_name_resource(package)
+}
+
+/// A declaration that breaks the package rule.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("resource {resource}: {reason}")]
+pub struct PackageError {
+    /// The refused resource.
+    pub resource: vn_types::ResourceId,
+    /// Why.
+    pub reason: String,
+}
+
+/// The package rule for one net-event schema id declared by `resource`: `<ns>:<name>/<interface>.<item>` with
+/// `<ns>-<name>` = `resource` and no `@version`.
+pub fn check_event_id(resource: &vn_types::ResourceId, id: &str) -> Result<(), PackageError> {
+    let bad = |why: &str| PackageError {
+        resource: resource.clone(),
+        reason: format!("event {id:?}: {why}"),
+    };
+    let path = id.split_once('/').map(|(_, p)| p).unwrap_or_default();
+    let well_formed = path
+        .split_once('.')
+        .is_some_and(|(i, item)| !i.is_empty() && !item.is_empty() && !item.contains('/'));
+    if !well_formed {
+        return Err(bad("not <ns>:<name>/<interface>.<item>"));
+    }
+    match package_resource(id) {
+        Some(r) if &r == resource => Ok(()),
+        Some(r) => Err(bad(&format!(
+            "declared outside the resource's own package (it belongs to {r})"
+        ))),
+        None => Err(bad("no valid package (or a version suffix)")),
+    }
+}
+
+/// The package rule over a whole world (contracts revision 4.4 P6, fix-plan R0-1 (a)): every event id each resource
+/// declares lies in its own package, and no id occurs twice in the world. Returns the first offending resource (the
+/// later declarer of a duplicate). The caller refuses that resource (production: start or reload refused).
+pub fn check_world_events<'a, I, E>(world: I) -> Result<(), PackageError>
+where
+    I: IntoIterator<Item = (&'a vn_types::ResourceId, E)>,
+    E: IntoIterator<Item = &'a str>,
+{
+    let mut seen: std::collections::BTreeMap<&'a str, &'a vn_types::ResourceId> =
+        std::collections::BTreeMap::new();
+    for (resource, ids) in world {
+        for id in ids {
+            check_event_id(resource, id)?;
+            if let Some(first) = seen.insert(id, resource) {
+                return Err(PackageError {
+                    resource: resource.clone(),
+                    reason: format!("event {id:?} is also declared by {first}"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The package rule for a bundle's `schema.json` (`vn-schema/1`): its own `package` must be the resource's package.
+/// (`vn_idl_ir::bundle::SchemaFile::parse` already refuses a fragment with any other own package.) Read as plain JSON
+/// so this crate needs no IR dependency; malformed files are left to the IR parser, which refuses them.
+pub fn check_schema_json_package(
+    resource: &vn_types::ResourceId,
+    json: &[u8],
+) -> Result<(), PackageError> {
+    let bad = |why: String| PackageError {
+        resource: resource.clone(),
+        reason: format!("schema.json: {why}"),
+    };
+    let v: serde_json::Value =
+        serde_json::from_slice(json).map_err(|e| bad(format!("not JSON: {e}")))?;
+    let package = v
+        .get("package")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| bad("no package".into()))?;
+    match package_name_resource(package) {
+        Some(r) if &r == resource => Ok(()),
+        _ => Err(bad(format!(
+            "package {package:?} is not the resource's own package"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R0-1 (a) (W6secu-3): the package rule. A resource's ids lie in its own package; a look-alike id in another
+    /// resource's package, a versioned id, a malformed id and an id declared twice in the world are refused.
+    #[test]
+    fn the_package_rule_names_the_declaring_resource() {
+        let r = |s: &str| vn_types::ResourceId::new(s).unwrap();
+        assert_eq!(
+            package_resource("test:prim/types.deposit"),
+            Some(r("test-prim"))
+        );
+        assert_eq!(
+            package_resource("example:freeroam-luau/types.chat-say"),
+            Some(r("example-freeroam-luau"))
+        );
+        assert_eq!(package_resource("test:prim/vault"), Some(r("test-prim")));
+        for bad in [
+            "test:prim@0.1.0/types.deposit",
+            "test/types.deposit",
+            "test:prim",
+            "test:prim/",
+            ":prim/t.e",
+            "test:/t.e",
+            "a:b:c/t.e",
+            "Test:prim/t.e",
+        ] {
+            assert_eq!(package_resource(bad), None, "{bad}");
+        }
+        let prim = r("test-prim");
+        let thief = r("test-thief");
+        assert!(check_event_id(&prim, "test:prim/types.deposit").is_ok());
+        assert!(check_event_id(&thief, "test:prim/types.deposit").is_err());
+        assert!(check_event_id(&prim, "test:prim/types").is_err());
+        assert!(check_event_id(&prim, "test:prim@0.1.0/types.deposit").is_err());
+        // World level: the thief declaring an id in test-prim's package is refused, and so is a second declaration.
+        let ok: Vec<&str> = vec!["test:prim/types.deposit"];
+        let theirs: Vec<&str> = vec!["test:thief/types.deposit"];
+        assert!(check_world_events([(&prim, ok.clone()), (&thief, theirs.clone())]).is_ok());
+        let stolen: Vec<&str> = vec!["test:prim/types.deposit"];
+        let e = check_world_events([(&prim, ok.clone()), (&thief, stolen)]).unwrap_err();
+        assert_eq!(e.resource, thief);
+        let twice: Vec<&str> = vec!["test:prim/types.deposit", "test:prim/types.deposit"];
+        assert!(check_world_events([(&prim, twice)]).is_err());
+        // schema.json names its own package.
+        assert!(check_schema_json_package(&prim, br#"{"package":"test:prim"}"#).is_ok());
+        assert!(check_schema_json_package(&thief, br#"{"package":"test:prim"}"#).is_err());
+        assert!(check_schema_json_package(&prim, br#"{"package":"test:prim@0.1.0"}"#).is_err());
+    }
 
     fn buy() -> RecordSchema {
         RecordSchema::new(

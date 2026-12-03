@@ -545,6 +545,130 @@ fn changelog_lists_allowed_changes() {
     );
 }
 
+/// An interface deprecated in train 0.1.1 (`vn:old/cmds`, imported by a world) whose replacement
+/// (`vn:demo/cmds`) is unstable until the train moves on: the shape of the `vn:mgmt/commands` ->
+/// `vn:runtime/commands` move (ADR-0006 revision 4.2 §11). `{deprecated}` is the deprecation gate.
+const MOVE_OLD_PKG: &str = r#"
+package vn:old@0.1.1;
+
+/// @vn replaced-by=vn:demo/cmds
+@since(version = 0.1.0)
+{deprecated}
+interface cmds {
+  @since(version = 0.1.0)
+  record inv {
+    n: u32,
+  }
+
+  @since(version = 0.1.0)
+  run: func(i: inv);
+}
+"#;
+
+const MOVE_OLD_DEMO: &str = r#"
+package vn:demo@0.1.1;
+
+@unstable(feature = vn-demo-cmds)
+interface cmds {
+  @unstable(feature = vn-demo-cmds)
+  record inv {
+    n: u32,
+  }
+
+  @unstable(feature = vn-demo-cmds)
+  run: func(i: inv);
+}
+
+@since(version = 0.1.0)
+world sim {
+  @since(version = 0.1.0)
+  import vn:old/cmds@0.1.1;
+}
+"#;
+
+/// The train after the move: `vn:old` is gone, `vn:demo/cmds` is stable and imported instead.
+const MOVE_NEW_DEMO: &str = r#"
+package vn:demo@{train};
+
+@since(version = {train})
+interface cmds {
+  @since(version = {train})
+  record inv {
+    n: u32,
+  }
+
+  @since(version = {train})
+  run: func(i: inv);
+}
+
+@since(version = 0.1.0)
+world sim {
+  @since(version = {train})
+  import cmds;
+}
+"#;
+
+fn run_move(deprecated: bool, train: &str) -> Report {
+    let gate = if deprecated {
+        "@deprecated(version = 0.1.1)"
+    } else {
+        ""
+    };
+    let old_pkg = MOVE_OLD_PKG.replace("{deprecated}", gate);
+    let old = common::sources(&[("old.wit", &old_pkg), ("demo.wit", MOVE_OLD_DEMO)])
+        .unwrap_or_else(|e| panic!("old: {e}"));
+    let old = Lock::from_json(&Lock::build(&old.api, None).to_json().unwrap()).unwrap();
+    let new = MOVE_NEW_DEMO.replace("{train}", train);
+    let new = common::sources(&[("demo.wit", &new)]).unwrap_or_else(|e| panic!("new: {e}\n{new}"));
+    diff(&old, &new.api)
+}
+
+/// A deprecation covers what the item carries: at a breaking bump a deprecated interface leaves with its members
+/// (which carry no gate of their own) and the world imports that name it. Before the fix the package removal and
+/// the world import were `forbidden[removed]`, so a deprecated, world-imported interface could never be removed.
+#[test]
+fn a_deprecated_interface_leaves_with_its_members_and_world_entries_at_a_breaking_bump() {
+    let r = run_move(true, "0.2.0");
+    assert!(r.breaking_bump, "0.1.1 -> 0.2.0 is breaking while 0.x");
+    assert!(!r.has_forbidden(), "{}", show(&r));
+    let removed: Vec<&str> = r
+        .with_code("removed-at-major")
+        .iter()
+        .map(|f| f.item.as_str())
+        .collect();
+    assert_eq!(
+        removed,
+        ["vn:demo/sim>import:vn:old/cmds", "vn:old"],
+        "{}",
+        show(&r)
+    );
+    assert!(
+        !r.with_code("stabilized").is_empty() && !r.with_code("added").is_empty(),
+        "{}",
+        show(&r)
+    );
+}
+
+/// The inheritance does not loosen the gate: without a breaking bump, or without the deprecation, the same removal is
+/// still forbidden.
+#[test]
+fn removing_a_world_imported_interface_still_needs_its_deprecation_and_a_breaking_bump() {
+    for (deprecated, train) in [(true, "0.1.2"), (false, "0.2.0")] {
+        let r = run_move(deprecated, train);
+        let forbidden: Vec<(&str, &str)> =
+            r.forbidden().map(|f| (f.code, f.item.as_str())).collect();
+        assert_eq!(
+            forbidden,
+            [
+                ("removed", "vn:demo/sim>import:vn:old/cmds"),
+                ("removed", "vn:old")
+            ],
+            "deprecated={deprecated} train={train}:\n{}",
+            show(&r)
+        );
+    }
+}
+
 #[test]
 fn sdk_api_is_compatible_with_its_lock() {
     let old = Lock::read(&common::sdk_api_dir().join("api.lock.json")).unwrap();

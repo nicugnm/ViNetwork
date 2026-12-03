@@ -182,6 +182,7 @@ pub fn sample_receipt(gateway: NodeId, session: SessionId, player: PlayerId) -> 
         gateway,
         session,
         player,
+        resource: resource("shop"),
         event_type: text("shop:buy"),
         audience: text("plugin:db/orders"),
         payload_digest: Digest32([3; 32]),
@@ -499,6 +500,7 @@ pub fn sample_messages() -> Vec<BusMessage> {
                 epoch: AuthorityEpoch::new(5),
                 to: cell2,
                 link: sample_signed_offer(42, token, cell2),
+                commit: Some(sig(0x5c)),
             },
         }
         .into(),
@@ -525,8 +527,24 @@ pub fn sample_messages() -> Vec<BusMessage> {
                     cell: cell1,
                     entity: eid(43),
                     state: LiveState::Passed {
-                        offer: sample_signed_offer(43, sample_token(2, 7), cell1),
+                        link: {
+                            let o = sample_signed_offer(43, sample_token(2, 7), cell1);
+                            vn_repl::authority::CommittedLink {
+                                header: o.header,
+                                signer: o.signer,
+                                commit: o.signature,
+                            }
+                        },
                         lineage: bvec(vec![sample_signed_offer(43, sample_token(2, 7), cell1)]),
+                    },
+                },
+                LiveReport {
+                    cell: cell1,
+                    entity: eid(44),
+                    state: LiveState::Arriving {
+                        offer: sample_signed_offer(44, sample_token(2, 7), cell1),
+                        record: sample_record(44, 5),
+                        lineage: bvec(vec![sample_signed_offer(44, sample_token(2, 7), cell1)]),
                     },
                 },
             ]),
@@ -534,25 +552,69 @@ pub fn sample_messages() -> Vec<BusMessage> {
         .into(),
         AuthorityEscalate {
             offer: sample_signed_offer(42, token, cell2),
+            side: EscalateSide::Source,
         }
         .into(),
         SweepResult {
             cell: token,
+            seq: 3,
             actions: bvec(vec![
                 SweepAction::Activate {
                     record: Box::new(sample_record(50, 7)),
                     resolve: sample_resolve(),
                     ack_to: bvec(vec![cell2]),
+                    was: ReportedState::ABSENT,
                 },
                 SweepAction::Drop {
                     entity: eid(51),
                     upto: AuthorityEpoch::new(3),
+                    cancel: true,
+                    was: ReportedState {
+                        kind: ReportedKind::Offering,
+                        epoch: AuthorityEpoch::new(3),
+                        attempt: 2,
+                    },
                 },
                 SweepAction::ReleaseCopy {
                     entity: eid(52),
                     upto: AuthorityEpoch::new(3),
+                    was: ReportedState::ABSENT,
+                },
+                SweepAction::Discard {
+                    entity: eid(53),
+                    attempt: 4,
+                    was: ReportedState {
+                        kind: ReportedKind::Arriving,
+                        epoch: AuthorityEpoch::new(4),
+                        attempt: 4,
+                    },
                 },
             ]),
+        }
+        .into(),
+        SweepAck {
+            cell: token,
+            seq: 3,
+            nacks: bvec(vec![LiveReport {
+                cell: token.cell,
+                entity: eid(42),
+                state: LiveState::Active {
+                    epoch: AuthorityEpoch::new(4),
+                    inbound: InboundLink::Fresh,
+                    record: sample_record(42, 4),
+                    lineage: Lineage::empty(),
+                },
+            }]),
+        }
+        .into(),
+        AuthorityRelay {
+            cell: token,
+            entity: eid(42),
+            epoch: AuthorityEpoch::new(4),
+            attempt: 2,
+            verdict: RelayVerdict::Commit {
+                commit: sample_signed_offer(42, token, cell2).signature,
+            },
         }
         .into(),
         ForwardedOwner {
@@ -764,11 +826,31 @@ pub fn sample_messages() -> Vec<BusMessage> {
             batch: Some(sample_batch(token)),
         }
         .into(),
-        CheckpointLatest { cell: cell1 }.into(),
+        CheckpointLatest {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
+            fenced: true,
+        }
+        .into(),
         CheckpointLatestResult {
             cell: cell1,
             floor: Some(LeaseEpoch::new(2)),
             batch: Some(sample_batch(token)),
+        }
+        .into(),
+        CheckpointOpen {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(3),
+        }
+        .into(),
+        SweepClosed {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
+        }
+        .into(),
+        CheckpointControlAck {
+            cell: cell1,
+            lease_epoch: LeaseEpoch::new(2),
         }
         .into(),
         ServiceCall {
@@ -788,6 +870,7 @@ pub fn sample_messages() -> Vec<BusMessage> {
             args: bytes(200, 2),
             key: Some(bytes(8, 3)),
             attempt: 1,
+            idem: Some(text("order-77")),
         }
         .into(),
         ServiceReply {

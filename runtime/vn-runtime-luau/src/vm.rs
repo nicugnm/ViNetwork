@@ -14,8 +14,10 @@
 //! - CPU: an interrupt checks a flag set by the [`crate::watchdog`] (or deterministic fuel in test mode). The
 //!   watchdog fires on the wall clock; on Linux the interrupt then kills only if the entry's thread has used its
 //!   deadline in CPU time (`CLOCK_THREAD_CPUTIME_ID`), and otherwise re-arms for the CPU time left, so time the OS
-//!   gave to other threads is never charged to a script. Once an entry is killed every later interrupt fails again,
-//!   so `pcall` cannot swallow the kill.
+//!   gave to other threads is never charged to a script. Re-arming stops at a hard wall-clock backstop of
+//!   [`WALL_BACKSTOP_FACTOR`] times the deadline from the entry's start (W6secu-14): an entry that keeps its thread off
+//!   the CPU (blocked or starved) is killed at its next interrupt after that, whatever CPU time it has left. Once an
+//!   entry is killed every later interrupt fails again, so `pcall` cannot swallow the kill.
 //! - Host functions run under `catch_unwind`; a panic **taints** the VM (A6), and the executor replaces it.
 //!
 //! ## Binding
@@ -147,11 +149,22 @@ fn thread_cpu() -> Option<Duration> {
     None
 }
 
+/// The hard wall-clock cap of an entry, as a multiple of its CPU-time deadline (W6secu-14) `[INVENTED]`: 16 x leaves a
+/// preempted entry on a loaded host room (Q2-regress saw 0.7 ms runs take 3.4-5.5 ms of wall time) while bounding an
+/// entry that keeps its thread off the CPU: a 4 ms sim entry ends within 64 ms, a 250 ms service turn within 4 s.
+/// Above [`UNENFORCEABLE_FACTOR`](crate::UNENFORCEABLE_FACTOR), so an entry killed by the backstop has used far less
+/// CPU than the A6 restart threshold and its VM is not restarted.
+pub const WALL_BACKSTOP_FACTOR: u32 = 16;
+
 /// The running entry's budget (contracts §5.10, A6). Without fuel the watchdog fires when the entry's deadline has
 /// passed on the wall clock; the kill then happens only if the entry's thread also **used** that much CPU time. A
 /// thread that was off the CPU (preempted on a loaded host) has its deadline re-armed for the CPU time it has left,
 /// so a script is never killed for time the OS gave to other threads (Q2-regress, wave 5: entries that ran 0.7 ms
-/// were killed after 3.4-5.5 ms in the run queue). Where no per-thread CPU clock exists, the wall clock decides.
+/// were killed after 3.4-5.5 ms in the run queue). Re-arming never goes past the wall-clock backstop
+/// ([`WALL_BACKSTOP_FACTOR`] x the deadline after the entry began): at or after it the entry is killed (W6secu-14;
+/// before, each re-arm restarted the clock, so an entry whose thread stayed off the CPU was never killed, and each
+/// re-registration also restarted the watchdog's overrun timer). Where no per-thread CPU clock exists, the wall
+/// clock decides.
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     active: Cell<bool>,
@@ -168,6 +181,10 @@ pub(crate) struct Budget {
     limit: Cell<Duration>,
     /// The thread's CPU clock when the entry began (`None`: fuel mode, or no CPU clock: wall-clock deadline).
     cpu0: Cell<Option<Duration>>,
+    /// The hard wall-clock cap: the entry's start plus [`WALL_BACKSTOP_FACTOR`] x its deadline.
+    backstop: Cell<Option<Instant>>,
+    /// When the entry began (wall clock), for the watchdog's overrun report.
+    started: Cell<Option<Instant>>,
     /// Who the watchdog reports if the entry is still running far past its deadline (kept for re-arming).
     overrun: RefCell<Option<Arc<OverrunInfo>>>,
 }
@@ -186,6 +203,11 @@ impl Budget {
         let now = Instant::now();
         let at = now.checked_add(limits.deadline);
         self.deadline.set(at);
+        self.started.set(Some(now));
+        self.backstop.set(
+            now.checked_add(limits.deadline.saturating_mul(WALL_BACKSTOP_FACTOR))
+                .or(at),
+        );
         match limits.fuel {
             Some(f) => {
                 // Deterministic: the fuel, but never more than the deadline expressed in fuel units.
@@ -214,6 +236,7 @@ impl Budget {
                 self.token.set(Some(dog.register(
                     at,
                     self.limit.get(),
+                    self.started.get(),
                     self.flag.clone(),
                     self.seq.get(),
                     self.overrun.borrow().clone(),
@@ -237,8 +260,9 @@ impl Budget {
         Some(thread_cpu()?.saturating_sub(c0))
     }
 
-    /// The deadline passed on the wall clock. If the thread has CPU time left (it was preempted), re-arms the
-    /// deadline for that time under a new sequence (the expiry that fired cannot match it) and returns `true`.
+    /// The deadline passed on the wall clock. If the thread has CPU time left (it was preempted) and the wall-clock
+    /// backstop has not passed, re-arms the deadline for that time (never past the backstop) under a new sequence (the
+    /// expiry that fired cannot match it) and returns `true`.
     fn rearm_if_cpu_left(&self) -> bool {
         let Some(used) = self.cpu_used() else {
             return false;
@@ -246,9 +270,13 @@ impl Budget {
         let Some(left) = self.limit.get().checked_sub(used).filter(|l| !l.is_zero()) else {
             return false;
         };
+        let now = Instant::now();
+        let Some(backstop) = self.backstop.get().filter(|b| now < *b) else {
+            return false;
+        };
         self.seq.set(self.seq.get().wrapping_add(1));
         self.fallback.set(None);
-        let at = Instant::now().checked_add(left);
+        let at = Some(now.checked_add(left).map_or(backstop, |a| a.min(backstop)));
         self.deadline.set(at);
         self.arm(at);
         true
@@ -290,7 +318,13 @@ impl Budget {
                 .get()
                 .saturating_mul(u32::try_from(f).unwrap_or(u32::MAX)),
             None => match self.cpu_used() {
-                Some(used) => self.limit.get().saturating_sub(used),
+                // CPU time left, never more than the wall time to the backstop.
+                Some(used) => {
+                    let cpu_left = self.limit.get().saturating_sub(used);
+                    self.backstop.get().map_or(cpu_left, |b| {
+                        cpu_left.min(b.saturating_duration_since(Instant::now()))
+                    })
+                }
                 None => self.deadline.get().map_or(Duration::ZERO, |d| {
                     d.saturating_duration_since(Instant::now())
                 }),
@@ -1301,6 +1335,60 @@ mod budget_tests {
             "killed before using its CPU time: {used:?}"
         );
         assert!(b.check(), "once killed, every later check fails again");
+        b.end();
+    }
+
+    /// W6secu-14: an entry whose thread stays off the CPU cannot extend itself forever by re-arming. It is killed at
+    /// its first interrupt after the wall-clock backstop (16 x the deadline) although it used almost none of its CPU
+    /// time; before the backstop it is not. Before the fix every expiry re-armed for the CPU time left, so this loop
+    /// ran until the test's own 3 s limit.
+    #[test]
+    fn an_entry_off_the_cpu_is_killed_at_the_wall_clock_backstop() {
+        let deadline = Duration::from_millis(4);
+        let backstop = deadline * WALL_BACKSTOP_FACTOR;
+        let b = Budget::default();
+        let start = Instant::now();
+        b.begin(limits(deadline), Duration::from_nanos(100), None);
+        let mut checks_after_first_expiry = 0u32;
+        loop {
+            // Off the CPU (as a blocked or starved thread is), then one interrupt.
+            std::thread::sleep(Duration::from_millis(2));
+            let expired = b.flag.expired(b.seq.get());
+            if b.check() {
+                break;
+            }
+            if expired || start.elapsed() > deadline {
+                checks_after_first_expiry += 1;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "never killed: re-armed {checks_after_first_expiry} times past the deadline (cpu used {:?})",
+                b.cpu_used()
+            );
+        }
+        let wall = start.elapsed();
+        let used = b.cpu_used().expect("Linux has a per-thread CPU clock");
+        assert!(
+            wall >= backstop,
+            "killed after {wall:?}, before the {backstop:?} backstop"
+        );
+        assert!(
+            used < deadline,
+            "killed by its CPU time ({used:?}), not by the wall-clock backstop: the test proves nothing"
+        );
+        assert!(checks_after_first_expiry > 0, "the deadline never re-armed");
+        assert!(b.check(), "once killed, every later check fails again");
+        b.end();
+    }
+
+    /// The time an entry may still spend (nested-call propagation) never reaches past the wall-clock backstop.
+    #[test]
+    fn remaining_time_is_capped_by_the_backstop() {
+        let deadline = Duration::from_millis(5);
+        let b = Budget::default();
+        b.begin(limits(deadline), Duration::from_nanos(100), None);
+        std::thread::sleep(deadline * WALL_BACKSTOP_FACTOR);
+        assert_eq!(b.remaining(), Duration::ZERO, "cpu used {:?}", b.cpu_used());
         b.end();
     }
 

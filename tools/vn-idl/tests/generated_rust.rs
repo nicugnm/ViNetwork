@@ -265,7 +265,7 @@ fn capability_tables() {
             );
         }
     }
-    assert_eq!(vn_api::TRAIN, "0.1.1");
+    assert_eq!(vn_api::TRAIN, "0.2.0");
     assert!(
         vn_api::SCHEMA_HASHES
             .iter()

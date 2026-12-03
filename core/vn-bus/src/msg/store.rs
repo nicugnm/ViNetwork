@@ -10,8 +10,8 @@
 // TODO(M2): KV requests (P9, ADR-0008 §D7) join this module when `vn-kv` lands.
 
 use vn_types::{
-    BoundedString, CellId, CheckpointStamp, Decode, DecodeError, Encode, EncodeError, LeaseEpoch,
-    Reader, Tick, Writer,
+    BoundedString, BoundedVec, CellId, CheckpointStamp, Decode, DecodeError, Encode, EncodeError,
+    EntityId, LeaseEpoch, Reader, Tick, Writer,
 };
 
 use crate::authz::{CELL_MANAGER, CELL_WORKER, STORE};
@@ -47,11 +47,21 @@ bus_message!(CheckpointWrite v2 breaking {
     clause: "C1; C6 batch only from the current lease holder; ADR-0008 §D4",
 });
 
-/// The store's verdict on a batch.
+/// Most records and Offer copies one write may skip for a dead proof (ADR-0003 rev 4.3 §9.1 item 2, `[INVENTED]`).
+pub const WRITE_SKIPPED_MAX: usize = vn_repl::checkpoint::MAX_SKIPPED;
+
+/// The store's verdict on a batch (schema 2: ADR-0003 rev 4.3 §9.1 `Applied{skipped}`, rev 4.2 §2.3 `Recovering`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteOutcome {
-    /// Applied and durable.
-    Applied,
+    /// Applied and durable, without the records and Offer copies of `skipped`, whose proof came from a dead lease
+    /// (C6 liveness step, N1-1; no security event). The writer removes them from its in-flight batch.
+    Applied {
+        /// The entities left out (ascending).
+        skipped: BoundedVec<EntityId, WRITE_SKIPPED_MAX>,
+    },
+    /// The lease is not open yet: a fenced Cell's replacement writes nothing before its sweep result (H6-12b,
+    /// `CheckpointOpen`). Transient: the writer retries at its next interval.
+    Recovering,
     /// Refused by the fence floor (`Fenced`).
     Fenced {
         /// The floor.
@@ -74,7 +84,11 @@ pub enum WriteOutcome {
 impl Encode for WriteOutcome {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
         match self {
-            WriteOutcome::Applied => w.write_u8(0),
+            WriteOutcome::Applied { skipped } => {
+                w.write_u8(0)?;
+                skipped.encode(w)
+            }
+            WriteOutcome::Recovering => w.write_u8(5),
             WriteOutcome::Stale { stored } => {
                 w.write_u8(3)?;
                 stored.encode(w)
@@ -94,7 +108,9 @@ impl Encode for WriteOutcome {
 impl<'de> Decode<'de> for WriteOutcome {
     fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
         match r.read_u8()? {
-            0 => Ok(WriteOutcome::Applied),
+            0 => Ok(WriteOutcome::Applied {
+                skipped: BoundedVec::decode(r)?,
+            }),
             1 => Ok(WriteOutcome::Fenced {
                 floor: LeaseEpoch::decode(r)?,
             }),
@@ -105,6 +121,7 @@ impl<'de> Decode<'de> for WriteOutcome {
                 stored: CheckpointStamp::decode(r)?,
             }),
             4 => Ok(WriteOutcome::Unavailable),
+            5 => Ok(WriteOutcome::Recovering),
             _ => Err(DecodeError::InvalidValue {
                 what: "WriteOutcome",
             }),
@@ -123,9 +140,25 @@ wire_struct! {
         pub outcome: WriteOutcome,
     }
 }
-bus_message!(CheckpointWriteResult {
+impl WriteOutcome {
+    /// `Applied` with nothing skipped.
+    pub fn applied() -> Self {
+        WriteOutcome::Applied {
+            skipped: BoundedVec::empty(),
+        }
+    }
+    /// True for `Applied` (with or without skips).
+    pub fn is_applied(&self) -> bool {
+        matches!(self, WriteOutcome::Applied { .. })
+    }
+}
+
+/// Largest `CheckpointWriteResult` body: cell, tick, tag, the skipped list (length prefix + ids), slack.
+const WRITE_RESULT_MAX: usize = 4 + 8 + 1 + 5 + WRITE_SKIPPED_MAX * 8 + 256;
+
+bus_message!(CheckpointWriteResult v2 breaking {
     ty: 0x1302,
-    max: 300,
+    max: WRITE_RESULT_MAX,
     plane: Data,
     kind: response,
     from: STORE,
@@ -185,16 +218,24 @@ bus_message!(CheckpointRecovered v2 breaking {
 });
 
 wire_struct! {
-    /// The cell manager reads a fenced Cell's last committed batch (C4 `CellFenced.named`, the A4 sweep's batch
-    /// evidence). Unlike `CheckpointRecover` it does not raise the fence floor.
+    /// The cell manager reads a Cell's newest committed batch **at or below** `lease_epoch` (C4 `CellFenced.named`,
+    /// the A4 sweep's batch evidence, rev 4.3 §9.2 settling). Unlike `CheckpointRecover` it does not raise the fence
+    /// floor. With `fenced` (the sweep's read of a fenced lease, ADR-0003 rev 4.2 §2.3) the store first records the
+    /// lease as fenced, in one replicated command: that batch is **kept** until `SweepClosed{cell, lease_epoch}` (a
+    /// successor's writes never replace it), and writes under any later lease are refused `Recovering` until
+    /// `CheckpointOpen` (H6-12b).
     pub struct CheckpointLatest {
         /// The Cell.
         pub cell: CellId,
+        /// The lease whose batch is read (the fenced lease; the current one when settling).
+        pub lease_epoch: LeaseEpoch,
+        /// Record the lease as fenced (keep its batch, close the gate) before reading.
+        pub fenced: bool,
     }
 }
-bus_message!(CheckpointLatest {
+bus_message!(CheckpointLatest v2 breaking {
     ty: 0x1305,
-    max: 8,
+    max: 16,
     plane: Control,
     kind: request(CheckpointLatestResult),
     from: CELL_MANAGER,
@@ -229,4 +270,76 @@ bus_message!(CheckpointLatestResult v2 breaking {
     monotonic: false,
     delivery: Rpc,
     clause: "ADR-0008 §D4",
+});
+
+wire_struct! {
+    /// `CheckpointOpen{cell, lease_epoch}` (ADR-0003 rev 4.2 §2.3, H6-12b): the cell manager opens a fenced Cell's
+    /// replacement lease for writes; it sends it with that Cell's sweep result. A lease above no fenced lease is open
+    /// from its grant (first grant, planned migration, intact resume).
+    pub struct CheckpointOpen {
+        /// The Cell.
+        pub cell: CellId,
+        /// The lease opened (writes under it and later leases are accepted again).
+        pub lease_epoch: LeaseEpoch,
+    }
+}
+bus_message!(CheckpointOpen {
+    ty: 0x1307,
+    max: 16,
+    plane: Control,
+    kind: request(CheckpointControlAck),
+    from: CELL_MANAGER,
+    to: STORE,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "ADR-0003 rev 4.2 §2.3 store gate (H6-12b); ADR-0008 §D4",
+});
+
+wire_struct! {
+    /// `SweepClosed{cell, lease_epoch}` (ADR-0003 rev 4.3 §9.2 item 4): no unsettled decision needs the fenced
+    /// lease's batch any more; the store drops it (once no other fenced lease of the Cell needs the same batch).
+    pub struct SweepClosed {
+        /// The Cell.
+        pub cell: CellId,
+        /// The fenced lease closed.
+        pub lease_epoch: LeaseEpoch,
+    }
+}
+bus_message!(SweepClosed {
+    ty: 0x1308,
+    max: 16,
+    plane: Control,
+    kind: request(CheckpointControlAck),
+    from: CELL_MANAGER,
+    to: STORE,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "ADR-0003 rev 4.3 §9.2 settled before closed; ADR-0008 §D4",
+});
+
+wire_struct! {
+    /// The store's answer to `CheckpointOpen` and `SweepClosed`: the command is durable (replicated).
+    pub struct CheckpointControlAck {
+        /// The Cell.
+        pub cell: CellId,
+        /// The lease the command named.
+        pub lease_epoch: LeaseEpoch,
+    }
+}
+bus_message!(CheckpointControlAck {
+    ty: 0x1309,
+    max: 16,
+    plane: Control,
+    kind: response,
+    from: STORE,
+    to: CELL_MANAGER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "ADR-0003 rev 4.2 §2.3; rev 4.3 §9.2",
 });

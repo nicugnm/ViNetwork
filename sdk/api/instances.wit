@@ -2,13 +2,13 @@
 // ViNetwork v0 API: Instances and server teleports (C§2.1, L11; ADR-0004 §d.3; ADR-0006 §3a).
 /// Script- or operator-created Spaces (missions, apartments, arenas, lobbies) and cross-Space moves.
 /// Locked entities move only as a whole component (L11). Unstable until M4 (`vn-layers`).
-package vn:instances@0.1.1;
+package vn:instances@0.2.0;
 
 /// @vn capability=instances.create server-only namespace=instances
 @unstable(feature = vn-layers)
 interface instances {
   @unstable(feature = vn-layers)
-  use vn:types/server@0.1.1.{space-ref};
+  use vn:types/server@0.2.0.{space-ref};
 
   /// @vn options
   @unstable(feature = vn-layers)
@@ -44,9 +44,9 @@ interface instances {
 @unstable(feature = vn-layers)
 interface move {
   @unstable(feature = vn-layers)
-  use vn:types/core@0.1.1.{entity-id};
+  use vn:types/core@0.2.0.{entity-id};
   @unstable(feature = vn-layers)
-  use vn:types/server@0.1.1.{space-ref};
+  use vn:types/server@0.2.0.{space-ref};
 
   /// @vn open
   @unstable(feature = vn-layers)
@@ -73,9 +73,9 @@ interface move {
 @unstable(feature = vn-layers)
 interface teleport {
   @unstable(feature = vn-layers)
-  use vn:types/core@0.1.1.{entity-id, vec3};
+  use vn:types/core@0.2.0.{entity-id, vec3};
   @unstable(feature = vn-layers)
-  use vn:types/server@0.1.1.{space-ref};
+  use vn:types/server@0.2.0.{space-ref};
   @unstable(feature = vn-layers)
   use move.{move-error};
 

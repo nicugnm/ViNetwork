@@ -102,13 +102,29 @@ pub enum LaneMsg {
         /// The reply.
         reply: crate::hook_lane::HookReply,
     },
-    /// services → store: claim an idempotency key before a call runs (P3, `crate::idem_lane`).
+    /// services → store: claim an owner idempotency key as the last check before a call's turn (P3 revision 4.4,
+    /// `crate::idem_lane`). Scope (calling resource, target service, key); the calling resource's quota and horizon.
     IdemClaim {
         /// Request id (echoed).
         id: u64,
-        /// The scope (the service).
+        /// The calling resource (bound to the sender by the bus, TD5).
+        resource: String,
+        /// The target service (`<resource>/<service>`).
         scope: String,
-        /// The key (the CallId).
+        /// The owner key (≤ 64 B).
+        key: Vec<u8>,
+        /// The calling resource's quota of live keys.
+        quota: u64,
+        /// The calling resource's horizon (ms).
+        horizon_ms: u64,
+    },
+    /// services → store: release the claim of a call answered "not run" before its turn started (no answer).
+    IdemRelease {
+        /// The calling resource.
+        resource: String,
+        /// The target service.
+        scope: String,
+        /// The owner key.
         key: Vec<u8>,
     },
     /// store → services: the claim's outcome.

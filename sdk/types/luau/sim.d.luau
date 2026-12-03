@@ -147,6 +147,30 @@ export type EvalError =
 	| { tag: "runtime", val: string }
 	| { tag: "budget" }
 
+-- ---- vn:runtime/commands
+-- `vn:runtime/commands.command-name`, since 0.2.0
+export type CommandName = string
+-- `vn:runtime/commands.command-opts`, since 0.2.0
+export type CommandOpts = {
+	-- A world-config permission the invoker must hold; none = everyone on this side.
+	-- @vn max-len=64
+	permission: string?,
+	-- One-line help for `vn admin` and clients.
+	-- @vn max-len=256
+	help: string?,
+	-- Also callable from the `vn admin` console (server sides only).
+	console: boolean?,
+}
+
+-- ---- vn:runtime/commands-dispatch
+-- `vn:runtime/commands-dispatch.invocation`, since 0.2.0
+export type Invocation = {
+	-- None when invoked from the `vn admin` console.
+	player: PlayerId?,
+	-- @vn max-len=16
+	args: { string },
+}
+
 -- ---- vn:net/server
 -- What the host knows about one accepted client event.
 -- `vn:net/server.event-context`, since 0.1.0
@@ -284,6 +308,7 @@ export type CallError =
 	| { tag: "invalid-result" }
 	| { tag: "stale-lease" }
 	| { tag: "receipt-rejected" }
+	| { tag: "duplicate" }
 
 -- ---- vn:services/exports
 -- `vn:services/exports.export-name`, since 0.1.0
@@ -310,30 +335,6 @@ export type PluginTarget = {
 	plugin: string,
 	-- @vn max-len=64
 	service: string,
-}
-
--- ---- vn:mgmt/commands
--- `vn:mgmt/commands.command-name`, since 0.1.0
-export type CommandName = string
--- `vn:mgmt/commands.command-opts`, since 0.1.0
-export type CommandOpts = {
-	-- A world-config permission the invoker must hold; none = everyone on this side.
-	-- @vn max-len=64
-	permission: string?,
-	-- One-line help for `vn admin` and clients.
-	-- @vn max-len=256
-	help: string?,
-	-- Also callable from the `vn admin` console (server sides only).
-	console: boolean?,
-}
-
--- ---- vn:mgmt/commands-dispatch
--- `vn:mgmt/commands-dispatch.invocation`, since 0.1.0
-export type Invocation = {
-	-- None when invoked from the `vn admin` console.
-	player: PlayerId?,
-	-- @vn max-len=16
-	args: { string },
 }
 
 -- ---- vn:spatial/query
@@ -991,7 +992,7 @@ export type PluginsNamespace = {
 
 -- namespace `commands`
 export type CommandsNamespace = {
-	-- `vn:mgmt/commands#register`, since 0.1.0; baseline (`commands`)
+	-- `vn:runtime/commands#register`, since 0.2.0; baseline (`commands`)
 	register: (name: CommandName, opts: CommandOpts, fn: ((inv: Invocation) -> ())) -> Subscription,
 }
 

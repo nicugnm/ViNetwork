@@ -5,19 +5,25 @@
 //!
 //! The writer refuses a type that is not listed here (§9 "unknown types refused by the writer").
 //!
-//! **Extensions.** The framework already emits types that the §9 table of threat model v0 does not list. They are in
-//! the catalogue with [`Origin::Extension`] so the writer does not drop real events, and they are reported to
-//! security-engineer for the threat-model catalogue update (wave-4 NEEDS). Each names the emitter that uses it.
-//! Default severities are `[INVENTED]` (the threat model gives none per type).
+//! **Extensions.** Types the §9 table of threat model v0 does not list but its "Catalogue extension, revision 4.2"
+//! table does (types the framework emits, or that a ruling names) carry [`Origin::Extension`] and name their emitter
+//! or the rule that introduced them. The types that table reserves until their ADRs are accepted (`voice.*` and the
+//! reserved `mgmt.*` names) are not listed: the writer refuses them until they are. Default severities are
+//! `[INVENTED]` (the threat model gives none per type). The audit flag follows §9: the families mgmt, supply, node and
+//! `sbx.selftest_*`, plus the extension types marked audit (`log.chain_broken`, `repl.equivocation`,
+//! `auth.hook_unconfigured`).
+//!
+//! `core/vn-seclog/tests/catalogue_scan.rs` scans the workspace's sources for every type an emitter can produce, so
+//! an emitted type missing here fails a test instead of being dropped at run time (threat model §9 rev 4.2).
 
 use crate::event::Severity;
 
 /// Where a type comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// Listed in threat model §9.
+    /// Listed in the §9 table of threat model v0.
     ThreatModel,
-    /// Emitted by framework code but not yet in the §9 table (pending the threat-model update).
+    /// Listed in the §9 "Catalogue extension, revision 4.2" table (emitted by framework code or named by a ruling).
     Extension,
 }
 
@@ -28,14 +34,15 @@ pub struct TypeInfo {
     pub name: &'static str,
     /// Default severity.
     pub sev: Severity,
-    /// Hash-chained audit family (mgmt, supply, sbx.selftest_*, node): `chain` is set, records also go to the
+    /// Hash-chained audit type (mgmt, supply, sbx.selftest_*, node, and the audit extension types): `chain` is set,
+    /// records are never aggregated, sampled or rate-dropped (written from the writer's reserve), and also go to the
     /// store's audit log (by the embedder).
     pub audit: bool,
     /// Pre-authentication event: sampled per type under flood.
     pub pre_auth: bool,
     /// Origin.
     pub origin: Origin,
-    /// For extensions: the emitter that uses the type.
+    /// For extensions: the emitter that uses the type, or the rule that introduced it.
     pub emitter: &'static str,
 }
 
@@ -86,6 +93,11 @@ pub static CATALOGUE: &[TypeInfo] = &[
     tm("auth.floor_denied", Low),
     tm("auth.hook_error", Medium),
     tm("auth.hook_fail_open", High),
+    ext_audit(
+        "auth.hook_unconfigured",
+        Info,
+        "threat model §9 rev 4.2 (W6secu-8): no resource approved for connection.hook; no emitter yet",
+    ),
     tm("auth.issuance_cap", Medium),
     pre("auth.join_denied", Low),
     ext(
@@ -171,6 +183,11 @@ pub static CATALOGUE: &[TypeInfo] = &[
         Medium,
         "vn-server lane.rs (unreadable message on a child lane; dropped or the lane closed)",
     ),
+    ext_audit(
+        "log.chain_broken",
+        High,
+        "vn-server supervisor.rs (a child's audit chain does not verify at (re)spawn; files moved aside)",
+    ),
     tm("log.dropped", Medium),
     audit("mgmt.backup", Medium),
     audit("mgmt.config_reload", Medium),
@@ -214,13 +231,33 @@ pub static CATALOGUE: &[TypeInfo] = &[
         "vn-cell-manager manager.rs (heartbeat from an unknown node)",
     ),
     tm("repl.bounds_fail", High),
+    ext_audit(
+        "repl.equivocation",
+        Critical,
+        "threat model §9 rev 4.2 (T-31g: a proof P1-P3 with both artefacts); no emitter yet",
+    ),
+    ext(
+        "repl.future_tick",
+        Low,
+        "threat model §9 rev 4.2 (ADR-0012 §D10, T-43a: a frame stamped more than 1 s ahead); no emitter yet",
+    ),
     tm("repl.pair_violation", High),
     tm("repl.resolve_fail", High),
     tm("repl.stale_lease", Medium),
+    ext(
+        "repl.transfer_conflict",
+        Medium,
+        "threat model §9 rev 4.2 (two accepting targets without a proof); no emitter yet",
+    ),
     tm("repl.unseen_id_reject", High),
     tm("sbx.capability_denied", Medium),
     tm("sbx.egress_refused", Medium),
     tm("sbx.eval_run", Low),
+    ext(
+        "sbx.plugin_malformed",
+        Medium,
+        "vn-plugin-host host.rs (malformed result, frame, channel or host-call arguments from a plugin worker)",
+    ),
     tm("sbx.plugin_undeclared_call", High),
     audit("sbx.selftest_fail", Critical),
     audit("sbx.selftest_pass", Info),
@@ -250,9 +287,24 @@ pub static CATALOGUE: &[TypeInfo] = &[
     audit("supply.lualib_unknown", High),
     audit("supply.plugin_hash_mismatch", High),
     audit("supply.signature_fail", High),
+    ext(
+        "svc.idem_full",
+        High,
+        "vn-server idem_lane.rs (the durable idempotency table refuses new service calls, P3)",
+    ),
+    ext(
+        "svc.idem_replay",
+        Medium,
+        "vn-server roles/services.rs (a call claimed before a restart is refused, never run twice; rule P3)",
+    ),
     tm("val.attest_invalid", Medium),
     tm("val.attest_replay", High),
     tm("val.damage_deficit", Low),
+    ext(
+        "val.fence_refused",
+        Medium,
+        "vn-server plugins.rs (a fenced call refused at admission; rule P4.fence)",
+    ),
     tm("val.hit_reject", Low),
     tm("val.idl_reject", Low),
     ext(
@@ -295,6 +347,13 @@ pub fn extensions() -> impl Iterator<Item = &'static TypeInfo> {
 mod tests {
     use super::*;
 
+    /// Extension types threat model §9 rev 4.2 marks "audit".
+    const AUDIT_EXTENSIONS: [&str; 3] = [
+        "log.chain_broken",
+        "repl.equivocation",
+        "auth.hook_unconfigured",
+    ];
+
     #[test]
     fn sorted_unique_and_well_formed() {
         for w in CATALOGUE.windows(2) {
@@ -320,10 +379,14 @@ mod tests {
                 "{}",
                 t.name
             );
-            // Audit families per §9: mgmt, supply, sbx.selftest, node.
+            // Audit families per §9: mgmt, supply, sbx.selftest, node; plus the extension types §9 rev 4.2 marks
+            // audit.
             let audit_family = matches!(family(t.name), "mgmt" | "supply" | "node")
-                || t.name.starts_with("sbx.selftest");
+                || t.name.starts_with("sbx.selftest")
+                || AUDIT_EXTENSIONS.contains(&t.name);
             assert_eq!(t.audit, audit_family, "{}", t.name);
+            // Audit types are never pre-authentication types (they are never sampled).
+            assert!(!(t.audit && t.pre_auth), "{}", t.name);
         }
     }
 
@@ -372,11 +435,76 @@ mod tests {
                 n += 1;
             }
         }
+        // The §9 "Catalogue extension, revision 4.2" table (2026-12-02, R2-security-review-w6), without the types it
+        // reserves until their ADRs are accepted. `flt.ring_refused` is the emitter's misspelling of `ring_reject`
+        // that the table says the writer accepts until the emitter is renamed.
+        let extension: &[(&str, &str, Severity)] = &[
+            ("auth", "quarantine", High),
+            (
+                "bus",
+                "assignment_denied body_mismatch cert_invalid domain_denied role_denied session_denied",
+                High,
+            ),
+            (
+                "bus",
+                "bad_response kind_violation version_regression",
+                Medium,
+            ),
+            ("bus", "misrouted", Low),
+            ("flt", "child_abort quarantine_kick", High),
+            ("flt", "ring_refused", Medium),
+            ("lane", "malformed", Medium),
+            ("mgmt", "reload", Medium),
+            ("node", "clock_drift unknown_heartbeat", Medium),
+            ("node", "denied_heartbeat", High),
+            (
+                "sup",
+                "child_not_reading control_flood control_malformed control_violation",
+                High,
+            ),
+            ("val", "kick", High),
+            ("val", "fence_refused", Medium),
+            ("svc", "idem_replay", Medium),
+            ("svc", "idem_full", High),
+            ("log", "chain_broken", High),
+            ("repl", "equivocation", Critical),
+            ("repl", "transfer_conflict", Medium),
+            ("repl", "future_tick", Low),
+            ("sbx", "plugin_malformed", Medium),
+            ("auth", "hook_unconfigured", Info),
+        ];
+        let mut x = 0;
+        for (fam, types, sev) in extension {
+            for t in types.split(' ') {
+                let name = format!("{fam}.{t}");
+                let info = lookup(&name).unwrap_or_else(|| panic!("{name} missing"));
+                assert_eq!(info.origin, Origin::Extension, "{name}");
+                assert_eq!(
+                    info.sev, *sev,
+                    "{name}: default severity of the §9 rev 4.2 table"
+                );
+                x += 1;
+            }
+        }
         assert_eq!(
-            n + extensions().count(),
-            CATALOGUE.len(),
-            "every entry is either in the §9 table or an extension"
+            x,
+            extensions().count(),
+            "every extension is in the §9 rev 4.2 table"
         );
+        assert_eq!(
+            n + x,
+            CATALOGUE.len(),
+            "every entry is either in the §9 table or its rev 4.2 extension"
+        );
+        // Reserved until their ADRs are accepted: refused.
+        for reserved in [
+            "voice.frame_reject",
+            "voice.report",
+            "mgmt.key_rotate",
+            "mgmt.stop",
+        ] {
+            assert!(lookup(reserved).is_none(), "{reserved} is reserved");
+        }
         assert!(lookup("x.y").is_none());
         assert!(lookup("").is_none());
     }

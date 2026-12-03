@@ -136,7 +136,8 @@ wire_struct! {
         pub items: BoundedVec<ClientItem, CLIENT_BATCH_MAX_ITEMS>,
     }
 }
-bus_message!(ClientBatch {
+// Schema 2, no version-1 reader (contracts revision 4.4, `spec/net.md` N-A1): `Event` items carry Receipt v2.
+bus_message!(ClientBatch v2 breaking {
     ty: 0x1201,
     max: CLIENT_BATCH_MAX_LEN,
     plane: Data,

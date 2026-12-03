@@ -281,7 +281,7 @@ fn write_hook_resource(world: &std::path::Path, script: &str) {
         }
         s
     };
-    let manifest = "[resource]\nname = \"gate\"\nversion = \"0.1.0\"\napi = \"0.1\"\n[capabilities]\n\
+    let manifest = "[resource]\nname = \"gate\"\nversion = \"0.1.0\"\napi = \"0.2\"\n[capabilities]\n\
                     request = [\"connection.hook\"]\n[sides.service.gate]\nentry = \"gate.luau\"\n\
                     placement = \"singleton\"\n";
     let dir = world.join("resources").join("gate");
@@ -324,7 +324,7 @@ fn a_configured_hook_decides_joins_through_front_and_a_failing_one_fails_closed(
     std::fs::write(
         dir.path().join("world.toml"),
         "format = 1\n[world]\nid = \"00000000000d11ce\"\nname = \"front-hook\"\nprofile = \"dev\"\n\
-         created_unix_ms = 0\n[front]\nbind = \"127.0.0.1:0\"\n",
+         created_unix_ms = 0\n[front]\nbind = \"127.0.0.1:0\"\n[connection]\nhook = \"gate\"\n",
     )
     .unwrap();
     write_hook_resource(dir.path(), GATE);

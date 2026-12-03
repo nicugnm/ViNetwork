@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Gateway-side minting (contracts P6 "Attested": for client events tagged `@vn attest audience=...` the session's
-//! bound gateway issues a receipt: an Ed25519 signature by its own receipt key over (world, gateway, session,
-//! PlayerId, event type, audience, payload digest, gateway `attest_seq`, tick, UTC `exp` ≤30 s)).
+//! bound gateway issues a receipt (envelope v2, revision 4.4): an Ed25519 signature by its own receipt key over (world,
+//! gateway, session, PlayerId, declaring resource, event type, audience, payload digest, gateway `attest_seq`, tick, UTC
+//! `exp` ≤30 s)). The declaring resource is the resource under which the gateway's event registry found the event (its
+//! routing key), never derived from the id; the registry holds only events that pass the package rule.
 //!
 //! The gateway calls [`Minter::mint`] once per accepted, validated `attest` event, after the ≤2/s attest cap
 //! (contracts §5.11), and hands the envelope to the routing layer with the event (`EventContext.receipt`). The
@@ -15,7 +17,7 @@
 
 use ed25519_dalek::{Signer as _, SigningKey};
 use vn_bus::msg::{Receipt, Signature};
-use vn_types::{BoundedString, NodeId, PlayerId, SessionId, Tick, UnixMillis, WorldId};
+use vn_types::{BoundedString, NodeId, PlayerId, ResourceId, SessionId, Tick, UnixMillis, WorldId};
 
 use crate::envelope::{ReceiptEnvelope, payload_digest};
 use crate::{MAX_LIFETIME_MS, MAX_RECORD};
@@ -30,9 +32,11 @@ pub struct MintRequest<'a> {
     pub session: SessionId,
     /// Its player.
     pub player: PlayerId,
-    /// The event's schema id (`<package>/<interface>.<type>`, ≤64 B on the wire).
+    /// The declaring resource: the registry key the event was found under (receipt v2).
+    pub resource: &'a ResourceId,
+    /// The event's schema id (`<ns>:<name>/<interface>.<record>`, ≤160 B on the wire).
     pub event_type: &'a str,
-    /// The event's declared audience (`plugin:<p>/<svc>` or `https://<host>`, ≤128 B).
+    /// The event's declared audience (`plugin:<p>/<svc>`, `service:<r>/<svc>` or `https://<host>`, ≤128 B).
     pub audience: &'a str,
     /// The canonical record bytes (≤ [`MAX_RECORD`]).
     pub record: &'a [u8],
@@ -126,6 +130,7 @@ impl Minter {
             gateway: self.gateway,
             session: req.session,
             player: req.player,
+            resource: req.resource.clone(),
             event_type,
             audience,
             payload_digest: payload_digest(req.record),

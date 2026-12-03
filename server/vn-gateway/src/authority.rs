@@ -534,15 +534,24 @@ impl AuthorityView {
         let last = self.entries.get(&msg.entity).and_then(|e| e.last);
         // Resolve carried with the winner's AuthorityChanged.
         if let AuthorityLink::Resolve(r) = msg.link {
-            let newer = last.is_none_or(|l| r.epoch > l.epoch);
-            let ok = r.entity == msg.entity
+            let genuine = r.entity == msg.entity
                 && r.winner == sender.cell
                 && r.winner_lease_epoch == sender.lease_epoch
                 && r.epoch == msg.epoch
-                && newer
                 && !self.seen_decisions.contains(&r.decision)
                 && verifier.resolve_valid(&r);
-            if !ok {
+            // QA5 P2 (wave 7), the rule of `vn_repl::AuthorityView`: a genuine Resolve at or below the verified epoch
+            // is a restatement (the fetch's record raced the announcement) or stale, never a failed Resolve. It is
+            // still accepted only above the last known epoch.
+            if genuine && let Some(l) = last.filter(|l| r.epoch <= l.epoch) {
+                self.remember_decision(r.decision);
+                if r.epoch == l.epoch && l.holder != sender.cell {
+                    self.gap(msg.entity, claim, now);
+                    return ChangeOutcome::Gap;
+                }
+                return ChangeOutcome::Ignored;
+            }
+            if !genuine {
                 self.gap(msg.entity, claim, now);
                 self.mark_violated(msg.entity);
                 return ChangeOutcome::Violation("A3.resolve");
@@ -1165,6 +1174,61 @@ pub(crate) mod tests {
         assert_eq!(
             v.on_record(&stale, &p, &w.verifier, t),
             RecordOutcome::Refused("A3.record_stale_lease")
+        );
+    }
+
+    /// QA5 P2 at the gateway: the fetch's record (epoch 4, Cell 2) arrives before Cell 2's announcement carrying its
+    /// Resolve at 4. The genuine restatement is ignored without a violation; a stale genuine Resolve too; the same
+    /// epoch for another holder is a gap; a replayed decision is still a violation.
+    #[test]
+    fn a_resolve_restating_the_fetched_record_is_no_violation() {
+        let w = world();
+        let p = grid(4, 256.0);
+        let t = Instant::now();
+        let mut v = AuthorityView::new(AuthorityConfig::default());
+        let e = eid(8);
+        v.set_interested(e, true, t);
+        assert_eq!(v.take_fetches().len(), 1);
+        assert_eq!(
+            v.on_record(&record(&w, e, 4, 2), &p, &w.verifier, t),
+            RecordOutcome::Accepted
+        );
+        let resolve = |epoch: u32, winner: u32, decision: u64| {
+            let mut r = ResolveClaim {
+                entity: e,
+                epoch: AuthorityEpoch::new(epoch),
+                winner: CellId::new(winner),
+                winner_lease_epoch: LeaseEpoch::new(1),
+                decision: DecisionId(decision),
+                sig: [0; 64],
+            };
+            r.sig = w.cm.sign(&resolve_signing_input(&r)).to_bytes();
+            AuthorityChanged {
+                entity: e,
+                epoch: r.epoch,
+                holder: CellId::new(winner),
+                previous: CellId::new(1),
+                position: Vec3::new(100.0, 300.0, 0.0),
+                tick: Tick::new(10),
+                link: AuthorityLink::Resolve(r),
+            }
+        };
+        assert_eq!(
+            v.on_change(token(2), &resolve(4, 2, 90), 0.0, &p, &w.verifier, t),
+            ChangeOutcome::Ignored
+        );
+        assert_eq!(v.holder(e).unwrap().epoch, AuthorityEpoch::new(4));
+        assert_eq!(
+            v.on_change(token(2), &resolve(3, 2, 91), 0.0, &p, &w.verifier, t),
+            ChangeOutcome::Ignored
+        );
+        assert_eq!(
+            v.on_change(token(3), &resolve(4, 3, 92), 0.0, &p, &w.verifier, t),
+            ChangeOutcome::Gap
+        );
+        assert_eq!(
+            v.on_change(token(2), &resolve(4, 2, 90), 0.0, &p, &w.verifier, t),
+            ChangeOutcome::Violation("A3.resolve")
         );
     }
 

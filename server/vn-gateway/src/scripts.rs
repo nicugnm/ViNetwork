@@ -27,6 +27,7 @@ pub const MAX_SCRIPT_EVENTS: usize = 4096;
 #[derive(Debug, Default, Clone)]
 pub struct ScriptRegistry {
     by: HashMap<(ResourceId, String), Arc<EventSchema>>,
+    dropped: usize,
 }
 
 impl ScriptRegistry {
@@ -37,20 +38,55 @@ impl ScriptRegistry {
 
     /// The registry of `resources`' declared events. Only `client->*` events are kept; beyond
     /// [`MAX_SCRIPT_EVENTS`] the rest are dropped (and logged).
+    ///
+    /// **Package rule** (contracts revision 4.4 P6, fix-plan R0-1 (b)): an event whose id is not in its declaring
+    /// resource's own package (`<ns>:<name>/<interface>.<item>` for resource `<ns>-<name>`), and every declaration of
+    /// an id that two resources declare, is dropped with an error and counted ([`ScriptRegistry::dropped`]): the
+    /// gateway never routes or signs for it. The world loader refuses such a resource before it gets here; this is
+    /// the gateway's own fail-closed check, because the receipt it mints names the registry key as the declaring
+    /// resource.
     pub fn from_declared<'a>(
         resources: impl IntoIterator<Item = (&'a ResourceId, &'a [EventSchema])>,
     ) -> Self {
         let mut by = HashMap::new();
+        let mut owners: HashMap<String, ResourceId> = HashMap::new();
+        let mut duplicated: Vec<String> = Vec::new();
+        let mut dropped = 0usize;
         for (r, events) in resources {
             for e in events.iter().filter(|e| e.dir.from_client()) {
+                if let Err(why) = vn_runtime_core::schema::check_event_id(r, &e.name) {
+                    dropped = dropped.saturating_add(1);
+                    tracing::error!(resource = %r, event = %e.name, error = %why, "script event outside its resource's package: dropped, never routed or attested (P6 package rule)");
+                    continue;
+                }
+                if let Some(first) = owners.get(&e.name) {
+                    if first != r {
+                        tracing::error!(resource = %r, other = %first, event = %e.name, "script event declared by two resources: every declaration dropped (P6 package rule)");
+                        duplicated.push(e.name.clone());
+                    }
+                    continue;
+                }
                 if by.len() >= MAX_SCRIPT_EVENTS {
                     tracing::warn!(resource = %r, event = %e.name, "script event registry full: event dropped");
                     continue;
                 }
+                owners.insert(e.name.clone(), r.clone());
                 by.insert((r.clone(), e.name.clone()), Arc::new(e.clone()));
             }
         }
-        Self { by }
+        for id in duplicated {
+            if let Some(r) = owners.get(&id)
+                && by.remove(&(r.clone(), id.clone())).is_some()
+            {
+                dropped = dropped.saturating_add(1);
+            }
+        }
+        Self { by, dropped }
+    }
+
+    /// Declarations dropped by the package rule (foreign package or declared twice).
+    pub fn dropped(&self) -> usize {
+        self.dropped
     }
 
     /// The declaration of `event` of `resource`, if the world declares it `client->*`.
@@ -112,5 +148,36 @@ mod tests {
             reg.get(&ResourceId::new("other").unwrap(), "acme:app/t.up")
                 .is_none()
         );
+    }
+
+    /// R0-1 (b) (W6secu-3): the registry drops an event declared in another resource's package and every declaration
+    /// of an id two resources declare, so the gateway never routes or mints a receipt for them. Before the fix the
+    /// thief's look-alike was registered under (thief, id) and the gateway signed its receipts.
+    #[test]
+    fn foreign_package_and_duplicated_events_are_dropped() {
+        let owner = ResourceId::new("acme-app").unwrap();
+        let thief = ResourceId::new("test-thief").unwrap();
+        let mine = vec![ev("acme:app/t.up", Direction::ClientToSim)];
+        let stolen = vec![
+            ev("acme:app/t.up", Direction::ClientToSim),
+            ev("acme:app/t.other", Direction::ClientToSim),
+            ev("test:thief/t.own", Direction::ClientToSim),
+        ];
+        let reg =
+            ScriptRegistry::from_declared([(&owner, mine.as_slice()), (&thief, stolen.as_slice())]);
+        assert!(reg.get(&thief, "acme:app/t.up").is_none());
+        assert!(reg.get(&thief, "acme:app/t.other").is_none());
+        assert!(reg.get(&thief, "test:thief/t.own").is_some());
+        // The owner's own declaration survives: the thief's copy was refused for its package first.
+        assert!(reg.get(&owner, "acme:app/t.up").is_some());
+        assert_eq!(reg.dropped(), 2);
+        // A versioned id or a malformed one is dropped too.
+        let bad = vec![
+            ev("acme:app@1.0.0/t.up", Direction::ClientToSim),
+            ev("acme:app/t", Direction::ClientToSim),
+        ];
+        let reg = ScriptRegistry::from_declared([(&owner, bad.as_slice())]);
+        assert!(reg.is_empty());
+        assert_eq!(reg.dropped(), 2);
     }
 }

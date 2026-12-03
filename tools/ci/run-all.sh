@@ -26,6 +26,9 @@
 # without them it is skipped with a warning, and VN_CI_REQUIRE_DEPLOY=1 (CI) fails instead.
 # The Node receipt verifier tests (sdk/receipt, shared P6 vectors) need Node >= 22.18; without
 # it they are skipped with a warning, and VN_CI_REQUIRE_NODE=1 (CI) fails instead.
+# VN_REQUIRE_TSC=1 (CI) makes the vn-cli round trip fail instead of skipping its TypeScript cases
+# when vn-tsc is not built (node tools/vn-tsc/scripts/build.mjs). The binary-level exit suites are
+# not part of this gate: tests/ci/exit-suites.sh, nightly in .github/workflows/nightly.yml.
 
 # Functions below run through step(); shellcheck cannot see that.
 # (SC2317 is the shellcheck < 0.10 code for the same check.)

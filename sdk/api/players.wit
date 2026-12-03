@@ -2,13 +2,13 @@
 // ViNetwork v0 API: players, sessions and identity claims (C§5.5, C§5.20 J1-J5; ADR-0004 §d.4).
 /// Players as ids, never a world-wide player list on sim (ADR-0004 §d.1). Accounts, bans,
 /// whitelists and priority are owner policy (J5); the framework sanction is `sessions.kick`.
-package vn:players@0.1.1;
+package vn:players@0.2.0;
 
 /// @vn server-only
 @since(version = 0.1.0)
 interface players {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{entity-id, player-id, session-id, handler, subscription};
+  use vn:types/core@0.2.0.{entity-id, player-id, session-id, handler, subscription};
 
   /// @vn cost=cheap
   @since(version = 0.1.0)
@@ -39,7 +39,7 @@ interface players {
 @since(version = 0.1.0)
 interface players-dispatch {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{player-id, session-id};
+  use vn:types/core@0.2.0.{player-id, session-id};
 
   @since(version = 0.1.0)
   record player-joined {
@@ -75,7 +75,7 @@ interface players-dispatch {
 @since(version = 0.1.0)
 interface sessions {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{player-id};
+  use vn:types/core@0.2.0.{player-id};
 
   /// @vn open
   @since(version = 0.1.0)
@@ -98,9 +98,9 @@ interface sessions {
 @since(version = 0.1.0)
 interface identity {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{player-id};
+  use vn:types/core@0.2.0.{player-id};
   @since(version = 0.1.0)
-  use vn:connect/identity-provider@0.1.1.{claim};
+  use vn:connect/identity-provider@0.2.0.{claim};
 
   /// @vn cost=normal
   @since(version = 0.1.0)

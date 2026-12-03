@@ -237,6 +237,8 @@ pub struct SessionTable {
     map: HashMap<SessionId, SessionRecord>,
     max: usize,
     version: u64,
+    /// Bumped on every change, published or not (a holder that persists the table knows when to write it).
+    revision: u64,
 }
 
 impl SessionTable {
@@ -246,12 +248,34 @@ impl SessionTable {
             map: HashMap::new(),
             max,
             version: 0,
+            revision: 0,
         }
     }
 
     fn next_version(&mut self) -> u64 {
         self.version = self.version.saturating_add(1);
+        self.revision = self.revision.wrapping_add(1);
         self.version
+    }
+
+    /// Changes so far (every mutation bumps it).
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Takes a session back as it was (its phase, gateway and record version kept): an `auth` restart within one
+    /// world boot (W6code-7). Record versions continue above every restored one.
+    pub fn restore(&mut self, rec: SessionRecord) -> Result<(), SessionError> {
+        if self.map.contains_key(&rec.session) {
+            return Err(SessionError::Duplicate);
+        }
+        if self.map.len() >= self.max {
+            return Err(SessionError::Full);
+        }
+        self.version = self.version.max(rec.version);
+        self.revision = self.revision.wrapping_add(1);
+        self.map.insert(rec.session, rec);
+        Ok(())
     }
 
     fn change(rec: &SessionRecord, status: SessionStatus) -> SessionChange {
@@ -327,6 +351,7 @@ impl SessionTable {
         rec.phase = SessionPhase::Active;
         rec.version = version;
         self.version = version;
+        self.revision = self.revision.wrapping_add(1);
         Ok(Self::change(rec, SessionStatus::Active))
     }
 
@@ -349,6 +374,7 @@ impl SessionTable {
         };
         rec.version = version;
         self.version = version;
+        self.revision = self.revision.wrapping_add(1);
         Some(Self::change(rec, SessionStatus::Linger))
     }
 
@@ -446,6 +472,7 @@ impl SessionTable {
             }
             rec.version = version;
             self.version = version;
+            self.revision = self.revision.wrapping_add(1);
             effects.push(SessionEffect::Record(Self::change(
                 rec,
                 SessionStatus::Linger,
@@ -455,6 +482,7 @@ impl SessionTable {
         rec.resume_key = next_key;
         rec.ticket_id = next_ticket;
         rec.phase = SessionPhase::Issued { bind_by };
+        self.revision = self.revision.wrapping_add(1);
         Ok(effects)
     }
 

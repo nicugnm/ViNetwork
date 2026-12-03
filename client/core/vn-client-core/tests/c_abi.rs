@@ -407,7 +407,7 @@ fn scripts_enable_validates_its_config_and_runs_a_resource_through_the_pump() {
     use vn_client_core::scriptwire::{ResourceList, ScriptEvent};
 
     let signer = ManifestSigner::from_seed([0x33; 32]);
-    let toml = "[resource]\nname = \"abi-hello\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\n[sides.client]\nentry = \"client/main.luau\"\n";
+    let toml = "[resource]\nname = \"abi-hello\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\n[sides.client]\nentry = \"client/main.luau\"\n";
     let src = "local vn = require('@vn/client')\nlocal natives = require('@vn/natives')\nvn.on('resource.start', function() natives.invoke('mock.hud_text', { 'abi' }) end)\n";
     let res = DevResource::new(
         "abi-hello",
@@ -574,7 +574,7 @@ fn scripts_abi_zero_flags_never_dial_a_private_origin_even_with_pinned_roots() {
     use vn_client_core::scriptwire::ResourceList;
 
     let signer = ManifestSigner::from_seed([0x34; 32]);
-    let toml = "[resource]\nname = \"abi-private\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\n[sides.client]\nentry = \"client/main.luau\"\n";
+    let toml = "[resource]\nname = \"abi-private\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\n[sides.client]\nentry = \"client/main.luau\"\n";
     let res = DevResource::new(
         "abi-private",
         "1.0.0",

@@ -234,6 +234,15 @@ fn record_in(r: Record, depth: usize) -> Result<RecordSchema, DeclaredError> {
                 r.name, f.name
             )));
         }
+        // ADR-0006 revision 4.3 §8 "one spelling": the script wire spells a field as the generated binding does (the
+        // camelCase of its WIT name), so a declared field name never contains `-` and validators accept that one
+        // spelling only, at every depth.
+        if f.name.contains('-') {
+            return Err(DeclaredError(format!(
+                "record {}: field {:?} is not in the script spelling (camelCase)",
+                r.name, f.name
+            )));
+        }
         fields.push(Field {
             name: f.name,
             ty: ty_in(f.ty, depth)?,

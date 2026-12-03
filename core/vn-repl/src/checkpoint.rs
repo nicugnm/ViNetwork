@@ -26,7 +26,7 @@ use vn_types::{
     EncodeError, EntityId, LeaseEpoch, NodeId, Reader, Tick, TickSpan, Vec3, Writer,
 };
 
-use crate::authority::{DecisionId, Digest32, Resolve, Signature64, SignedOffer};
+use crate::authority::{CommittedLink, DecisionId, Digest32, Resolve, Signature64, SignedOffer};
 use crate::record::EntityRecord;
 
 /// Most entity records per batch. `[INVENTED]`.
@@ -54,17 +54,54 @@ pub fn extend_lineage(lineage: &[SignedOffer], offer: SignedOffer) -> Lineage {
     BoundedVec::new(tail).unwrap_or_default()
 }
 
-/// The evidence that established an entity's current epoch in its Cell.
+/// The evidence that established an entity's current epoch in its Cell (the brief's `Proof`, ADR-0003 rev 4.2 §2.1).
+///
+/// `Offer` is the brief's `Proof::Offer{.., LinkSig::Offer}`: an **uncommitted** arrival (ARRIVING; a batch record
+/// with it is an ARRIVING record, never "settled", rev 4.3 §9.2). `Committed` is `Proof::Offer{.., LinkSig::Commit}`:
+/// the same transfer once the target holds the source's Commit (the per-entity Commit in checkpoints).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InboundLink {
     /// Spawned here from the writer node's id block (epoch 0).
     Fresh,
-    /// Accepted from the predecessor's signed Offer at *k* (epoch *k* + 1).
+    /// Accepted from the predecessor's signed Offer at *k* (epoch *k* + 1), its Commit not held (ARRIVING).
     Offer(SignedOffer),
     /// A cm decision (Space change, teleport).
     Decision(DecisionId),
     /// A cm Resolve (recovery).
     Resolve(Resolve),
+    /// Accepted from the predecessor's Offer at *k* and committed by it: the committed link (epoch *k* + 1).
+    Committed(CommittedLink),
+}
+
+impl InboundLink {
+    /// The Offer header of a transfer proof (`Offer` or `Committed`).
+    pub fn offer_header(&self) -> Option<&crate::authority::OfferHeader> {
+        match self {
+            InboundLink::Offer(o) => Some(&o.header),
+            InboundLink::Committed(l) => Some(&l.header),
+            _ => None,
+        }
+    }
+    /// True for a transfer proof without the source's Commit (an ARRIVING arrival, rev 4.2 §3.2).
+    pub fn is_uncommitted(&self) -> bool {
+        matches!(self, InboundLink::Offer(_))
+    }
+    /// The committed link, if this proof is one.
+    pub fn committed(&self) -> Option<&CommittedLink> {
+        match self {
+            InboundLink::Committed(l) => Some(l),
+            _ => None,
+        }
+    }
+    /// True if `offer` (a lineage element) is the transfer this proof names: the same header and signer (the
+    /// committed form keeps no Offer signature).
+    pub fn names(&self, offer: &SignedOffer) -> bool {
+        match self {
+            InboundLink::Offer(o) => o == offer,
+            InboundLink::Committed(l) => l.header == offer.header && l.signer == offer.signer,
+            _ => false,
+        }
+    }
 }
 
 impl Encode for InboundLink {
@@ -83,6 +120,10 @@ impl Encode for InboundLink {
                 w.write_u8(3)?;
                 r.encode(w)
             }
+            InboundLink::Committed(l) => {
+                w.write_u8(4)?;
+                l.encode(w)
+            }
         }
     }
 }
@@ -93,6 +134,7 @@ impl<'de> Decode<'de> for InboundLink {
             1 => Ok(InboundLink::Offer(SignedOffer::decode(r)?)),
             2 => Ok(InboundLink::Decision(DecisionId::decode(r)?)),
             3 => Ok(InboundLink::Resolve(Resolve::decode(r)?)),
+            4 => Ok(InboundLink::Committed(CommittedLink::decode(r)?)),
             _ => Err(DecodeError::InvalidValue {
                 what: "InboundLink",
             }),
@@ -274,6 +316,21 @@ pub trait BatchContext {
         let _ = cell;
         None
     }
+    /// Verifies a committed link: `link.signer` held `link.header.source` and the Commit signature verifies over
+    /// [`crate::authority::OfferHeader::commit_digest`] (ADR-0003 rev 4.2 §2.1). Fails closed by default.
+    fn verify_commit(&self, link: &CommittedLink) -> bool {
+        let _ = link;
+        false
+    }
+}
+
+/// True if a transfer proof's **source** lease is dead: below that Cell's `continuity_epoch` in `ctx` (ADR-0003 rev 4.2
+/// §3.9 item 4; rev 4.3 §9.1). Fresh, decision and Resolve proofs are never dead.
+pub fn proof_is_dead(ctx: &impl BatchContext, link: &InboundLink) -> bool {
+    link.offer_header().is_some_and(|h| {
+        ctx.continuity_epoch(h.source.cell)
+            .is_some_and(|c| h.source.lease_epoch < c)
+    })
 }
 
 /// Tunables of [`validate_batch`] (`[INVENTED]`).
@@ -361,6 +418,12 @@ pub fn link_proves(
                 && epoch.is_pair_successor_of(o.header.epoch)
                 && ctx.verify_offer(o)
         }
+        InboundLink::Committed(l) => {
+            l.header.entity == record.id
+                && l.header.target.cell == cell
+                && epoch.is_pair_successor_of(l.header.epoch)
+                && ctx.verify_commit(l)
+        }
         InboundLink::Decision(d) => ctx.verify_decision(*d, record.id, cell),
         InboundLink::Resolve(r) => {
             r.body.entity == record.id
@@ -381,8 +444,8 @@ pub fn lineage_ok(
     lineage: &[SignedOffer],
 ) -> bool {
     match (inbound, lineage.last()) {
-        (InboundLink::Offer(o), Some(last)) if last == o => {}
-        (InboundLink::Offer(_), _) => return false,
+        (InboundLink::Offer(_) | InboundLink::Committed(_), Some(last)) if inbound.names(last) => {}
+        (InboundLink::Offer(_) | InboundLink::Committed(_), _) => return false,
         (_, None) => return true,
         (_, Some(_)) => return false,
     }
@@ -400,7 +463,147 @@ pub fn lineage_ok(
             .all(|l| l.header.entity == entity && ctx.verify_offer(l))
 }
 
+/// Which C6 condition an Offer copy of `batch` fails, in the order [`validate_batch`] checks them, or `None` if it
+/// passes them all (W6code-16: a refused copy of an honest Cell must name its cause in the store's log). Diagnostic
+/// only: the decision is [`validate_batch`]'s.
+pub fn explain_offer_copy(
+    batch: &CheckpointBatch,
+    previous: Option<&CheckpointBatch>,
+    ctx: &impl BatchContext,
+    rules: &BatchRules,
+    copy: &OfferCopy,
+) -> Option<&'static str> {
+    let h = &copy.offer.header;
+    let id = copy.record.id;
+    let k = copy.record.authority_epoch;
+    let carried = previous.is_some_and(|p| {
+        p.entities
+            .iter()
+            .any(|e| e.record.id == id && e.record.authority_epoch == k)
+            || p.offer_copies
+                .iter()
+                .any(|c| c.record.id == id && c.record.authority_epoch == k)
+    });
+    if h.source.cell != batch.cell || h.target.cell == batch.cell {
+        return Some("not this Cell's own Offer to another Cell");
+    }
+    if h.source.lease_epoch > batch.lease_epoch {
+        return Some("source lease above the batch's lease");
+    }
+    if h.entity != id || h.epoch != k {
+        return Some("header does not match the copied record (entity, epoch)");
+    }
+    if !ctx.verify_offer(&copy.offer) {
+        return Some("Offer signature does not verify against the lease history");
+    }
+    if !ctx.in_bounds(batch.cell, copy.record.kin.pos, rules.offer_copy_dilation_m) {
+        return Some("copied record outside the Cell's bounds dilated by 2 x H");
+    }
+    if carried {
+        return None;
+    }
+    if !link_proves(
+        ctx,
+        rules,
+        batch.cell,
+        batch.writer,
+        batch.tick,
+        &copy.record,
+        &copy.inbound,
+    ) {
+        return Some(match &copy.inbound {
+            InboundLink::Fresh => "not carried; Fresh proof fails (epoch, age or id block)",
+            InboundLink::Offer(_) => "not carried; inbound Offer does not prove the epoch here",
+            InboundLink::Committed(_) => {
+                "not carried; committed link does not prove the epoch here"
+            }
+            InboundLink::Decision(_) => "not carried; decision link unverified",
+            InboundLink::Resolve(_) => "not carried; Resolve does not prove the epoch here",
+        });
+    }
+    if !lineage_ok(ctx, batch.cell, id, &copy.inbound, &copy.lineage) {
+        return Some("not carried; lineage does not chain to the inbound link");
+    }
+    None
+}
+
+/// Most records and Offer copies one write may skip for a dead proof (rev 4.3 §9.1 item 2, `[INVENTED]` cap); above it
+/// the store answers `Unavailable` and stores nothing.
+pub const MAX_SKIPPED: usize = 4096;
+
+/// True if `(entity, epoch)` is carried from the Cell's previous batch: a record there, or that Cell's own Offer copy
+/// at that epoch (rev 4.3 §9.1, N-A7 "CarriedByEpoch"). A carried record is never re-checked.
+fn carried_from(
+    previous: Option<&CheckpointBatch>,
+    entity: EntityId,
+    epoch: AuthorityEpoch,
+) -> bool {
+    previous.is_some_and(|p| {
+        p.entities
+            .iter()
+            .any(|e| e.record.id == entity && e.record.authority_epoch == epoch)
+            || p.offer_copies
+                .iter()
+                .any(|c| c.record.id == entity && c.record.authority_epoch == epoch)
+    })
+}
+
+/// The liveness step of C6 (ADR-0003 rev 4.3 §9.1, N1-1; run after [`validate_batch`] accepted the batch): every
+/// record and Offer copy that is **not carried** and whose proof comes from a dead lease (its source lease below that
+/// Cell's `continuity_epoch`, see [`proof_is_dead`]). The store leaves them out ([`strip_skipped`]), commits the rest,
+/// and names them in its answer (`WriteOutcome::Applied{skipped}`); no security event. Ascending, deduplicated.
+pub fn dead_proofs(
+    batch: &CheckpointBatch,
+    previous: Option<&CheckpointBatch>,
+    ctx: &impl BatchContext,
+) -> Vec<EntityId> {
+    let mut out: Vec<EntityId> = batch
+        .entities
+        .iter()
+        .filter(|e| !carried_from(previous, e.record.id, e.record.authority_epoch))
+        .filter(|e| proof_is_dead(ctx, &e.inbound))
+        .map(|e| e.record.id)
+        .chain(
+            batch
+                .offer_copies
+                .iter()
+                .filter(|c| !carried_from(previous, c.record.id, c.record.authority_epoch))
+                .filter(|c| proof_is_dead(ctx, &c.inbound))
+                .map(|c| c.record.id),
+        )
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Removes the records and Offer copies of `skipped` entities from `batch` (deterministic: the store applies the
+/// stripped batch inside its replicated command; rev 4.3 §9.1 item 2).
+pub fn strip_skipped(batch: &mut CheckpointBatch, skipped: &[EntityId]) {
+    if skipped.is_empty() {
+        return;
+    }
+    let skip: HashSet<EntityId> = skipped.iter().copied().collect();
+    let entities: Vec<CheckpointEntity> = batch
+        .entities
+        .iter()
+        .filter(|e| !skip.contains(&e.record.id))
+        .cloned()
+        .collect();
+    let copies: Vec<OfferCopy> = batch
+        .offer_copies
+        .iter()
+        .filter(|c| !skip.contains(&c.record.id))
+        .cloned()
+        .collect();
+    batch.entities = BoundedVec::new(entities).unwrap_or_default();
+    batch.offer_copies = BoundedVec::new(copies).unwrap_or_default();
+}
+
 /// The C6 write-time validation of `batch` given the Cell's previous committed batch.
+///
+/// Step 1 of rev 4.3 §9.1: everything except liveness (a failure is a refusal and a `repl` security event). The
+/// liveness step is [`dead_proofs`].
 pub fn validate_batch(
     batch: &CheckpointBatch,
     previous: Option<&CheckpointBatch>,
@@ -432,7 +635,8 @@ pub fn validate_batch(
         if !ctx.in_bounds(batch.cell, r.kin.pos, rules.dilation_m) {
             return Err(BatchError::Bounds(r.id));
         }
-        let carried = prev_epochs.get(&r.id) == Some(&r.authority_epoch);
+        let carried = prev_epochs.get(&r.id) == Some(&r.authority_epoch)
+            || carried_from(previous, r.id, r.authority_epoch);
         if !carried
             && !(link_proves(
                 ctx,
@@ -471,6 +675,14 @@ pub fn validate_batch(
             && h.entity == id
             && h.epoch == k
             && ctx.verify_offer(&c.offer)
+            // The source's Commit, once it signed one, must verify (rev 4.2 §2.3; rev 4.3 §9.1 "Commit if present").
+            && c.commit.is_none_or(|commit| {
+                ctx.verify_commit(&CommittedLink {
+                    header: c.offer.header,
+                    signer: c.offer.signer,
+                    commit,
+                })
+            })
             && ctx.in_bounds(batch.cell, c.record.kin.pos, rules.offer_copy_dilation_m)
             && (carried
                 || (link_proves(

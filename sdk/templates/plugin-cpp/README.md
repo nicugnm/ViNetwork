@@ -4,11 +4,14 @@
 The same non-normative example as `plugin-rust` (D11): `acme-garage`, the owner's vehicle storage behind three
 domain methods of `acme:garage/garage` (`park`, `vehicles`, `take`), over a mock database driver. C++23 mode with
 C++20 idioms (Q-015), header-only `vn_plugin.hpp` (`vn::Result` = `std::expected`), nothing throws across the ABI.
-Idempotency keys are scoped per (player, method, key) and held across look-up, write and record.
+Idempotency keys are scoped per (player, method, key) and held across look-up, write and record. As in `plugin-rust`,
+`park` and `take` act only for `ctx.attested` (declare `@vn receipt=<your attest event>` on them) and `vehicles` may use
+the host-verified `ctx.player` (contracts revision 4.4 P6 "Evidence").
 
 | Path | What |
 |---|---|
 | `wit/acme-garage.wit` | the plugin's WIT package |
+| `wit/acme-parking.wit` | a copy of the events of the resource that uses the plugin (`acme-parking`): `park` and `take` spend their receipts (`receipt=`, `receipt-bind` of the plate) |
 | `gen/c/acme_garage.h`, `gen/cpp/acme_garage.hpp` | generated C and C++ bindings (checked in; do not edit) |
 | `gen/fuzz/acme-garage/` | generated libFuzzer harnesses, one per entry point, and their seed corpus (checked in) |
 | `src/garage.cpp` | the plugin: `Driver` (your database), `Garage` (domain rules), `VN_PLUGIN_DEFINE` |

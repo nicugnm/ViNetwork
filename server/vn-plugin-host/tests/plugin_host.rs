@@ -645,3 +645,71 @@ fn the_host_fills_in_call_ids_and_refuses_forged_contexts() {
     );
     assert_eq!(h.call(req).wait().unwrap_err().failure, Failure::Denied);
 }
+
+/// A gatekeeper whose evidence check accepts only the receipt `b"good"`, which proves player 7 in session 70.
+struct EvidenceGate;
+
+impl vn_plugin_host::Gatekeeper for EvidenceGate {
+    fn admit_fence(&self, _: &str, _: &str, _: &vn_plugin_host::CallCtxWire) -> Result<(), Status> {
+        Err(Status::DENIED)
+    }
+    fn verify_receipt(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: &[vn_idl_ir::validate::Value],
+        _: &vn_plugin_host::CallCtxWire,
+    ) -> Result<vn_plugin_host::SpentReceipt, Status> {
+        Err(Status::DENIED)
+    }
+    fn evidence(&self, _: &str, _: &str, receipt: &[u8], player: u64) -> Option<(u64, u64)> {
+        (receipt == b"good" && player == 7).then_some((7, 70))
+    }
+}
+
+/// R0-3 / W6secu-2 (contracts revision 4.4 P6 "Evidence", P8): the plugin's `ctx.player` and `ctx.session` come only
+/// from a receipt the gatekeeper verified and that names the asserted player. Before the fix the host passed the
+/// caller's asserted player (from a hand-built, unsigned envelope) straight to the plugin.
+#[test]
+fn the_acting_player_reaches_a_plugin_only_with_verified_evidence() {
+    let w = world();
+    let h = PluginHost::builder(schema())
+        .spawner(Arc::new(CommandSpawner::new(env!(
+            "CARGO_BIN_EXE_vn-plugin-worker"
+        ))))
+        .host_functions(Arc::new(Host))
+        .gatekeeper(Arc::new(EvidenceGate))
+        .limits(fast_limits())
+        .grants(grants())
+        .plugin(spec(&w))
+        .build()
+        .unwrap();
+    h.start();
+    let seen = |player: Option<u64>, receipt: Option<&[u8]>| -> (u32, u32) {
+        let mut req = CallRequest::new(
+            Caller::Resource(RESOURCE.into()),
+            "probe",
+            IFACE,
+            "player-echo",
+            vec![],
+        );
+        req.ctx.player = player;
+        req.ctx.session = Some(99);
+        req.receipt = receipt.map(<[u8]>::to_vec);
+        let r = h
+            .call(req)
+            .wait_timeout(Duration::from_secs(30))
+            .expect("resolved");
+        from_bytes(&r.unwrap()).unwrap()
+    };
+    // An asserted player without a receipt, or with a forged one: stripped (and the asserted session too).
+    assert_eq!(seen(Some(7), None), (0, 0));
+    assert_eq!(seen(Some(7), Some(b"forged")), (0, 0));
+    // A verified receipt of another player than the asserted one: stripped.
+    assert_eq!(seen(Some(8), Some(b"good")), (0, 0));
+    // Verified evidence naming the asserted player: player and session from the receipt.
+    assert_eq!(seen(Some(7), Some(b"good")), (7, 70));
+    // No asserted player: none.
+    assert_eq!(seen(None, Some(b"good")), (0, 0));
+}

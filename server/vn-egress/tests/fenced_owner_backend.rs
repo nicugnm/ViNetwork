@@ -35,7 +35,7 @@ use vn_egress::{
     FenceAdmission, HttpRequest, Principal, PrincipalPolicy,
 };
 use vn_receipt::{
-    Expect, GatewayKey, KeySet, MintRequest, Minter, Verifier, VerifierConfig, WallAndMono,
+    GatewayKey, KeySet, MintRequest, Minter, Spend, Verifier, VerifierConfig, WallAndMono,
 };
 use vn_runtime_core::value::{MapKey, Value};
 use vn_runtime_core::wire;
@@ -54,8 +54,9 @@ const T0: u64 = 1_800_000_000_000;
 const DAY: u64 = 86_400_000;
 const AUDIENCE: &str = "https://economy.owner.example";
 const RES: &str = "example-economy-safely";
-const BUY: &str = "example-economy-safely/types.buy-request";
-const DELIVER: &str = "example-economy-safely/types.deliver";
+// Receipt v2 (contracts revision 4.4 package rule): the event ids lie in the resource's own package.
+const BUY: &str = "example:economy-safely/types.buy-request";
+const DELIVER: &str = "example:economy-safely/types.deliver";
 /// The service's own tables (the script never sends an amount).
 const CATALOG: &[(&str, i64)] = &[("apple", 5)];
 const PAYOUTS: &[(i64, i64)] = &[(4, 50)];
@@ -171,8 +172,8 @@ impl Owner {
             return (403, "P6.missing".into());
         };
         let now = self.now();
-        let expect = Expect {
-            event_type: Some(event),
+        let expect = Spend {
+            event_type: event,
             bound_gateway: None,
             player: None,
             spend_as: None,
@@ -321,7 +322,7 @@ impl World {
             mono_ms: 60_000,
         }));
         let keyset = KeySet {
-            version: 1,
+            version: T0,
             keys: vec![GatewayKey {
                 gateway: NodeId::new(10),
                 key: gateway.public_key(),
@@ -336,7 +337,7 @@ impl World {
             VerifierConfig::new(WORLD, AUDIENCE, root.verifying_key().to_bytes()),
             started,
         );
-        verifier.install_keyset(&keyset).unwrap();
+        verifier.install_keyset(&keyset, T0).unwrap();
         let owner = Arc::new(Mutex::new(Owner {
             verifier,
             started,
@@ -434,6 +435,7 @@ impl World {
             .mint(&MintRequest {
                 session: SessionId::new(session).unwrap(),
                 player: PlayerId::new(player).unwrap(),
+                resource: &self.rid,
                 event_type: event,
                 audience,
                 record: &rec,

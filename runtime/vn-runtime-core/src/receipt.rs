@@ -7,8 +7,9 @@
 //! Values are the runtime's script values ([`Value`]); the attested record is the canonical script-wire encoding of
 //! the event payload the gateway accepted (`crate::wire`), and service arguments travel in the same encoding.
 //!
-//! Paths are dotted WIT names (`p.item`). A segment is looked up as written and, if absent, in the script-facing
-//! spelling the generated binding uses for record fields (kebab-case → camelCase: `ttl-s` → `ttlS`). A missing
+//! Paths are dotted WIT names (`p.item`), converted once, when the declarations are parsed, to the one script-wire
+//! spelling the generated binding uses for record fields (kebab-case → camelCase: `ttl-s` → `ttlS`; ADR-0006 revision
+//! 4.3 §8) and looked up only in that spelling, so a value carrying the WIT spelling of a field never binds. A missing
 //! argument or field compares as `nil`, so a bound field cannot be dropped to escape the comparison: `nil` equals
 //! only `nil`.
 
@@ -62,7 +63,9 @@ fn path(s: &str) -> Result<Vec<String>, BindError> {
     if segs.is_empty() || segs.len() > MAX_SEGMENTS || !segs.iter().all(|x| segment_ok(x)) {
         return Err(BindError::Syntax(format!("bad path {:?}", s.trim())));
     }
-    Ok(segs)
+    // ADR-0006 revision 4.3 §8: paths are converted to the script spelling once, here (declarations load), and
+    // looked up only in that spelling.
+    Ok(segs.iter().map(|x| camel(x)).collect())
 }
 
 /// The reserved left side `$key`: the keyed service's activation key (ADR-0006 rev 4.2: keyed `receipt=` methods
@@ -134,7 +137,7 @@ fn get<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
             let key = MapKey::str(k);
             entries.iter().find(|(kk, _)| *kk == key).map(|(_, v)| v)
         };
-        cur = find(seg).or_else(|| find(&camel(seg)))?;
+        cur = find(seg)?;
     }
     Some(cur)
 }
@@ -263,6 +266,16 @@ mod tests {
         let record = rec(&[("maxCount", Value::Number(3.0))]);
         let args = rec(&[("p", rec(&[("maxCount", Value::Number(3.0))]))]);
         assert_eq!(check_binds(&b, &args, &record), Ok(()));
+        // R0-4 (W6secu-7): the path is canonical once parsed; the WIT spelling in a value is never looked up, so a
+        // record or argument spelled `max-count` compares as nil.
+        assert_eq!(b[0].arg, vec!["p".to_owned(), "maxCount".to_owned()]);
+        let kebab_record = rec(&[("max-count", Value::Number(3.0))]);
+        assert!(check_binds(&b, &args, &kebab_record).is_err());
+        let kebab_args = rec(&[("p", rec(&[("max-count", Value::Number(3.0))]))]);
+        assert!(check_binds(&b, &kebab_args, &record).is_err());
+        let to = parse_binds("p.to-account = to-account").unwrap();
+        assert_eq!(to[0].arg, vec!["p".to_owned(), "toAccount".to_owned()]);
+        assert_eq!(to[0].field, vec!["toAccount".to_owned()]);
     }
 
     #[test]

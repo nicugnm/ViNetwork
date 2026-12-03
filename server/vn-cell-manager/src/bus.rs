@@ -8,14 +8,14 @@
 //! | `EntityIdBlockRequest` (request) | grants a block (high-water mark durable first), answers it and broadcasts an `EntityIdBlockNotice` to every worker, gateway, store and services link (receivers need other nodes' grants for unseen-id checks, A3/C6) |
 //! | `AuthorityFetch` (request) | the A3 gap answer: a chain walk with `AuthorityQuery` over `Holder`/`Moved`/`Offering` answers from the receiver's anchor (or the entity's creator), ≤8 hops, each `Moved`/`Offering` link's signature checked against the lease history; an OFFERING source's target is asked too, so a record never names the source at *k* when the target already holds *k* + 1 (T4code-9); answered with a cm-signed `AuthorityRecord` |
 //! | `RtjReturn` | C4 reports of a pending sweep; every signed Offer and Resolve a report relies on is verified first (A4: never a bare report) |
-//! | `CellLeaseRelease` | a FAULTED Cell surrendered its lease, or a drained one released it (planned migration): released at once and swept; the sweep's batches are fetched concurrently and, if the store does not answer, the Cells stay fenced and the sweep is retried (T4code-5) |
+//! | `CellLeaseRelease` | a FAULTED Cell surrendered its lease, or a drained one released it (planned migration): recorded first ([`crate::surrender`], never dropped, W6code-2), released in the log and swept (a settled drain migrates without a sweep); a release the log does not take is retried until it does or the lease moved on; the sweep's batches are fetched concurrently and, if the store does not answer, the Cells stay fenced and the sweep is retried (T4code-5) |
 //! | `AuthorityEscalate` | counted and traced; the target's fate is settled by the sweep if it is fenced (`TODO(M2)`: live-target arbitration) |
 //!
 //! | Outbound | When |
 //! |---|---|
 //! | `PartitionMapDelta` (full map, `base_version = 0`) | on every published map change and to every new link |
 //! | `CellLeaseGrant` | to the holder after each grant (placement: least-loaded live worker, once no worker joined for `place_settle`; a migrated Cell goes to its target) |
-//! | `CellLeaseRevoke{Migration}` | rebalancing (T4code-12): when live workers' Cell counts differ by ≥ 2, one Cell of the most loaded is drained and re-granted to the least loaded, one migration at a time |
+//! | `CellLeaseRevoke{Migration}` | rebalancing (T4code-12): when live workers' Cell counts differ by ≥ 2, one Cell of the most loaded is drained and re-granted to the least loaded, one migration at a time; sent once more if the drained lease is still held after `migration_timeout`, and after a second timeout the lease is fenced and the Cell recovered (W6code-2: the revoke and the surrender are one-way frames, and a lost surrender must not leave the Cell with a worker that dropped it) |
 //! | `CellFenced{X, lease_epoch, named}` | when X's holder expired (nodes expiring together are fenced in **one** sweep, rule (d)) or X surrendered its lease; `named` = X's last committed batch (from the store) |
 //! | `SweepResult` | the A4 sweep's Drop, ReleaseCopy and Activate (with a freshly logged and signed Resolve) per Cell; a fenced Cell's actions wait for its replacement's grant, and every replacement gets one (possibly empty), so it leaves RECOVERING |
 //!
@@ -30,12 +30,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Semaphore, watch};
 use vn_bus::msg::{
-    Aabb, AnswerKind, AuthorityEscalate, AuthorityQuery, BusErrorCode, CELL_FENCED_NAMED_MAX,
-    CallId, CellFenced, CellLeaseGrant, CellLeaseRelease, CellLeaseRevoke, CheckpointBatch,
-    CheckpointLatest, EntityIdBlockGrant, EntityIdBlockNotice, FenceCheckResult, FenceVerdict,
-    GrantMode, HeartbeatAck, HolderVerdict, LeaseAnswer, LeaseHolderCheckResult,
-    LeaseLookupOutcome, LeaseLookupResult, LeaseMutate, LeaseOutcome, MapChange, PartitionMapDelta,
-    ReleaseReason, RevokeReason, SWEEP_RESULT_MAX_ACTIONS, SweepResult,
+    Aabb, AnswerKind, AuthorityEscalate, AuthorityQuery, AuthorityRelay, BusErrorCode,
+    CELL_FENCED_NAMED_MAX, CallId, CellFenced, CellLeaseGrant, CellLeaseRelease, CellLeaseRevoke,
+    CheckpointBatch, CheckpointLatest, CheckpointOpen, EntityIdBlockGrant, EntityIdBlockNotice,
+    EscalateSide, FenceCheckResult, FenceVerdict, GrantMode, HeartbeatAck, HolderVerdict,
+    LeaseAnswer, LeaseHolderCheckResult, LeaseLookupOutcome, LeaseLookupResult, LeaseMutate,
+    LeaseOutcome, MapChange, PartitionMapDelta, RelayVerdict, ReleaseReason, RevokeReason,
+    SWEEP_RESULT_MAX_ACTIONS, SweepClosed, SweepResult,
 };
 use vn_bus::{
     AssignmentView, Bus, BusMessage, Inbound, Inbox, LeaseHolder, LeaseView, Link, LinkId,
@@ -44,7 +45,7 @@ use vn_bus::{
 use vn_repl::authority::ed25519;
 use vn_repl::{
     AuthorityFetch, AuthorityRecordBody, DecisionId, EntityRecord, LiveReport, LiveState,
-    SignedOffer, SweepAction, Winner,
+    SignedOffer, SweepAction,
 };
 use vn_storage::SmStore;
 use vn_types::{
@@ -57,6 +58,7 @@ use crate::manager::{CellManager, CmConfig, CmError};
 use crate::partition_map::PartitionMap;
 use crate::security;
 use crate::state::{ConsensusState, LeaseState, MAX_FENCE_TRIM};
+use crate::surrender::{Offered, Surrender, Surrenders};
 
 // ---------------------------------------------------------------------------------------------------------------
 // Views
@@ -157,11 +159,15 @@ pub struct CmBusConfig {
     pub rpc_timeout: Duration,
     /// Deadline of one `AuthorityQuery` hop.
     pub query_timeout: Duration,
+    /// Entities whose newest Resolve the walk-start index keeps (rev 4.3 §9.6, Q-044); beyond it the oldest Resolve
+    /// is evicted and later looked up in the decision log. Default [`DEFAULT_RESOLVE_INDEX_CAP`].
+    pub resolve_index_cap: usize,
     /// Most hops of a fetch chain walk (ADR-0003 §D7: 8).
     pub max_hops: usize,
     /// Concurrent fetches (the fetch budget; over it receivers get `Busy` and retry with backoff).
     pub max_fetches: usize,
-    /// Concurrent request handlers needing the ConsensusLog (id blocks, releases).
+    /// Concurrent request handlers needing the ConsensusLog (id blocks). Lease surrenders take no slot: they are
+    /// bounded by the Cells (one pending per Cell) and never dropped (W6code-2).
     pub max_inflight: usize,
     /// Grant vacant Cells to live workers automatically (least loaded first). Fenced Cells are always re-granted
     /// (Recover) once their holder may no longer act (§5.4: ≥6 s after its last acknowledged heartbeat).
@@ -174,13 +180,22 @@ pub struct CmBusConfig {
     pub rebalance: bool,
     /// Smallest interval between two migrations. `[INVENTED]` 2 s.
     pub rebalance_every: Duration,
-    /// A holder that has not surrendered a migrating Cell after this long keeps it. `[INVENTED]` 10 s.
+    /// A holder that has not surrendered a migrating Cell after this long is asked again (the drain revoke is sent
+    /// once more); still held after a second period, the drained lease is fenced and the Cell recovered on a live
+    /// worker (W6code-2: never left with a holder that may have dropped it). `[INVENTED]` 10 s.
     pub migration_timeout: Duration,
     /// Period of the fenced-lease authority's upkeep: `tick`, partition (re-)grants. `[INVENTED]` 1 s (H2: "about once
     /// per second").
     pub fence_upkeep: Duration,
     /// Period of fenced-lease journal compaction. `[INVENTED]` 10 s.
     pub fence_compact_every: Duration,
+    /// From M3 on (workers no longer trusted) a Cell whose nacks re-decide one entity more than
+    /// `vn_repl::SWEEP_REDECIDE_MAX` times is fenced into the sweep; until then the cell manager only warns
+    /// (`repl.sweep_stalled`; ADR-0003 rev 4.3 §9.5 item 3). Default `false` (M1).
+    pub sweep_redecide_fence: bool,
+    /// How often unsettled sweep decisions are checked against the watched Cells' batches (ADR-0003 rev 4.3 §9.2
+    /// item 3: every checkpoint interval). `[INVENTED]` 5 s = C.
+    pub settle_every: Duration,
 }
 
 impl Default for CmBusConfig {
@@ -191,6 +206,7 @@ impl Default for CmBusConfig {
             poll_interval: Duration::from_millis(100),
             rpc_timeout: Duration::from_secs(2),
             query_timeout: Duration::from_millis(500),
+            resolve_index_cap: DEFAULT_RESOLVE_INDEX_CAP,
             max_hops: 8,
             max_fetches: 256,
             max_inflight: 1024,
@@ -201,6 +217,8 @@ impl Default for CmBusConfig {
             migration_timeout: Duration::from_secs(10),
             fence_upkeep: Duration::from_secs(1),
             fence_compact_every: Duration::from_secs(10),
+            sweep_redecide_fence: false,
+            settle_every: Duration::from_secs(5),
         }
     }
 }
@@ -232,6 +250,8 @@ pub struct CmBusStats {
     pub contested: AtomicU64,
     /// Resolves issued by sweeps.
     pub resolves: AtomicU64,
+    /// Walk-start index entries evicted (oldest Resolve first; metric `repl.resolve_index_evicted`, rev 4.3 §9.6).
+    pub resolve_index_evicted: AtomicU64,
     /// Sweep results sent.
     pub sweep_results: AtomicU64,
     /// Cell lease grants sent.
@@ -246,6 +266,15 @@ pub struct CmBusStats {
     pub migrations: AtomicU64,
     /// Planned migrations completed at the same continuity (settled drain, `GrantMode::Migrate`, no sweep).
     pub migrations_continuous: AtomicU64,
+    /// Drain revokes sent again because the drained lease was still held after `migration_timeout` (W6code-2).
+    pub migration_revokes_resent: AtomicU64,
+    /// Planned migrations whose drained lease was fenced (and the Cell recovered) because it was still held after the
+    /// revoke was sent again (W6code-2: the surrender was lost, or the holder never drained).
+    pub migrations_fenced: AtomicU64,
+    /// Lease surrenders (`CellLeaseRelease`) applied to the log.
+    pub surrenders: AtomicU64,
+    /// Attempts to apply a surrender that the log did not take (each is retried, W6code-2).
+    pub surrender_retries: AtomicU64,
     /// Fenced-operation admission checks answered (P4).
     pub fence_checks: AtomicU64,
     /// … of which admitted.
@@ -262,6 +291,38 @@ pub struct CmBusStats {
     pub fence_grants: AtomicU64,
     /// Journal compactions committed.
     pub fence_compactions: AtomicU64,
+    /// Sweep results acknowledged (`SweepAck`, rev 4.3 §9.5).
+    pub sweep_acks: AtomicU64,
+    /// Sweep actions nacked (compare-and-set mismatch) and decided again.
+    pub sweep_nacks: AtomicU64,
+    /// Sweep results re-sent because no acknowledgement arrived.
+    pub sweep_resends: AtomicU64,
+    /// `repl.sweep_stalled`: a Cell fenced for not acknowledging, or an entity re-decided above the cap.
+    pub sweep_stalled: AtomicU64,
+    /// Relay answers sent (rev 4.2 §3.9 item 3).
+    pub relays: AtomicU64,
+    /// Gauge `repl.sweep_unsettled`: decided, not yet settled entities (rev 4.3 §9.2 item 8).
+    pub sweep_unsettled: AtomicU64,
+    /// Gauge `repl.sweep_unsettled_age_max` in milliseconds.
+    pub sweep_unsettled_age_max_ms: AtomicU64,
+    /// Unsettled entries settled by a watched Cell's committed batch.
+    pub sweep_settled: AtomicU64,
+    /// `SweepClosed` acknowledged by the store.
+    pub sweep_closed: AtomicU64,
+    /// `CheckpointOpen` acknowledged by the store.
+    pub leases_opened: AtomicU64,
+    /// Decisions of an earlier sweep withdrawn because a later sweep decided the entity again (item 5).
+    pub sweep_withdrawn: AtomicU64,
+    /// Workers silent after `report_wait` and asked once more (rev 4.2 §3.9 item 6).
+    pub reports_asked_again: AtomicU64,
+    /// Workers fenced into a sweep for not reporting within 2 × `report_wait` (rev 4.2 §3.9 item 6).
+    pub reporters_fenced: AtomicU64,
+    /// Late reports (their sweep was decided) logged, not used.
+    pub reports_late: AtomicU64,
+    /// Equivocation proofs (`repl.equivocation`, P1-P3).
+    pub equivocations: AtomicU64,
+    /// Unprovable conflicting transfers (`repl.transfer_conflict`).
+    pub transfer_conflicts: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -274,9 +335,9 @@ fn bump(c: &AtomicU64) {
 
 /// Lease epochs remembered per Cell to verify Offers signed under earlier leases (lineage, RTJ copies).
 const LEASE_HISTORY: usize = 16;
-/// Most entities whose newest Resolve the walk index keeps `[INVENTED]` (one per recently recovered entity; a
-/// dropped hint only costs a walk from the anchor or the creator, never safety).
-const MAX_RESOLVED: usize = 65_536;
+/// Default of `CmBusConfig::resolve_index_cap` `[INVENTED]` 2^20 (rev 4.3 §9.6: sized from the world's entity
+/// capacity; a cold start gives every restored entity a Resolve).
+pub const DEFAULT_RESOLVE_INDEX_CAP: usize = 1 << 20;
 /// Most pending sweeps `[INVENTED]` (fences are rare; a burst merges into fewer sweeps).
 const MAX_SWEEPS: usize = 256;
 /// Most reports one sweep keeps `[INVENTED]` (≥ the entities of the fenced Cells).
@@ -351,22 +412,44 @@ impl FenceSlot {
 #[derive(Debug)]
 struct PendingSweep {
     fenced: BTreeMap<CellId, LeaseEpoch>,
-    batches: Vec<CheckpointBatch>,
+    /// Every batch read for the sweep with the fenced lease it was read for: the fenced Cells' and the batches the
+    /// unsettled entries keep (rev 4.3 §9.2 item 5).
+    read: Vec<(vn_repl::KeptLease, CheckpointBatch)>,
+    /// Per unsettled entity, the Cells of its kept batches (fenced for that entity only).
+    extra: BTreeMap<EntityId, BTreeSet<CellId>>,
     started: Instant,
     awaiting: BTreeSet<NodeId>,
     reporters: BTreeSet<NodeId>,
     reports: Vec<LiveReport>,
+    /// The silent workers were asked once more (`CellFenced` re-sent) after `report_wait` (rev 4.2 §3.9 item 6).
+    asked_again: bool,
 }
 
-/// An action owed to a Cell; Activate becomes a signed Resolve only when the winner's lease is known.
+/// An action owed to a Cell; Activate becomes a signed Resolve only when the winner's lease is known. Each names the
+/// sweep run it belongs to (its acknowledgement feeds that run, rev 4.2 §3.9 item 7).
 #[derive(Debug, Clone)]
 enum Owed {
     Activate {
+        run: u64,
         record: Box<EntityRecord>,
         epoch: AuthorityEpoch,
         ack_to: Vec<CellId>,
+        was: vn_repl::ReportedState,
     },
-    Plain(SweepAction),
+    Plain {
+        run: u64,
+        action: SweepAction,
+    },
+}
+
+/// A sweep result waiting for its `SweepAck` (rev 4.3 §9.5).
+#[derive(Debug, Clone)]
+struct SentResult {
+    token: CellLeaseToken,
+    holder: NodeId,
+    items: Vec<(u64, SweepAction)>,
+    first: Instant,
+    last: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -390,9 +473,15 @@ struct State {
     /// Cells being swept (not fenced again by the session sweep).
     sweeping: BTreeSet<(CellId, LeaseEpoch)>,
     max_seen: BTreeMap<EntityId, AuthorityEpoch>,
-    /// Per entity, the newest Resolve this cell manager recorded: `(epoch, winner Cell)` (ADR-0003 §D7 rev 4.2, H6-4:
-    /// the chain walk starts there when it is newer than the fetch's anchor). Bounded by [`MAX_RESOLVED`].
-    resolved: BTreeMap<EntityId, (AuthorityEpoch, CellId)>,
+    /// Per entity, the newest Resolve this cell manager recorded: `(epoch, winner Cell, age stamp)` (ADR-0003 §D7 rev
+    /// 4.2, H6-4: the chain walk starts there when it is newer than the fetch's anchor). A cache (rev 4.3 §9.6,
+    /// Q-044): bounded by `CmBusConfig::resolve_index_cap`, the oldest Resolve evicted first; a miss after an eviction
+    /// is answered from the decision log.
+    resolved: BTreeMap<EntityId, (AuthorityEpoch, CellId, u64)>,
+    /// `(age stamp, entity)` of every `resolved` entry, oldest first (eviction order).
+    resolved_age: BTreeSet<(u64, EntityId)>,
+    /// The next age stamp.
+    resolved_next: u64,
     /// Sweeps waiting for the store (T4code-5): retried at the instant given.
     sweep_retry: Vec<(BTreeMap<CellId, LeaseEpoch>, Instant)>,
     /// Workers seen live, and when the last new one joined (placement settles after it).
@@ -403,6 +492,33 @@ struct State {
     last_migration: Option<Instant>,
     /// Last warning that clock marks are not committing (rate-limited, ADR-0012 D5).
     last_mark_warn: Option<Instant>,
+    /// Lease surrenders not yet in the log (W6code-2; one per Cell).
+    surrenders: Surrenders,
+    /// Planned migrations whose drain revoke was sent a second time (W6code-2); fenced at their next timeout.
+    revoke_resent: BTreeSet<CellId>,
+    /// Decided sweeps in their compare-and-set lifecycle (rev 4.2 §3.9 item 7).
+    runs: BTreeMap<u64, vn_repl::SweepRun>,
+    next_run: u64,
+    /// Sweep results not acknowledged yet: `(cell, seq)` → the result (rev 4.3 §9.5).
+    outstanding: BTreeMap<(CellId, u32), SentResult>,
+    /// The next result sequence number per (cell, lease epoch).
+    next_seq: BTreeMap<(CellId, LeaseEpoch), u32>,
+    /// Decided, not yet settled entities (ADR-0003 rev 4.3 §9.2).
+    unsettled: vn_repl::Unsettled,
+    /// Fenced leases whose `SweepClosed` the store has not acknowledged yet (rev 4.3 §9.2 item 4).
+    unclosed: BTreeSet<(CellId, LeaseEpoch)>,
+    /// Leases to open at the store (`CheckpointOpen`, rev 4.2 §2.3), retried until acknowledged.
+    to_open: BTreeSet<(CellId, LeaseEpoch)>,
+    /// Closes in flight (not sent twice).
+    closing: BTreeSet<(CellId, LeaseEpoch)>,
+    /// The last settling pass.
+    last_settle: Option<Instant>,
+    /// The last `repl.sweep_unsettled_age_max` warning.
+    last_unsettled_warn: Option<Instant>,
+    /// Equivocation proofs (ADR-0003 rev 4.2 §3.8): every verified link the cm sees.
+    equivocation: vn_repl::EquivocationIndex,
+    /// Nodes proven to equivocate (deny-listed; their reports are ignored).
+    equivocators: BTreeSet<NodeId>,
 }
 
 impl State {
@@ -651,12 +767,29 @@ impl CmBus {
     /// The authority's `JournalSink` over the ConsensusLog: a conditional append on (partition, partition lease
     /// epoch), durable before the authority learns it committed.
     async fn journal_write(self: Arc<Self>, w: FenceWrite) {
-        let (ticket, partition) = (w.ticket, w.partition);
-        let committed = match self
+        let FenceWrite {
+            ticket,
+            partition,
+            partition_epoch,
+            record,
+        } = w;
+        let mut appended = self
             .cm
-            .fence_append(w.partition, w.partition_epoch, w.record)
-            .await
+            .fence_append(partition, partition_epoch, record.clone())
+            .await;
+        if matches!(
+            appended,
+            Err(CmError::Refused(crate::state::Refusal::Capacity))
+        ) && self.compact_partition(partition, partition_epoch).await
         {
+            // W6code-12: a full journal is not a lost partition. Compacted (ended, cooled-down keys dropped), the
+            // append is retried once under the same partition epoch, so the condition still fences a stale authority.
+            appended = self
+                .cm
+                .fence_append(partition, partition_epoch, record)
+                .await;
+        }
+        let committed = match appended {
             Ok(_) => {
                 bump(&self.stats.fence_appends);
                 true
@@ -796,51 +929,227 @@ impl CmBus {
                 .collect()
         });
         for (p, epoch) in big {
-            let Some((cur, records)) = self.cm.fence_journal(p) else {
-                continue;
-            };
-            if cur != epoch {
-                continue;
+            self.compact_partition(p, epoch).await;
+        }
+    }
+
+    /// Compacts partition `p`'s journal if it is still at `epoch`: the authority names the obsolete records, the log
+    /// drops them under that epoch. True if records were dropped.
+    async fn compact_partition(&self, p: u16, epoch: LeaseEpoch) -> bool {
+        let Some((cur, records)) = self.cm.fence_journal(p) else {
+            return false;
+        };
+        if cur != epoch {
+            return false;
+        }
+        let bytes: Vec<Vec<u8>> = records.iter().map(|(_, r)| r.clone()).collect();
+        let world_ms = self.fence_now().world_ms;
+        let keep = match self.fence_slot().as_ref() {
+            Some(slot) => slot.auth.compact(&bytes, world_ms),
+            None => return false,
+        };
+        if keep.len() != records.len() {
+            tracing::error!(
+                partition = p,
+                "fenced-lease compaction answered a wrong-sized mask; skipped"
+            );
+            return false;
+        }
+        let drop: Vec<u64> = records
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| !*k)
+            .map(|((seq, _), _)| *seq)
+            .collect();
+        if drop.is_empty() {
+            return false;
+        }
+        let mut dropped = 0usize;
+        for chunk in drop.chunks(MAX_FENCE_TRIM) {
+            if let Err(e) = self.cm.fence_trim(p, epoch, chunk.to_vec()).await {
+                tracing::debug!(partition = p, error = %e, "fenced-lease compaction not committed");
+                break;
             }
-            let bytes: Vec<Vec<u8>> = records.iter().map(|(_, r)| r.clone()).collect();
-            let world_ms = self.fence_now().world_ms;
-            let keep = match self.fence_slot().as_ref() {
-                Some(slot) => slot.auth.compact(&bytes, world_ms),
-                None => return,
-            };
-            if keep.len() != records.len() {
-                tracing::error!(
-                    partition = p,
-                    "fenced-lease compaction answered a wrong-sized mask; skipped"
-                );
-                continue;
-            }
-            let drop: Vec<u64> = records
-                .iter()
-                .zip(keep)
-                .filter(|(_, k)| !*k)
-                .map(|((seq, _), _)| *seq)
-                .collect();
-            if drop.is_empty() {
-                continue;
-            }
-            let mut ok = true;
-            for chunk in drop.chunks(MAX_FENCE_TRIM) {
-                if let Err(e) = self.cm.fence_trim(p, epoch, chunk.to_vec()).await {
-                    tracing::debug!(partition = p, error = %e, "fenced-lease compaction not committed");
-                    ok = false;
-                    break;
+            dropped = dropped.saturating_add(chunk.len());
+        }
+        if dropped == 0 {
+            return false;
+        }
+        bump(&self.stats.fence_compactions);
+        tracing::debug!(partition = p, dropped, "fenced-lease journal compacted");
+        true
+    }
+
+    // ---- lease surrenders and unfinished migrations (W6code-2) ---------------------------------------------------
+
+    /// Starts applying the pending surrender of `cell` on a task, unless one runs already or its retry is not due.
+    fn start_surrender(self: &Arc<Self>, cell: CellId) {
+        let Some(s) = self.st().surrenders.start(cell, Instant::now()) else {
+            return;
+        };
+        tokio::spawn(Arc::clone(self).apply_surrender(s));
+    }
+
+    /// True if `node` holds `token` in the committed lease table now.
+    fn holds(&self, node: NodeId, token: CellLeaseToken) -> bool {
+        self.cm.read(|s| {
+            s.cell(token.cell).is_some_and(|l| {
+                l.state.is_held() && l.holder == Some(node) && l.lease_epoch == token.lease_epoch
+            })
+        })
+    }
+
+    /// Applies one surrender to the log: a settled drain is released as `Migrated` (granted on at the same continuity,
+    /// no `CellFenced`, no sweep: every link and addressed frame naming this lease stays valid for its successor,
+    /// ADR-0003 §D3 rev 4.2); an unsettled drain or a FAULTED Cell is released and swept. A release the log does not
+    /// take is retried after a backoff while the surrendering node still holds the lease; once the lease moved on
+    /// (fenced by the session sweep, the child exited, re-granted) the surrender is moot and forgotten.
+    async fn apply_surrender(self: Arc<Self>, s: Surrender) {
+        let token = s.token;
+        if !self.holds(s.node, token) {
+            self.st().surrenders.done(token);
+            tracing::debug!(cell = %token.cell, node = s.node.get(), lease = %token.lease_epoch, "surrendered lease no longer held: nothing to release");
+            return;
+        }
+        let migrated = s.reason == ReleaseReason::Migrated;
+        let released = if migrated {
+            self.cm.release_cell_migrated(token).await
+        } else {
+            self.cm.release_cell(token).await
+        };
+        match released {
+            Ok(()) => {
+                bump(&self.stats.surrenders);
+                {
+                    let mut st = self.st();
+                    st.surrenders.done(token);
+                    if migrated {
+                        st.to_migrate.insert(token.cell);
+                    }
+                }
+                if !migrated {
+                    Arc::clone(&self)
+                        .start_sweep(BTreeMap::from([(token.cell, token.lease_epoch)]));
                 }
             }
-            if ok {
-                bump(&self.stats.fence_compactions);
-                tracing::debug!(
-                    partition = p,
-                    dropped = drop.len(),
-                    "fenced-lease journal compacted"
+            Err(e) if !self.holds(s.node, token) => {
+                self.st().surrenders.done(token);
+                tracing::debug!(cell = %token.cell, node = s.node.get(), error = %e, "lease surrender moot: the lease moved on");
+            }
+            Err(e) => {
+                bump(&self.stats.surrender_retries);
+                let retry = self.st().surrenders.failed(token, Instant::now());
+                tracing::warn!(
+                    cell = %token.cell,
+                    node = s.node.get(),
+                    lease = %token.lease_epoch,
+                    error = %e,
+                    attempts = s.attempts.saturating_add(1),
+                    retry_ms = retry.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                    "lease surrender not applied to the log; retried"
                 );
             }
         }
+    }
+
+    /// Retries the surrenders whose backoff ran out (called from `periodic`).
+    fn retry_surrenders(self: &Arc<Self>) {
+        let due = self.st().surrenders.due(Instant::now());
+        for cell in due {
+            self.start_surrender(cell);
+        }
+    }
+
+    /// Planned migrations whose drained lease is still held after [`CmBusConfig::migration_timeout`]. The drain revoke
+    /// and the surrender are both one-way frames, so either may have been lost, and only the holder knows which: a
+    /// holder that still hosts the Cell drains when asked again, one that dropped it ignores the repeat. So the revoke
+    /// is sent once more; if the lease is still held one more period later, the holder no longer answers for the
+    /// Cell and the drained lease is fenced: released in the log, the holder told to drop the Cell
+    /// (`CellLeaseRevoke{Fenced}`), and swept (`CellFenced`, C4 reports, A4 decisions), so the Cell is recovered on
+    /// a live worker from its last checkpoint. It used to be left with that holder ("the holder keeps the Cell"),
+    /// with no simulation and no checkpoint until the holder died (W6code-2).
+    async fn escalate_migrations(self: &Arc<Self>) {
+        let now = Instant::now();
+        let timeout = self.cfg.migration_timeout;
+        let due: Vec<(CellId, LeaseEpoch, bool)> = {
+            let st = self.st();
+            st.migrations
+                .iter()
+                .filter(|(_, (_, _, at))| now.saturating_duration_since(*at) >= timeout)
+                .map(|(c, (_, e, _))| (*c, *e, st.revoke_resent.contains(c)))
+                .collect()
+        };
+        for (cell, lease_epoch, resent) in due {
+            let token = CellLeaseToken { cell, lease_epoch };
+            let holder = self.cm.read(|s| {
+                s.cell(cell)
+                    .filter(|l| l.state.is_held() && l.lease_epoch == lease_epoch)
+                    .and_then(|l| l.holder)
+            });
+            let Some(holder) = holder else {
+                // The drained lease ended (released and waiting for its grant, or fenced): placement finishes it.
+                let mut st = self.st();
+                st.migrations.remove(&cell);
+                st.revoke_resent.remove(&cell);
+                tracing::debug!(cell = %cell, "migration timed out after its lease ended; placement finishes it");
+                continue;
+            };
+            if self.st().surrenders.pending(token) {
+                // The surrender arrived; it is applied (and retried) until the log takes it.
+                continue;
+            }
+            let send = |reason| {
+                let revoke = CellLeaseRevoke {
+                    cell,
+                    lease_epoch,
+                    reason,
+                };
+                let link = self.bus.link_to(holder);
+                let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+                async move {
+                    match link {
+                        Some(l) => l.send(&revoke, meta).await.is_ok(),
+                        None => false,
+                    }
+                }
+            };
+            if !resent {
+                {
+                    let mut st = self.st();
+                    st.revoke_resent.insert(cell);
+                    if let Some(m) = st.migrations.get_mut(&cell) {
+                        m.2 = now;
+                    }
+                }
+                bump(&self.stats.migration_revokes_resent);
+                let sent = send(RevokeReason::Migration).await;
+                tracing::warn!(cell = %cell, holder = holder.get(), lease = %lease_epoch, sent, "migration not completed in time: drain revoke sent again");
+                continue;
+            }
+            tracing::warn!(cell = %cell, holder = holder.get(), lease = %lease_epoch, "migration still not completed after the revoke was sent again: fencing the drained lease and recovering the Cell");
+            match self.cm.release_cell(token).await {
+                Ok(()) => {
+                    bump(&self.stats.migrations_fenced);
+                    {
+                        let mut st = self.st();
+                        st.migrations.remove(&cell);
+                        st.revoke_resent.remove(&cell);
+                    }
+                    let _ = send(RevokeReason::Fenced).await;
+                    Arc::clone(self).start_sweep(BTreeMap::from([(cell, lease_epoch)]));
+                }
+                Err(e) => {
+                    // Not taken by the log: tried again one period later (or forgotten once the lease moved on).
+                    if let Some(m) = self.st().migrations.get_mut(&cell) {
+                        m.2 = now;
+                    }
+                    tracing::warn!(cell = %cell, error = %e, "drained lease not fenced; retried");
+                }
+            }
+        }
+        let mut guard = self.st();
+        let st = &mut *guard;
+        st.revoke_resent.retain(|c| st.migrations.contains_key(c));
     }
 
     /// Serves `inbox` until `stop` turns true: inbound messages, map publication and the periodic work.
@@ -880,7 +1189,27 @@ impl CmBus {
                 cells = leftover.len(),
                 "cell manager start: sweeping fenced Cells"
             );
-            Arc::clone(&self).start_sweep(leftover);
+            Arc::clone(&self).start_sweep(leftover.clone());
+        }
+        // ADR-0003 rev 4.3 §9.2 item 7: every fenced lease without `SweepClosed` in the log is swept again (its kept
+        // batch, fresh reports); intact holders answer with their Resolve proofs and nothing moves.
+        let open = self.cm.open_sweeps();
+        if !open.is_empty() {
+            tracing::info!(
+                leases = open.len(),
+                "cell manager start: sweeping the unclosed fenced leases again"
+            );
+        }
+        for (c, e) in open {
+            self.st().unclosed.insert((c, e));
+            if leftover.get(&c) == Some(&e) {
+                continue;
+            }
+            let fresh = self.st().sweeping.insert((c, e));
+            if fresh {
+                let me = Arc::clone(&self);
+                tokio::spawn(async move { me.begin_sweep(BTreeMap::from([(c, e)])).await });
+            }
         }
         // P4: the hosted authority serves every partition before the first request is read.
         self.maintain_fence().await;
@@ -1166,40 +1495,74 @@ impl CmBus {
                     lease_epoch: *lease_epoch,
                 };
                 let reason = *reason;
-                let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    if reason == ReleaseReason::Migrated {
-                        // ADR-0003 §D3 rev 4.2: a settled planned drain is no fence. Its final checkpoint is complete
-                        // and continuous, so the Cell is granted on at the same continuity (`GrantMode::Migrate`):
-                        // no `CellFenced`, no sweep, and every link and addressed frame naming this lease stays valid
-                        // for its successor.
-                        tracing::info!(cell = %token.cell, node = node.get(), lease = %token.lease_epoch, "cell lease released (drained, settled): migrating at the same continuity");
-                        if self.cm.release_cell_migrated(token).await.is_ok() {
-                            self.st().to_migrate.insert(token.cell);
+                // W6code-2: the worker has already dropped the Cell, so a surrender is never dropped here (it used
+                // to be, silently, when the request budget was exhausted, and a release the log refused was
+                // ignored). The bus admitted it from the current holder at the current epoch; it is recorded first
+                // (one per Cell, so repeats cost nothing) and applied, and retried from `periodic` until the log
+                // takes it or the lease moved on.
+                let offered = self
+                    .st()
+                    .surrenders
+                    .offer(token, node, reason, Instant::now());
+                match offered {
+                    Offered::New | Offered::Replaced => {
+                        match reason {
+                            ReleaseReason::Migrated => {
+                                tracing::info!(cell = %token.cell, node = node.get(), lease = %token.lease_epoch, "cell lease released (drained, settled): migrating at the same continuity")
+                            }
+                            ReleaseReason::Released => {
+                                tracing::info!(cell = %token.cell, node = node.get(), "cell lease released (drained)")
+                            }
+                            _ => {
+                                tracing::warn!(cell = %token.cell, node = node.get(), ?reason, "cell lease surrendered")
+                            }
                         }
-                        return;
+                        self.start_surrender(token.cell);
                     }
-                    if reason == ReleaseReason::Released {
-                        tracing::info!(cell = %token.cell, node = node.get(), "cell lease released (drained)");
-                    } else {
-                        tracing::warn!(cell = %token.cell, node = node.get(), ?reason, "cell lease surrendered");
+                    Offered::Duplicate | Offered::Older => {
+                        tracing::debug!(cell = %token.cell, node = node.get(), lease = %token.lease_epoch, "repeated lease surrender: already being applied");
                     }
-                    if self.cm.release_cell(token).await.is_ok() {
-                        Arc::clone(&self)
-                            .start_sweep(BTreeMap::from([(token.cell, token.lease_epoch)]));
-                    }
-                });
+                }
             }
-            BusMessage::AuthorityEscalate(AuthorityEscalate { offer }) => {
+            BusMessage::AuthorityEscalate(AuthorityEscalate { offer, side }) => {
                 bump(&self.stats.escalations);
+                let (offer, side) = (*offer, *side);
                 tracing::warn!(
                     entity = %offer.header.entity,
                     target = %offer.header.target.cell,
-                    "offer escalated (A4): settled by the sweep if the target is fenced"
+                    attempt = offer.header.attempt,
+                    ?side,
+                    "transfer escalated: relaying (ADR-0003 rev 4.2 §3.9 item 3)"
                 );
+                // ADR-0003 rev 4.2 §3.8: the escalated Offer is evidence once its signature verifies. A second target
+                // of the same transfer without a proof is a `repl.transfer_conflict` (the relay settles it).
+                if self.offer_verifies(&offer) {
+                    let conflict = self.st().equivocation.conflicting(&offer.header);
+                    self.observe_links(vec![vn_repl::Artefact::Offer(offer)]);
+                    if conflict && !self.st().equivocators.contains(&offer.signer) {
+                        bump(&self.stats.transfer_conflicts);
+                        security::event(
+                            "repl",
+                            "transfer_conflict",
+                            Some(node.get()),
+                            &format_args!(
+                                "{} at {} offered to a second target without a proof (attempt {})",
+                                offer.header.entity, offer.header.epoch, offer.header.attempt
+                            ),
+                        );
+                    }
+                }
+                // The bus checked that the sender holds the escalating end's lease.
+                tokio::spawn(async move {
+                    match side {
+                        EscalateSide::Source => self.relay_source(offer).await,
+                        EscalateSide::Target => self.relay_target(offer).await,
+                    }
+                });
+            }
+            BusMessage::SweepAck(a) => {
+                let (token, seq, nacks) = (a.cell, a.seq, a.nacks.clone().into_vec());
+                self.on_sweep_ack(node, token, seq, nacks);
             }
             // ---- P4 lease authority (the bus checked the sender's role, and for lease calls its resource) -------
             BusMessage::FenceCheck(c) => {
@@ -1213,6 +1576,9 @@ impl CmBus {
                     bump(&self.stats.fence_admitted);
                 }
                 let _ = inbound.respond(&FenceCheckResult { verdict }, vn_bus::SendMeta::at(now));
+                // A check after a lease's deadline queued its expiry record (W6code-12): write it now, so the
+                // `Unavailable` it answered meanwhile lasts one log append, not until the next upkeep pass.
+                self.pump_fence();
             }
             BusMessage::LeaseMutate(m) => {
                 let m = m.clone();
@@ -1237,6 +1603,7 @@ impl CmBus {
                     &LeaseHolderCheckResult { verdict },
                     vn_bus::SendMeta::at(now),
                 );
+                self.pump_fence(); // as for `FenceCheck`: an expiry the check queued is written now
             }
             other => {
                 tracing::debug!(ty = ?other.message_type(), peer = %peer, "message not handled by the cell manager");
@@ -1294,27 +1661,49 @@ impl CmBus {
                     && c.offer.header.source.cell == r.cell
                     && c.record.id == r.entity
             }
-            LiveState::Passed { offer, .. } => {
+            LiveState::Passed { link, .. } => {
+                link.header.entity == r.entity
+                    && link.header.target.cell == r.cell
+                    && fenced.contains_key(&link.header.source.cell)
+            }
+            // An arrival: the Offer names the reporting Cell as its target (rev 4.3 §9.3 item 1).
+            LiveState::Arriving { offer, record, .. } => {
                 offer.header.entity == r.entity
                     && offer.header.target.cell == r.cell
-                    && fenced.contains_key(&offer.header.source.cell)
+                    && record.id == r.entity
+                    && offer.header.epoch.pair_successor().ok() == Some(record.authority_epoch)
             }
         };
         let keys = self.bus.peer_keys();
+        // A4 / H6-9: every Offer signature, every Commit and every Resolve the report relies on verifies.
         consistent
             && r.offers()
                 .into_iter()
                 .all(|o| self.verify_offer(keys, st, o))
+            && r.commits().iter().all(|l| {
+                let src = l.header.source;
+                st.holder_at(src.cell, src.lease_epoch) == Some(l.signer)
+                    && keys
+                        .get(l.signer)
+                        .is_some_and(|k| ed25519::verify(&k, &l.header.commit_digest(), &l.commit))
+            })
             && r.resolve().is_none_or(|res| self.verify_resolve(res))
     }
 
-    fn on_reports(&self, node: NodeId, fenced: CellLeaseToken, reports: Vec<LiveReport>) {
+    fn on_reports(
+        self: &Arc<Self>,
+        node: NodeId,
+        fenced: CellLeaseToken,
+        reports: Vec<LiveReport>,
+    ) {
         let mut st = self.st();
         let Some(i) = st.sweeps.iter().position(|s| {
             s.fenced.get(&fenced.cell) == Some(&fenced.lease_epoch)
                 && (s.awaiting.contains(&node) || s.reporters.contains(&node))
         }) else {
-            tracing::debug!(node = node.get(), cell = %fenced.cell, "RTJ return for no pending sweep");
+            // Rev 4.2 §3.9 item 6: never dropped silently (the sweep was decided without it; its node was fenced).
+            bump(&self.stats.reports_late);
+            tracing::warn!(node = node.get(), cell = %fenced.cell, reports = reports.len(), "late C4 report: its sweep was decided (the reporter was fenced into it or reported twice)");
             return;
         };
         let mut ok = Vec::with_capacity(reports.len());
@@ -1336,6 +1725,20 @@ impl CmBus {
                 );
             }
         }
+        // ADR-0003 rev 4.2 §3.8: a node proven to equivocate is no witness any more (its reports are ignored).
+        if st.equivocators.contains(&node) {
+            ok.clear();
+        }
+        let arts: Vec<vn_repl::Artefact> = ok
+            .iter()
+            .flat_map(|r| {
+                r.offers()
+                    .into_iter()
+                    .map(|o| vn_repl::Artefact::Offer(*o))
+                    .chain(r.commits().into_iter().map(vn_repl::Artefact::Commit))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         if let Some(s) = st.sweeps.get_mut(i) {
             for _ in 0..ok.len() {
                 bump(&self.stats.reports_accepted);
@@ -1345,6 +1748,77 @@ impl CmBus {
             s.awaiting.remove(&node);
             s.reporters.insert(node);
         }
+        drop(st);
+        self.observe_links(arts);
+    }
+
+    // ---- equivocation (ADR-0003 rev 4.2 §3.8) ---------------------------------------------------------------
+
+    /// Feeds verified links into the equivocation index; a proof (P1-P3) raises `repl.equivocation` (critical, audit)
+    /// with both artefacts, deny-lists the signer and fences every Cell it holds into a sweep (once per node).
+    fn observe_links(self: &Arc<Self>, arts: Vec<vn_repl::Artefact>) {
+        if arts.is_empty() {
+            return;
+        }
+        let now = self.cm.now_tick();
+        let proofs: Vec<vn_repl::Equivocation> = {
+            let mut st = self.st();
+            let mut out = Vec::new();
+            for a in arts {
+                if let Some(p) = st.equivocation.observe(a, now)
+                    && st.equivocators.insert(p.signer)
+                {
+                    out.push(p);
+                }
+            }
+            out
+        };
+        for p in proofs {
+            bump(&self.stats.equivocations);
+            security::event(
+                "repl",
+                "equivocation",
+                Some(p.signer.get()),
+                &format_args!(
+                    "{:?} (ADR-0003 rev 4.2 §3.8): first {:?}; second {:?}",
+                    p.kind, p.first, p.second
+                ),
+            );
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(e) = me.deny_and_sweep(p.signer).await {
+                    tracing::error!(node = p.signer.get(), error = %e, "equivocating node not deny-listed");
+                }
+            });
+        }
+    }
+
+    /// The signed links of committed batches (validated at write time, C6): records' proofs and lineages, Offer copies
+    /// with their Commits.
+    fn batch_artefacts(
+        batches: &[(vn_repl::KeptLease, CheckpointBatch)],
+    ) -> Vec<vn_repl::Artefact> {
+        let mut out = Vec::new();
+        for (_, b) in batches {
+            for e in b.entities.iter() {
+                match e.inbound {
+                    vn_repl::InboundLink::Offer(o) => out.push(vn_repl::Artefact::Offer(o)),
+                    vn_repl::InboundLink::Committed(l) => out.push(vn_repl::Artefact::Commit(l)),
+                    _ => {}
+                }
+            }
+            for c in b.offer_copies.iter() {
+                out.push(match c.commit {
+                    Some(commit) => vn_repl::Artefact::Commit(vn_repl::CommittedLink {
+                        header: c.offer.header,
+                        signer: c.offer.signer,
+                        commit,
+                    }),
+                    None => vn_repl::Artefact::Offer(c.offer),
+                });
+            }
+        }
+        out
     }
 
     // ---- the A4 sweep ----------------------------------------------------------------------------------------
@@ -1368,10 +1842,17 @@ impl CmBus {
         }
     }
 
-    /// The store's last committed batch of `cell`: `Ok(None)` only when the store **answered** that it has none.
-    /// An unconfigured or unlinked store, a deadline or a refused request is `Err` (T4code-5: "did not answer" is
-    /// not "has no batch"; sweeping without the batch would drop every checkpointed entity, C5/C6).
-    async fn latest_batch(&self, cell: CellId) -> Result<Option<CheckpointBatch>, String> {
+    /// The store's newest committed batch of `cell` at a lease ≤ `lease_epoch` (`CheckpointLatest{cell, lease, fenced}`):
+    /// `Ok(None)` only when the store **answered** that it has none. An unconfigured or unlinked store, a deadline or
+    /// a refused request is `Err` (T4code-5: "did not answer" is not "has no batch"; sweeping without the batch would
+    /// drop every checkpointed entity, C5/C6). With `fenced` the store first records the lease as fenced (its batch is
+    /// kept until `SweepClosed`, later leases are gated until `CheckpointOpen`; ADR-0003 rev 4.2 §2.3, rev 4.3 §9.2).
+    async fn latest_batch(
+        &self,
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+        fenced: bool,
+    ) -> Result<Option<CheckpointBatch>, String> {
         let store = self
             .store()
             .ok_or_else(|| "no store configured".to_owned())?;
@@ -1381,7 +1862,11 @@ impl CmBus {
             .ok_or_else(|| format!("no link to the store {store}"))?;
         let r = link
             .request(
-                &CheckpointLatest { cell },
+                &CheckpointLatest {
+                    cell,
+                    lease_epoch,
+                    fenced,
+                },
                 vn_bus::SendMeta::at(self.cm.now_tick()),
                 self.cfg.rpc_timeout,
             )
@@ -1402,19 +1887,34 @@ impl CmBus {
                 "the store answered for {cell} with a batch of {}",
                 b.cell
             )),
+            Some(b) if b.lease_epoch > lease_epoch => Err(format!(
+                "the store answered for {cell} at or below {lease_epoch} with a batch of lease {}",
+                b.lease_epoch
+            )),
             b => Ok(b),
         }
     }
 
-    /// Every fenced Cell's last batch, fetched concurrently under one deadline (`rpc_timeout`), or the first
-    /// failure (the sweep is retried and the Cells stay fenced).
+    /// The batches a sweep reads, fetched concurrently under one deadline (`rpc_timeout`), or the first failure (the
+    /// sweep is retried and the Cells stay fenced): each fenced lease's (`fenced`: recorded as fenced at the store),
+    /// then every lease the unsettled entries keep (already recorded).
     async fn latest_batches(
         &self,
         fenced: &BTreeMap<CellId, LeaseEpoch>,
-    ) -> Result<Vec<CheckpointBatch>, (CellId, String)> {
-        let fetches = fenced
-            .keys()
-            .map(|c| async move { (*c, self.latest_batch(*c).await) });
+        kept: &BTreeSet<vn_repl::KeptLease>,
+    ) -> Result<Vec<(vn_repl::KeptLease, CheckpointBatch)>, (CellId, String)> {
+        let reads: Vec<(CellId, LeaseEpoch, bool)> = fenced
+            .iter()
+            .map(|(c, e)| (*c, *e, true))
+            .chain(
+                kept.iter()
+                    .filter(|(c, e)| fenced.get(c) != Some(e))
+                    .map(|(c, e)| (*c, *e, false)),
+            )
+            .collect();
+        let fetches = reads
+            .iter()
+            .map(|(c, e, f)| async move { ((*c, *e), self.latest_batch(*c, *e, *f).await) });
         let all = tokio::time::timeout(
             self.cfg.rpc_timeout,
             futures_util::future::join_all(fetches),
@@ -1427,18 +1927,44 @@ impl CmBus {
             )
         })?;
         let mut batches = Vec::with_capacity(all.len());
-        for (cell, r) in all {
+        for (token, r) in all {
             match r {
-                Ok(Some(b)) => batches.push(b),
+                Ok(Some(b)) => batches.push((token, b)),
                 Ok(None) => {}
-                Err(e) => return Err((cell, e)),
+                Err(e) => return Err((token.0, e)),
             }
         }
         Ok(batches)
     }
 
     async fn begin_sweep(self: Arc<Self>, fenced: BTreeMap<CellId, LeaseEpoch>) {
-        let batches = match self.latest_batches(&fenced).await {
+        self.begin_sweep_with(fenced, None).await;
+    }
+
+    /// Reads the batches, broadcasts `CellFenced` and registers the sweep. `prior` is a sweep that grew (rev 4.2 §3.9
+    /// item 6: a silent worker's Cells joined it): its reports and reporters carry over.
+    async fn begin_sweep_with(
+        self: Arc<Self>,
+        fenced: BTreeMap<CellId, LeaseEpoch>,
+        prior: Option<PendingSweep>,
+    ) {
+        // Rev 4.3 §9.2 item 5: every unsettled entity is decided again, with the batches its entry keeps.
+        let (kept, extra, unsettled): (
+            BTreeSet<vn_repl::KeptLease>,
+            BTreeMap<EntityId, BTreeSet<CellId>>,
+            Vec<EntityId>,
+        ) = {
+            let st = self.st();
+            let cells: BTreeSet<CellId> = fenced.keys().copied().collect();
+            let extra = st.unsettled.due(&cells);
+            let due: BTreeSet<EntityId> = extra.keys().copied().collect();
+            (
+                st.unsettled.kept_leases_of(&due),
+                extra,
+                due.into_iter().collect(),
+            )
+        };
+        let read = match self.latest_batches(&fenced, &kept).await {
             Ok(b) => b,
             Err((cell, e)) => {
                 // Fail closed: the Cells stay fenced (still in `sweeping`, so neither re-fenced nor re-granted) and
@@ -1461,18 +1987,19 @@ impl CmBus {
             .filter(|n| self.cm.is_live(*n))
             .collect();
         let named: BTreeMap<CellId, Vec<EntityId>> = fenced
-            .keys()
-            .map(|c| {
-                let mut v: Vec<EntityId> = batches
+            .iter()
+            .map(|(c, e)| {
+                let mut v: Vec<EntityId> = read
                     .iter()
-                    .filter(|b| b.cell == *c)
-                    .flat_map(|b| {
+                    .filter(|((x, l), _)| x == c && l == e)
+                    .flat_map(|(_, b)| {
                         b.entities
                             .iter()
                             .map(|e| e.record.id)
                             .chain(b.offer_copies.iter().map(|o| o.record.id))
                             .chain(b.tombstones.iter().map(|t| t.entity))
                     })
+                    .chain(unsettled.iter().copied())
                     .collect();
                 v.sort_unstable();
                 v.dedup();
@@ -1480,15 +2007,40 @@ impl CmBus {
                 (*c, v)
             })
             .collect();
+        // Rev 4.3 §9.2 item 7: the fenced leases are in the log until closed (a restart sweeps them again).
+        for (c, e) in &fenced {
+            if let Err(err) = self.cm.log_sweep_fenced(*c, *e).await {
+                tracing::warn!(cell = %c, lease = %e, error = %err, "open sweep lease not logged (a cm restart would not sweep it again)");
+            }
+        }
         // Register first, then broadcast: reports may arrive before this task runs again.
-        self.st().sweeps.push(PendingSweep {
-            fenced: fenced.clone(),
-            batches,
-            started: Instant::now(),
-            awaiting: workers,
-            reporters: BTreeSet::new(),
-            reports: Vec::new(),
-        });
+        {
+            let mut st = self.st();
+            st.unclosed.extend(fenced.iter().map(|(c, e)| (*c, *e)));
+            let (reports, reporters, awaiting) = match prior {
+                Some(p) => (
+                    p.reports,
+                    p.reporters.clone(),
+                    // The silent workers were fenced into this sweep (their Cells are in `fenced`): not awaited again.
+                    workers
+                        .iter()
+                        .copied()
+                        .filter(|n| !p.reporters.contains(n) && !p.awaiting.contains(n))
+                        .collect(),
+                ),
+                None => (Vec::new(), BTreeSet::new(), workers),
+            };
+            st.sweeps.push(PendingSweep {
+                fenced: fenced.clone(),
+                read,
+                extra,
+                started: Instant::now(),
+                awaiting,
+                reporters,
+                reports,
+                asked_again: false,
+            });
+        }
         for (cell, lease_epoch) in &fenced {
             tracing::warn!(cell = %cell, lease_epoch = %lease_epoch, "cell fenced: collecting RTJ reports (C4)");
             let msg = CellFenced {
@@ -1501,79 +2053,459 @@ impl CmBus {
         }
     }
 
-    fn finish_sweeps(&self) {
-        let ready: Vec<PendingSweep> = {
+    /// Decides every sweep whose reports are complete (ADR-0003 rev 4.2 §3.9 item 6): a worker silent after
+    /// `report_wait` is asked once more (its `CellFenced` re-sent); after 2 × `report_wait` its node's Cells are
+    /// fenced and join this sweep (so a missing report never decides it).
+    fn finish_sweeps(self: &Arc<Self>) {
+        let wait = self.cfg.report_wait;
+        let (ready, ask, grow) = {
             let mut st = self.st();
-            let wait = self.cfg.report_wait;
-            let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut st.sweeps)
-                .into_iter()
-                .partition(|s| s.awaiting.is_empty() || s.started.elapsed() >= wait);
+            let mut ready = Vec::new();
+            let mut ask: Vec<(NodeId, Vec<CellFenced>)> = Vec::new();
+            let mut grow = Vec::new();
+            let mut keep = Vec::new();
+            for mut s in std::mem::take(&mut st.sweeps) {
+                // A worker that is no longer live is fenced by its session anyway: not awaited.
+                s.awaiting.retain(|n| self.cm.is_live(*n));
+                let elapsed = s.started.elapsed();
+                if s.awaiting.is_empty() {
+                    ready.push(s);
+                } else if elapsed >= wait.saturating_mul(2) {
+                    grow.push(s);
+                } else {
+                    if elapsed >= wait && !s.asked_again {
+                        s.asked_again = true;
+                        let again: Vec<CellFenced> = s
+                            .fenced
+                            .iter()
+                            .map(|(c, e)| CellFenced {
+                                cell: *c,
+                                lease_epoch: *e,
+                                named: BoundedVec::empty(),
+                            })
+                            .collect();
+                        for n in &s.awaiting {
+                            bump(&self.stats.reports_asked_again);
+                            ask.push((*n, again.clone()));
+                        }
+                    }
+                    keep.push(s);
+                }
+            }
             st.sweeps = keep;
-            done
+            (ready, ask, grow)
         };
+        for (node, msgs) in ask {
+            tracing::warn!(
+                node = node.get(),
+                "no C4 report after report_wait: asking once more (rev 4.2 §3.9 item 6)"
+            );
+            if let Some(link) = self.bus.link_to(node) {
+                let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+                tokio::spawn(async move {
+                    for m in msgs {
+                        let _ = link.send(&m, meta).await;
+                    }
+                });
+            }
+        }
+        for s in grow {
+            Arc::clone(self).grow_sweep(s);
+        }
         for s in ready {
             self.decide(s);
         }
     }
 
-    fn decide(&self, s: PendingSweep) {
-        let fenced: BTreeSet<CellId> = s.fenced.keys().copied().collect();
-        let mut st = self.st();
-        let decisions = {
-            let max_seen = &st.max_seen;
-            vn_repl::sweep(&fenced, &s.batches, &s.reports, |e| {
-                max_seen.get(&e).copied()
-            })
-        };
-        bump(&self.stats.sweeps_finished);
-        for (c, e) in &s.fenced {
-            st.sweeping.remove(&(*c, *e));
-            // Every replacement gets a result (possibly empty) so it leaves RECOVERING.
-            let o = st.owed.entry(*c).or_default();
-            o.after = Some(o.after.map_or(*e, |a| a.max(*e)));
+    /// Rev 4.2 §3.9 item 6: the workers that did not report within 2 × `report_wait` are fenced; their Cells join the
+    /// sweep (re-read and re-broadcast), the reports already taken carry over.
+    fn grow_sweep(self: Arc<Self>, s: PendingSweep) {
+        let silent: BTreeSet<NodeId> = s.awaiting.clone();
+        let mut fenced = s.fenced.clone();
+        let mut added = Vec::new();
+        {
+            let held: Vec<(CellId, LeaseEpoch, NodeId)> = self.cm.read(|x| {
+                x.cells()
+                    .filter(|(_, l)| l.state.is_held())
+                    .filter_map(|(c, l)| l.holder.map(|h| (*c, l.lease_epoch, h)))
+                    .filter(|(_, _, h)| silent.contains(h))
+                    .collect()
+            });
+            let mut st = self.st();
+            for (c, e, _) in held {
+                if fenced.contains_key(&c) || !st.sweeping.insert((c, e)) {
+                    continue;
+                }
+                st.to_recover.insert(c);
+                fenced.insert(c, e);
+                added.push((c, e));
+            }
         }
-        for d in decisions {
-            if d.contested {
-                bump(&self.stats.contested);
-                tracing::warn!(entity = %d.entity, "contested sweep decision: operator attention (A4)");
+        for n in &silent {
+            bump(&self.stats.reporters_fenced);
+            tracing::warn!(node = n.get(), cells = ?added, "repl.sweep_stalled: no C4 report within 2 x report_wait; the node's Cells are fenced into the sweep (rev 4.2 §3.9 item 6)");
+        }
+        let me = Arc::clone(&self);
+        tokio::spawn(async move {
+            // The silent node's leases go through the log first (a fence the store and the map see).
+            for (c, e) in &added {
+                if let Err(err) = me
+                    .cm
+                    .release_cell(CellLeaseToken {
+                        cell: *c,
+                        lease_epoch: *e,
+                    })
+                    .await
+                {
+                    tracing::warn!(cell = %c, error = %err, "silent reporter's Cell not released; it is swept as fenced anyway");
+                }
             }
-            for l in &d.losers {
-                st.owed
-                    .entry(*l)
-                    .or_default()
-                    .actions
-                    .push(Owed::Plain(SweepAction::Drop {
-                        entity: d.entity,
-                        upto: d.max_verified,
-                    }));
+            me.begin_sweep_with(fenced, Some(s)).await;
+        });
+    }
+
+    /// Decides a sweep (vn-repl `SweepRun`, ADR-0003 rev 4.2 §3.9 item 7): plain actions are owed at once, each
+    /// entity's `Activate` once its live losers acknowledged; pending arrivals are relayed. Every decision writes its
+    /// unsettled entry (rev 4.3 §9.2 item 2) and withdraws an earlier run's decision of the same entity (item 5).
+    fn decide(self: &Arc<Self>, s: PendingSweep) {
+        let fenced: BTreeSet<CellId> = s.fenced.keys().copied().collect();
+        let now_tick = self.cm.now_tick();
+        let arts;
+        let relays = {
+            let mut st = self.st();
+            let max_seen = st.max_seen.clone();
+            // A worker answers every `CellFenced` of the sweep (one per fenced Cell, again when the sweep grew, rev 4.2
+            // §3.9 item 6): the same state of one entity in one Cell counts once (the latest), else an uncontested
+            // live holder would look contested and get a needless Resolve.
+            let mut seen = std::collections::HashSet::new();
+            let mut reports: Vec<LiveReport> = Vec::with_capacity(s.reports.len());
+            for r in s.reports.iter().rev() {
+                if seen.insert((r.cell, r.entity, std::mem::discriminant(&r.state))) {
+                    reports.push(r.clone());
+                }
             }
-            for r in &d.release_copies {
-                st.owed.entry(*r).or_default().actions.push(Owed::Plain(
-                    SweepAction::ReleaseCopy {
-                        entity: d.entity,
-                        upto: d.max_verified,
-                    },
-                ));
+            reports.reverse();
+            let names = vn_repl::naming(&s.read);
+            arts = Self::batch_artefacts(&s.read);
+            let batches: Vec<CheckpointBatch> = s.read.into_iter().map(|(_, b)| b).collect();
+            let (mut run, steps) =
+                vn_repl::SweepRun::start(fenced.clone(), s.extra, batches, reports, |e| {
+                    max_seen.get(&e).copied()
+                });
+            // An entity whose earlier Activate is out to a Cell this sweep does not fence stays with that run (it may
+            // still apply there, its `was` can be ABSENT); this sweep only adds the leases whose batches name it to its
+            // unsettled entry (rev 4.3 §9.2 item 5 withdraws only Activates that cannot apply any more).
+            let busy: BTreeSet<EntityId> = run
+                .decisions()
+                .map(|d| d.entity)
+                .filter(|e| {
+                    st.runs
+                        .values()
+                        .any(|r| r.activating_cell(*e).is_some_and(|c| !fenced.contains(&c)))
+                })
+                .collect();
+            for e in &busy {
+                run.withdraw(*e);
+                let kept = names.get(e).cloned().unwrap_or_default();
+                st.unsettled.keep_more(*e, kept);
             }
-            if let (Some(Winner::Restore { cell, record }), Some(epoch)) =
-                (d.winner, d.resolve_epoch)
+            let steps: Vec<vn_repl::SweepStep> = steps
+                .into_iter()
+                .filter(|x| !busy.contains(&x.entity()))
+                .collect();
+            bump(&self.stats.sweeps_finished);
+            for (c, e) in &s.fenced {
+                st.sweeping.remove(&(*c, *e));
+                // Every replacement gets a result (possibly empty) so it leaves RECOVERING.
+                let o = st.owed.entry(*c).or_default();
+                o.after = Some(o.after.map_or(*e, |a| a.max(*e)));
+            }
+            let decided: Vec<vn_repl::SweepDecision> = run.decisions().cloned().collect();
+            for d in &decided {
+                if d.contested {
+                    bump(&self.stats.contested);
+                }
+                if d.alert {
+                    tracing::warn!(entity = %d.entity, "contested sweep decision: operator attention (A4)");
+                } else if d.contested {
+                    tracing::info!(entity = %d.entity, "contest against kept batches only (rev 4.3 §9.2 item 6)");
+                }
+                // ADR-0003 rev 4.2 §3.8: two live arrivals of one entity without a proof: settled by the relay, logged.
+                let arrivals = d
+                    .was
+                    .values()
+                    .filter(|w| w.kind == vn_repl::ReportedKind::Arriving)
+                    .count();
+                if arrivals >= 2 {
+                    bump(&self.stats.transfer_conflicts);
+                    security::event(
+                        "repl",
+                        "transfer_conflict",
+                        None,
+                        &format_args!("{} live arrivals of {} in one sweep", arrivals, d.entity),
+                    );
+                }
+                // An earlier run's decision of the entity (and its unacknowledged Activate) is withdrawn.
+                let mut withdrawn = false;
+                for r in st.runs.values_mut() {
+                    withdrawn |= r.withdraw(d.entity);
+                }
+                if withdrawn {
+                    bump(&self.stats.sweep_withdrawn);
+                    for o in st.owed.values_mut() {
+                        o.actions.retain(|a| {
+                            !matches!(a, Owed::Activate { record, .. } if record.id == d.entity)
+                        });
+                    }
+                }
+                let kept = names.get(&d.entity).cloned().unwrap_or_default();
+                if !st.unsettled.record(d, kept, now_tick) {
+                    tracing::error!(entity = %d.entity, "unsettled table full: the decision's kept leases stay pinned (rev 4.3 §9.2)");
+                }
+            }
+            let id = st.next_run;
+            st.next_run = st.next_run.saturating_add(1);
+            st.runs.insert(id, run);
+            self.apply_steps(&mut st, id, steps)
+        };
+        tracing::info!(cells = ?fenced, reports = s.reports.len(), "sweep decided");
+        self.observe_links(arts);
+        self.spawn_relays(relays);
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.close_unneeded().await });
+    }
+
+    // ---- settled before closed (ADR-0003 rev 4.3 §9.2) ----------------------------------------------------------
+
+    /// Item 3: once per `settle_every`, reads each watched Cell's batch under its current lease (one read per Cell)
+    /// and removes the entries it settles; then closes what no entry keeps (item 4) and updates the gauges (item 8).
+    async fn settle_open(self: &Arc<Self>) {
+        let watched: Vec<CellId> = {
+            let mut st = self.st();
+            let now = Instant::now();
+            if st
+                .last_settle
+                .is_some_and(|t| now.saturating_duration_since(t) < self.cfg.settle_every)
             {
-                st.max_seen.insert(d.entity, epoch);
-                st.owed
+                return;
+            }
+            st.last_settle = Some(now);
+            st.unsettled.watched().into_iter().collect()
+        };
+        for w in watched {
+            let Some(lease) = self
+                .cm
+                .read(|s| s.cell(w).copied())
+                .filter(|l| l.state.is_held())
+            else {
+                continue;
+            };
+            match self.latest_batch(w, lease.lease_epoch, false).await {
+                Ok(Some(b)) => {
+                    let done = self.st().unsettled.settle(w, lease.lease_epoch, &b);
+                    for e in &done {
+                        bump(&self.stats.sweep_settled);
+                        tracing::debug!(entity = %e, cell = %w, "sweep decision settled (rev 4.3 §9.2)");
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!(cell = %w, error = %e, "settling read failed; retried next pass")
+                }
+            }
+        }
+        self.close_unneeded().await;
+        let now_tick = self.cm.now_tick();
+        self.st().equivocation.prune(now_tick);
+        let (n, age) = {
+            let st = self.st();
+            (st.unsettled.len(), st.unsettled.age_max(now_tick))
+        };
+        self.stats
+            .sweep_unsettled
+            .store(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+        let age_ms = age.map_or(0, |a| {
+            u64::try_from(a.as_duration().as_millis()).unwrap_or(u64::MAX)
+        });
+        self.stats
+            .sweep_unsettled_age_max_ms
+            .store(age_ms, Ordering::Relaxed);
+        if age.is_some_and(|a| a >= vn_repl::settle::UNSETTLED_WARN_AGE) {
+            let mut st = self.st();
+            let now = Instant::now();
+            if st
+                .last_unsettled_warn
+                .is_none_or(|t| now.saturating_duration_since(t) >= MARK_WARN_EVERY)
+            {
+                st.last_unsettled_warn = Some(now);
+                tracing::warn!(
+                    entries = n,
+                    age_ms,
+                    "repl.sweep_unsettled_age_max: a sweep decision has not settled for over 60 s (rev 4.3 §9.2 item 8)"
+                );
+            }
+        }
+    }
+
+    /// Item 4: `SweepClosed{cell, lease}` for every fenced lease that no unsettled entry keeps and no pending sweep
+    /// decides; the lease leaves `unclosed` once the store acknowledged it (retried otherwise).
+    async fn close_unneeded(self: &Arc<Self>) {
+        let closable: Vec<(CellId, LeaseEpoch)> = {
+            let mut st = self.st();
+            let st = &mut *st;
+            let v: Vec<(CellId, LeaseEpoch)> = st
+                .unclosed
+                .iter()
+                .filter(|k| {
+                    !st.sweeping.contains(k)
+                        && !st.unsettled.keeps(**k)
+                        && !st.closing.contains(k)
+                        && !st.sweeps.iter().any(|s| s.fenced.get(&k.0) == Some(&k.1))
+                })
+                .copied()
+                .collect();
+            st.closing.extend(v.iter().copied());
+            v
+        };
+        for (cell, lease_epoch) in closable {
+            let ok = self.store_control(true, cell, lease_epoch).await;
+            {
+                let mut st = self.st();
+                st.closing.remove(&(cell, lease_epoch));
+                if ok {
+                    st.unclosed.remove(&(cell, lease_epoch));
+                }
+            }
+            if ok {
+                if let Err(err) = self.cm.log_sweep_closed(cell, lease_epoch).await {
+                    tracing::warn!(cell = %cell, lease = %lease_epoch, error = %err, "closed sweep lease not logged (a restart sweeps it again; harmless)");
+                }
+                bump(&self.stats.sweep_closed);
+                tracing::info!(cell = %cell, lease = %lease_epoch, "fenced lease closed: its kept batch may go (rev 4.3 §9.2)");
+            }
+        }
+    }
+
+    /// Sends `SweepClosed` (`close`) or `CheckpointOpen` to the store and waits for its acknowledgement.
+    async fn store_control(&self, close: bool, cell: CellId, lease_epoch: LeaseEpoch) -> bool {
+        let Some(link) = self.store().and_then(|s| self.bus.link_to(s)) else {
+            return false;
+        };
+        let meta = vn_bus::SendMeta::at(self.cm.now_tick());
+        let r = if close {
+            link.request(
+                &SweepClosed { cell, lease_epoch },
+                meta,
+                self.cfg.rpc_timeout,
+            )
+            .await
+        } else {
+            link.request(
+                &CheckpointOpen { cell, lease_epoch },
+                meta,
+                self.cfg.rpc_timeout,
+            )
+            .await
+        };
+        match r {
+            Ok(a) if a.cell == cell && a.lease_epoch == lease_epoch => true,
+            Ok(_) => false,
+            Err(e) => {
+                tracing::debug!(cell = %cell, lease = %lease_epoch, close, error = %e, "store gate command not acknowledged; retried");
+                false
+            }
+        }
+    }
+
+    /// Rev 4.2 §2.3: opens `(cell, lease)` at the store (with its sweep result); kept for a retry if not acknowledged.
+    async fn open_lease(&self, cell: CellId, lease_epoch: LeaseEpoch) {
+        if self.store_control(false, cell, lease_epoch).await {
+            bump(&self.stats.leases_opened);
+            self.st().to_open.remove(&(cell, lease_epoch));
+        } else {
+            self.st().to_open.insert((cell, lease_epoch));
+        }
+    }
+
+    /// Retries the opens the store did not acknowledge (only for leases still held).
+    async fn retry_opens(&self) {
+        let todo: Vec<(CellId, LeaseEpoch)> = self.st().to_open.iter().copied().collect();
+        for (c, e) in todo {
+            let current = self
+                .cm
+                .read(|s| s.cell(c).copied())
+                .is_some_and(|l| l.state.is_held() && l.lease_epoch == e);
+            if current {
+                self.open_lease(c, e).await;
+            } else {
+                self.st().to_open.remove(&(c, e));
+            }
+        }
+    }
+
+    /// Turns a run's steps into owed actions; returns the pending arrivals to relay. A `Stalled` step warns and, with
+    /// `sweep_redecide_fence` (M3), fences the nacking Cell into a sweep.
+    fn apply_steps(
+        self: &Arc<Self>,
+        st: &mut State,
+        run: u64,
+        steps: Vec<vn_repl::SweepStep>,
+    ) -> Vec<SignedOffer> {
+        let mut relays = Vec::new();
+        for step in steps {
+            match step {
+                vn_repl::SweepStep::Plain { cell, action } => st
+                    .owed
                     .entry(cell)
                     .or_default()
                     .actions
-                    .push(Owed::Activate {
-                        record: Box::new(record),
-                        epoch,
-                        ack_to: d.copy_source.into_iter().collect(),
-                    });
+                    .push(Owed::Plain { run, action }),
+                vn_repl::SweepStep::Activate {
+                    cell,
+                    entity,
+                    record,
+                    epoch,
+                    ack_to,
+                    was,
+                } => {
+                    let seen = st.max_seen.entry(entity).or_insert(epoch);
+                    *seen = (*seen).max(epoch);
+                    st.owed
+                        .entry(cell)
+                        .or_default()
+                        .actions
+                        .push(Owed::Activate {
+                            run,
+                            record,
+                            epoch,
+                            ack_to,
+                            was,
+                        });
+                }
+                vn_repl::SweepStep::Relay { offer, .. } => relays.push(offer),
+                vn_repl::SweepStep::Stalled { entity, cell } => {
+                    bump(&self.stats.sweep_stalled);
+                    tracing::warn!(%entity, %cell, "repl.sweep_stalled: an entity was re-decided above the cap (rev 4.3 §9.5)");
+                    if self.cfg.sweep_redecide_fence
+                        && let Some(lease) = self.cm.read(|s| s.cell(cell).copied())
+                        && lease.state.is_held()
+                    {
+                        let me = Arc::clone(self);
+                        let token = CellLeaseToken {
+                            cell,
+                            lease_epoch: lease.lease_epoch,
+                        };
+                        let holder = lease.holder;
+                        tokio::spawn(async move { me.fence_cell(token, holder).await });
+                    }
+                }
             }
         }
-        tracing::info!(cells = ?fenced, reports = s.reports.len(), "sweep decided");
+        relays
     }
 
-    /// Delivers owed actions to Cells whose (replacement) lease is held now.
+    /// Delivers owed actions to Cells whose (replacement) lease is held now, each result with its `seq`; a result
+    /// is kept until its `SweepAck` (rev 4.3 §9.5).
     async fn deliver_owed(&self) {
         let ready: Vec<(CellId, CellLeaseToken, NodeId, OwedCell)> = {
             let mut st = self.st();
@@ -1604,72 +2536,103 @@ impl CmBus {
             out
         };
         for (cell, token, holder, owed) in ready {
-            let mut actions = Vec::with_capacity(owed.actions.len());
-            let mut retry = OwedCell {
-                after: None,
-                actions: Vec::new(),
-            };
+            let mut items: Vec<(u64, SweepAction)> = Vec::with_capacity(owed.actions.len());
+            let mut retry = Vec::new();
             for a in owed.actions {
                 match a {
-                    Owed::Plain(p) => actions.push(p),
+                    Owed::Plain { run, action } => items.push((run, action)),
                     Owed::Activate {
+                        run,
                         record,
                         epoch,
                         ack_to,
+                        was,
                     } => match self.cm.record_resolve(record.id, cell, epoch).await {
                         Ok(r) => {
                             bump(&self.stats.resolves);
                             self.note_resolved(record.id, epoch, cell);
-                            actions.push(SweepAction::Activate {
-                                record,
-                                resolve: r.to_repl(),
-                                ack_to: BoundedVec::new(ack_to).unwrap_or_default(),
-                            });
+                            items.push((
+                                run,
+                                SweepAction::Activate {
+                                    record,
+                                    resolve: r.to_repl(),
+                                    ack_to: BoundedVec::new(ack_to).unwrap_or_default(),
+                                    was,
+                                },
+                            ));
                         }
                         Err(e) => {
                             tracing::warn!(cell = %cell, error = %e, "Resolve not recorded; retrying");
-                            retry.actions.push(Owed::Activate {
+                            retry.push(Owed::Activate {
+                                run,
                                 record,
                                 epoch,
                                 ack_to,
+                                was,
                             });
                         }
                     },
                 }
             }
-            if !retry.actions.is_empty() {
+            if !retry.is_empty() {
                 let mut st = self.st();
                 let o = st.owed.entry(cell).or_default();
-                o.actions.extend(retry.actions);
+                o.actions.extend(retry);
+            }
+            // Rev 4.2 §2.3 (H6-12b): a fenced Cell's replacement lease opens at the store with its sweep result (retried
+            // from `periodic` if the store does not acknowledge; until then its writes are refused `Recovering`).
+            if owed.after.is_some() && !self.st().to_open.contains(&(cell, token.lease_epoch)) {
+                self.open_lease(cell, token.lease_epoch).await;
             }
             let Some(link) = self.bus.link_to(holder) else {
                 // T4code-23: the replacement's link is not up yet. Keep every action (and the empty result that lets
                 // the Cell leave RECOVERING) owed; the next pass delivers them.
                 tracing::warn!(cell = %cell, holder = holder.get(), "no link to the sweep result's Cell; kept owed");
-                self.requeue(cell, owed.after, actions);
+                self.requeue(cell, owed.after, items);
                 continue;
             };
             let meta = vn_bus::SendMeta::at(self.cm.now_tick());
-            let mut chunks: Vec<Vec<SweepAction>> = actions
+            let mut chunks: Vec<Vec<(u64, SweepAction)>> = items
                 .chunks(SWEEP_RESULT_MAX_ACTIONS)
-                .map(<[SweepAction]>::to_vec)
+                .map(<[(u64, SweepAction)]>::to_vec)
                 .collect();
             if chunks.is_empty() {
                 chunks.push(Vec::new());
             }
-            let mut unsent: Vec<SweepAction> = Vec::new();
+            let mut unsent: Vec<(u64, SweepAction)> = Vec::new();
             let mut failed = false;
             for chunk in chunks {
                 if failed {
                     unsent.extend(chunk);
                     continue;
                 }
+                let seq = {
+                    let mut st = self.st();
+                    let s = st.next_seq.entry((cell, token.lease_epoch)).or_insert(0);
+                    *s = s.saturating_add(1);
+                    *s
+                };
                 let msg = SweepResult {
                     cell: token,
-                    actions: BoundedVec::new(chunk.clone()).unwrap_or_default(),
+                    seq,
+                    actions: BoundedVec::new(chunk.iter().map(|(_, a)| a.clone()).collect())
+                        .unwrap_or_default(),
                 };
                 match link.send(&msg, meta).await {
-                    Ok(()) => bump(&self.stats.sweep_results),
+                    Ok(()) => {
+                        bump(&self.stats.sweep_results);
+                        let now = Instant::now();
+                        self.st().outstanding.insert(
+                            (cell, seq),
+                            SentResult {
+                                token,
+                                holder,
+                                items: chunk,
+                                first: now,
+                                last: now,
+                            },
+                        );
+                    }
                     Err(e) => {
                         tracing::warn!(cell = %cell, error = %e, "sweep result not sent; kept owed");
                         failed = true;
@@ -1685,20 +2648,23 @@ impl CmBus {
 
     /// Puts undelivered sweep actions back (ahead of newer ones). An `Activate` goes back unresolved, so its Resolve
     /// is re-issued for whichever lease holds the Cell at the next delivery (a Resolve names the winner's lease epoch).
-    fn requeue(&self, cell: CellId, after: Option<LeaseEpoch>, actions: Vec<SweepAction>) {
-        let back: Vec<Owed> = actions
+    fn requeue(&self, cell: CellId, after: Option<LeaseEpoch>, items: Vec<(u64, SweepAction)>) {
+        let back: Vec<Owed> = items
             .into_iter()
-            .map(|a| match a {
+            .map(|(run, a)| match a {
                 SweepAction::Activate {
                     record,
                     resolve,
                     ack_to,
+                    was,
                 } => Owed::Activate {
+                    run,
                     record,
                     epoch: resolve.body.epoch,
                     ack_to: ack_to.into_vec(),
+                    was,
                 },
-                other => Owed::Plain(other),
+                other => Owed::Plain { run, action: other },
             })
             .collect();
         let mut st = self.st();
@@ -1710,6 +2676,325 @@ impl CmBus {
         let newer = std::mem::take(&mut o.actions);
         o.actions = back;
         o.actions.extend(newer);
+    }
+
+    /// A `SweepAck` (rev 4.3 §9.5): every action of that result the Cell did not nack was applied; a nacked entity
+    /// is decided again on the Cell's fresh report (verified like any report, A4).
+    fn on_sweep_ack(
+        self: &Arc<Self>,
+        node: NodeId,
+        token: CellLeaseToken,
+        seq: u32,
+        nacks: Vec<LiveReport>,
+    ) {
+        let relays = {
+            let mut st = self.st();
+            let Some(sent) = st.outstanding.remove(&(token.cell, seq)) else {
+                return;
+            };
+            if sent.token != token || sent.holder != node {
+                st.outstanding.insert((token.cell, seq), sent);
+                return;
+            }
+            bump(&self.stats.sweep_acks);
+            let max_seen = st.max_seen.clone();
+            let mut all = Vec::new();
+            for (run, a) in &sent.items {
+                let e = a.entity();
+                let Some(fenced) = st.runs.get(run).map(|r| r.fenced().clone()) else {
+                    continue;
+                };
+                let fenced_map: BTreeMap<CellId, LeaseEpoch> =
+                    fenced.iter().map(|c| (*c, LeaseEpoch::new(0))).collect();
+                let mine: Vec<LiveReport> = nacks
+                    .iter()
+                    .filter(|r| r.entity == e && r.cell == token.cell)
+                    .filter(|r| self.report_ok(node, &st, &fenced_map, r))
+                    .cloned()
+                    .collect();
+                let nacked = nacks.iter().any(|r| r.entity == e);
+                let Some(r) = st.runs.get_mut(run) else {
+                    continue;
+                };
+                let steps = if nacked {
+                    bump(&self.stats.sweep_nacks);
+                    r.on_nack(token.cell, e, mine, |x| max_seen.get(&x).copied())
+                } else {
+                    r.on_applied(token.cell, a)
+                };
+                all.push((*run, steps));
+            }
+            let mut relays = Vec::new();
+            for (run, steps) in all {
+                relays.extend(self.apply_steps(&mut st, run, steps));
+            }
+            self.prune_runs(&mut st);
+            relays
+        };
+        self.spawn_relays(relays);
+    }
+
+    /// Drops sweep runs that are settled and have nothing owed or outstanding.
+    fn prune_runs(&self, st: &mut State) {
+        let busy: BTreeSet<u64> = st
+            .outstanding
+            .values()
+            .flat_map(|o| o.items.iter().map(|(r, _)| *r))
+            .chain(st.owed.values().flat_map(|o| {
+                o.actions.iter().map(|a| match a {
+                    Owed::Activate { run, .. } | Owed::Plain { run, .. } => *run,
+                })
+            }))
+            .collect();
+        st.runs.retain(|id, r| !r.is_settled() || busy.contains(id));
+    }
+
+    /// Rev 4.3 §9.5: an unacknowledged result is re-sent every `report_wait`; a Cell silent for 4 × `report_wait` is
+    /// fenced into a sweep (`repl.sweep_stalled`, a warning, not a security event). Results for a lease that is no
+    /// longer current are dropped (the new lease is that sweep's business).
+    async fn retry_results(self: &Arc<Self>) {
+        let wait = self.cfg.report_wait;
+        let (resend, stalled) = {
+            let mut st = self.st();
+            let now = Instant::now();
+            let mut resend = Vec::new();
+            let mut stalled = Vec::new();
+            let keys: Vec<(CellId, u32)> = st.outstanding.keys().copied().collect();
+            for k in keys {
+                let current = self.cm.read(|s| s.cell(k.0).copied());
+                let Some(sent) = st.outstanding.get_mut(&k) else {
+                    continue;
+                };
+                let live = current.is_some_and(|l| {
+                    l.state.is_held()
+                        && l.lease_epoch == sent.token.lease_epoch
+                        && l.holder == Some(sent.holder)
+                });
+                if !live {
+                    let runs: Vec<u64> = sent.items.iter().map(|(r, _)| *r).collect();
+                    st.outstanding.remove(&k);
+                    for r in runs {
+                        if let Some(run) = st.runs.get_mut(&r) {
+                            let _ = run.on_fenced(k.0);
+                        }
+                    }
+                    continue;
+                }
+                if now.saturating_duration_since(sent.first) >= wait.saturating_mul(4) {
+                    stalled.push((k, sent.token, Some(sent.holder)));
+                } else if now.saturating_duration_since(sent.last) >= wait {
+                    sent.last = now;
+                    let actions: Vec<SweepAction> =
+                        sent.items.iter().map(|(_, a)| a.clone()).collect();
+                    resend.push((sent.holder, sent.token, k.1, actions));
+                }
+            }
+            (resend, stalled)
+        };
+        for (holder, token, seq, actions) in resend {
+            let Some(link) = self.bus.link_to(holder) else {
+                continue;
+            };
+            let msg = SweepResult {
+                cell: token,
+                seq,
+                actions: BoundedVec::new(actions).unwrap_or_default(),
+            };
+            if link
+                .send(&msg, vn_bus::SendMeta::at(self.cm.now_tick()))
+                .await
+                .is_ok()
+            {
+                bump(&self.stats.sweep_resends);
+            }
+        }
+        for ((cell, seq), token, holder) in stalled {
+            bump(&self.stats.sweep_stalled);
+            tracing::warn!(cell = %cell, lease = %token.lease_epoch, seq, "repl.sweep_stalled: no SweepAck after 4 x report_wait; fencing the Cell into a sweep");
+            let relays = {
+                let mut st = self.st();
+                let Some(sent) = st.outstanding.remove(&(cell, seq)) else {
+                    continue;
+                };
+                let mut relays = Vec::new();
+                let runs: BTreeSet<u64> = sent.items.iter().map(|(r, _)| *r).collect();
+                for r in runs {
+                    let steps = st
+                        .runs
+                        .get_mut(&r)
+                        .map(|run| run.on_fenced(cell))
+                        .unwrap_or_default();
+                    relays.extend(self.apply_steps(&mut st, r, steps));
+                }
+                relays
+            };
+            self.spawn_relays(relays);
+            self.fence_cell(token, holder).await;
+        }
+    }
+
+    /// Fences one Cell of a live node into a sweep (the stalled-result rule, rev 4.3 §9.5; as a migration that never
+    /// completed, W6code-2): the lease is released in the log, the holder is told `CellLeaseRevoke{Fenced}`, and the
+    /// Cell is swept and recovered elsewhere.
+    async fn fence_cell(self: &Arc<Self>, token: CellLeaseToken, holder: Option<NodeId>) {
+        match self.cm.release_cell(token).await {
+            Ok(()) => {
+                if let Some(link) = holder.and_then(|h| self.bus.link_to(h)) {
+                    let revoke = CellLeaseRevoke {
+                        cell: token.cell,
+                        lease_epoch: token.lease_epoch,
+                        reason: RevokeReason::Fenced,
+                    };
+                    let _ = link
+                        .send(&revoke, vn_bus::SendMeta::at(self.cm.now_tick()))
+                        .await;
+                }
+                Arc::clone(self).start_sweep(BTreeMap::from([(token.cell, token.lease_epoch)]));
+            }
+            Err(e) => {
+                tracing::warn!(cell = %token.cell, error = %e, "stalled Cell not fenced (the log refused); its result stays owed");
+            }
+        }
+    }
+
+    // ---- the relay (ADR-0003 rev 4.2 §3.9 item 3; rev 4.3 §9.4) ------------------------------------------------
+
+    fn spawn_relays(self: &Arc<Self>, offers: Vec<SignedOffer>) {
+        for offer in offers {
+            let me = Arc::clone(self);
+            tokio::spawn(async move { me.relay_target(offer).await });
+        }
+    }
+
+    /// The node holding `token` now (exactly that lease), if any.
+    fn holder_of_token(&self, token: CellLeaseToken) -> Option<NodeId> {
+        self.cm
+            .read(|s| s.cell(token.cell).copied())
+            .filter(|l| l.state.is_held() && l.lease_epoch == token.lease_epoch)
+            .and_then(|l| l.holder)
+    }
+
+    async fn send_relay(&self, to: CellLeaseToken, offer: &SignedOffer, verdict: RelayVerdict) {
+        let Some(node) = self.holder_of_token(to) else {
+            return;
+        };
+        let Some(link) = self.bus.link_to(node) else {
+            return;
+        };
+        let h = offer.header;
+        let msg = AuthorityRelay {
+            cell: to,
+            entity: h.entity,
+            epoch: h.epoch,
+            attempt: h.attempt,
+            verdict,
+        };
+        if link
+            .send(&msg, vn_bus::SendMeta::at(self.cm.now_tick()))
+            .await
+            .is_ok()
+        {
+            bump(&self.stats.relays);
+            tracing::info!(entity = %h.entity, attempt = h.attempt, to = %to.cell, ?verdict, "relay answer sent");
+        }
+    }
+
+    /// A source escalated (its Offer unanswered): ask the target; an arrival of that attempt → the source gets
+    /// `Have`; otherwise the equivalent of `Refused` (valid whatever the Offer's age, N1-4). A target whose lease was
+    /// superseded is left to that lease's sweep.
+    async fn relay_source(&self, offer: SignedOffer) {
+        let h = offer.header;
+        let Some(node) = self.holder_of_token(h.target) else {
+            return;
+        };
+        let verdict = match self.query(node, h.entity).await {
+            Ok((AnswerKind::HolderVia { link, .. }, token))
+                if token.cell == h.target.cell && link.header == h =>
+            {
+                RelayVerdict::Have
+            }
+            Ok(_) => RelayVerdict::Refused,
+            Err(_) => return,
+        };
+        self.send_relay(h.source, &offer, verdict).await;
+    }
+
+    /// A target escalated (no Commit), or a sweep found an arrival pending: ask the source; its Commit of that
+    /// attempt → the target gets it; still OFFERING that attempt → nothing (the repeated Accept reaches it); anything
+    /// else → `Discard`. A source whose lease was superseded is left to that lease's sweep.
+    async fn relay_target(self: &Arc<Self>, offer: SignedOffer) {
+        let h = offer.header;
+        let Some(node) = self.holder_of_token(h.source) else {
+            return;
+        };
+        let verdict = match self.query(node, h.entity).await {
+            Ok((AnswerKind::Offering { link, .. }, _)) if link.header == h => return,
+            Ok((
+                AnswerKind::Moved {
+                    link,
+                    commit: Some(commit),
+                    ..
+                },
+                token,
+            )) if token.cell == h.source.cell && link.header == h => {
+                let committed = vn_repl::CommittedLink {
+                    header: h,
+                    signer: link.signer,
+                    commit,
+                };
+                if !self.commit_verifies(&committed) {
+                    security::event(
+                        "repl",
+                        "pair_violation",
+                        Some(node.get()),
+                        &format_args!("relay: Commit of {} does not verify", h.entity),
+                    );
+                    return;
+                }
+                // ADR-0003 rev 4.2 §3.8: the source's Commit is evidence (P1/P2 with the escalated Offer).
+                self.observe_links(vec![vn_repl::Artefact::Commit(committed)]);
+                if self.st().equivocators.contains(&committed.signer) {
+                    // Proven to equivocate: its Commit is not passed on; the sweep decides the entity.
+                    return;
+                }
+                RelayVerdict::Commit { commit }
+            }
+            // The source committed another Offer of the entity: its Commit is evidence too (P1-P3 with the escalated
+            // Offer, ADR-0003 rev 4.2 §3.8); the target discards.
+            Ok((
+                AnswerKind::Moved {
+                    link,
+                    commit: Some(commit),
+                    ..
+                },
+                token,
+            )) if token.cell == h.source.cell => {
+                let committed = vn_repl::CommittedLink {
+                    header: link.header,
+                    signer: link.signer,
+                    commit,
+                };
+                if self.commit_verifies(&committed) {
+                    self.observe_links(vec![vn_repl::Artefact::Commit(committed)]);
+                }
+                RelayVerdict::Discard
+            }
+            Ok(_) => RelayVerdict::Discard,
+            Err(_) => return,
+        };
+        self.send_relay(h.target, &offer, verdict).await;
+    }
+
+    /// Verifies a Commit against the lease history and the signer's certificate key (H6-2).
+    fn commit_verifies(&self, link: &vn_repl::CommittedLink) -> bool {
+        let st = self.st();
+        let src = link.header.source;
+        st.holder_at(src.cell, src.lease_epoch) == Some(link.signer)
+            && self
+                .bus
+                .peer_keys()
+                .get(link.signer)
+                .is_some_and(|k| ed25519::verify(&k, &link.header.commit_digest(), &link.commit))
     }
 
     // ---- periodic: sessions, placement, grants --------------------------------------------------------------
@@ -1762,7 +3047,14 @@ impl CmBus {
         }
         self.retry_sweeps();
         self.finish_sweeps();
+        self.retry_results().await;
+        self.retry_opens().await;
+        // Settling reads the store (one RPC per watched Cell): off the periodic path, so a slow store never stalls it.
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.settle_open().await });
+        self.retry_surrenders();
         self.place().await;
+        self.escalate_migrations().await;
         self.rebalance().await;
         self.deliver_owed().await;
         self.maintain_fence().await;
@@ -1782,14 +3074,7 @@ impl CmBus {
         let workers = self.live_workers();
         let pick = {
             let mut st = self.st();
-            let timeout = self.cfg.migration_timeout;
-            st.migrations.retain(|cell, (_, _, at)| {
-                let keep = now.saturating_duration_since(*at) < timeout;
-                if !keep {
-                    tracing::warn!(cell = %cell, "migration not completed in time; the holder keeps the Cell");
-                }
-                keep
-            });
+            // Unfinished migrations are escalated, not forgotten (`escalate_migrations`, W6code-2).
             let busy = !st.migrations.is_empty()
                 || !st.sweeps.is_empty()
                 || !st.sweeping.is_empty()
@@ -2054,6 +3339,12 @@ impl CmBus {
     /// The supervisor reported that `node` exited (B11): it is deny-listed (its NodeId never reused) and the Cells
     /// it held are fenced together in one sweep.
     pub async fn on_child_exit(self: &Arc<Self>, node: NodeId) -> Result<(), CmError> {
+        self.deny_and_sweep(node).await
+    }
+
+    /// Deny-lists `node` (B11: every bus refuses it, its NodeId is never reused) and fences every Cell it holds into one
+    /// sweep: a child exit, or an equivocation proof against it (ADR-0003 rev 4.2 §3.8).
+    async fn deny_and_sweep(self: &Arc<Self>, node: NodeId) -> Result<(), CmError> {
         let held: BTreeMap<CellId, LeaseEpoch> = self.cm.read(|s| {
             s.cells()
                 .filter(|(_, l)| l.state.is_held() && l.holder == Some(node))
@@ -2125,17 +3416,58 @@ impl CmBus {
         Ok((ans.answer, lease.ok_or(FetchError::BadLink)?))
     }
 
-    /// Records the newest Resolve of `entity` for the walk (H6-4). Bounded: beyond [`MAX_RESOLVED`] the smallest
-    /// entity id is forgotten (a lost hint only means a walk from the anchor or the creator).
+    /// Records the newest Resolve of `entity` for the walk (H6-4). A cache (rev 4.3 §9.6): beyond
+    /// `resolve_index_cap` the **oldest** Resolve is evicted (counter `resolve_index_evicted`); a later miss for an
+    /// evicted entity is looked up in the decision log ([`Self::resolved_hint`]), so eviction never changes what the
+    /// walk certifies.
     fn note_resolved(&self, entity: EntityId, epoch: AuthorityEpoch, winner: CellId) {
+        let cap = self.cfg.resolve_index_cap.max(1);
         let mut st = self.st();
-        if st.resolved.get(&entity).is_some_and(|(k, _)| *k >= epoch) {
+        if st
+            .resolved
+            .get(&entity)
+            .is_some_and(|(k, _, _)| *k >= epoch)
+        {
             return;
         }
-        st.resolved.insert(entity, (epoch, winner));
-        while st.resolved.len() > MAX_RESOLVED {
-            st.resolved.pop_first();
+        let stamp = st.resolved_next;
+        st.resolved_next = stamp.saturating_add(1);
+        if let Some((_, _, old)) = st.resolved.insert(entity, (epoch, winner, stamp)) {
+            st.resolved_age.remove(&(old, entity));
         }
+        st.resolved_age.insert((stamp, entity));
+        while st.resolved.len() > cap {
+            let Some((_, e)) = st.resolved_age.pop_first() else {
+                break;
+            };
+            st.resolved.remove(&e);
+            bump(&self.stats.resolve_index_evicted);
+        }
+    }
+
+    /// The newest Resolve of `entity` as a walk start: the index, or after an eviction the decision log (rev 4.3
+    /// §9.6 item 1). The log scan runs only on a miss once the index has evicted something.
+    fn resolved_hint(&self, entity: EntityId) -> Option<(AuthorityEpoch, CellId)> {
+        if let Some((k, c, _)) = self.st().resolved.get(&entity).copied() {
+            return Some((k, c));
+        }
+        if self.stats.resolve_index_evicted.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        self.cm.read(|s| {
+            s.decisions()
+                .map(|d| match d.kind {
+                    crate::state::DecisionKind::Resolve {
+                        entity: e,
+                        epoch,
+                        winner,
+                        ..
+                    } => (e, epoch, winner),
+                })
+                .filter(|(e, _, _)| *e == entity)
+                .max_by_key(|(_, k, _)| *k)
+                .map(|(_, k, c)| (k, c))
+        })
     }
 
     /// The walk's start (ADR-0003 §D7 rev 4.2, H6-4): the winner of this cell manager's own newest Resolve of the
@@ -2143,21 +3475,32 @@ impl CmBus {
     /// entity's creator. Before, an unanchored fetch always started at the creator: once the creator node had died and
     /// the entity lived on by a Resolve, nobody could certify it (the corroboration accepts only Offer-proven
     /// holders), and every receiver that had never seen it refused it for ever.
+    ///
+    /// Also returns where a chain broken at the start is corroborated from (W6code-3): the start Cell (the Resolve's
+    /// winner or the anchor), or the creator node. Before, a start Cell that no longer knew the entity (its forwarding
+    /// entry expired after `forwarding_ttl`) made every fetch `Broken` for ever.
     fn walk_start(
         &self,
         f: &AuthorityFetch,
         creator: Option<NodeId>,
-    ) -> Result<(NodeId, Option<AuthorityEpoch>, bool), FetchError> {
-        let resolved = self.st().resolved.get(&f.entity).copied();
+    ) -> Result<(NodeId, Option<AuthorityEpoch>, Option<ChainFrom>), FetchError> {
+        let resolved = self.resolved_hint(f.entity);
         if let Some((k, cell)) = resolved
             && f.anchor.is_none_or(|(ka, _)| k > ka)
             && let Some(node) = self.held_by(cell)
         {
-            return Ok((node, Some(k), false));
+            return Ok((node, Some(k), Some(ChainFrom::Cell(cell))));
         }
         match f.anchor {
-            Some((k, c)) => Ok((self.held_by(c).ok_or(FetchError::NoStart)?, Some(k), false)),
-            None => Ok((creator.ok_or(FetchError::NoStart)?, None, true)),
+            Some((k, c)) => Ok((
+                self.held_by(c).ok_or(FetchError::NoStart)?,
+                Some(k),
+                Some(ChainFrom::Cell(c)),
+            )),
+            None => {
+                let node = creator.ok_or(FetchError::NoStart)?;
+                Ok((node, None, Some(ChainFrom::Node(node))))
+            }
         }
     }
 
@@ -2179,16 +3522,12 @@ impl CmBus {
     pub async fn walk(&self, f: &AuthorityFetch) -> Result<AuthorityRecordBody, FetchError> {
         let e = f.entity;
         let creator = self.cm.read(|s| s.id_block_of(e)).map(|b| b.node);
-        let (mut node, mut need, from_creator) = self.walk_start(f, creator)?;
+        let (mut node, mut need, start_from) = self.walk_start(f, creator)?;
         // The OFFERING source this hop follows, if any: the record falls back to it.
         let mut offering: Option<(AuthorityEpoch, CellLeaseToken)> = None;
         // Where a broken chain is corroborated from: the Cell the last verified `Moved` link named, or (before any
-        // hop) the creator node when the walk started there.
-        let mut moved_to: Option<ChainFrom> = if from_creator {
-            creator.map(ChainFrom::Node)
-        } else {
-            None
-        };
+        // hop) the start Cell or the creator node (W6code-3).
+        let mut moved_to: Option<ChainFrom> = start_from;
         for _ in 0..self.cfg.max_hops.max(1) {
             let answer = match self.query(node, e).await {
                 Ok(a) => a,
@@ -2210,7 +3549,9 @@ impl CmBus {
                     }
                     return Ok(self.record_body(f, epoch, token));
                 }
-                AnswerKind::Moved { epoch, to, link } => {
+                AnswerKind::Moved {
+                    epoch, to, link, ..
+                } => {
                     let h = link.header;
                     let linked = h.entity == e
                         && h.source.cell == token.cell
@@ -2499,12 +3840,13 @@ mod tests {
             }
         }
 
-        fn passed(cell: CellId, offer: SignedOffer) -> LiveReport {
+        /// A "passed on" report of `offer`, committed with `key` (rev 4.3 §9.2 item 10: the report carries the Commit).
+        fn passed(cell: CellId, offer: SignedOffer, key: &Ed25519Signer) -> LiveReport {
             LiveReport {
                 cell,
                 entity: offer.header.entity,
                 state: LiveState::Passed {
-                    offer,
+                    link: offer.header.commit(key),
                     lineage: vn_repl::Lineage::empty(),
                 },
             }
@@ -2534,14 +3876,14 @@ mod tests {
             let st = f.cmb.st();
             // Honest Passed (vn-repl LiveState::Passed): the fenced Cell B's own Offer naming the reporter's Cell A,
             // signed with the key of B's holder's certificate under a lease B held.
-            let honest = passed(A, b_offer(&f, e, 3, &f.other_signer));
+            let honest = passed(A, b_offer(&f, e, 3, &f.other_signer), &f.other_signer);
             assert!(f.cmb.report_ok(f.node, &st, &fenced, &honest));
             // A forged signature (a key that is not B's holder's certificate key).
             assert!(!f.cmb.report_ok(
                 f.node,
                 &st,
                 &fenced,
-                &passed(A, b_offer(&f, e, 3, &f.rogue))
+                &passed(A, b_offer(&f, e, 3, &f.rogue), &f.rogue)
             ));
             // A report about a Cell the reporter does not hold.
             assert!(!f.cmb.report_ok(f.other, &st, &fenced, &honest));
@@ -2557,7 +3899,10 @@ mod tests {
                 attempt: 1,
             }
             .sign(&f.signer);
-            assert!(!f.cmb.report_ok(f.node, &st, &fenced, &passed(A, own)));
+            assert!(
+                !f.cmb
+                    .report_ok(f.node, &st, &fenced, &passed(A, own, &f.signer))
+            );
             // An Offer under a lease epoch the source never held.
             let mut unheld = b_offer(&f, e, 3, &f.other_signer).header;
             unheld.source.lease_epoch = LeaseEpoch::new(f.b_token.lease_epoch.get() + 5);
@@ -2565,7 +3910,7 @@ mod tests {
                 f.node,
                 &st,
                 &fenced,
-                &passed(A, unheld.sign(&f.other_signer))
+                &passed(A, unheld.sign(&f.other_signer), &f.other_signer)
             ));
             // Internally inconsistent: the report names another entity than its Offer.
             let mut wrong = honest.clone();
@@ -2597,14 +3942,44 @@ mod tests {
             assert!(!f.cmb.report_ok(f.node, &st, &fenced, &active));
         }
 
+        /// ADR-0003 rev 4.2 §3.9 item 6 (TLA gap 4: deciding without a live report duplicates): a worker that has not
+        /// reported after `report_wait` is asked once more; after 2 × `report_wait` its Cells are fenced into the sweep.
+        /// The sweep is never decided on incomplete reports. Before the fix it was decided at `report_wait`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_sweep_waits_for_every_live_report_then_fences_the_silent_worker_into_it() {
+            let f = fixture().await;
+            pending_b_sweep(&f);
+            f.cmb.finish_sweeps();
+            assert_eq!(f.cmb.pending_sweeps(), 1);
+            tokio::time::sleep(f.cmb.cfg.report_wait + Duration::from_millis(50)).await;
+            f.cmb.finish_sweeps();
+            assert_eq!(
+                f.cmb.stats.sweeps_finished.load(Ordering::Relaxed),
+                0,
+                "not decided at report_wait while a live worker is silent"
+            );
+            assert_eq!(f.cmb.stats.reports_asked_again.load(Ordering::Relaxed), 1);
+            assert_eq!(f.cmb.pending_sweeps(), 1);
+            tokio::time::sleep(f.cmb.cfg.report_wait).await;
+            f.cmb.finish_sweeps();
+            assert_eq!(f.cmb.stats.reporters_fenced.load(Ordering::Relaxed), 1);
+            assert_eq!(f.cmb.stats.sweeps_finished.load(Ordering::Relaxed), 0);
+            assert!(
+                f.cmb.st().sweeping.contains(&(A, f.token.lease_epoch)),
+                "the silent worker's Cell joined the sweep"
+            );
+        }
+
         fn pending_b_sweep(f: &Fixture) {
             f.cmb.st().sweeps.push(PendingSweep {
                 fenced: BTreeMap::from([(B, f.b_token.lease_epoch)]),
-                batches: Vec::new(),
+                read: Vec::new(),
+                extra: BTreeMap::new(),
                 started: Instant::now(),
                 awaiting: BTreeSet::from([f.node]),
                 reporters: BTreeSet::new(),
                 reports: Vec::new(),
+                asked_again: false,
             });
         }
 
@@ -2617,7 +3992,7 @@ mod tests {
             let reports: Vec<LiveReport> = (1..=4u64)
                 .map(|i| {
                     let e = EntityId::new(100 + i).unwrap();
-                    passed(A, b_offer(&f, e, 2, &f.other_signer))
+                    passed(A, b_offer(&f, e, 2, &f.other_signer), &f.other_signer)
                 })
                 .collect();
             f.cmb.on_reports(f.node, f.b_token, reports);
@@ -2688,7 +4063,8 @@ mod tests {
             let recovered = CellId::new(9);
             tokio::spawn(async move {
                 while let Some(mut m) = inbox.recv().await {
-                    let vn_bus::BusMessage::CheckpointLatest(CheckpointLatest { cell }) = m.message
+                    let vn_bus::BusMessage::CheckpointLatest(CheckpointLatest { cell, .. }) =
+                        m.message
                     else {
                         continue;
                     };
@@ -2715,15 +4091,20 @@ mod tests {
                     );
                 }
             });
-            assert!(cmb.latest_batch(B).await.is_err(), "another Cell's batch");
             assert!(
-                cmb.latest_batch(CellId::new(3)).await.is_err(),
+                cmb.latest_batch(B, LeaseEpoch::new(5), true).await.is_err(),
+                "another Cell's batch"
+            );
+            assert!(
+                cmb.latest_batch(CellId::new(3), LeaseEpoch::new(5), true)
+                    .await
+                    .is_err(),
                 "an answer about another Cell"
             );
             // The predecessor's batch below the raised floor is the sweep's evidence, not a failure: refusing it kept
             // the Cell fenced forever (its sweep retried without end) once a replacement died before its first write.
             let b = cmb
-                .latest_batch(recovered)
+                .latest_batch(recovered, LeaseEpoch::new(2), true)
                 .await
                 .expect("a batch below the floor is served");
             assert_eq!(
@@ -2748,10 +4129,15 @@ mod tests {
                 A,
                 OwedCell {
                     after: None,
-                    actions: vec![Owed::Plain(SweepAction::Drop {
-                        entity: e,
-                        upto: AuthorityEpoch::new(3),
-                    })],
+                    actions: vec![Owed::Plain {
+                        run: 0,
+                        action: SweepAction::Drop {
+                            entity: e,
+                            upto: AuthorityEpoch::new(3),
+                            cancel: false,
+                            was: vn_repl::ReportedState::ABSENT,
+                        },
+                    }],
                 },
             );
             assert!(
@@ -2765,7 +4151,10 @@ mod tests {
             assert_eq!(o.actions.len(), 1);
             assert!(matches!(
                 o.actions[0],
-                Owed::Plain(SweepAction::Drop { entity, .. }) if entity == e
+                Owed::Plain {
+                    action: SweepAction::Drop { entity, .. },
+                    ..
+                } if entity == e
             ));
             assert_eq!(f.cmb.stats.sweep_results.load(Ordering::Relaxed), 0);
         }
@@ -2777,7 +4166,8 @@ mod tests {
             // A pending sweep of B awaiting the reporter.
             pending_b_sweep(&f);
             let forged = b_offer(&f, e, 1, &f.rogue);
-            f.cmb.on_reports(f.node, f.b_token, vec![passed(A, forged)]);
+            f.cmb
+                .on_reports(f.node, f.b_token, vec![passed(A, forged, &f.rogue)]);
             let st = f.cmb.st();
             assert_eq!(
                 st.sweeps[0].reports.len(),

@@ -17,9 +17,9 @@ extern "C" {
 typedef struct acme_garage_types_vehicle {
     // Licence plate.
     vn_str plate;
-    // Model id in the owner's catalogue.
+    // Model id in the owner's catalogue (not in the parking event: `park` accepts it as sent).
     uint32_t model;
-    // Fuel in per mille.
+    // Fuel in per mille (not in the parking event: `park` accepts it as sent).
     uint16_t fuel;
 } acme_garage_types_vehicle;
 static inline void acme_garage_types_vehicle_enc(vn_writer* w, const acme_garage_types_vehicle* v) VN_PLUGIN_NOEXCEPT {
@@ -169,10 +169,12 @@ static inline void acme_garage_anon_res_acme_garage_types_vehicle_acme_garage_ty
 
 // ---------------------------------------------------------------------------------------------------------------
 // Service `acme:garage/garage`
-// Vehicle storage for the acting player (the verified player when the call carries a receipt).
+// Vehicle storage for the acting player. The mutating methods spend a receipt of the parking resource's event
+// (`receipt=`) and act only for its verified player (`ctx.attested`), with the plate the player sent
+// (`receipt-bind`); `vehicles` reads for the player of a receipt carried as evidence (`ctx.player`).
 // ---------------------------------------------------------------------------------------------------------------
 #define ACME_GARAGE_GARAGE_IFACE "acme:garage/garage"
-#define ACME_GARAGE_GARAGE_SCHEMA_HASH "sha256:be5a1c915735f1ed500b36d70a0cd84fb5d03bff97ecafaff5d09e36f13d68a1"
+#define ACME_GARAGE_GARAGE_SCHEMA_HASH "sha256:e321b36502e5dd3f188fa83b40e9e1fee08cc618ad4892a21e9aed4fbe2a89da"
 #define ACME_GARAGE_GARAGE_FN_PARK 0u
 #define ACME_GARAGE_GARAGE_FN_VEHICLES 1u
 #define ACME_GARAGE_GARAGE_FN_TAKE 2u
@@ -224,11 +226,11 @@ static inline void acme_garage_garage_take_reply_fail(acme_garage_garage_take_re
 // completes its reply exactly once (now or later, from any thread), or returns an error and never completes.
 typedef struct acme_garage_garage_impl {
     void* self;
-    // Parks `v` for the acting player. Retries with the same idempotency key are answered once.
+    // Parks `v` for the player who sent the `park-request`. Retries with the same idempotency key are answered once.
     vn_status (*park)(void* self, const vn_call_ctx* ctx, const acme_garage_types_vehicle* v, acme_garage_garage_park_reply reply) VN_PLUGIN_NOEXCEPT;
     // The acting player's vehicles, plates ascending.
     vn_status (*vehicles)(void* self, const vn_call_ctx* ctx, acme_garage_garage_vehicles_reply reply) VN_PLUGIN_NOEXCEPT;
-    // Takes the vehicle with `plate` out of the acting player's garage.
+    // Takes the vehicle with `plate` out of the garage of the player who sent the `take-request`.
     vn_status (*take)(void* self, const vn_call_ctx* ctx, vn_str plate, acme_garage_garage_take_reply reply) VN_PLUGIN_NOEXCEPT;
 } acme_garage_garage_impl;
 

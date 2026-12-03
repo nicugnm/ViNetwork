@@ -2,7 +2,7 @@
 // ViNetwork v0 API: client error reports (ADR-0006 §3a; ADR-0004 §b.7).
 /// The only client error path: a capped, rate-limited `client->service` event the client runtime
 /// sends for script errors. Frames index the session-signed bundle list, never paths.
-package vn:diag@0.1.1;
+package vn:diag@0.2.0;
 
 @since(version = 0.1.0)
 interface report {

@@ -1657,6 +1657,8 @@ fn attest_script_events_carry_a_verifiable_receipt_and_over_the_cap_go_without_o
     assert_eq!((receipt.gateway, receipt.world), (GW, W));
     assert_eq!(receipt.player, PlayerId::new(1001).unwrap());
     assert_eq!(receipt.audience.as_str(), "service:acme-app/orders");
+    // Receipt v2 (R0-1): the declaring resource is the registry key the event was routed under.
+    assert_eq!(receipt.resource, res);
     // The sim rebuilds the envelope from the routed payload; the reference verifier accepts it.
     let env = vn_receipt::ReceiptEnvelope { receipt, record }
         .encode()
@@ -1664,7 +1666,7 @@ fn attest_script_events_carry_a_verifiable_receipt_and_over_the_cap_go_without_o
     let root = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]);
     let now_ms = system_wall_ms();
     let set = vn_receipt::KeySet {
-        version: 1,
+        version: now_ms,
         keys: vec![vn_receipt::GatewayKey {
             gateway: GW,
             key: gw_key,
@@ -1680,12 +1682,12 @@ fn attest_script_events_carry_a_verifiable_receipt_and_over_the_cap_go_without_o
         ),
         Instant::now() - Duration::from_secs(5),
     );
-    v.install_keyset(&set.sign(&root).unwrap()).unwrap();
+    v.install_keyset(&set.sign(&root).unwrap(), now_ms).unwrap();
     let ok = v
         .verify(
             &env,
-            &vn_receipt::Expect {
-                event_type: Some("acme:app/types.buy"),
+            &vn_receipt::Spend {
+                event_type: "acme:app/types.buy",
                 bound_gateway: Some(GW),
                 player: None,
                 spend_as: None,

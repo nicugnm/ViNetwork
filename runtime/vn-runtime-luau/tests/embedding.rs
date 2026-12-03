@@ -195,8 +195,8 @@ impl RegistrationSink for Sink {
 
 #[test]
 fn embedders_deliver_through_the_generated_dispatch_traits() {
-    use vn_api::mgmt::commands_dispatch::{Dispatch as _, Invocation};
     use vn_api::players::players_dispatch::{Dispatch as _, PlayerJoined};
+    use vn_api::runtime::commands_dispatch::{Dispatch as _, Invocation};
     use vn_api::types::core as vcore;
 
     let sink = Rc::new(Sink::default());
@@ -257,7 +257,7 @@ fn embedders_deliver_through_the_generated_dispatch_traits() {
         let seen = sink.seen.borrow();
         assert!(
             seen.iter().any(|s| s.starts_with("+a ")
-                && s.contains("vn:mgmt/commands#register")
+                && s.contains("vn:runtime/commands#register")
                 && s.contains("heal")),
             "{seen:?}"
         );

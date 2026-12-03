@@ -61,6 +61,13 @@ impl IdBlocks for BTreeMap<u64, EntityIdBlock> {
 pub trait LeaseHistory: Send + Sync {
     /// The node that held `cell` at `lease_epoch`, if remembered.
     fn holder_at(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<NodeId>;
+    /// `cell`'s `continuity_epoch` as the store follows it (ADR-0003 rev 4.2 §3.9 item 4; rev 4.3 §9.1): a transfer
+    /// proof whose source lease is below it is dead, and a record that is not carried with such a proof is skipped.
+    /// `None` if unknown (nothing is skipped).
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        let _ = cell;
+        None
+    }
 }
 
 /// Verifies signatures and decision links. Production: certificate keys of the peers (`vn_bus::PeerKeys`) and the
@@ -180,11 +187,43 @@ impl BatchContext for StoreCtx<'_> {
     fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool {
         self.input.links.cm_signed(digest, signature)
     }
+    fn verify_commit(&self, link: &vn_repl::CommittedLink) -> bool {
+        // ADR-0003 rev 4.2 §2.3: the signer held the source lease and signed the Commit digest.
+        let src = link.header.source;
+        self.lease_holder(src.cell, src.lease_epoch) == Some(link.signer)
+            && self
+                .input
+                .links
+                .node_signed(link.signer, &link.header.commit_digest(), &link.commit)
+    }
     fn id_block_admits(&self, entity: EntityId, node: NodeId, at: Tick) -> bool {
         self.input.ids.block_for(entity).is_some_and(|b| {
             b.node == node && b.contains(entity) && at >= b.grant_tick && b.may_issue_at(at)
         })
     }
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.input.history.continuity_epoch(cell)
+    }
+}
+
+/// [`validate_batch`] followed by the C6 liveness step (ADR-0003 rev 4.3 §9.1, N1-1): `Ok(skipped)` lists every
+/// record and Offer copy that is not carried and whose proof's source lease is dead in the store's lease table
+/// (`vn_repl::checkpoint::dead_proofs`); the caller applies the batch without them. No security event for a skip.
+pub fn validate_and_skip(
+    batch: &CheckpointBatch,
+    input: &ValidationInput<'_>,
+) -> Result<Vec<EntityId>, Rejection> {
+    validate_batch(batch, input)?;
+    let Some(lease) = input.lease else {
+        return Err(Rejection::NotHolder);
+    };
+    let ctx = StoreCtx {
+        input,
+        lease,
+        cell: batch.cell,
+    };
+    let prev = input.prev.filter(|p| p.cell == batch.cell);
+    Ok(vn_repl::checkpoint::dead_proofs(batch, prev, &ctx))
 }
 
 /// Validates `batch` (contracts C6). `Ok(())` means it may be proposed.
@@ -232,5 +271,25 @@ pub fn validate_batch(
     };
     // The previous batch only counts if it is the same Cell's (it always is: the store keys by Cell).
     let prev = input.prev.filter(|p| p.cell == batch.cell);
-    vn_repl::checkpoint::validate_batch(batch, prev, &ctx, &rules).map_err(Rejection::Batch)
+    let result = vn_repl::checkpoint::validate_batch(batch, prev, &ctx, &rules);
+    if let Err(BatchError::OfferCopy(id)) = result
+        && let Some(copy) = batch.offer_copies.iter().find(|c| c.record.id == id)
+    {
+        // W6code-16: name the failing condition, so a refusal of an honest Cell's copy can be attributed.
+        let why = vn_repl::checkpoint::explain_offer_copy(batch, prev, &ctx, &rules, copy);
+        tracing::warn!(
+            cell = %batch.cell,
+            lease = %batch.lease_epoch,
+            entity = %id,
+            why = why.unwrap_or("duplicate copy"),
+            source = ?copy.offer.header.source,
+            target = ?copy.offer.header.target,
+            epoch = %copy.offer.header.epoch,
+            pos = ?copy.record.kin.pos,
+            bounds = ?lease.bounds,
+            inbound = ?copy.inbound,
+            "C6: Offer copy refused"
+        );
+    }
+    result.map_err(Rejection::Batch)
 }

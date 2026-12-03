@@ -543,6 +543,37 @@ pub struct TickReport {
     pub gateways_lost: Vec<GatewayId>,
 }
 
+/// What a [`JoinService`] carries across a restart of `auth` within one world boot ([`JoinService::export_state`],
+/// [`JoinService::restore`]; W6code-7). It holds key material: store it as `auth` stores keys (`secrets/auth/`,
+/// 0600) and drop it with the boot. Nonces, pending joins, the wait-list and the issuance rate windows are not
+/// carried (a join in flight across the restart is retried by its client).
+#[derive(Debug)]
+pub struct JoinState {
+    /// Every session in every phase.
+    pub sessions: Vec<crate::session::SessionRecord>,
+    /// The last SessionId issued.
+    pub session_high_water: u64,
+    /// The connect-token key ring.
+    pub token_keys: crate::keys::RingState,
+    /// The resume-ticket key ring.
+    pub resume_keys: crate::keys::RingState,
+}
+
+/// A fingerprint of a [`JoinService`]'s persistable state ([`JoinService::state_revision`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinRevision {
+    sessions: u64,
+    token_keys: (KeyGeneration, Option<KeyGeneration>, Option<KeyGeneration>),
+    resume_keys: (KeyGeneration, Option<KeyGeneration>, Option<KeyGeneration>),
+}
+
+/// Where a new service's keys come from.
+enum KeySource<'a> {
+    Fresh,
+    BootKey(&'a [u8; crate::keys::KEY_BYTES]),
+    Restored(&'a JoinState),
+}
+
 impl JoinService {
     /// Builds the service; token and resume-ticket keys are generated now (per boot, §5.7).
     pub fn new(cfg: JoinConfig, deps: JoinDeps) -> Result<Self, JoinSetupError> {
@@ -559,10 +590,82 @@ impl JoinService {
         Self::build(cfg, deps, Some(connect_token_key))
     }
 
+    /// What the service carries across a restart of `auth` within one world boot (W6code-7).
+    pub fn export_state(&self) -> JoinState {
+        JoinState {
+            sessions: lock(&self.sessions).iter().cloned().collect(),
+            session_high_water: lock(&self.session_ids).high_water(),
+            token_keys: lock(&self.issuer).keys().export_state(),
+            resume_keys: lock(&self.resume_keys).export_state(),
+        }
+    }
+
+    /// Changes so far to what [`JoinService::export_state`] returns (sessions, key rotations): persist when it moved.
+    pub fn state_revision(&self) -> JoinRevision {
+        JoinRevision {
+            sessions: lock(&self.sessions).revision(),
+            token_keys: lock(&self.issuer).keys().generations(),
+            resume_keys: lock(&self.resume_keys).generations(),
+        }
+    }
+
+    /// As [`JoinService::new`], continuing `state` (an `auth` restart within the same world boot, W6code-7): the
+    /// sessions come back in their phases with their records, capacity slots and per-account counts, SessionIds
+    /// continue above both the floor and the state's mark, both key rings continue (tokens and resume tickets
+    /// issued before the restart open), and the gateways of ACTIVE sessions count as seen now (the liveness
+    /// backstop gives them its TTL). Entries that do not fit the table's bound are dropped (logged).
+    pub fn restore(
+        cfg: JoinConfig,
+        mut deps: JoinDeps,
+        state: &JoinState,
+    ) -> Result<Self, JoinSetupError> {
+        deps.session_floor = deps.session_floor.max(state.session_high_water);
+        let svc = Self::build_with(cfg, deps, KeySource::Restored(state))?;
+        let now = svc.clock.now();
+        let mut restored = 0usize;
+        {
+            let mut table = lock(&svc.sessions);
+            let mut cap = lock(&svc.capacity);
+            let mut seen = lock(&svc.gateways_seen);
+            for rec in &state.sessions {
+                let (session, phase, gateway) = (rec.session, rec.phase, rec.gateway);
+                if table.restore(rec.clone()).is_err() {
+                    tracing::error!(
+                        session = session.get(),
+                        "auth: restored session dropped (table full or duplicate)"
+                    );
+                    continue;
+                }
+                cap.adopt(session);
+                if let (SessionPhase::Active, Some(g)) = (phase, gateway) {
+                    seen.insert(g, now);
+                }
+                restored = restored.saturating_add(1);
+            }
+        }
+        tracing::info!(sessions = restored, "auth: join service state restored");
+        Ok(svc)
+    }
+
     fn build(
         cfg: JoinConfig,
         deps: JoinDeps,
         connect_token_key: Option<&[u8; crate::keys::KEY_BYTES]>,
+    ) -> Result<Self, JoinSetupError> {
+        Self::build_with(
+            cfg,
+            deps,
+            match connect_token_key {
+                Some(k) => KeySource::BootKey(k),
+                None => KeySource::Fresh,
+            },
+        )
+    }
+
+    fn build_with(
+        cfg: JoinConfig,
+        deps: JoinDeps,
+        keys: KeySource<'_>,
     ) -> Result<Self, JoinSetupError> {
         if deps.providers.profile() != cfg.profile {
             return Err(JoinSetupError::ProfileMismatch);
@@ -571,16 +674,35 @@ impl JoinService {
             return Err(JoinSetupError::SessionCap);
         }
         let now = deps.clock.now();
-        let issuer = match connect_token_key {
-            Some(k) => ConnectTokenIssuer::with_key(cfg.world, cfg.tokens, k, now)?,
-            None => ConnectTokenIssuer::new(cfg.world, cfg.tokens, now)?,
+        let (issuer, resume_keys) = match keys {
+            KeySource::Fresh => (
+                ConnectTokenIssuer::new(cfg.world, cfg.tokens, now)?,
+                ResumeTicketKeys::new(
+                    cfg.world,
+                    cfg.resume_rotation,
+                    cfg.resume_ticket_lifetime,
+                    now,
+                )?,
+            ),
+            KeySource::BootKey(k) => (
+                ConnectTokenIssuer::with_key(cfg.world, cfg.tokens, k, now)?,
+                ResumeTicketKeys::new(
+                    cfg.world,
+                    cfg.resume_rotation,
+                    cfg.resume_ticket_lifetime,
+                    now,
+                )?,
+            ),
+            KeySource::Restored(s) => (
+                ConnectTokenIssuer::with_ring_state(cfg.world, cfg.tokens, &s.token_keys)?,
+                ResumeTicketKeys::with_ring_state(
+                    cfg.world,
+                    cfg.resume_rotation,
+                    cfg.resume_ticket_lifetime,
+                    &s.resume_keys,
+                ),
+            ),
         };
-        let resume_keys = ResumeTicketKeys::new(
-            cfg.world,
-            cfg.resume_rotation,
-            cfg.resume_ticket_lifetime,
-            now,
-        )?;
         Ok(Self {
             nonces: Mutex::new(NonceBook::new()),
             issuance: Mutex::new(IssuanceGuard::new(cfg.issuance)),

@@ -167,11 +167,11 @@ fn demo(children: bool) {
         .unwrap_or_else(|e| panic!("BLOCKED: {e}"));
     // The scripted client's commands go out at fixed client frames (240 = 4 s after it starts), and the gateway drops
     // a client event that arrives before the sender's avatar exists ("not placed yet", at-most-once; Q2-regress,
-    // wave 5). The examples' client sides emit on the command without waiting for their ped, and the world places an
-    // avatar only once a worker holds the Cell it goes into: 3.2-3.6 s after the start on loaded child-layout runs
-    // (A1/A2, wave 5). So the scripted client starts once a worker holds the Cell of session 7's placement: its
-    // avatar is then placed on the tick after it binds, long before frame 240. The same guard the `prim` fixture's
-    // client has (it waits for `localPed()`), on the test side because the examples are the subject of this test.
+    // wave 5). Since wave 6 (S1-api02) the examples' client sides hold their events until `localPed()` exists (at most
+    // 8, then sent 1 s apart), like the `prim` fixture's client, and the world places an avatar only once a worker
+    // holds the Cell it goes into: 3.2-3.6 s after the start on loaded child-layout runs (A1/A2, wave 5). The scripted
+    // client still starts only once a worker holds the Cell of session 7's placement, so its avatar is placed on the
+    // tick after it binds, long before frame 240, and the test does not depend on the examples' own hold.
     let placement_cell = w
         .wait_placement_cell(7, Duration::from_secs(60))
         .unwrap_or_else(|e| panic!("FAIL ({layout}): {e}"));

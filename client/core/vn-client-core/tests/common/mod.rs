@@ -47,7 +47,7 @@ pub fn client_resource(name: &str, extra: &str, src: &str) -> DevResource {
 /// A resource with `sides` TOML after the client side, `extra` TOML after that, and these files.
 pub fn resource_with(name: &str, sides: &str, extra: &str, files: &[(&str, &str)]) -> DevResource {
     let toml = format!(
-        "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\n[sides.client]\nentry = \"client/main.luau\"\n{sides}{extra}"
+        "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\n[sides.client]\nentry = \"client/main.luau\"\n{sides}{extra}"
     );
     let mut all: Vec<(&str, &[u8])> = vec![("vn-resource.toml", toml.as_bytes())];
     all.extend(files.iter().map(|(p, s)| (*p, s.as_bytes())));

@@ -318,9 +318,15 @@ struct Cluster {
     published: u64,
     /// Checkpoint interval of workers added from now on (`None`: the default).
     checkpoint_interval: Option<vn_types::TickSpan>,
+    /// RTJ retention and forwarding TTL of workers added from now on (`None`: the defaults; W6code-3).
+    short_rtj: Option<vn_types::TickSpan>,
     stop: watch::Sender<bool>,
     clients: Vec<Client>,
     duplicates: Vec<(EntityId, Vec<CellId>)>,
+    /// Workers whose lease surrenders (`CellLeaseRelease`) are lost on the way to the cell manager (W6code-2).
+    lose_surrenders: BTreeSet<NodeId>,
+    /// Lease surrenders lost so far.
+    lost_surrenders: usize,
 }
 
 /// A 256 m × 128 m world: Cell 1 is x ∈ [0, 128), Cell 2 is x ∈ [128, 256).
@@ -346,6 +352,18 @@ impl Cluster {
         auto_place: bool,
         workers: usize,
         restore: Option<(&vn_store::archive::BackupContents, UnixMillis)>,
+    ) -> Self {
+        Self::build_with(mode, auto_place, workers, restore, CmBusConfig::default()).await
+    }
+
+    /// [`Cluster::build_from`] with the cell manager's bus endpoint configured by `cm_cfg` (its `store` and
+    /// `auto_place` are set here).
+    async fn build_with(
+        mode: Mode,
+        auto_place: bool,
+        workers: usize,
+        restore: Option<(&vn_store::archive::BackupContents, UnixMillis)>,
+        cm_cfg: CmBusConfig,
     ) -> Self {
         let map = world();
         assert_eq!(map.cells().count(), 2, "two Cells");
@@ -471,7 +489,7 @@ impl Cluster {
             CmBusConfig {
                 store: Some(store_node),
                 auto_place,
-                ..CmBusConfig::default()
+                ..cm_cfg
             },
         );
         tokio::spawn(
@@ -548,9 +566,12 @@ impl Cluster {
             cm_log: log,
             published,
             checkpoint_interval: None,
+            short_rtj: None,
             stop,
             clients: Vec::new(),
             duplicates: Vec::new(),
+            lose_surrenders: BTreeSet::new(),
+            lost_surrenders: 0,
         };
         for _ in 0..workers {
             c.add_worker().await;
@@ -596,6 +617,10 @@ impl Cluster {
         let mut cfg = WorkerConfig::new(b.min.x as f32 - 1000.0, b.min.y as f32 - 1000.0).unwrap();
         if let Some(i) = self.checkpoint_interval {
             cfg.checkpoint_interval = i;
+        }
+        if let Some(t) = self.short_rtj {
+            cfg.rtj_retention = t;
+            cfg.forwarding_ttl = t;
         }
         let keys = Arc::new(CertKeyRing::new(nb.bus.peer_keys().clone(), self.cm_node));
         let w = CellWorker::new(
@@ -815,9 +840,19 @@ impl Cluster {
         if moving {
             self.move_clients();
         }
-        for w in self.workers.values_mut().filter(|w| w.alive) {
+        for (node, w) in self.workers.iter_mut().filter(|(_, w)| w.alive) {
             let now = w.clock.now();
-            w.b.step(&mut w.w, now);
+            if self.lose_surrenders.contains(node) {
+                // W6code-2 fault: the worker's one-way `CellLeaseRelease` never reaches the cell manager.
+                w.b.poll(&mut w.w, now);
+                let mut out = w.w.tick(now);
+                let before = out.len();
+                out.retain(|e| !matches!(e.body, Message::LeaseSurrender { .. }));
+                self.lost_surrenders += before - out.len();
+                w.b.send_all(out, now);
+            } else {
+                w.b.step(&mut w.w, now);
+            }
         }
         self.check_duplicates();
     }
@@ -2473,8 +2508,24 @@ async fn uds_a_settled_planned_migration_keeps_continuity_without_a_sweep() {
 /// neighbour refused every Offer of the entity (`not_verified`), the entity cycled OFFERING → Refused every 10 ticks
 /// at the border, and the census (1 s samples, phase-locked to that cycle) never counted it. Now the walk starts at
 /// the winner of the cell manager's own newest Resolve (ADR-0003 §D7 rev 4.2, H6-4).
-async fn unanchored_fetch_finds_a_resolve_restored_entity(mode: Mode) {
-    let mut c = Cluster::new(mode).await;
+async fn unanchored_fetch_finds_a_resolve_restored_entity(mode: Mode, index_cap: Option<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut c = match index_cap {
+        None => Cluster::new(mode).await,
+        Some(cap) => {
+            Cluster::build_with(
+                mode,
+                false,
+                2,
+                None,
+                CmBusConfig {
+                    resolve_index_cap: cap,
+                    ..CmBusConfig::default()
+                },
+            )
+            .await
+        }
+    };
     let nodes = c.worker_nodes();
     let (a, b) = (nodes[0], nodes[1]);
     wait_live(&mut c, &[a, b]).await;
@@ -2494,7 +2545,126 @@ async fn unanchored_fetch_finds_a_resolve_restored_entity(mode: Mode) {
         .await,
         "Cells never became ACTIVE on their workers"
     );
-    // One entity, created by A (from A's id block), standing still in Cell 1.
+    // Entities created by A (from A's id block), standing still in Cell 1: one, or two when the walk-start index
+    // holds a single Resolve (the second Resolve evicts the first, rev 4.3 §9.6).
+    let n = if index_cap.is_some() { 2 } else { 1 };
+    c.spawn_clients(C1, n, 50.0, 0.0).await;
+    let ids: Vec<EntityId> = c.clients.iter().map(|x| x.entity).collect();
+    assert!(
+        c.run_until(Duration::from_secs(12), false, |c| checkpointed_by(
+            c, C1, a, &ids
+        ))
+        .await,
+        "A never checkpointed the entities"
+    );
+    // A dies: its Cells are fenced and swept; the entities are restored into Cell 1 on B by Resolves.
+    c.crash(a);
+    assert!(
+        c.run_until(Duration::from_secs(25), false, |c| {
+            ids.iter().all(|e| c.cell_of(*e) == Some(C1))
+                && c.workers[&b]
+                    .w
+                    .cell(C1)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await,
+        "the entities were not restored on B: {:?}",
+        ids.iter().map(|e| c.holders(*e)).collect::<Vec<_>>()
+    );
+    if index_cap.is_some() {
+        assert!(
+            c.cm_bus.stats().resolve_index_evicted.load(Relaxed) >= 1,
+            "the walk-start index evicted nothing"
+        );
+    }
+    let held = c.workers[&b].w.cell(C1).unwrap().token();
+    for (i, e) in ids.iter().copied().enumerate() {
+        let proof = c.workers[&b].w.cell(C1).unwrap().entities()[&e].inbound;
+        assert!(
+            matches!(proof, vn_repl::InboundLink::Resolve(_)),
+            "restored by Resolve: {proof:?}"
+        );
+        // A receiver that never saw the entity (here the store, over the bus like any receiver) fetches it without
+        // an anchor; the workers keep ticking so the walk's `AuthorityQuery` is answered.
+        let link = c.nodes[&c.store_node].bus.link_to(c.cm_node).unwrap();
+        let fetch = vn_repl::AuthorityFetch {
+            entity: e,
+            anchor: None,
+            request: vn_repl::FetchId(7 + i as u64),
+        };
+        let meta = vn_bus::SendMeta::at(c.clock.now());
+        let h =
+            tokio::spawn(async move { link.request(&fetch, meta, Duration::from_secs(4)).await });
+        c.run_until(Duration::from_secs(6), false, |_| h.is_finished())
+            .await;
+        let rec = match h.await.unwrap() {
+            Ok(r) => r.body,
+            Err(err) => panic!(
+                "an unanchored fetch of {e} certified nothing ({err:?}): the walk started at the dead creator and \
+                 the Resolve-proven holder could not corroborate"
+            ),
+        };
+        assert_eq!(rec.holder, held, "the record names the Resolve's winner");
+        assert_eq!(rec.entity, e);
+    }
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_an_unanchored_fetch_finds_an_entity_restored_by_resolve_after_its_creator_died() {
+    unanchored_fetch_finds_a_resolve_restored_entity(Mode::InProc, None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_an_unanchored_fetch_finds_an_entity_restored_by_resolve_after_its_creator_died() {
+    unanchored_fetch_finds_a_resolve_restored_entity(Mode::Uds, None).await;
+}
+
+/// Rev 4.3 §9.6 (Q-044): the walk-start Resolve index is a cache that must not change what is certified. With the
+/// index capped at one entry, the second Resolve of the sweep evicts the first; the unanchored fetch of the evicted
+/// entity still starts at its Resolve's winner (looked up in the decision log), not at the dead creator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_h6_4_unanchored_fetch_after_index_eviction() {
+    unanchored_fetch_finds_a_resolve_restored_entity(Mode::InProc, Some(1)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_h6_4_unanchored_fetch_after_index_eviction() {
+    unanchored_fetch_finds_a_resolve_restored_entity(Mode::Uds, Some(1)).await;
+}
+
+/// W6code-3: the walk failed for ever once its start node answered `Unknown`. A walk that starts at the cell
+/// manager's Resolve hint (or the receiver's anchor) had no corroboration origin, so the first `Unknown` was
+/// `Broken`; the hint is never updated when the entity moves on, and forwarding entries expire after
+/// `forwarding_ttl`. Here: A creates e in Cell 1 and dies; the sweep restores e into Cell 1 on another worker by
+/// Resolve (the hint); e walks into Cell 2 on a third worker; after the source's forwarding and RTJ entries expired,
+/// an unanchored fetch starts at Cell 1's worker, which answers `Unknown`. Now the chain is corroborated from the
+/// start Cell: Cell 2's holder answers with its inbound Offer from Cell 1 and is certified.
+async fn walk_from_a_stale_resolve_hint(mode: Mode) {
+    let mut c = Cluster::new(mode).await;
+    c.short_rtj = Some(vn_types::TickSpan::from_secs(2));
+    let nodes = c.worker_nodes();
+    let (a, b) = (nodes[0], nodes[1]);
+    // B's config predates `short_rtj`: B gets Cell 2 (it keeps e's arrival); Cell 1 goes to the new worker X.
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+                && c.workers[&b]
+                    .w
+                    .cell(C2)
+                    .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await,
+        "Cells never became ACTIVE on their workers"
+    );
     c.spawn_clients(C1, 1, 50.0, 0.0).await;
     let e = c.clients[0].entity;
     assert!(
@@ -2507,57 +2677,265 @@ async fn unanchored_fetch_finds_a_resolve_restored_entity(mode: Mode) {
         .await,
         "A never checkpointed the entity"
     );
-    // A dies: its Cells are fenced and swept; the entity is restored into Cell 1 on B by a Resolve.
+    let x = c.add_worker().await;
+    wait_live(&mut c, &[x]).await;
     c.crash(a);
+    // The sweep restores e into Cell 1 by Resolve on a live worker; move Cell 1 to X if it went to B.
     assert!(
         c.run_until(Duration::from_secs(25), false, |c| {
-            c.cell_of(e) == Some(C1)
-                && c.workers[&b]
-                    .w
-                    .cell(C1)
-                    .is_some_and(|x| x.phase() == CellPhase::Active)
+            c.cell_of(e) == Some(C1) && c.cm_bus.pending_sweeps() == 0
         })
         .await,
-        "the entity was not restored on B: {:?}",
+        "the entity was not restored: {:?}",
         c.holders(e)
     );
-    let held = c.workers[&b].w.cell(C1).unwrap().token();
-    let proof = c.workers[&b].w.cell(C1).unwrap().entities()[&e].inbound;
-    assert!(
-        matches!(proof, vn_repl::InboundLink::Resolve(_)),
-        "restored by Resolve: {proof:?}"
+    let c1_node = c.holders(e)[0].0;
+    assert_ne!(
+        c1_node, b,
+        "Cell 1 was restored on Cell 2's worker; the walk would not cross nodes (placement changed?)"
     );
-    // A receiver that never saw the entity (here the store, over the bus like any receiver) fetches it without an
-    // anchor; the workers keep ticking so the walk's `AuthorityQuery` is answered.
+    // e walks into Cell 2 (worker B).
+    c.clients[0].target = Vec3::new(12.0, 0.0, 0.0);
+    assert!(
+        c.run_until(Duration::from_secs(20), true, |c| c.cell_of(e) == Some(C2))
+            .await,
+        "e never reached Cell 2: {:?}",
+        c.holders(e)
+    );
+    c.clients[0].target = Vec3::ZERO;
+    // Cell 1's worker forgets e (forwarding and RTJ entries expire after 2 s + B's checkpoint acknowledgement).
+    c.run_until(Duration::from_secs(9), true, |_| false).await;
+    assert!(
+        c.workers[&c1_node].w.answer_query(e).is_none(),
+        "Cell 1's worker still answers for e; the start would not be Unknown"
+    );
     let link = c.nodes[&c.store_node].bus.link_to(c.cm_node).unwrap();
     let fetch = vn_repl::AuthorityFetch {
         entity: e,
         anchor: None,
-        request: vn_repl::FetchId(7),
+        request: vn_repl::FetchId(9),
     };
     let meta = vn_bus::SendMeta::at(c.clock.now());
     let h = tokio::spawn(async move { link.request(&fetch, meta, Duration::from_secs(4)).await });
-    c.run_until(Duration::from_secs(6), false, |_| h.is_finished())
+    c.run_until(Duration::from_secs(6), true, |_| h.is_finished())
         .await;
     let rec = match h.await.unwrap() {
         Ok(r) => r.body,
-        Err(err) => panic!(
-            "an unanchored fetch certified nothing ({err:?}): the walk started at the dead creator and the \
-             Resolve-proven holder could not corroborate"
-        ),
+        Err(err) => panic!("the walk from the stale Resolve hint certified nothing ({err:?})"),
     };
-    assert_eq!(rec.holder, held, "the record names the Resolve's winner");
+    assert_eq!(rec.holder, c.workers[&b].w.cell(C2).unwrap().token());
     assert_eq!(rec.entity, e);
     c.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn inproc_an_unanchored_fetch_finds_an_entity_restored_by_resolve_after_its_creator_died() {
-    unanchored_fetch_finds_a_resolve_restored_entity(Mode::InProc).await;
+async fn inproc_a_walk_from_a_stale_resolve_hint_corroborates_from_the_start_cell() {
+    walk_from_a_stale_resolve_hint(Mode::InProc).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn uds_an_unanchored_fetch_finds_an_entity_restored_by_resolve_after_its_creator_died() {
-    unanchored_fetch_finds_a_resolve_restored_entity(Mode::Uds).await;
+async fn uds_a_walk_from_a_stale_resolve_hint_corroborates_from_the_start_cell() {
+    walk_from_a_stale_resolve_hint(Mode::Uds).await;
+}
+
+/// W6code-2 regression: a drained Cell whose surrender is lost is not left granted to a worker that dropped it.
+/// Worker A holds both Cells; B joins; the cell manager migrates one Cell (drain revoke). A drains, writes the final
+/// checkpoint, drops the Cell and sends its one-way `CellLeaseRelease`, which is lost here. Before the fix the cell
+/// manager logged "migration not completed in time; the holder keeps the Cell" and kept A as the holder for as long
+/// as A lived: the Cell had no simulation and no checkpoint, and its entities were on no Cell. Now it sends the drain
+/// revoke once more (A no longer hosts the Cell and ignores it), then fences the drained lease and recovers the Cell
+/// on a live worker from the final checkpoint: every entity is back, exactly once, with its owner.
+async fn a_lost_drain_surrender_is_reconciled(mode: Mode) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut c = Cluster::build_with(
+        mode,
+        true,
+        1,
+        None,
+        CmBusConfig {
+            migration_timeout: Duration::from_secs(1),
+            ..CmBusConfig::default()
+        },
+    )
+    .await;
+    let a = c.worker_nodes()[0];
+    wait_live(&mut c, &[a]).await;
+    assert!(
+        c.run_until(Duration::from_secs(10), false, |c| active_cells(c, a).len()
+            == 2)
+            .await,
+        "the only worker never got both Cells"
+    );
+    c.spawn_clients(C1, 3, 40.0, 0.0).await;
+    c.spawn_clients(C2, 3, 200.0, 0.0).await;
+    let before: Vec<(EntityId, SessionId)> =
+        c.clients.iter().map(|x| (x.entity, x.session)).collect();
+    // Let the Cells checkpoint once with their entities.
+    c.run_until(Duration::from_secs(2), false, |_| false).await;
+
+    c.lose_surrenders.insert(a);
+    let b = c.add_worker().await;
+    wait_live(&mut c, &[a, b]).await;
+    assert!(
+        c.run_until(Duration::from_secs(15), false, |c| c.lost_surrenders >= 1)
+            .await,
+        "no Cell was drained"
+    );
+    c.lose_surrenders.clear();
+    let dropped: Vec<CellId> = [C1, C2]
+        .into_iter()
+        .filter(|x| c.workers[&a].w.cell(*x).is_none())
+        .collect();
+    assert_eq!(dropped.len(), 1, "A dropped exactly the drained Cell");
+    let cell = dropped[0];
+    let lease = |c: &Cluster| {
+        c.cm.read(|s| {
+            s.cell(cell)
+                .filter(|l| l.state.is_held())
+                .and_then(|l| l.holder.map(|h| (h, l.lease_epoch)))
+        })
+    };
+    // The surrender was lost: the cell manager still names A as the holder of the drained lease.
+    let (holder, drained) = lease(&c).expect("the drained lease is still held");
+    assert_eq!(holder, a);
+
+    let recovered = c
+        .run_until(Duration::from_secs(20), false, |c| {
+            lease(c).is_some_and(|(h, e)| {
+                e > drained
+                    && c.workers.get(&h).is_some_and(|w| {
+                        w.alive
+                            && w.w
+                                .cell(cell)
+                                .is_some_and(|x| x.phase() == CellPhase::Active)
+                    })
+            }) && c.cm_bus.migrations().is_empty()
+                && c.cm_bus.owed_cells().is_empty()
+                && {
+                    let (lost, dup) = c.census();
+                    lost.is_empty() && dup.is_empty()
+                }
+        })
+        .await;
+    assert!(
+        recovered,
+        "the drained Cell was never recovered: lease {:?} (drained {drained:?}), census {:?}",
+        lease(&c),
+        c.census()
+    );
+    let stats = c.cm_bus.stats();
+    assert!(stats.migration_revokes_resent.load(Relaxed) >= 1);
+    assert!(stats.migrations_fenced.load(Relaxed) >= 1);
+    assert!(c.duplicates.is_empty(), "{:?}", c.duplicates);
+    // The same entities, each hosted once, still owned by their sessions.
+    for (e, session) in before {
+        let h = c.holders(e);
+        assert_eq!(h.iter().filter(|(_, _, a)| *a).count(), 1, "{e:?}: {h:?}");
+        let (node, at, _) = h.into_iter().find(|(_, _, a)| *a).unwrap();
+        let rec = &c.workers[&node].w.cell(at).unwrap().entities()[&e].record;
+        assert_eq!(rec.owner, Some(session), "{e:?} kept its owner");
+    }
+    assert_eq!(c.security_events(), 0, "bus security events");
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_a_lost_drain_surrender_never_leaves_the_cell_with_a_worker_that_dropped_it() {
+    a_lost_drain_surrender_is_reconciled(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_a_lost_drain_surrender_never_leaves_the_cell_with_a_worker_that_dropped_it() {
+    a_lost_drain_surrender_is_reconciled(Mode::Uds).await;
+}
+
+/// Panics in the first entity tick after it is armed (a FAULTED Cell), then never again.
+struct PanicOnce(std::sync::atomic::AtomicBool);
+
+impl vn_cell_worker::SimHook for PanicOnce {
+    fn on_entity_tick(
+        &mut self,
+        _cell: CellId,
+        _record: &mut vn_repl::EntityRecord,
+        _now: vn_types::Tick,
+    ) {
+        if self.0.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            panic!("seeded fault: FAULTED Cell (W6code-2 residual test)");
+        }
+    }
+}
+
+/// W6code-2 residual (G1): a FAULTED Cell's surrender is a one-way `CellLeaseRelease`. Lost on the wire (here: A's
+/// link to the cell manager is down at that tick), the cell manager kept the Cell granted to a worker that had
+/// dropped it: no simulation, no checkpoint, until that worker died. Now the worker's binding sends the same release
+/// again every second while its map still shows it holding that lease, and the cell manager applies it.
+async fn lost_faulted_surrender_is_sent_again(mode: Mode) {
+    let mut c = Cluster::new(mode).await;
+    let nodes = c.worker_nodes();
+    let (a, b) = (nodes[0], nodes[1]);
+    wait_live(&mut c, &[a, b]).await;
+    c.cm_bus.grant(C1, a, GrantMode::Fresh).await.unwrap();
+    c.cm_bus.grant(C2, b, GrantMode::Fresh).await.unwrap();
+    assert!(
+        c.run_until(Duration::from_secs(5), false, |c| {
+            c.workers[&a]
+                .w
+                .cell(C1)
+                .is_some_and(|x| x.phase() == CellPhase::Active)
+        })
+        .await,
+        "Cell 1 never became ACTIVE on A"
+    );
+    c.spawn_clients(C1, 1, 50.0, 0.0).await;
+    c.run_until(Duration::from_millis(500), false, |_| false)
+        .await;
+    let lease = c.cm.read(|s| s.cell(C1).unwrap().lease_epoch);
+    // A's link to the cell manager goes down; Cell 1 faults on its next tick and surrenders into the void.
+    c.nodes[&a].bus.link_to(c.cm_node).unwrap().close();
+    c.workers
+        .get_mut(&a)
+        .unwrap()
+        .w
+        .set_hook(Box::new(PanicOnce(std::sync::atomic::AtomicBool::new(
+            true,
+        ))));
+    assert!(
+        c.run_until(Duration::from_secs(2), false, |c| c.workers[&a]
+            .w
+            .cell(C1)
+            .is_none())
+            .await,
+        "Cell 1 did not fault"
+    );
+    let (an, cmn) = (c.nodes.get(&a).unwrap(), c.nodes.get(&c.cm_node).unwrap());
+    connect(an, cmn).await;
+    let released = c
+        .run_until(Duration::from_secs(8), false, |c| {
+            c.cm.read(|s| {
+                s.cell(C1).is_some_and(|l| {
+                    !(l.holder == Some(a) && l.lease_epoch == lease && l.state.is_held())
+                })
+            })
+        })
+        .await;
+    let resent = c.workers[&a].b.stats().surrenders_resent;
+    assert!(
+        released,
+        "the cell manager still grants Cell 1 to A at {lease} (re-sent surrenders: {resent})"
+    );
+    assert!(resent >= 1, "the surrender was not sent again");
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inproc_a_lost_faulted_surrender_is_sent_again_until_the_map_shows_it() {
+    lost_faulted_surrender_is_sent_again(Mode::InProc).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uds_a_lost_faulted_surrender_is_sent_again_until_the_map_shows_it() {
+    lost_faulted_surrender_is_sent_again(Mode::Uds).await;
 }

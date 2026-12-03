@@ -268,6 +268,14 @@ struct RestoreArgs {
     /// Profile of the world, passed to `vn-server restore` (default: the world's).
     #[arg(long)]
     profile: Option<String>,
+    /// Also trust archives signed by this backup public key (64 hex digits, or a file holding them); repeatable.
+    /// Passed to `vn-server restore` (W6secu-15: by default only the world's own backup key is trusted).
+    #[arg(long = "trust-key", value_name = "HEX|FILE")]
+    trust_key: Vec<String>,
+    /// Restore an archive older than the newest snapshot this world wrote or restored (rolls the world back
+    /// further). Passed to `vn-server restore`.
+    #[arg(long)]
+    force_older: bool,
     /// vn-server binary (default: $VN_SERVER_BIN, next to `vn`, then $PATH).
     #[arg(long)]
     server_bin: Option<PathBuf>,
@@ -1084,6 +1092,8 @@ fn cmd_restore(cli_data_dir: Option<&PathBuf>, a: &RestoreArgs) -> Result<(), Fa
         socket: mgmt_socket(cli_data_dir, a.socket.as_ref()),
         from_live: a.from_live.clone(),
         profile: a.profile.clone(),
+        trust_keys: a.trust_key.clone(),
+        force_older: a.force_older,
         server_bin: a.server_bin.clone(),
     };
     let msg = backup::restore(&o).map_err(backup_fail)?;
@@ -1258,6 +1268,15 @@ mod tests {
                 "--server-bin",
                 "/s",
             ],
+            &[
+                "restore",
+                "b.vnbak",
+                "--trust-key",
+                "k.pub",
+                "--trust-key",
+                "00",
+                "--force-older",
+            ],
             &["admin", "status"],
             &["admin", "top", "--iterations", "1"],
             &["admin", "sessions"],
@@ -1313,6 +1332,33 @@ mod tests {
             dispatch(&parse(&["restore"])),
             Err(Failure::Error(m)) if m.contains("archive")
         ));
+    }
+
+    /// G3 follow-up (W6secu-15): `vn restore` takes `--trust-key` (repeatable) and `--force-older` and hands them to
+    /// `vn-server restore` (before, a world restored from another world's archive or an older one could only be
+    /// restored by running vn-server directly).
+    #[test]
+    fn restore_trust_key_and_force_older_flags() {
+        let c = parse(&[
+            "restore",
+            "b.vnbak",
+            "--trust-key",
+            "k.pub",
+            "--trust-key",
+            "ab",
+            "--force-older",
+        ]);
+        match c.cmd {
+            Cmd::Restore(r) => {
+                assert_eq!(r.trust_key, vec!["k.pub".to_owned(), "ab".to_owned()]);
+                assert!(r.force_older);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["restore", "b.vnbak"]).cmd {
+            Cmd::Restore(r) => assert!(r.trust_key.is_empty() && !r.force_older),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

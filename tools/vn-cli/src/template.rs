@@ -42,7 +42,7 @@ pub fn embedded_api() -> String {
     let mut it = embedded::API_TRAIN.split('.');
     match (it.next(), it.next()) {
         (Some(a), Some(b)) => format!("{a}.{b}"),
-        _ => "0.1".to_owned(),
+        _ => "0.2".to_owned(),
     }
 }
 

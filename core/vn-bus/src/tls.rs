@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! mTLS for every bus link, UDS included (contracts §3.3 B6; ADR-0002 §D9; ADR-0001 rev 4 §4 I5).
 //!
-//! - TLS 1.3 only, rustls with the `ring` provider (ADR-0001 rev 4 §11: no aws-lc), ALPN `vn-bus/1`, no SNI, no
+//! - TLS 1.3 only, rustls with the `ring` provider (ADR-0001 rev 4 §11: no aws-lc), ALPN `vn-bus/2` (net.md N-A2:
+//!   the 57-byte frame header; a `vn-bus/1` peer fails the handshake), no SNI, no
 //!   session resumption (child certificates are per spawn; every link re-authenticates).
 //! - **Both** ends validate the peer chain against the world's trust anchors with the same client-auth verifier
 //!   (rustls `WebPkiClientVerifier`), so node certificates need the `clientAuth` EKU and no DNS name; identity is the
@@ -31,7 +32,7 @@ use crate::security::{SecurityEvent, SecurityEventKind};
 use crate::transport::{Sink, Source, StreamSource, TransportKind};
 
 /// ALPN protocol id of the bus.
-pub const ALPN: &[u8] = b"vn-bus/1";
+pub const ALPN: &[u8] = b"vn-bus/2";
 
 /// A node's certificate chain (leaf first) and private key.
 #[derive(Debug)]
@@ -286,7 +287,7 @@ pub enum LinkError {
     /// The peer presented no certificate.
     #[error("peer presented no certificate")]
     NoPeerCertificate,
-    /// ALPN did not select `vn-bus/1`.
+    /// ALPN did not select `vn-bus/2`.
     #[error("ALPN mismatch")]
     Alpn,
     /// The peer's certificate identity is invalid.

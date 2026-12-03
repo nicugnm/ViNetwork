@@ -12,9 +12,9 @@ namespace acme::garage::types {
 struct Vehicle {
     // Licence plate.
     std::string plate{};
-    // Model id in the owner's catalogue.
+    // Model id in the owner's catalogue (not in the parking event: `park` accepts it as sent).
     std::uint32_t model{};
-    // Fuel in per mille.
+    // Fuel in per mille (not in the parking event: `park` accepts it as sent).
     std::uint16_t fuel{};
     friend bool operator==(const Vehicle&, const Vehicle&) = default;
 };
@@ -69,25 +69,27 @@ struct Codec<::acme::garage::types::GarageError> {
 // -------------------------------------------------------------------------------------------------------------
 namespace acme::garage::garage {
 inline constexpr char kIface[] = "acme:garage/garage";
-inline constexpr char kSchemaHash[] = "sha256:be5a1c915735f1ed500b36d70a0cd84fb5d03bff97ecafaff5d09e36f13d68a1";
+inline constexpr char kSchemaHash[] = "sha256:e321b36502e5dd3f188fa83b40e9e1fee08cc618ad4892a21e9aed4fbe2a89da";
 inline constexpr std::uint32_t kFnPark = 0;
 inline constexpr std::uint32_t kFnVehicles = 1;
 inline constexpr std::uint32_t kFnTake = 2;
 inline constexpr std::uint32_t kFnCount = 3;
 
-// Vehicle storage for the acting player (the verified player when the call carries a receipt).
+// Vehicle storage for the acting player. The mutating methods spend a receipt of the parking resource's event
+// (`receipt=`) and act only for its verified player (`ctx.attested`), with the plate the player sent
+// (`receipt-bind`); `vehicles` reads for the player of a receipt carried as evidence (`ctx.player`).
 // Implement every method; complete each `reply` exactly once (now or later, from any thread).
 class Service {
 public:
     virtual ~Service() = default;
-    // Parks `v` for the acting player. Retries with the same idempotency key are answered once.
-    // @vn errors=value mutating
+    // Parks `v` for the player who sent the `park-request`. Retries with the same idempotency key are answered once.
+    // @vn errors=value mutating receipt-bind(v.plate = plate) receipt=acme:parking/types.park-request
     virtual void park(::vn::CallCtx ctx, ::acme::garage::types::Vehicle v, ::vn::Reply<::vn::Result<void, ::acme::garage::types::GarageError>> reply) = 0;
     // The acting player's vehicles, plates ascending.
     // @vn errors=value
     virtual void vehicles(::vn::CallCtx ctx, ::vn::Reply<::vn::Result<std::vector<::acme::garage::types::Vehicle>, ::acme::garage::types::GarageError>> reply) = 0;
-    // Takes the vehicle with `plate` out of the acting player's garage.
-    // @vn errors=value mutating
+    // Takes the vehicle with `plate` out of the garage of the player who sent the `take-request`.
+    // @vn errors=value mutating receipt-bind(plate = plate) receipt=acme:parking/types.take-request
     virtual void take(::vn::CallCtx ctx, std::string plate, ::vn::Reply<::vn::Result<::acme::garage::types::Vehicle, ::acme::garage::types::GarageError>> reply) = 0;
 };
 

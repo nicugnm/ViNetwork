@@ -7,6 +7,10 @@
 //! - PlayerId derivation (ADR-0008 §D3 `[INVENTED]`): `PlayerId = 1 + (keyed BLAKE3(k_pid, primary identity link ‖
 //!   counter) mod (2^53 − 1))`, `counter` 0 unless that id is taken or tombstoned. The link encoding here is
 //!   `u16 len ‖ provider ‖ u16 len ‖ subject ‖ u32 counter` (little-endian) `[INVENTED]`, which is unambiguous.
+//! - AccountIds are derived like PlayerIds, under a key derived from `k_pid` for that purpose
+//!   ([`derive_account_id`], W6code-8): with the persisted `k_pid` both are stable across `auth` restarts. Residual: a
+//!   PlayerId collision (counter > 0, ~5e-7 at 100,000 accounts) is resolved against this process's links only, so
+//!   after a restart the two colliding identities may swap counters until the store-backed directory exists.
 //! - [`MemoryDirectory`] is the M1 in-memory implementation behind the [`IdentityDirectory`] trait.
 //!   TODO(M1-integration): back it by `vn-store` identity-link and session records (ADR-0008 §D3); `vn-store`'s API
 //!   is frozen this wave, so the adapter lives in `vn-server`.
@@ -16,7 +20,7 @@ use std::sync::Mutex;
 
 use vn_types::{ID53_MAX, PlayerId};
 
-use crate::keys::{Key, KeyGeneration, PlayerIdKey, RngError, os_random};
+use crate::keys::{Key, KeyGeneration, PlayerIdKey, RngError};
 
 /// An opaque account (never sent to scripts, metrics or clients; §5.8).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -60,6 +64,23 @@ pub fn derive_player_id(
     let raw = u64::from_le_bytes(first) % ID53_MAX; // ID53_MAX = 2^53 − 1 > 0
     // 1 + (x mod (2^53 − 1)) ∈ [1, 2^53 − 1]: always a valid PlayerId.
     PlayerId::new(raw.saturating_add(1)).unwrap_or(PlayerId::MIN)
+}
+
+/// BLAKE3 `derive_key` context of the AccountId key (domain-separated from the PlayerId derivation under `k_pid`)
+/// `[INVENTED]`.
+const ACCOUNT_KEY_CONTEXT: &str = "vinetwork 2026-12-02 auth account-id v1";
+
+/// The AccountId of an identity link (W6code-8): the first 16 bytes of keyed BLAKE3 of the link (counter 0) under a
+/// key derived from `k_pid` for this purpose only. With the persisted `k_pid` the same identity has the same account
+/// across every `auth` restart and world start, so per-account caps and sessions carried over a restart match.
+pub fn derive_account_id(k_pid: &Key<PlayerIdKey>, provider: &str, subject: &str) -> AccountId {
+    let k_acct = blake3::derive_key(ACCOUNT_KEY_CONTEXT, k_pid.expose());
+    let h = blake3::keyed_hash(&k_acct, &link_bytes(provider, subject, 0));
+    let mut a = [0u8; 16];
+    if let Some(src) = h.as_bytes().get(..16) {
+        a.copy_from_slice(src);
+    }
+    AccountId(a)
 }
 
 /// A linked identity.
@@ -161,9 +182,7 @@ impl IdentityDirectory for MemoryDirectory {
             }
         }
         let player = player.ok_or(DirectoryError::Exhausted)?;
-        let mut a = [0u8; 16];
-        os_random(&mut a)?;
-        let account = AccountId(a);
+        let account = derive_account_id(&self.k_pid, provider, subject);
         s.taken.insert(player);
         s.links
             .insert((provider.to_owned(), subject.to_owned()), (account, player));
@@ -216,6 +235,34 @@ mod tests {
                 "bot-1",
                 1
             )
+        );
+    }
+
+    #[test]
+    fn a_directory_with_the_same_k_pid_gives_the_same_account_and_player_after_a_restart() {
+        // W6code-8: the AccountId used to be random per process, so per-account state did not survive `auth`.
+        let k = || Key::<PlayerIdKey>::from_bytes([5; 32], KeyGeneration(1));
+        let before = MemoryDirectory::new(k(), 10)
+            .link("device-key", "abc")
+            .unwrap();
+        let after = MemoryDirectory::new(k(), 10)
+            .link("device-key", "abc")
+            .unwrap();
+        assert_eq!(
+            (before.account, before.player),
+            (after.account, after.player)
+        );
+        let other_world = MemoryDirectory::new(Key::from_bytes([6; 32], KeyGeneration(1)), 10)
+            .link("device-key", "abc")
+            .unwrap();
+        assert_ne!(other_world.account, before.account);
+        assert_ne!(other_world.player, before.player);
+        assert_ne!(
+            MemoryDirectory::new(k(), 10)
+                .link("device-key", "abd")
+                .unwrap()
+                .account,
+            before.account
         );
     }
 

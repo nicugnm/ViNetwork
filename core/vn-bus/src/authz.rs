@@ -390,7 +390,7 @@ impl Denial {
     }
 
     /// The governing clause.
-    pub const fn clause(&self) -> &'static str {
+    pub fn clause(&self) -> &'static str {
         match self {
             Denial::Role { .. } | Denial::Domain { .. } | Denial::Misrouted { .. } => "B4/B11",
             Denial::Kind { .. } | Denial::MissingLease { .. } | Denial::UnexpectedLease { .. } => {
@@ -404,6 +404,8 @@ impl Denial {
             | Denial::LeaseUnknown { .. } => "B4/A3",
             Denial::BodyMismatch { .. } => "B4",
             Denial::SessionNotBound { .. } => "T12",
+            // A caller-side assignment check (contracts B12, rev 4.4 R0-6) names its own rule.
+            Denial::Assignment { what } if what.starts_with("B12:") => "B12",
             Denial::Assignment { .. } => "TD5",
             Denial::VersionRegression { .. } => "B11",
         }

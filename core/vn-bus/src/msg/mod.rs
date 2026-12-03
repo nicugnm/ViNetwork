@@ -157,7 +157,7 @@ catalogue! {
     // authority
     Offer, Accept, Have, Refused, Query, Defer, AuthorityChanged, Resolve, AuthorityFetch, AuthorityRecord,
     AuthorityQuery, AuthorityAnswer, CellFenced, RtjReturn, AuthorityEscalate, SweepResult, ForwardedOwner,
-    ArrivalCheckpointed, Commit, Cancelled,
+    ArrivalCheckpointed, Commit, Cancelled, SweepAck, AuthorityRelay,
     // entity streams
     Spawn, Ghost, GhostDrop, Despawn, CellDelta, Resync, CellSubscribe, CellUnsubscribe, DamageIntent,
     AreaDamageIntent, ClaimQuery, ClaimAnswer, EntityMessage,
@@ -165,7 +165,7 @@ catalogue! {
     ClientBatch, ClientDelivery, Correction, OwnershipGrant, OwnershipRevoke, Kick,
     // checkpoints
     CheckpointWrite, CheckpointWriteResult, CheckpointRecover, CheckpointRecovered, CheckpointLatest,
-    CheckpointLatestResult,
+    CheckpointLatestResult, CheckpointOpen, SweepClosed, CheckpointControlAck,
     // services
     ServiceCall, ServiceReply,
     // link
@@ -260,13 +260,24 @@ impl BusMessage {
                     Err(mismatch("Resync.cell"))
                 }
             }
-            BusMessage::AuthorityEscalate(m) => {
-                if header.lease == Some(m.offer.header.source)
-                    && m.offer.signer == ctx.sender.node()
+            BusMessage::AuthorityEscalate(m) => match m.side {
+                // The source escalates its own Offer (it signed it).
+                EscalateSide::Source
+                    if header.lease == Some(m.offer.header.source)
+                        && m.offer.signer == ctx.sender.node() =>
                 {
                     Ok(())
+                }
+                // The target escalates an arrival addressed to its lease (rev 4.2 §3.2 item 5).
+                EscalateSide::Target if header.lease == Some(m.offer.header.target) => Ok(()),
+                EscalateSide::Source => Err(mismatch("AuthorityEscalate.offer.source")),
+                EscalateSide::Target => Err(mismatch("AuthorityEscalate.offer.target")),
+            },
+            BusMessage::SweepAck(m) => {
+                if header.lease == Some(m.cell) && m.nacks.iter().all(|r| r.cell == m.cell.cell) {
+                    Ok(())
                 } else {
-                    Err(mismatch("AuthorityEscalate.offer.source"))
+                    Err(mismatch("SweepAck.cell"))
                 }
             }
             BusMessage::Ghost(m) => match &m.changed {
@@ -348,7 +359,9 @@ impl BusMessage {
                 }
             }
             BusMessage::ClientBatch(m) => check_client_batch(ctx, m),
-            BusMessage::ServiceCall(m) => check_caller(ctx, &m.ctx, m.receipt.as_ref()),
+            BusMessage::ServiceCall(m) => {
+                check_caller(ctx, &m.ctx, m.receipt.as_ref(), m.idem.is_some())
+            }
             // P4 / TD5: a lease call names a key in a resource's namespace; only a host of that resource may use it.
             BusMessage::LeaseMutate(LeaseMutate { key, .. })
             | BusMessage::LeaseLookup(LeaseLookup { key }) => {
@@ -399,10 +412,16 @@ fn check_client_batch(ctx: &BodyCtx<'_>, m: &ClientBatch) -> Result<(), Denial> 
         return Err(Denial::SessionNotBound { session: m.session });
     }
     for item in m.items.iter() {
+        // Receipt v2 (`spec/net.md` N-A1): it names the item's own resource (the registry key it was minted under).
         if let ClientItem::Event {
-            receipt: Some(r), ..
+            resource,
+            receipt: Some(r),
+            ..
         } = item
-            && (r.gateway != gateway || r.session != m.session || r.world != ctx.local.world())
+            && (r.gateway != gateway
+                || r.session != m.session
+                || r.world != ctx.local.world()
+                || r.resource != *resource)
         {
             return Err(mismatch("ClientBatch.items.receipt"));
         }
@@ -410,11 +429,14 @@ fn check_client_batch(ctx: &BodyCtx<'_>, m: &ClientBatch) -> Result<(), Denial> 
     Ok(())
 }
 
-/// TD5 / P6 binding of an asserted caller context to the sender.
+/// TD5 / P6 / B12 binding of an asserted caller context to the sender. `owner_key`: the call carries an owner
+/// idempotency key (`ServiceCall.idem`), which a gateway-relayed client call never may (P3: a client cannot choose
+/// an owner key).
 fn check_caller(
     ctx: &BodyCtx<'_>,
     caller: &CallerContext,
     receipt: Option<&Receipt>,
+    owner_key: bool,
 ) -> Result<(), Denial> {
     let sender = ctx.sender;
     let node = sender.node();
@@ -423,6 +445,11 @@ fn check_caller(
         if caller.resource.is_some() {
             return Err(Denial::Assignment {
                 what: "a gateway cannot assert a resource",
+            });
+        }
+        if owner_key {
+            return Err(Denial::Assignment {
+                what: "a gateway-relayed client call carries no owner idempotency key",
             });
         }
         if caller.side != ScriptSide::Client {
@@ -461,6 +488,18 @@ fn check_caller(
     if caller.side == ScriptSide::Client {
         return Err(Denial::Assignment {
             what: "a script host cannot assert the client side",
+        });
+    }
+    // B12 (contracts revision 4.4): the side follows the sender certificate's roles — `cell-worker` → sim,
+    // `services` → service (a node holding both may assert either); plugin hosts and core roles assert none.
+    let side_given = match caller.side {
+        ScriptSide::Sim => sender.has_role(vn_types::Role::CellWorker),
+        ScriptSide::Service => sender.has_role(vn_types::Role::Services),
+        ScriptSide::Client => false,
+    };
+    if !side_given {
+        return Err(Denial::Assignment {
+            what: "B12: side not given by the sender's roles",
         });
     }
     match caller.actor {

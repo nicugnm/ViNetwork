@@ -37,12 +37,14 @@ pub mod authority;
 pub mod bits;
 pub mod checkpoint;
 pub mod delta;
+pub mod equivocation;
 pub mod kinematics;
 pub mod movement;
 pub mod priority;
 pub mod record;
 pub mod recovery;
 pub mod schema;
+pub mod settle;
 pub mod stream;
 pub mod wire;
 
@@ -55,14 +57,19 @@ pub use authority::{
 };
 pub use checkpoint::{
     BatchContext, BatchError, BatchRules, CheckpointBatch, CheckpointEntity, InboundLink, Lineage,
-    OfferCopy, Tombstone, validate_batch,
+    MAX_SKIPPED, OfferCopy, Tombstone, dead_proofs, strip_skipped, validate_batch,
 };
+pub use equivocation::{Artefact, Equivocation, EquivocationIndex, ProofKind};
 pub use kinematics::{DerivedParams, DerivedVelocity};
 pub use movement::{FailureLadder, LadderAction, MoveRule, MovementLimits, MovementValidator};
 pub use priority::{PriorityAccumulator, PriorityFactors, tier_weight};
 pub use record::{ComponentValue, EntityRecord};
-pub use recovery::{LiveReport, LiveState, SweepAction, SweepDecision, Winner, sweep};
+pub use recovery::{
+    LiveReport, LiveState, ReportedKind, ReportedState, SWEEP_REDECIDE_MAX, SweepAction,
+    SweepDecision, SweepRun, SweepStep, Winner, sweep, sweep_with,
+};
 pub use schema::{KinematicQuant, Kinematics, QuantKin};
+pub use settle::{KeptLease, Unsettled, UnsettledEntry, batch_settles, naming};
 pub use stream::{
     CellDelta, EntityUpdate, Keyframe, KeyframeEntry, Outgoing, StreamMirror, StreamOutbox,
 };

@@ -26,7 +26,9 @@ pub use vn_repl::authority::{
     Resolve, ResolveBody, VSample,
 };
 pub use vn_repl::checkpoint::{Lineage, MAX_LINEAGE};
-pub use vn_repl::recovery::{LiveReport, LiveState, SWEEP_ACK_TO_MAX, SweepAction};
+pub use vn_repl::recovery::{
+    LiveReport, LiveState, ReportedKind, ReportedState, SWEEP_ACK_TO_MAX, SweepAction,
+};
 pub use vn_repl::schema::Kinematics;
 
 bus_message!(foreign Offer {
@@ -346,6 +348,9 @@ pub enum AnswerKind {
         to: CellId,
         /// The source's signed Offer naming `to` (the forwarding entry's evidence).
         link: SignedOffer,
+        /// The source's Commit of `link` (ADR-0003 rev 4.2 §3.9 item 3: the cell manager relays it to an ARRIVING
+        /// target whose Commit frame was lost). Always set by an honest source (it moved the entity by committing).
+        commit: Option<Signature>,
     },
     /// This Cell has no record.
     Unknown,
@@ -379,11 +384,17 @@ impl vn_types::Encode for AnswerKind {
                 w.write_u8(0)?;
                 epoch.encode(w)
             }
-            AnswerKind::Moved { epoch, to, link } => {
+            AnswerKind::Moved {
+                epoch,
+                to,
+                link,
+                commit,
+            } => {
                 w.write_u8(1)?;
                 epoch.encode(w)?;
                 to.encode(w)?;
-                link.encode(w)
+                link.encode(w)?;
+                commit.encode(w)
             }
             AnswerKind::Unknown => w.write_u8(2),
             AnswerKind::Offering { epoch, to, link } => {
@@ -410,6 +421,7 @@ impl<'de> vn_types::Decode<'de> for AnswerKind {
                 epoch: AuthorityEpoch::decode(r)?,
                 to: CellId::decode(r)?,
                 link: SignedOffer::decode(r)?,
+                commit: Option::<Signature>::decode(r)?,
             }),
             2 => Ok(AnswerKind::Unknown),
             3 => Ok(AnswerKind::Offering {
@@ -435,9 +447,9 @@ wire_struct! {
         pub answer: AnswerKind,
     }
 }
-bus_message!(AuthorityAnswer {
+bus_message!(AuthorityAnswer v2 breaking {
     ty: 0x100C,
-    max: 128,
+    max: 512,
     plane: Control,
     kind: response,
     from: CELL_WORKER,
@@ -508,14 +520,46 @@ bus_message!(RtjReturn v2 breaking {
     clause: "C4; ADR-0003 §D7 recovery",
 });
 
-wire_struct! {
-    /// An Offer unanswered for 1 s: the source escalates to the cell manager (A4) and stays OFFERING.
-    pub struct AuthorityEscalate {
-        /// The unanswered Offer (its source MUST be the sender's leased Cell, checked by the bus).
-        pub offer: SignedOffer,
+/// Which end of a transfer escalates (N-A4 `side u8`: 0 Source, 1 Target).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EscalateSide {
+    /// The OFFERING source: no answer for 1 s.
+    Source,
+    /// The ARRIVING target: no Commit for 1 s (ADR-0003 rev 4.2 §3.2 item 5).
+    Target,
+}
+
+impl vn_types::Encode for EscalateSide {
+    fn encode(&self, w: &mut vn_types::Writer) -> Result<(), vn_types::EncodeError> {
+        w.write_u8(match self {
+            EscalateSide::Source => 0,
+            EscalateSide::Target => 1,
+        })
     }
 }
-bus_message!(AuthorityEscalate {
+impl<'de> vn_types::Decode<'de> for EscalateSide {
+    fn decode(r: &mut vn_types::Reader<'de>) -> Result<Self, vn_types::DecodeError> {
+        match r.read_u8()? {
+            0 => Ok(EscalateSide::Source),
+            1 => Ok(EscalateSide::Target),
+            _ => Err(vn_types::DecodeError::InvalidValue {
+                what: "EscalateSide",
+            }),
+        }
+    }
+}
+
+wire_struct! {
+    /// An Offer unanswered for 1 s: its source (OFFERING, no answer) or its target (ARRIVING, no Commit) escalates
+    /// to the cell manager (A4; ADR-0003 rev 4.2 §3.2 item 5), which relays (§3.9 item 3, `AuthorityRelay`).
+    pub struct AuthorityEscalate {
+        /// The Offer (its source, or for `side = Target` its target, MUST be the sender's leased Cell; the bus checks).
+        pub offer: SignedOffer,
+        /// Which end escalates.
+        pub side: EscalateSide,
+    }
+}
+bus_message!(AuthorityEscalate v2 breaking {
     ty: 0x100F,
     max: 160,
     plane: Control,
@@ -533,16 +577,19 @@ bus_message!(AuthorityEscalate {
 pub const SWEEP_RESULT_MAX_ACTIONS: usize = 4096;
 
 wire_struct! {
-    /// The A4 sweep's instructions for one Cell: Activate (with the cm-signed Resolve), Drop, ReleaseCopy. A
-    /// replacement keeps its entities RECOVERING until its result arrives.
+    /// The A4 sweep's instructions for one Cell: Activate (with the cm-signed Resolve), Drop, ReleaseCopy, Discard,
+    /// each compare-and-set on its `was`. A replacement keeps its entities RECOVERING until its result arrives. The
+    /// cell manager re-sends a result until its `SweepAck` echoes `seq` (rev 4.3 §9.5, N1-5).
     pub struct SweepResult {
         /// The Cell the actions are for.
         pub cell: CellLeaseToken,
+        /// Sequence number per (cell, lease_epoch).
+        pub seq: u32,
         /// The actions.
         pub actions: BoundedVec<SweepAction, SWEEP_RESULT_MAX_ACTIONS>,
     }
 }
-bus_message!(SweepResult {
+bus_message!(SweepResult v2 breaking {
     ty: 0x1010,
     max: 8 * 1024 * 1024,
     plane: Control,
@@ -554,6 +601,108 @@ bus_message!(SweepResult {
     monotonic: false,
     delivery: AtMostOnce,
     clause: "A4 sweep; ADR-0003 §D7 'the winner gets Resolve'; B11 only from cell-manager",
+});
+
+wire_struct! {
+    /// The acknowledgement of a `SweepResult` (rev 4.3 §9.5, N1-5): echoes `seq`; `nacks` are fresh reports for the
+    /// actions the Cell did not apply because its state differed from their `was` (the cm decides those again).
+    pub struct SweepAck {
+        /// The Cell (and lease) the result was for: the sender's leased Cell (the bus checks).
+        pub cell: CellLeaseToken,
+        /// The result's sequence number.
+        pub seq: u32,
+        /// Reports for the actions not applied.
+        pub nacks: BoundedVec<LiveReport, RTJ_RETURN_MAX_ENTRIES>,
+    }
+}
+bus_message!(SweepAck {
+    ty: 0x1015,
+    max: 8 * 1024 * 1024,
+    plane: Control,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_MANAGER,
+    lease: required,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "A4 sweep results always end (ADR-0003 rev 4.3 §9.5, N1-5)",
+});
+
+/// The cell manager's relay answer (N-A6 "Relay"; ADR-0003 rev 4.2 §3.9 item 3, rev 4.3 §9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayVerdict {
+    /// To the source: the target holds an arrival of that attempt (as `Have`).
+    Have,
+    /// To the source: the target does not know that attempt (as `Refused`, whatever the Offer's age).
+    Refused,
+    /// To the target: the source's Commit of that attempt.
+    Commit {
+        /// The Commit signature.
+        commit: Signature,
+    },
+    /// To the target: the source never committed that attempt.
+    Discard,
+}
+
+impl vn_types::Encode for RelayVerdict {
+    fn encode(&self, w: &mut vn_types::Writer) -> Result<(), vn_types::EncodeError> {
+        match self {
+            RelayVerdict::Have => w.write_u8(0),
+            RelayVerdict::Refused => w.write_u8(1),
+            RelayVerdict::Commit { commit } => {
+                w.write_u8(2)?;
+                commit.encode(w)
+            }
+            RelayVerdict::Discard => w.write_u8(3),
+        }
+    }
+}
+impl<'de> vn_types::Decode<'de> for RelayVerdict {
+    fn decode(r: &mut vn_types::Reader<'de>) -> Result<Self, vn_types::DecodeError> {
+        match r.read_u8()? {
+            0 => Ok(RelayVerdict::Have),
+            1 => Ok(RelayVerdict::Refused),
+            2 => Ok(RelayVerdict::Commit {
+                commit: Signature::decode(r)?,
+            }),
+            3 => Ok(RelayVerdict::Discard),
+            _ => Err(vn_types::DecodeError::InvalidValue {
+                what: "RelayVerdict",
+            }),
+        }
+    }
+}
+
+wire_struct! {
+    /// The cell manager's relay of an escalated transfer to one end (N-A6 "Relay"): what the other end signed or
+    /// stated about exactly `(entity, epoch, attempt)`. The Cell acts only if it is still OFFERING (source) or
+    /// ARRIVING (target) that attempt.
+    pub struct AuthorityRelay {
+        /// The receiving Cell and lease.
+        pub cell: CellLeaseToken,
+        /// The entity.
+        pub entity: EntityId,
+        /// The Offer's *k*.
+        pub epoch: AuthorityEpoch,
+        /// The Offer's attempt.
+        pub attempt: u32,
+        /// The verdict.
+        pub verdict: RelayVerdict,
+    }
+}
+bus_message!(AuthorityRelay {
+    ty: 0x1016,
+    max: 96,
+    plane: Control,
+    kind: oneway,
+    from: CELL_MANAGER,
+    to: CELL_WORKER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "ADR-0003 rev 4.2 §3.9 item 3 relay; B11 only from cell-manager",
 });
 
 wire_struct! {

@@ -72,6 +72,164 @@ enum Call {
     },
 }
 
+/// `[connection]` of `world.toml` (contracts J3 "Configured", rev 4.4; ADR-0004 revision 4.3 item 4; ruling R0-5):
+///
+/// ```toml
+/// [connection]
+/// hook = "<resource>" | "plugin:<id>" | "none"   # the one handler of connection.request / connection.waitlist
+/// fail = "closed" | "open"                       # a failed configured hook denies with retry (closed) or admits
+/// ```
+///
+/// `auth` decides "configured" from this section alone, never from a script child's answer: a named handler is
+/// required (start and reload refuse it absent, without a service side or without the `connection.hook` approval;
+/// at run time its absence is a hook failure under `fail`), only the named resource's service side keeps the
+/// `connection.hook` approval (no other resource can register the hooks), and with no handler `auth` never asks the
+/// hook lane and logs `auth.hook_unconfigured`. A missing key while a loaded resource requests `connection.hook`
+/// refuses the start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionSection {
+    /// The handler.
+    #[serde(default)]
+    pub hook: Option<String>,
+    /// The fail policy (default `closed`).
+    #[serde(default)]
+    pub fail: Option<String>,
+}
+
+/// Who handles `connection.request` / `connection.waitlist` ([`ConnectionSection::target`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookTarget {
+    /// No key: no handler (refused at start while a loaded resource requests `connection.hook`).
+    Unset,
+    /// `hook = "none"`: no handler, explicitly.
+    None,
+    /// A resource's service side (its manifest name).
+    Resource(String),
+    /// A native plugin (`plugin:<id>`; the plugin path is `TODO(M3)`: every call is a hook failure until wired).
+    Plugin(String),
+}
+
+impl ConnectionSection {
+    /// The handler named.
+    pub fn target(&self) -> HookTarget {
+        match self.hook.as_deref().map(str::trim) {
+            None => HookTarget::Unset,
+            Some("none") => HookTarget::None,
+            Some(h) => match h.strip_prefix("plugin:") {
+                Some(id) => HookTarget::Plugin(id.to_owned()),
+                None => HookTarget::Resource(h.to_owned()),
+            },
+        }
+    }
+
+    /// True if a handler is named: `auth` asks it, and its absence is a failure under the fail policy.
+    pub fn configured(&self) -> bool {
+        matches!(
+            self.target(),
+            HookTarget::Resource(_) | HookTarget::Plugin(_)
+        )
+    }
+
+    /// `fail = "open"`.
+    pub fn fail_open(&self) -> bool {
+        self.fail.as_deref().map(str::trim) == Some("open")
+    }
+
+    /// The section's own rules (no resources needed): `fail` is `closed` or `open`, `hook` is not empty and a
+    /// `plugin:<id>` names an approved plugin.
+    pub fn check(&self, plugins: &[String]) -> Result<(), String> {
+        match self.fail.as_deref().map(str::trim) {
+            None | Some("closed" | "open") => {}
+            Some(other) => {
+                return Err(format!(
+                    "[connection] fail = {other:?}: must be \"closed\" or \"open\" (contracts J3)"
+                ));
+            }
+        }
+        match self.target() {
+            HookTarget::Resource(r) if r.is_empty() => Err("[connection] hook is empty".to_owned()),
+            HookTarget::Plugin(id) if !plugins.contains(&id) => Err(format!(
+                "[connection] hook = \"plugin:{id}\": no [[plugins.plugin]] with that id is approved"
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The resource rules of `[connection]` at every load (start and reload, R0-5): a named resource is loaded, has a
+/// service side and is approved for `connection.hook`; a missing key while a loaded resource requests
+/// `connection.hook` is refused. Then only the named resource keeps the `connection.hook` approval, so no other
+/// resource can register the hooks.
+pub fn apply_connection(
+    conn: &ConnectionSection,
+    res: &mut crate::resources::WorldResources,
+) -> Result<(), String> {
+    use vn_runtime_core::capability::Capability;
+    let requesters: Vec<String> = res
+        .resources
+        .iter()
+        .filter(|r| {
+            r.manifest
+                .request
+                .capabilities
+                .contains(&Capability::ConnectionHook)
+        })
+        .map(|r| r.name().as_str().to_owned())
+        .collect();
+    let named = match conn.target() {
+        HookTarget::Unset if !requesters.is_empty() => {
+            return Err(format!(
+                "{} request connection.hook but [connection] hook is missing: name the handler (hook = \"{}\") or \
+                 set hook = \"none\" (contracts J3)",
+                requesters.join(", "),
+                requesters.first().map(String::as_str).unwrap_or_default()
+            ));
+        }
+        HookTarget::Resource(name) => {
+            let Some(r) = res.resources.iter().find(|r| r.name().as_str() == name) else {
+                return Err(format!(
+                    "[connection] hook = {name:?}: no loaded resource has that name (contracts J3)"
+                ));
+            };
+            if r.manifest.services.is_empty() {
+                return Err(format!(
+                    "[connection] hook = {name:?}: the resource has no service side (connection.onRequest runs on the \
+                     service side only)"
+                ));
+            }
+            if !res
+                .approvals
+                .get(r.name())
+                .is_some_and(|a| a.capabilities.contains(&Capability::ConnectionHook))
+            {
+                return Err(format!(
+                    "[connection] hook = {name:?} is not approved for connection.hook (add it to [resources.grants] \
+                     {name})"
+                ));
+            }
+            Some(name)
+        }
+        _ => None,
+    };
+    for (id, a) in &mut res.approvals {
+        if named.as_deref() != Some(id.as_str())
+            && a.capabilities.remove(&Capability::ConnectionHook)
+        {
+            tracing::info!(resource = %id, "connection.hook withheld: [connection] hook names another handler (J3)");
+        }
+    }
+    Ok(())
+}
+
+/// `auth.hook_unconfigured` (info, audit; rule J3): no connection hook, every identity is admitted without step 4.
+/// Logged at `auth`'s start and at every reload.
+pub fn log_unconfigured(conn: &ConnectionSection, when: &str) {
+    if !conn.configured() {
+        tracing::info!(target: "vn::security", r#type = "auth.hook_unconfigured", action = "admit", rule = "J3", hook = conn.hook.as_deref().unwrap_or("(unset)"), when, "no connection hook is configured: every identity is admitted without an owner hook");
+    }
+}
+
 /// Whether the hooks are configured now (see the module docs): `false` only when no handler can exist.
 pub type Presence = Arc<dyn Fn() -> bool + Send + Sync>;
 
@@ -91,6 +249,11 @@ pub fn configured_in(res: &crate::resources::WorldResources) -> bool {
 /// takes effect for the next join).
 pub fn presence(hub: Arc<crate::scripts::ResourceHub>) -> Presence {
     Arc::new(move || configured_in(&hub.current().1))
+}
+
+/// What `[connection]` says, fixed for the run (R0-5: `auth` decides from its config, not from the script side).
+pub fn configured_by(conn: &ConnectionSection) -> Presence {
+    if conn.configured() { always() } else { never() }
 }
 
 /// A world without resources: never configured.
@@ -378,7 +541,7 @@ end)
                 Rc::new(NoEntities),
             );
             let manifest = Manifest::parse(
-                "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.1\"\n[capabilities]\nrequest = \
+                "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.2\"\n[capabilities]\nrequest = \
                  [\"connection.hook\"]\n[sides.service.gate]\nentry = \"gate.luau\"\nplacement = \"singleton\"\n",
             )
             .unwrap();
@@ -595,9 +758,9 @@ end)
     fn a_hook_is_configured_by_a_service_side_resource_approved_for_connection_hook() {
         use crate::resources::WorldResources;
         use vn_types::ResourceId;
-        let service = "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\
+        let service = "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
                        [sides.service.gate]\nentry = \"gate.luau\"\nplacement = \"singleton\"\n";
-        let sim = "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.1\"\n\
+        let sim = "[resource]\nname = \"gate\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
                    [sides.sim]\nentry = \"main.luau\"\n";
         let granted = || {
             let mut a = Approval::default();
@@ -621,5 +784,113 @@ end)
             !configured_in(&world(sim, granted())),
             "no service side: the hook cannot be registered"
         );
+    }
+
+    fn conn(hook: Option<&str>, fail: Option<&str>) -> ConnectionSection {
+        ConnectionSection {
+            hook: hook.map(str::to_owned),
+            fail: fail.map(str::to_owned),
+        }
+    }
+
+    /// R0-5 (contracts J3 "Configured"): the resource rules of `[connection]` at every load. A named handler must be
+    /// loaded, have a service side and be approved; a missing key while a resource requests `connection.hook`
+    /// refuses; only the named resource keeps the `connection.hook` approval (a second resource cannot register the
+    /// hooks); `hook = "none"` withholds it from every resource.
+    #[test]
+    fn the_connection_section_names_the_one_handler_and_refuses_what_cannot_serve() {
+        use crate::resources::WorldResources;
+        use vn_types::ResourceId;
+        let service = |name: &str| {
+            format!(
+                "[resource]\nname = \"{name}\"\nversion = \"1.0.0\"\napi = \"0.2\"\n[capabilities]\n\
+                 request = [\"connection.hook\"]\n[sides.service.{name}]\nentry = \"gate.luau\"\n\
+                 placement = \"singleton\"\n"
+            )
+        };
+        let sim = "[resource]\nname = \"walker\"\nversion = \"1.0.0\"\napi = \"0.2\"\n\
+                   [sides.sim]\nentry = \"main.luau\"\n";
+        let granted = || {
+            let mut a = Approval::default();
+            a.capabilities.insert(Capability::ConnectionHook);
+            a
+        };
+        let world = || {
+            let mut res = WorldResources::default();
+            for (n, m) in [
+                ("gate", service("gate")),
+                ("other", service("other")),
+                ("walker", sim.to_owned()),
+            ] {
+                res.resources.push(built(n, &m));
+                res.approvals.insert(ResourceId::new(n).unwrap(), granted());
+            }
+            res
+        };
+        let hook_of = |res: &WorldResources, n: &str| {
+            res.approvals[&ResourceId::new(n).unwrap()]
+                .capabilities
+                .contains(&Capability::ConnectionHook)
+        };
+        // Named and able: only it keeps the approval.
+        let mut res = world();
+        apply_connection(&conn(Some("gate"), None), &mut res).unwrap();
+        assert!(hook_of(&res, "gate"));
+        assert!(
+            !hook_of(&res, "other"),
+            "a second resource cannot register the hooks"
+        );
+        assert!(!hook_of(&res, "walker"));
+        // Named but not loaded, without a service side, or not approved: refused.
+        let e = apply_connection(&conn(Some("gaet"), None), &mut world()).unwrap_err();
+        assert!(e.contains("no loaded resource"), "{e}");
+        let e = apply_connection(&conn(Some("walker"), None), &mut world()).unwrap_err();
+        assert!(e.contains("no service side"), "{e}");
+        let mut res = world();
+        res.approvals
+            .insert(ResourceId::new("gate").unwrap(), Approval::default());
+        let e = apply_connection(&conn(Some("gate"), None), &mut res).unwrap_err();
+        assert!(e.contains("not approved"), "{e}");
+        // No key while resources request connection.hook: refused; "none": nobody keeps the approval.
+        let e = apply_connection(&conn(None, None), &mut world()).unwrap_err();
+        assert!(e.contains("hook is missing"), "{e}");
+        let mut res = world();
+        apply_connection(&conn(Some("none"), None), &mut res).unwrap();
+        assert!(!hook_of(&res, "gate") && !hook_of(&res, "other"));
+        // No key and no requester: fine.
+        let mut quiet = WorldResources::default();
+        quiet.resources.push(built("walker", sim));
+        apply_connection(&conn(None, None), &mut quiet).unwrap();
+    }
+
+    /// R0-5: the section's own rules, and what "configured" means for `auth`.
+    #[test]
+    fn the_connection_section_parses_its_target_and_fail_policy() {
+        assert_eq!(conn(None, None).target(), HookTarget::Unset);
+        assert_eq!(conn(Some("none"), None).target(), HookTarget::None);
+        assert_eq!(
+            conn(Some("gate"), None).target(),
+            HookTarget::Resource("gate".into())
+        );
+        assert_eq!(
+            conn(Some("plugin:acme-gate"), None).target(),
+            HookTarget::Plugin("acme-gate".into())
+        );
+        assert!(conn(Some("gate"), None).configured());
+        assert!(!conn(Some("none"), None).configured() && !conn(None, None).configured());
+        assert!(conn(Some("gate"), Some("open")).fail_open());
+        assert!(
+            !conn(Some("gate"), Some("closed")).fail_open()
+                && !conn(Some("gate"), None).fail_open()
+        );
+        assert!(conn(Some("gate"), Some("maybe")).check(&[]).is_err());
+        assert!(conn(Some(""), None).check(&[]).is_err());
+        assert!(conn(Some("plugin:acme-gate"), None).check(&[]).is_err());
+        assert!(
+            conn(Some("plugin:acme-gate"), None)
+                .check(&["acme-gate".into()])
+                .is_ok()
+        );
+        assert!(conn(Some("gate"), Some("open")).check(&[]).is_ok());
     }
 }

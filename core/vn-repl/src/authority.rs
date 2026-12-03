@@ -1411,23 +1411,55 @@ impl AuthorityView {
         now: Tick,
     ) -> Verdict {
         let b = &res.body;
-        let last_epoch = self
-            .entries
-            .get(&msg.entity)
-            .and_then(|e| e.last)
-            .map(|l| l.epoch);
-        let ok = b.entity == msg.entity
+        let entry = self.entries.get(&msg.entity).copied();
+        let last = entry.and_then(|e| e.last);
+        let genuine = b.entity == msg.entity
             && serves(ctx, b.winner, sender)
             && b.epoch == msg.epoch
-            && last_epoch.is_none_or(|k| b.epoch > k)
             && !self.decisions.contains(&b.decision)
             && ctx.verify_cm(&b.digest(), &res.signature);
-        if !ok {
+        if !genuine {
             return self.violation(
                 ReplEventKind::ResolveFail,
                 "A3.resolve",
                 msg.entity,
                 sender,
+                now,
+            );
+        }
+        // QA5 P2 (wave 7): a genuine Resolve this view has not applied, at or below the epoch it already verified, is
+        // a restatement or a stale message, never a failed Resolve: an honest receiver learns the winner's epoch from
+        // the cm's `AuthorityRecord` (its fetch raced the winner's announcement in a ghost), or a later transfer
+        // overtook the announcement. Nothing changes and no event is raised (contracts A3: "stale answers never
+        // raise one"); the Resolve is still accepted only above the last known epoch.
+        if let Some(l) = last
+            && b.epoch <= l.epoch
+        {
+            self.remember_decision(b.decision);
+            if b.epoch < l.epoch {
+                return Verdict::of(Outcome::Unchanged);
+            }
+            if l.holder != sender {
+                // The same epoch at another holder: two verified claims disagree; the cell manager decides.
+                return self.gap(
+                    msg.entity,
+                    Some(Claim {
+                        epoch: msg.epoch,
+                        holder: sender.cell,
+                    }),
+                    now,
+                );
+            }
+            if entry.is_some_and(|e| e.unknown) {
+                return Verdict::of(Outcome::Unchanged);
+            }
+            return self.observe(
+                msg.entity,
+                sender,
+                Some(msg.epoch),
+                msg.position,
+                l.speed,
+                msg.tick,
                 now,
             );
         }

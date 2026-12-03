@@ -55,6 +55,8 @@ fn every_verdict_is_covered() {
         "P6.exp",
         "P6.lifetime",
         "P6.digest",
+        "P6.resource",
+        "P6.keyset_stale",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -66,15 +68,29 @@ fn every_verdict_is_covered() {
         "too_many_keys",
         "bad_signature",
         "rollback",
+        "stale",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
     assert_eq!(results("keysets"), ks);
+    // Evidence: a pass with a foreign audience, forgeries, an expiry and a foreign package (R0-3).
+    let ev: BTreeSet<String> = ["ok", "P6.signature", "P6.player", "P6.exp", "P6.resource"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(results("evidence"), ev);
     // The weak-key forgeries are refused by the reference verifier.
     for (list, name, want) in [
         ("receipts", "weak_key_forgery", "P6.signature"),
         ("keysets", "weak_root_forgery", "bad_signature"),
+        ("receipts", "version_1_envelope", "P6.malformed"),
+        ("receipts", "foreign_package", "P6.resource"),
+        ("receipts", "keyset_stale", "P6.keyset_stale"),
+        ("keysets", "stale_11_minutes", "stale"),
+        ("keysets", "rollback", "rollback"),
+        ("evidence", "evidence_foreign_audience", "ok"),
+        ("evidence", "evidence_zero_signature", "P6.signature"),
     ] {
         let c = v[list]
             .as_array()

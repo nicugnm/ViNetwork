@@ -239,6 +239,55 @@ struct Dead {
     detected: Instant,
 }
 
+/// A restart that waits for a dependency (W6code-10): the CA every bus child enrolls through, or the cell manager
+/// every child with a NodeId gets it from. Its crash was counted when it died; the wait is not.
+#[derive(Debug, Clone)]
+struct Restart {
+    kind: ChildKind,
+    index: u32,
+    name: String,
+    status: Option<i32>,
+    detected: Instant,
+}
+
+/// The order queued exits are handled in (W6code-10): the CA first, then the cell manager and the store (their
+/// cascade restarts every worker), then the rest in arrival order.
+const fn exit_rank(k: ChildKind) -> u8 {
+    match k {
+        ChildKind::Ca => 0,
+        ChildKind::Cm | ChildKind::Store => 1,
+        _ => 2,
+    }
+}
+
+/// Plugin worker spawns one group may request at once (W6secu-12) `[INVENTED]`.
+const PLUGIN_SPAWN_BURST: f64 = 4.0;
+/// One more spawn per group per this period after the burst `[INVENTED]` (the plugin host's restart backoff is slower).
+const PLUGIN_SPAWN_EVERY: Duration = Duration::from_secs(5);
+
+/// The per-group spawn budget of the plugin host (token bucket; groups ≤ the world's plugin count).
+static PLUGIN_SPAWNS: std::sync::LazyLock<Mutex<BTreeMap<u16, (f64, Instant)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// Takes one spawn token of plugin group `group` at `now` (W6secu-12: the supervisor rate-limits `PluginSpawn`).
+fn plugin_spawn_allowed(group: u16, now: Instant) -> bool {
+    let mut m = PLUGIN_SPAWNS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (tokens, at) = m.entry(group).or_insert((PLUGIN_SPAWN_BURST, now));
+    let refill =
+        now.saturating_duration_since(*at).as_secs_f64() / PLUGIN_SPAWN_EVERY.as_secs_f64();
+    *tokens = (*tokens + refill).min(PLUGIN_SPAWN_BURST);
+    *at = now;
+    if *tokens < 1.0 {
+        return false;
+    }
+    *tokens -= 1.0;
+    true
+}
+
+/// A test double for spawning a child (unit tests only): returns the new child's id, ready.
+#[cfg(test)]
+type TestStart = fn(&mut Supervisor, ChildKind, u32, u32) -> Result<ChildId, StartError>;
+
 struct Supervisor {
     cfg: RunConfig,
     opts: Options,
@@ -260,6 +309,13 @@ struct Supervisor {
     started: Instant,
     spawn_lock: Arc<Mutex<()>>,
     dead: VecDeque<Dead>,
+    /// Restarts waiting for the CA or the cell manager to be back (W6code-10).
+    deferred: VecDeque<Restart>,
+    /// Unit tests: spawn doubles instead of processes.
+    #[cfg(test)]
+    test_start: Option<TestStart>,
+    #[cfg(test)]
+    test_node: u32,
     /// Exits not yet reported to `cm` (no serving cm at the time): `(node, kind, ring)`.
     unreported_cm: Vec<(u32, ChildKind, Option<OwnedFd>)>,
     /// Exits not yet reported to `ca`.
@@ -288,6 +344,8 @@ struct Supervisor {
     next_backup: u32,
     /// Live plugin workers (`plugin-N`) and the plugin host that asked for each.
     plugin_workers: HashMap<ChildId, ChildId>,
+    /// `vn admin kick`s relayed to `auth`: supervisor request id -> (mgmt, mgmt's request id, when).
+    kicks: HashMap<u32, (ChildId, u32, Instant)>,
 }
 
 /// A backup the supervisor relays between mgmt, cm and store.
@@ -301,6 +359,10 @@ struct PendingBackup {
 
 /// Backups in flight at once `[INVENTED]`.
 const MAX_BACKUPS: usize = 2;
+/// Kicks in flight at once `[INVENTED]`.
+const MAX_KICKS: usize = 64;
+/// A kick `auth` did not answer within this is answered unavailable `[INVENTED]`.
+const KICK_WAIT: Duration = Duration::from_secs(5);
 /// A backup not answered within this is failed `[INVENTED]` (mgmt's own wait is longer).
 const BACKUP_WAIT: Duration = Duration::from_secs(25);
 
@@ -535,6 +597,30 @@ fn fail<T>(m: impl Into<String>) -> Result<T, StartError> {
     Err(StartError::Failed(m.into()))
 }
 
+/// Opens child `name`'s security-log file in world `wd` for its next spawn ([`crate::seclog::open_child_file`]) and
+/// returns it with the verified chain head. A chain that does not verify (a file removed or altered outside the
+/// pruner) is moved aside as evidence and raised as `log.chain_broken` (threat model §9 rev 4.2: an audit type the
+/// supervisor emits); the child starts a new chain. Before wave 7 the break was a plain error log, never a security
+/// event (G5 finding).
+fn open_child_seclog(wd: &Path, name: &str) -> Result<(std::fs::File, String), StartError> {
+    let (file, seed) = crate::seclog::open_child_file(wd, name)?;
+    match seed {
+        crate::seclog::ChainSeed::Verified(head) => Ok((file, head)),
+        crate::seclog::ChainSeed::Broken(why) => {
+            drop(file);
+            let aside = crate::seclog::quarantine_child_files(wd, name)?;
+            tracing::error!(target: "security", r#type = "log.chain_broken", action = "alert", child = name, detail = %why, moved_to = %aside.display(), "security-log audit chain of a child does not verify: files moved aside, a new chain starts");
+            let (file, seed) = crate::seclog::open_child_file(wd, name)?;
+            match seed {
+                crate::seclog::ChainSeed::Verified(head) => Ok((file, head)),
+                crate::seclog::ChainSeed::Broken(why) => {
+                    fail(format!("{name}: security log still broken: {why}"))
+                }
+            }
+        }
+    }
+}
+
 impl Supervisor {
     fn new(cfg: RunConfig, opts: Options, stop: Arc<AtomicBool>) -> anyhow::Result<Self> {
         let (tx, rx) = mpsc::channel();
@@ -563,6 +649,11 @@ impl Supervisor {
             started: Instant::now(),
             spawn_lock: Arc::new(Mutex::new(())),
             dead: VecDeque::new(),
+            deferred: VecDeque::new(),
+            #[cfg(test)]
+            test_start: None,
+            #[cfg(test)]
+            test_node: 100,
             unreported_cm: Vec::new(),
             unreported_ca: Vec::new(),
             denied: Vec::new(),
@@ -583,6 +674,7 @@ impl Supervisor {
             backups: HashMap::new(),
             next_backup: 1,
             plugin_workers: HashMap::new(),
+            kicks: HashMap::new(),
         })
     }
 
@@ -692,26 +784,9 @@ impl Supervisor {
         }
     }
 
-    /// Opens `name`'s security-log file for its next spawn (see [`crate::seclog::open_child_file`]).
+    /// Opens `name`'s security-log file for its next spawn (see [`open_child_seclog`]).
     fn open_seclog(&self, name: &str) -> Result<(std::fs::File, String), StartError> {
-        let wd = &self.cfg.world_dir;
-        let (file, seed) = crate::seclog::open_child_file(wd, name)?;
-        match seed {
-            crate::seclog::ChainSeed::Verified(head) => Ok((file, head)),
-            crate::seclog::ChainSeed::Broken(why) => {
-                drop(file);
-                let aside = crate::seclog::quarantine_child_files(wd, name)?;
-                // NEEDS (security-engineer): a catalogue type for this (`log.chain_broken`); until then a plain error.
-                tracing::error!(child = name, detail = %why, moved_to = %aside.display(), "security-log audit chain of a child does not verify: files moved aside, a new chain starts");
-                let (file, seed) = crate::seclog::open_child_file(wd, name)?;
-                match seed {
-                    crate::seclog::ChainSeed::Verified(head) => Ok((file, head)),
-                    crate::seclog::ChainSeed::Broken(why) => {
-                        fail(format!("{name}: security log still broken: {why}"))
-                    }
-                }
-            }
-        }
+        open_child_seclog(&self.cfg.world_dir, name)
     }
 
     /// Spawns one child (on this thread only: the parent-death signal follows the creating thread, V38).
@@ -1210,6 +1285,22 @@ impl Supervisor {
             Msg::ReloadRequest { req, only } if kind == ChildKind::Mgmt && ready => {
                 self.relay_reload(id, req, only);
             }
+            // W6code-24: `vn admin kick` from mgmt, relayed to auth and its answer back.
+            Msg::Kick { req, session } if kind == ChildKind::Mgmt && ready => {
+                self.relay_kick(id, req, session);
+            }
+            Msg::KickResult { req, outcome } if kind == ChildKind::Auth && ready => {
+                if let Some((mgmt, mgmt_req, _)) = self.kicks.remove(&req) {
+                    self.send(
+                        mgmt,
+                        &Msg::KickResult {
+                            req: mgmt_req,
+                            outcome,
+                        },
+                        &[],
+                    );
+                }
+            }
             Msg::Reloaded { req, outcome }
                 if matches!(kind, ChildKind::Sim | ChildKind::Edge | ChildKind::Services) =>
             {
@@ -1281,6 +1372,16 @@ impl Supervisor {
         }
         if self.stopping() {
             return refuse(self, "the world is stopping");
+        }
+        // W6secu-12: a plugin host may not churn workers faster than PLUGIN_SPAWN_BURST at once and one per
+        // PLUGIN_SPAWN_EVERY afterwards, per group (an honest host restarts a crashed worker with backoff).
+        if !plugin_spawn_allowed(group, Instant::now()) {
+            tracing::warn!(
+                req,
+                group,
+                "plugin worker spawn requests above the rate limit: refused"
+            );
+            return refuse(self, "plugin worker spawns are rate-limited");
         }
         // A worker of this group still alive (the host restarts only after an exit): replace it.
         let old: Vec<ChildId> = self
@@ -1471,6 +1572,53 @@ impl Supervisor {
         }
     }
 
+    /// `vn admin kick` from the mgmt child (W6code-24): asks the ready `auth`; no `auth`, or too many kicks in flight,
+    /// answers [`crate::control::KICK_UNAVAILABLE`] at once.
+    fn relay_kick(&mut self, mgmt: ChildId, mgmt_req: u32, session: u64) {
+        let auth = self.ready_id(ChildKind::Auth);
+        let unavailable = |s: &mut Self| {
+            s.send(
+                mgmt,
+                &Msg::KickResult {
+                    req: mgmt_req,
+                    outcome: crate::control::KICK_UNAVAILABLE,
+                },
+                &[],
+            );
+        };
+        let Some(auth) = auth.filter(|_| self.kicks.len() < MAX_KICKS) else {
+            return unavailable(self);
+        };
+        let req = self.req();
+        if self.send(auth, &Msg::Kick { req, session }, &[]) {
+            self.kicks.insert(req, (mgmt, mgmt_req, Instant::now()));
+        } else {
+            unavailable(self);
+        }
+    }
+
+    /// Kicks `auth` did not answer within [`KICK_WAIT`] are answered unavailable.
+    fn expire_kicks(&mut self, now: Instant) {
+        let late: Vec<u32> = self
+            .kicks
+            .iter()
+            .filter(|(_, (_, _, at))| now.saturating_duration_since(*at) >= KICK_WAIT)
+            .map(|(r, _)| *r)
+            .collect();
+        for r in late {
+            if let Some((mgmt, mgmt_req, _)) = self.kicks.remove(&r) {
+                self.send(
+                    mgmt,
+                    &Msg::KickResult {
+                        req: mgmt_req,
+                        outcome: crate::control::KICK_UNAVAILABLE,
+                    },
+                    &[],
+                );
+            }
+        }
+    }
+
     /// `vn admin reload` from the mgmt child: ask every ready child that runs resources (edge, sim-N).
     fn relay_reload(&mut self, mgmt: ChildId, mgmt_req: u32, only: Vec<u8>) {
         if self.reloads.len() >= MAX_RELOADS {
@@ -1478,6 +1626,20 @@ impl Supervisor {
             self.answer_reload(mgmt, mgmt_req, &o);
             return;
         }
+        // R0-5: a reload that breaks the world's rules (`[connection]`, grants) is refused before any child applies it.
+        if let Err(e) = crate::resources::WorldResources::load(
+            &self.cfg.world_dir,
+            self.cfg.profile == crate::config::Profile::Dev,
+            &self.cfg.resources,
+        ) {
+            let o = merge_reload(&[], &[format!("reload refused: {e}")]);
+            self.answer_reload(mgmt, mgmt_req, &o);
+            return;
+        }
+        crate::hooks::log_unconfigured(
+            &self.cfg.resources.connection.clone().unwrap_or_default(),
+            "reload",
+        );
         let req = self.req();
         let targets: Vec<(ChildId, String)> = self
             .procs
@@ -1717,6 +1879,11 @@ impl Supervisor {
         let Some(cm) = self.ready_id(ChildKind::Cm) else {
             return fail("no cell manager");
         };
+        #[cfg(test)]
+        if self.test_start.is_some() {
+            self.test_node += 1;
+            return Ok(self.test_node);
+        }
         let req = self.req();
         self.allocs.insert(req, None);
         if !self.send(
@@ -1748,6 +1915,16 @@ impl Supervisor {
             ChildKind::Ca | ChildKind::Cm | ChildKind::Mgmt | ChildKind::Front => 0,
             _ => self.alloc_node(kind)?,
         };
+        #[cfg(test)]
+        if let Some(start) = self.test_start {
+            let id = start(self, kind, index, node)?;
+            match kind {
+                ChildKind::Store => self.store_node = node,
+                ChildKind::Auth => self.auth_node = node,
+                _ => {}
+            }
+            return Ok(id);
+        }
         let id = self.spawn(kind, index, node)?;
         self.pump(READY_TIMEOUT, |s| s.procs.get(&id).is_none_or(|p| p.ready));
         let (ready, failed, name, pid) = match self.procs.get(&id) {
@@ -2070,7 +2247,88 @@ impl Supervisor {
             self.push_rows();
             return;
         }
+        self.restart(Restart {
+            kind,
+            index,
+            name,
+            status,
+            detected,
+        });
+    }
+
+    /// What starting `set` needs that is not there now (W6code-10): the CA (every bus child enrolls through it) and
+    /// a serving cell manager (every child with a NodeId is allocated it by the cm), unless `set` starts that
+    /// dependency itself. A dependency whose own exit is still queued, or a store exit (its cascade replaces the
+    /// cm), counts as missing.
+    fn missing_dependency(&self, set: &[(ChildKind, u32)]) -> Option<&'static str> {
+        let in_set = |k: ChildKind| set.iter().any(|(x, _)| *x == k);
+        let queued = |k: ChildKind| self.dead.iter().any(|d| d.p.kind == k);
+        let needs_ca = set.iter().any(|(k, _)| *k != ChildKind::Ca && k.on_bus());
+        if needs_ca
+            && !in_set(ChildKind::Ca)
+            && (self.ready_id(ChildKind::Ca).is_none() || queued(ChildKind::Ca))
+        {
+            return Some("ca");
+        }
+        let needs_cm = set.iter().any(|(k, _)| {
+            !matches!(
+                k,
+                ChildKind::Ca
+                    | ChildKind::Cm
+                    | ChildKind::Mgmt
+                    | ChildKind::Front
+                    | ChildKind::PluginWorker
+            )
+        });
+        let cm_serving = self
+            .procs
+            .values()
+            .any(|p| p.kind == ChildKind::Cm && p.serving && !p.expected_exit);
+        if needs_cm
+            && !in_set(ChildKind::Cm)
+            && (!cm_serving || queued(ChildKind::Cm) || queued(ChildKind::Store))
+        {
+            return Some("cell manager");
+        }
+        None
+    }
+
+    /// The queued exit to handle next ([`exit_rank`]; arrival order within a rank).
+    fn next_dead(&mut self) -> Option<Dead> {
+        let i = self
+            .dead
+            .iter()
+            .enumerate()
+            .min_by_key(|(i, d)| (exit_rank(d.p.kind), *i))
+            .map(|(i, _)| i)?;
+        self.dead.remove(i)
+    }
+
+    /// Restarts the set of a dead child. A restart whose dependency is missing waits ([`Restart`], W6code-10):
+    /// before its first attempt, or when an attempt failed because the dependency died meanwhile (that attempt is
+    /// not counted). Only attempts that had their dependencies count towards [`RESTART_ATTEMPTS`].
+    fn restart(&mut self, r: Restart) {
+        let (kind, index) = (r.kind, r.index);
+        if self
+            .procs
+            .values()
+            .any(|q| q.kind == kind && q.index == index && !q.expected_exit)
+        {
+            tracing::info!(child = %r.name, "already replaced");
+            return;
+        }
         let set = self.restart_set(kind, index);
+        if let Some(dep) = self.missing_dependency(&set) {
+            tracing::warn!(child = %r.name, dependency = dep, "restart waits for its dependency to be back");
+            self.deferred.push_back(r);
+            return;
+        }
+        let Restart {
+            name,
+            status,
+            detected,
+            ..
+        } = r.clone();
         let others: Vec<(ChildKind, u32)> = set
             .iter()
             .copied()
@@ -2079,7 +2337,8 @@ impl Supervisor {
         self.stop_set(&others);
         let mut ok = false;
         let mut backoff = RESTART_BACKOFF;
-        for attempt in 1..=RESTART_ATTEMPTS {
+        let mut attempt = 0;
+        while attempt < RESTART_ATTEMPTS {
             if self.stopping() || self.fatal.is_some() {
                 return;
             }
@@ -2097,6 +2356,21 @@ impl Supervisor {
                 }
                 Err(StartError::Stopping) => return,
                 Err(StartError::Failed(e)) => {
+                    if let Some(dep) = self.missing_dependency(&set) {
+                        // Not this child's failure: the CA or the cell manager went away meanwhile.
+                        let partial: Vec<(ChildKind, u32)> = set
+                            .iter()
+                            .copied()
+                            .filter(|(k, i)| {
+                                self.procs.values().any(|p| p.kind == *k && p.index == *i)
+                            })
+                            .collect();
+                        self.stop_set(&partial);
+                        tracing::warn!(child = %name, dependency = dep, error = %e, "restart failed without its dependency; it waits for it (not counted)");
+                        self.deferred.push_back(r);
+                        return;
+                    }
+                    attempt += 1;
                     tracing::error!(child = %name, attempt, error = %e, "restart failed; retrying");
                     let until = Instant::now() + backoff;
                     self.pump(until.saturating_duration_since(Instant::now()), |_| false);
@@ -2217,11 +2491,31 @@ impl Supervisor {
 
     /// Main-loop housekeeping: queued exits, the seeded abort, the child table, the census line.
     fn housekeeping(&mut self) {
-        while let Some(d) = self.dead.pop_front() {
+        // W6code-10: exits that arrived together are handled together, dependencies first (`exit_rank`), and
+        // restarts that waited for a dependency run once it is back.
+        while let Ok(ev) = self.rx.try_recv() {
+            self.handle(ev);
+        }
+        while let Some(d) = self.next_dead() {
             self.on_exit(d);
             if self.stopping() || self.fatal.is_some() {
                 break;
             }
+        }
+        let waiting = std::mem::take(&mut self.deferred);
+        for r in waiting {
+            if self.stopping() || self.fatal.is_some() {
+                break;
+            }
+            if !self.dead.is_empty()
+                || self
+                    .missing_dependency(&self.restart_set(r.kind, r.index))
+                    .is_some()
+            {
+                self.deferred.push_back(r);
+                continue;
+            }
+            self.restart(r);
         }
         if let Some((child, after)) = self.opts.seed_abort.clone()
             && !self.seeded
@@ -2237,25 +2531,35 @@ impl Supervisor {
             .retain(|_, (_, t)| now.saturating_duration_since(*t) < ISSUE_TTL);
         self.expire_reloads(now);
         self.expire_backups(now);
+        self.expire_kicks(now);
         self.push_rows();
         if now.saturating_duration_since(self.last_census_log) >= Duration::from_secs(1) {
             self.last_census_log = now;
             let c = self.census();
             self.last_census = c;
             // Per worker: name:entities/avatars spawned (tests read this line, `--log …,vn_server::census=debug`).
+            // `offering`: entities the counted workers are handing off (not in their census; A4): a census short by n
+            // with `offering` = n is a handoff in flight, not a loss (as the one-process census line says).
             let mut per: Vec<String> = Vec::new();
+            let mut offering = 0u64;
             for p in self.procs.values() {
                 if let (
                     ChildKind::Sim,
                     Some(Msg::TickStats {
-                        entities, avatars, ..
+                        entities,
+                        avatars,
+                        offering: o,
+                        ..
                     }),
                 ) = (p.kind, &p.stats)
                 {
                     per.push(format!("{}:{entities}/{avatars}", p.name));
+                    if p.ready && !p.expected_exit {
+                        offering = offering.saturating_add(*o);
+                    }
                 }
             }
-            tracing::debug!(target: "vn_server::census", entities = c.entities, xor = c.xor, sum = c.sum, workers = c.workers, per_worker = %per.join(","), "census");
+            tracing::debug!(target: "vn_server::census", entities = c.entities, xor = c.xor, sum = c.sum, workers = c.workers, offering, per_worker = %per.join(","), "census");
         }
     }
 
@@ -2386,6 +2690,8 @@ pub fn run(
     stats_out: Option<&Path>,
     opts: Options,
 ) -> anyhow::Result<()> {
+    // W6code-4: a world whose restore did not complete never starts.
+    crate::backup::refuse_incomplete_restore(&cfg.world_dir).map_err(|m| anyhow::anyhow!(m))?;
     sandbox::harden_supervisor();
     let stop = Arc::new(AtomicBool::new(false));
     // The supervisor's own security log (it writes its directory directly) and the world cap over every child's.
@@ -2399,6 +2705,14 @@ pub fn run(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     crate::seclog::spawn_pruner(cfg.world_dir.clone(), stop.clone());
+    // R0-5: the world's resources load under its rules (grants name loaded resources, `[connection]` names a
+    // loadable handler) or the world does not start; children would otherwise run without scripts.
+    crate::resources::WorldResources::load(
+        &cfg.world_dir,
+        cfg.profile == crate::config::Profile::Dev,
+        &cfg.resources,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}: the world does not start"))?;
     let mut sup = Supervisor::new(cfg.clone(), opts, stop.clone())?;
     {
         let stop = stop.clone();
@@ -2545,6 +2859,71 @@ pub fn self_test_command(json: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// G5 finding (wave 7): a child's broken audit chain was moved aside with a plain error log, so the security log
+    /// never recorded it. It is now `log.chain_broken` (an audit type) on the supervisor's security log, the files
+    /// stay aside as evidence, and the child gets a fresh, verified chain.
+    #[test]
+    fn a_broken_child_audit_chain_is_raised_as_log_chain_broken() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path();
+        let d = crate::seclog::dir(wd);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            vn_seclog::writer::current_path(&d, "sim-0"),
+            b"this is not a security record\n",
+        )
+        .unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let (log, _t) = vn_seclog::SecLog::open(
+            vn_seclog::SecLogConfig::new(5, "supervisor", "supervisor"),
+            vn_seclog::Sink::Memory(lines.clone()),
+            Arc::new(vn_seclog::SystemClock),
+        )
+        .unwrap();
+        let sub = tracing_subscriber::registry().with(vn_seclog::SecLogLayer::new(log.clone()));
+        let (_file, head) =
+            tracing::subscriber::with_default(sub, || open_child_seclog(wd, "sim-0")).unwrap();
+        log.flush();
+        assert_eq!(head, "0".repeat(64), "a new chain starts at genesis");
+        let recs: Vec<serde_json::Value> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let broken: Vec<_> = recs
+            .iter()
+            .filter(|r| r["type"] == "log.chain_broken")
+            .collect();
+        assert_eq!(broken.len(), 1, "{recs:#?}");
+        assert_eq!(broken[0]["sev"], "high");
+        assert!(
+            broken[0]
+                .get("chain")
+                .is_some_and(serde_json::Value::is_string),
+            "an audit type is hash-chained: {}",
+            broken[0]
+        );
+        let aside: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("broken-sim-0-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "the broken files are kept as evidence");
+        // The second open sees the fresh chain: nothing more is raised.
+        let sub = tracing_subscriber::registry().with(vn_seclog::SecLogLayer::new(log.clone()));
+        tracing::subscriber::with_default(sub, || open_child_seclog(wd, "sim-0")).unwrap();
+        log.flush();
+        let n = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("log.chain_broken"))
+            .count();
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn relayed_lines_are_stripped_and_capped() {
@@ -2954,6 +3333,7 @@ mod tests {
             overruns: 0,
             census_xor: 0,
             census_sum: 0,
+            offering: 0,
         }
     }
 
@@ -3153,6 +3533,183 @@ mod tests {
         ));
     }
 
+    /// A ready child double: a real process (`sleep`) whose exit reaches the supervisor as `Event::Exited`, and
+    /// whose control channel is read so a `Stop` ends it at once.
+    fn live_child(s: &mut Supervisor, kind: ChildKind, index: u32, node: u32) -> ChildId {
+        let (ours, theirs) = control::pair().unwrap();
+        let mut proc = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = proc.id();
+        let id = s.next_id;
+        s.next_id += 1;
+        s.procs.insert(
+            id,
+            Proc {
+                kind,
+                index,
+                name: crate::plan::child_name(kind, index),
+                node,
+                pid,
+                ctl: Sender::new(Arc::new(ours)),
+                inflight: Arc::new(AtomicUsize::new(0)),
+                csr: kind.on_bus(),
+                ready: true,
+                listening: true,
+                public_sent: false,
+                serving: kind == ChildKind::Cm,
+                barriers: Barriers(0),
+                failed: 0,
+                started: Instant::now(),
+                stats: None,
+                scripts: None,
+                expected_exit: false,
+                ring: None,
+            },
+        );
+        let tx = s.tx.clone();
+        std::thread::spawn(move || {
+            let code = proc.wait().ok().and_then(|st| st.code());
+            let _ = tx.send(Event::Exited(id, code));
+        });
+        std::thread::spawn(move || {
+            while let Ok((m, _)) = control::recv(theirs.as_fd()) {
+                if m == Msg::Stop {
+                    kill(pid, true);
+                }
+            }
+        });
+        id
+    }
+
+    fn start_double(
+        s: &mut Supervisor,
+        kind: ChildKind,
+        index: u32,
+        node: u32,
+    ) -> Result<ChildId, StartError> {
+        Ok(live_child(s, kind, index, node))
+    }
+
+    /// A running tree of doubles (ca, cm, store, auth, one sim) with restarts started as doubles.
+    fn tree() -> (Supervisor, tempfile::TempDir, BTreeMap<ChildKind, ChildId>) {
+        let (mut s, d) = sup(false);
+        s.test_start = Some(start_double);
+        let mut ids = BTreeMap::new();
+        for (k, node) in [
+            (ChildKind::Ca, 0),
+            (ChildKind::Cm, 2),
+            (ChildKind::Store, 3),
+            (ChildKind::Auth, 4),
+            (ChildKind::Sim, 5),
+        ] {
+            ids.insert(k, live_child(&mut s, k, 0, node));
+        }
+        s.store_node = 3;
+        s.auth_node = 4;
+        (s, d, ids)
+    }
+
+    /// Kills `victims` in this order and queues their exits as the event pump does.
+    fn kill_together(
+        s: &mut Supervisor,
+        ids: &BTreeMap<ChildKind, ChildId>,
+        victims: &[ChildKind],
+    ) {
+        for k in victims {
+            kill(s.procs[&ids[k]].pid, true);
+        }
+        let ok = s.pump(Duration::from_secs(5), |s| s.dead.len() == victims.len());
+        assert!(ok, "the exits reached the supervisor");
+        // The order of arrival is the order the regression needs: the dependent first.
+        let order: Vec<ChildKind> = s.dead.iter().map(|d| d.p.kind).collect();
+        if order != victims {
+            let mut sorted = VecDeque::new();
+            for k in victims {
+                let i = s.dead.iter().position(|d| d.p.kind == *k).unwrap();
+                sorted.push_back(s.dead.remove(i).unwrap());
+            }
+            s.dead = sorted;
+        }
+    }
+
+    fn running(s: &Supervisor, k: ChildKind) -> usize {
+        s.procs
+            .values()
+            .filter(|p| p.kind == k && p.ready && !p.expected_exit)
+            .count()
+    }
+
+    /// W6code-10 regression: `auth` and the cell manager die together, `auth`'s exit queued first. Its restart used
+    /// to need a NodeId from the dead cm, fail five times ("no cell manager") and stop the world (core child). Now the
+    /// cm's exit is handled first and `auth` restarts after it.
+    #[test]
+    fn auth_and_cm_dying_together_both_recover() {
+        let (mut s, _d, ids) = tree();
+        kill_together(&mut s, &ids, &[ChildKind::Auth, ChildKind::Cm]);
+        s.housekeeping();
+        assert!(s.fatal.is_none(), "{:?}", s.fatal);
+        assert!(s.safe_mode.is_empty(), "{:?}", s.safe_mode);
+        for k in [
+            ChildKind::Cm,
+            ChildKind::Store,
+            ChildKind::Auth,
+            ChildKind::Sim,
+        ] {
+            assert_eq!(running(&s, k), 1, "{k:?} is back");
+        }
+        assert!(s.deferred.is_empty());
+        let recovered: Vec<&str> = s.recoveries.iter().map(|r| r.child.as_str()).collect();
+        assert!(
+            recovered.contains(&"cm") && recovered.contains(&"auth"),
+            "{recovered:?}"
+        );
+    }
+
+    /// W6code-10 regression: a worker and the cell manager die together, the worker's exit first. Its restart used
+    /// to fail five times, put `sim` into scoped safe mode, and the cm cascade then skipped every worker: a world
+    /// without workers. Now the cascade restarts the worker and its own exit finds it replaced.
+    #[test]
+    fn a_worker_and_the_cm_dying_together_leave_a_world_with_workers() {
+        let (mut s, _d, ids) = tree();
+        kill_together(&mut s, &ids, &[ChildKind::Sim, ChildKind::Cm]);
+        s.housekeeping();
+        assert!(s.fatal.is_none(), "{:?}", s.fatal);
+        assert!(!s.safe_mode.contains(&ChildKind::Sim), "{:?}", s.safe_mode);
+        assert_eq!(running(&s, ChildKind::Sim), 1, "the world has its worker");
+        assert_eq!(running(&s, ChildKind::Cm), 1);
+    }
+
+    /// W6code-10: a restart whose dependency is gone waits for it and does not count as a failed attempt; it runs
+    /// once the dependency is back.
+    #[test]
+    fn a_restart_without_its_dependency_waits_and_runs_when_it_is_back() {
+        let (mut s, _d, ids) = tree();
+        // The CA is gone (its own restart is not handled yet); the worker dies.
+        let ca = ids[&ChildKind::Ca];
+        s.procs.get_mut(&ca).unwrap().ready = false;
+        kill_together(&mut s, &ids, &[ChildKind::Sim]);
+        let sim = s.dead.pop_front().unwrap();
+        s.on_exit(sim);
+        assert_eq!(s.deferred.len(), 1, "waits for the CA");
+        assert!(s.safe_mode.is_empty() && s.fatal.is_none());
+        assert_eq!(running(&s, ChildKind::Sim), 0);
+        assert_eq!(s.crashes.get(&ChildKind::Sim).map(VecDeque::len), Some(1));
+        s.housekeeping();
+        assert_eq!(s.deferred.len(), 1, "still waiting");
+        s.procs.get_mut(&ca).unwrap().ready = true;
+        s.housekeeping();
+        assert!(s.deferred.is_empty());
+        assert_eq!(
+            running(&s, ChildKind::Sim),
+            1,
+            "restarted once the CA is back"
+        );
+        assert_eq!(
+            s.crashes.get(&ChildKind::Sim).map(VecDeque::len),
+            Some(1),
+            "the wait counted no crash"
+        );
+    }
+
     #[test]
     fn seed_abort_is_parsed_strictly() {
         assert_eq!(
@@ -3163,5 +3720,25 @@ mod tests {
         assert!(parse_seed_abort("@3").is_err());
         assert!(parse_seed_abort("sim-0@-1").is_err());
         assert!(parse_seed_abort("sim-0@x").is_err());
+    }
+}
+
+#[cfg(test)]
+mod plugin_spawn_limit {
+    use super::*;
+
+    /// W6secu-12: a plugin host cannot churn worker processes; each group gets a burst, then one spawn per period,
+    /// and another group keeps its own budget. Before the fix every `PluginSpawn` was served.
+    #[test]
+    fn plugin_worker_spawns_are_rate_limited_per_group() {
+        let t0 = Instant::now();
+        let (g, other) = (900u16, 901u16);
+        for _ in 0..4 {
+            assert!(plugin_spawn_allowed(g, t0));
+        }
+        assert!(!plugin_spawn_allowed(g, t0), "over the burst");
+        assert!(plugin_spawn_allowed(other, t0), "groups are independent");
+        assert!(plugin_spawn_allowed(g, t0 + PLUGIN_SPAWN_EVERY));
+        assert!(!plugin_spawn_allowed(g, t0 + PLUGIN_SPAWN_EVERY));
     }
 }

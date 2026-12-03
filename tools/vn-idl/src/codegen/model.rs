@@ -144,8 +144,8 @@ pub fn handler_target<'a>(index: &Index<'a>, i: &Interface, f: &Function) -> Opt
 
 /// The framework interfaces whose types the shared typings modules (`@vn/types`, the `.d.luau` type blocks) declare:
 /// every `vn:*` interface except unstable ones that no world imports or exports. Those have no script surface yet,
-/// and their type names would otherwise collide with the interfaces they are staged to replace (train 0.1.1 stages
-/// `vn:runtime/commands` beside the deprecated `vn:mgmt/commands`; both declare `command-name`), renaming public
+/// and their type names would otherwise collide with the interfaces they are staged to replace (train 0.1.1 staged
+/// `vn:runtime/commands` beside the deprecated `vn:mgmt/commands`; both declared `command-name`), renaming public
 /// type names (`CommandName` -> `CommandsCommandName`) or declaring one twice.
 pub fn framework_interfaces(api: &Api) -> Vec<&Interface> {
     let bound: BTreeSet<&str> = api

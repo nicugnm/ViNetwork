@@ -211,6 +211,44 @@ declare module "@vn/types" {
         | { readonly tag: "syntax"; readonly val: string }
         | { readonly tag: "runtime"; readonly val: string }
         | { readonly tag: "budget" };
+    // ---- vn:runtime/commands
+    /**
+     * `vn:runtime/commands.command-name`, since 0.2.0
+     */
+    export type CommandName = string;
+    /**
+     * `vn:runtime/commands.command-opts`, since 0.2.0
+     */
+    export interface CommandOpts {
+        /**
+         * A world-config permission the invoker must hold; none = everyone on this side.
+         * @vn max-len=64
+         */
+        readonly permission?: string;
+        /**
+         * One-line help for `vn admin` and clients.
+         * @vn max-len=256
+         */
+        readonly help?: string;
+        /**
+         * Also callable from the `vn admin` console (server sides only).
+         */
+        readonly console?: boolean;
+    }
+    // ---- vn:runtime/commands-dispatch
+    /**
+     * `vn:runtime/commands-dispatch.invocation`, since 0.2.0
+     */
+    export interface Invocation {
+        /**
+         * None when invoked from the `vn admin` console.
+         */
+        readonly player?: PlayerId;
+        /**
+         * @vn max-len=16
+         */
+        readonly args: readonly string[];
+    }
     // ---- vn:net/server
     /**
      * What the host knows about one accepted client event.
@@ -413,7 +451,8 @@ declare module "@vn/types" {
         | { readonly tag: "invalid-arguments" }
         | { readonly tag: "invalid-result" }
         | { readonly tag: "stale-lease" }
-        | { readonly tag: "receipt-rejected" };
+        | { readonly tag: "receipt-rejected" }
+        | { readonly tag: "duplicate" };
     // ---- vn:services/exports
     /**
      * `vn:services/exports.export-name`, since 0.1.0
@@ -465,44 +504,6 @@ declare module "@vn/types" {
     export type StorageError =
         | { readonly tag: "other" }
         | { readonly tag: "quota" };
-    // ---- vn:mgmt/commands
-    /**
-     * `vn:mgmt/commands.command-name`, since 0.1.0
-     */
-    export type CommandName = string;
-    /**
-     * `vn:mgmt/commands.command-opts`, since 0.1.0
-     */
-    export interface CommandOpts {
-        /**
-         * A world-config permission the invoker must hold; none = everyone on this side.
-         * @vn max-len=64
-         */
-        readonly permission?: string;
-        /**
-         * One-line help for `vn admin` and clients.
-         * @vn max-len=256
-         */
-        readonly help?: string;
-        /**
-         * Also callable from the `vn admin` console (server sides only).
-         */
-        readonly console?: boolean;
-    }
-    // ---- vn:mgmt/commands-dispatch
-    /**
-     * `vn:mgmt/commands-dispatch.invocation`, since 0.1.0
-     */
-    export interface Invocation {
-        /**
-         * None when invoked from the `vn admin` console.
-         */
-        readonly player?: PlayerId;
-        /**
-         * @vn max-len=16
-         */
-        readonly args: readonly string[];
-    }
     // ---- vn:diag/report
     /**
      * `vn:diag/report.frame`, since 0.1.0

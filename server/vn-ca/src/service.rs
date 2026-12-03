@@ -297,6 +297,23 @@ impl Ca {
         token_id: Option<String>,
         node: Option<NodeId>,
     ) {
+        let event = LogEvent::Refused {
+            op: op.to_owned(),
+            reason: reason.to_owned(),
+            token_id,
+            node: node.map(|n| n.get()),
+        };
+        // One typed security event per refusal, saying whether the issuance log holds it (wave 7, G5 finding: the
+        // append failure used to be a second event on the security target without a type, which the bridge refuses,
+        // so the evidence that the issuance log is missing a refusal was lost). The I/O error itself is an operator
+        // error, off the security target.
+        let logged = match self.log.append(now, event) {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!(error = %e, op, reason, "issuance log append failed for a refusal");
+                false
+            }
+        };
         tracing::warn!(
             target: SECURITY_TARGET,
             r#type = "node.enroll",
@@ -304,17 +321,9 @@ impl Ca {
             op,
             reason,
             node = node.map(|n| n.get()),
+            issuance_logged = logged,
             "enrollment refused"
         );
-        let event = LogEvent::Refused {
-            op: op.to_owned(),
-            reason: reason.to_owned(),
-            token_id,
-            node: node.map(|n| n.get()),
-        };
-        if let Err(e) = self.log.append(now, event) {
-            tracing::error!(target: SECURITY_TARGET, error = %e, "issuance log append failed for a refusal");
-        }
     }
 
     /// Issues a single-use enrollment token for `grant` (≤15 min). Refused for deny-listed, enrolled or already

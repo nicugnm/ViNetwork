@@ -350,10 +350,11 @@ fn parse_partition_member(name: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-/// True for a well-formed extra member name: [`ERASURES_MEMBER`] or `plugins/<id>` with `<id>` in
+/// True for a well-formed extra member name: [`ERASURES_MEMBER`], [`crate::idem::BACKUP_MEMBER`] (the owner
+/// idempotency keys, contracts P3 revision 4.4: "included in backups") or `plugins/<id>` with `<id>` in
 /// `[a-z0-9._-]{1,64}` (no `..`).
 pub fn is_extra_member(name: &str) -> bool {
-    if name == ERASURES_MEMBER {
+    if name == ERASURES_MEMBER || name == crate::idem::BACKUP_MEMBER {
         return true;
     }
     name.strip_prefix("plugins/").is_some_and(|id| {
@@ -953,6 +954,9 @@ mod tests {
     fn extra_member_names_are_an_allow_list() {
         assert!(is_extra_member(ERASURES_MEMBER));
         assert!(is_extra_member("plugins/acme.garage-1"));
+        // R0-2 (wave 7): the owner idempotency keys travel in backups.
+        assert!(is_extra_member(crate::idem::BACKUP_MEMBER));
+        assert!(!is_extra_member("idem/x"));
         for bad in [
             "plugins/",
             "plugins/..",

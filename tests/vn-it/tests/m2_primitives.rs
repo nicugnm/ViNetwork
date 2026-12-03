@@ -12,6 +12,7 @@
 //! | Criterion | Here | State |
 //! |---|---|---|
 //! | P6 replayed, expired, substituted-argument, cross-audience receipts (and IDL-invalid arguments) | the gateway mints the receipt, `auth` signs the key set, the sim forwards the receipt, the services node verifies it: the valid call runs once, every other case is refused with its rule and a `val.attest_*` / `val.idl_reject` security event | `p6_replayed_expired_substituted_and_cross_audience_receipts_are_refused_in_{one_process,the_child_layout}` |
+//! | P6 look-alike event (R0-1: another resource declares the event in its own package with this service's audience) | the hostile `test-evil` (`fixtures/evil`) forwards the receipts the gateway signs for its look-alike to the vault's `receipt=` method (open to dependents): refused `P6.event`, the vault never runs | `p6_a_look_alike_event_of_another_resource_cannot_spend_at_its_receipt_method_in_{one_process,the_child_layout}` |
 //! | P6 foreign-gateway receipt | a receipt of the session's previous gateway after the client rebinds to a restarted edge | BLOCKED: needs an edge restart with a client that rebinds (crate level: `vn-receipt --test p6_receipts`, `vn-services --test script_services`) |
 //! | P4 fenced operation | the sim acquires a lease on the player's ped (the cell manager's authority), the services node admits the fenced call; a forged epoch, a missing fence and a released lease are refused; after a re-acquire exactly one of the old and the new epoch is admitted | `p4_fenced_calls_are_admitted_only_for_the_live_epoch_in_{one_process,the_child_layout}` |
 //! | P4 split holder across two Spaces | — | BLOCKED: M2 has one Space (no Space moves before the M4 placer); crate level: `vn-services --test p4_fenced_leases` |
@@ -30,23 +31,25 @@ use std::time::Duration;
 use vn_it::process::{mock_client_binary, probe, vn_binary};
 use vn_it::server::{Launch, World, free_udp, wait_for};
 
-fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/prim")
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join(name)
 }
 
-/// `vn build <fixture> --out <out>`.
-fn build(out: &Path) {
+/// `vn build fixtures/<name> --out <out>`.
+fn build(name: &str, out: &Path) {
     let vn = vn_binary().unwrap_or_else(|e| panic!("BLOCKED: {e}"));
     let o = Command::new(&vn)
         .arg("build")
-        .arg(fixture())
+        .arg(fixture(name))
         .arg("--out")
         .arg(out)
         .output()
         .unwrap();
     assert!(
         o.status.success(),
-        "vn build fixtures/prim: {}{}",
+        "vn build fixtures/{name}: {}{}",
         String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
@@ -58,9 +61,17 @@ fn blocked(criterion: &str, missing: &str) -> ! {
 
 /// A world with the fixture, started and ready.
 fn world(children: bool) -> (tempfile::TempDir, PathBuf, World) {
+    world_with(children, false)
+}
+
+/// [`world`], with the hostile look-alike resource `test-evil` (`fixtures/evil`) next to `test-prim` if `evil`.
+fn world_with(children: bool, evil: bool) -> (tempfile::TempDir, PathBuf, World) {
     let dir = tempfile::tempdir().unwrap();
     let world = dir.path().join("w");
-    build(&world.join("resources").join("test-prim"));
+    build("prim", &world.join("resources").join("test-prim"));
+    if evil {
+        build("evil", &world.join("resources").join("test-evil"));
+    }
     let launch = if children {
         Launch::children(150)
     } else {
@@ -72,6 +83,7 @@ fn world(children: bool) -> (tempfile::TempDir, PathBuf, World) {
         .unwrap_or_else(|e| panic!("FAIL: {e}\n{}", w.tail(40)));
     let started = wait_for(Duration::from_secs(30), || {
         w.log().contains("prim started")
+            && (!evil || w.log().contains("evil started"))
             && w.log()
                 .contains("services executor at resources generation")
     });
@@ -249,6 +261,85 @@ fn p6(children: bool) {
         !log.lines()
             .any(|l| l.contains("bus.version_regression") && l.contains("0x2105")),
         "a receipt key set was sent twice at one version"
+    );
+}
+
+#[test]
+#[ignore = "needs the vn, vn-server and vn-mock-client binaries; run with --ignored"]
+fn p6_a_look_alike_event_of_another_resource_cannot_spend_at_its_receipt_method_in_one_process() {
+    lookalike(false);
+}
+
+#[test]
+#[ignore = "needs the vn, vn-server and vn-mock-client binaries; run with --ignored"]
+fn p6_a_look_alike_event_of_another_resource_cannot_spend_at_its_receipt_method_in_the_child_layout()
+ {
+    lookalike(true);
+}
+
+/// R0-1 (W6secu-3) end to end: the hostile resource `test-evil` declares, in its own package, a look-alike of
+/// `test-prim`'s deposit event attested for `test-prim`'s vault. The gateway signs receipts for it (it is a legal
+/// event of `test-evil`), and its sim forwards them to the vault's `receipt=` method, which is open to dependents and
+/// whose `receipt-bind` the arguments satisfy. The vault refuses every one (`P6.event`: the receipt's event is not
+/// the one `put` names) and never runs. Before R0-1, receipts named no declaring resource and verifiers did not check
+/// the event, so these spent.
+fn lookalike(children: bool) {
+    let (_dir, world, w) = world_with(children, true);
+    let _out = client(
+        &w,
+        &world,
+        "9",
+        "600",
+        &["150:evil steal", "270:evil steal"],
+    );
+    let done = wait_for(Duration::from_secs(30), || {
+        w.log().matches("evil p6.lookalike ").count() >= 2
+    });
+    let log = w.log();
+    let (code, _v, _orphans) = w.stop();
+    eprintln!("vn-server exit {code:?}");
+    let outcomes: Vec<String> = log
+        .lines()
+        .filter_map(|l| {
+            l.find("evil p6.lookalike ")
+                .map(|i| l[i + "evil p6.lookalike ".len()..].to_owned())
+        })
+        .collect();
+    eprintln!(
+        "look-alike outcomes: {outcomes:?} (both: {})",
+        done.is_some()
+    );
+    assert!(
+        log.contains("evil receipt present"),
+        "the gateway signed no receipt for the look-alike (it is a legal event of test-evil):\n{log}"
+    );
+    assert!(
+        !outcomes.is_empty(),
+        "the look-alike was never spent:\n{log}"
+    );
+    assert!(
+        outcomes.iter().all(|o| o.starts_with("refused")),
+        "a look-alike receipt spent at the vault: {outcomes:?}"
+    );
+    let ran = log
+        .lines()
+        .filter(|l| l.contains("vault put ") && l.contains(" ran for "))
+        .count();
+    assert_eq!(ran, 0, "the vault ran for a look-alike receipt:\n{log}");
+    let recs = security_records(&world);
+    let rules: Vec<String> = recs
+        .iter()
+        .filter(|r| {
+            r["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("val.attest"))
+        })
+        .filter_map(|r| r["rule"].as_str().map(str::to_owned))
+        .collect();
+    eprintln!("security rules: {rules:?}");
+    assert!(
+        rules.iter().any(|r| r == "P6.event"),
+        "no security event with rule P6.event: {rules:?}"
     );
 }
 

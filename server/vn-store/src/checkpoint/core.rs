@@ -10,6 +10,13 @@
 //!   `Conflict`. A zombie Cell's late write never replaces its successor's recovery point.
 //! - **Retention.** One latest batch per Cell; `Retire` drops a retired Cell's batch (the caller waits 3C after its
 //!   last Offer copy was acknowledged, ADR-0008 §D3).
+//! - **Kept batches (ADR-0003 rev 4.3 §9.2, N1-2/N1-3).** `Fence{cell, L}` (the cell manager's sweep read of the
+//!   fenced lease L) pins L: the newest batch at a lease ≤ L is **kept** when a later lease's write replaces it, until
+//!   `Close{cell, L}` (`SweepClosed`). A Cell fenced again before its first sweep closed keeps both batches. Reads by
+//!   lease ([`CheckpointCore::latest_at`]) see kept batches; `Recover` still returns the newest batch.
+//! - **Gate (ADR-0003 rev 4.2 §2.3, H6-12b).** `Fence{cell, L}` also closes writes under every lease above L until
+//!   `Open{cell, L'}` with L' > L (`CheckpointOpen`, sent with the sweep result): a fenced Cell's replacement cannot
+//!   overwrite the evidence before its sweep decided. A lease above no fence is open from its grant.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,6 +35,10 @@ pub const MAX_COMMAND_BYTES: usize = MAX_BATCH_BYTES + 1024;
 pub const MAX_STATE_BYTES: usize = 1 << 30;
 /// Most Cells per partition state `[INVENTED]`.
 pub const MAX_CELLS: usize = 1 << 20;
+/// Most fenced leases per Cell whose batches are kept at once `[INVENTED]` (rev 4.3 §9.2; a Byzantine winner that
+/// never checkpoints pins one batch per fenced lease, ≤8 MiB each, §9.9). A write that would keep one more is
+/// refused `Recovering` (fail closed: the evidence is never dropped) until the cell manager closes a lease.
+pub const MAX_KEPT_PER_CELL: usize = 8;
 
 /// A replicated store command.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +79,28 @@ pub enum StoreCommand {
         /// The encoded latest batch.
         batch: Option<BoundedBytes<MAX_BATCH_BYTES>>,
     },
+    /// The cell manager's sweep read of a fenced lease (rev 4.2 §2.3, rev 4.3 §9.2): pin `lease_epoch` (keep its
+    /// batch until `Close`) and close writes under later leases until `Open`.
+    Fence {
+        /// The Cell.
+        cell: CellId,
+        /// The fenced lease.
+        lease_epoch: LeaseEpoch,
+    },
+    /// `CheckpointOpen`: writes under `lease_epoch` (and later) are accepted again if it is above every fence.
+    Open {
+        /// The Cell.
+        cell: CellId,
+        /// The opened lease.
+        lease_epoch: LeaseEpoch,
+    },
+    /// `SweepClosed`: unpin `lease_epoch`; kept batches no pinned lease needs are dropped.
+    Close {
+        /// The Cell.
+        cell: CellId,
+        /// The closed lease.
+        lease_epoch: LeaseEpoch,
+    },
 }
 
 /// The response to a [`StoreCommand`].
@@ -106,6 +139,9 @@ pub enum StoreResponse {
     },
     /// A record command's outcome.
     Record(crate::records::RecordOutcome),
+    /// The write's lease is not open (rev 4.2 §2.3 gate), or keeping the replaced batch would exceed
+    /// [`MAX_KEPT_PER_CELL`].
+    Recovering,
 }
 
 impl Encode for StoreCommand {
@@ -146,6 +182,21 @@ impl Encode for StoreCommand {
                 writer.encode(w)?;
                 batch.encode(w)
             }
+            Self::Fence { cell, lease_epoch } => {
+                w.write_u8(6)?;
+                cell.encode(w)?;
+                lease_epoch.encode(w)
+            }
+            Self::Open { cell, lease_epoch } => {
+                w.write_u8(7)?;
+                cell.encode(w)?;
+                lease_epoch.encode(w)
+            }
+            Self::Close { cell, lease_epoch } => {
+                w.write_u8(8)?;
+                cell.encode(w)?;
+                lease_epoch.encode(w)
+            }
         }
     }
 }
@@ -171,6 +222,18 @@ impl<'de> Decode<'de> for StoreCommand {
                 writer: NodeId::decode(r)?,
                 batch: Option::decode(r)?,
             }),
+            6 => Ok(Self::Fence {
+                cell: CellId::decode(r)?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+            }),
+            7 => Ok(Self::Open {
+                cell: CellId::decode(r)?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+            }),
+            8 => Ok(Self::Close {
+                cell: CellId::decode(r)?,
+                lease_epoch: LeaseEpoch::decode(r)?,
+            }),
             _ => Err(DecodeError::InvalidValue {
                 what: "StoreCommand",
             }),
@@ -189,6 +252,9 @@ impl std::fmt::Display for StoreCommand {
             Self::Retire { cell } => write!(f, "Retire({cell})"),
             Self::Record(_) => write!(f, "Record"),
             Self::RestoreCell { cell, floor, .. } => write!(f, "RestoreCell({cell}, {floor})"),
+            Self::Fence { cell, lease_epoch } => write!(f, "Fence({cell}, {lease_epoch})"),
+            Self::Open { cell, lease_epoch } => write!(f, "Open({cell}, {lease_epoch})"),
+            Self::Close { cell, lease_epoch } => write!(f, "Close({cell}, {lease_epoch})"),
         }
     }
 }
@@ -222,6 +288,7 @@ impl Encode for StoreResponse {
                 w.write_u8(7)?;
                 w.write_u8(o.to_u8())
             }
+            Self::Recovering => w.write_u8(8),
         }
     }
 }
@@ -250,6 +317,7 @@ impl<'de> Decode<'de> for StoreResponse {
                 .ok_or(DecodeError::InvalidValue {
                     what: "RecordOutcome",
                 }),
+            8 => Ok(Self::Recovering),
             _ => Err(DecodeError::InvalidValue {
                 what: "StoreResponse",
             }),
@@ -276,6 +344,45 @@ pub struct CellCheckpoint {
     pub floor: Option<LeaseEpoch>,
     /// Latest batch.
     pub latest: Option<StoredBatch>,
+    /// Fenced leases not closed yet (rev 4.3 §9.2): the newest batch at a lease ≤ each is kept.
+    pub pinned: std::collections::BTreeSet<LeaseEpoch>,
+    /// Batches replaced by a later lease's write and kept for a pinned lease, by the batch's own lease epoch.
+    pub kept: BTreeMap<LeaseEpoch, StoredBatch>,
+    /// Writes under a lease above this are refused `Recovering` until opened (rev 4.2 §2.3, H6-12b).
+    pub gate: Option<LeaseEpoch>,
+}
+
+impl CellCheckpoint {
+    /// The newest stored batch at a lease ≤ `lease_epoch` (the latest, or a kept one).
+    pub fn latest_at(&self, lease_epoch: LeaseEpoch) -> Option<&StoredBatch> {
+        self.latest
+            .iter()
+            .chain(self.kept.values())
+            .filter(|s| s.batch.lease_epoch <= lease_epoch)
+            .max_by_key(|s| s.batch.stamp())
+    }
+
+    /// True if a pinned lease needs a batch of lease `p` once a batch of lease `newer` (> `p`) exists: some pinned
+    /// lease L with p ≤ L < newer (that batch is the newest at ≤ L).
+    fn needed(&self, p: LeaseEpoch, newer: LeaseEpoch) -> bool {
+        self.pinned.range(p..newer).next().is_some()
+    }
+
+    /// Drops kept batches no pinned lease needs any more.
+    fn prune_kept(&mut self) {
+        let leases: Vec<LeaseEpoch> = self.kept.keys().copied().collect();
+        for (i, p) in leases.iter().enumerate() {
+            // The next newer stored batch: the next kept one, else the latest.
+            let newer = leases
+                .get(i.saturating_add(1))
+                .copied()
+                .or_else(|| self.latest.as_ref().map(|s| s.batch.lease_epoch))
+                .unwrap_or(LeaseEpoch::new(u32::MAX));
+            if !self.needed(*p, newer) {
+                self.kept.remove(p);
+            }
+        }
+    }
 }
 
 /// The checkpoint state of one partition.
@@ -324,6 +431,9 @@ impl CheckpointCore {
                 {
                     return StoreResponse::Fenced { floor };
                 }
+                if slot.gate.is_some_and(|g| decoded.lease_epoch > g) {
+                    return StoreResponse::Recovering;
+                }
                 let stored = slot.latest.as_ref().map(|s| s.batch.stamp());
                 if let Some(stored) = stored
                     && decoded.stamp() <= stored
@@ -334,11 +444,23 @@ impl CheckpointCore {
                     return StoreResponse::Conflict;
                 }
                 let stamp = decoded.stamp();
-                slot.latest = Some(StoredBatch {
+                let new_lease = decoded.lease_epoch;
+                // Rev 4.3 §9.2: a batch replaced by a later lease's write is kept while a pinned lease needs it.
+                let keep = slot.latest.as_ref().and_then(|old| {
+                    let p = old.batch.lease_epoch;
+                    (p < new_lease && slot.needed(p, new_lease)).then_some(p)
+                });
+                if keep.is_some() && slot.kept.len() >= MAX_KEPT_PER_CELL {
+                    return StoreResponse::Recovering;
+                }
+                let old = slot.latest.replace(StoredBatch {
                     writer: *writer,
                     index,
                     batch: Arc::new(decoded),
                 });
+                if let (Some(p), Some(old)) = (keep, old) {
+                    slot.kept.insert(p, old);
+                }
                 StoreResponse::Ack { stamp, index }
             }
             StoreCommand::Recover { cell, lease_epoch } => {
@@ -388,11 +510,46 @@ impl CheckpointCore {
                     CellCheckpoint {
                         floor: Some(*floor),
                         latest,
+                        ..CellCheckpoint::default()
                     },
                 );
                 StoreResponse::Ok
             }
+            StoreCommand::Fence { cell, lease_epoch } => {
+                if !self.cells.contains_key(cell) && self.cells.len() >= MAX_CELLS {
+                    return StoreResponse::Conflict;
+                }
+                let slot = self.cells.entry(*cell).or_default();
+                if slot.pinned.len() >= MAX_KEPT_PER_CELL.saturating_mul(2)
+                    && !slot.pinned.contains(lease_epoch)
+                {
+                    return StoreResponse::Recovering;
+                }
+                slot.pinned.insert(*lease_epoch);
+                slot.gate = Some(slot.gate.map_or(*lease_epoch, |g| g.max(*lease_epoch)));
+                StoreResponse::Ok
+            }
+            StoreCommand::Open { cell, lease_epoch } => {
+                if let Some(slot) = self.cells.get_mut(cell)
+                    && slot.gate.is_some_and(|g| *lease_epoch > g)
+                {
+                    slot.gate = None;
+                }
+                StoreResponse::Ok
+            }
+            StoreCommand::Close { cell, lease_epoch } => {
+                if let Some(slot) = self.cells.get_mut(cell) {
+                    slot.pinned.remove(lease_epoch);
+                    slot.prune_kept();
+                }
+                StoreResponse::Ok
+            }
         }
+    }
+
+    /// The newest committed batch of `cell` at a lease ≤ `lease_epoch` (kept batches included; rev 4.3 §9.2).
+    pub fn latest_at(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<&StoredBatch> {
+        self.cells.get(&cell)?.latest_at(lease_epoch)
     }
 
     /// Raises `marks` to every id and epoch this partition holds (backup manifests, ADR-0008 §D6): lease epochs and
@@ -406,20 +563,24 @@ impl CheckpointCore {
             if let Some(f) = slot.floor {
                 marks.raise(Counter::LeaseEpoch, u64::from(f.get()));
             }
-            let Some(s) = &slot.latest else { continue };
-            let b = &s.batch;
-            marks.raise(Counter::LeaseEpoch, u64::from(b.lease_epoch.get()));
-            marks.raise(Counter::NodeId, u64::from(s.writer.get()));
-            marks.raise(Counter::NodeId, u64::from(b.writer.get()));
-            marks.raise(Counter::AuthSpaceId, b.auth_space.get());
-            for e in b.entities.iter() {
-                marks.raise(Counter::EntityIdBlock, block(e.record.id));
+            for l in slot.pinned.iter().chain(slot.gate.iter()) {
+                marks.raise(Counter::LeaseEpoch, u64::from(l.get()));
             }
-            for o in b.offer_copies.iter() {
-                marks.raise(Counter::EntityIdBlock, block(o.record.id));
-            }
-            for t in b.tombstones.iter() {
-                marks.raise(Counter::EntityIdBlock, block(t.entity));
+            for s in slot.latest.iter().chain(slot.kept.values()) {
+                let b = &s.batch;
+                marks.raise(Counter::LeaseEpoch, u64::from(b.lease_epoch.get()));
+                marks.raise(Counter::NodeId, u64::from(s.writer.get()));
+                marks.raise(Counter::NodeId, u64::from(b.writer.get()));
+                marks.raise(Counter::AuthSpaceId, b.auth_space.get());
+                for e in b.entities.iter() {
+                    marks.raise(Counter::EntityIdBlock, block(e.record.id));
+                }
+                for o in b.offer_copies.iter() {
+                    marks.raise(Counter::EntityIdBlock, block(o.record.id));
+                }
+                for t in b.tombstones.iter() {
+                    marks.raise(Counter::EntityIdBlock, block(t.entity));
+                }
             }
         }
         if let Some(s) = self.records.max_session() {
@@ -428,9 +589,30 @@ impl CheckpointCore {
     }
 }
 
-/// State format 2 adds the framework records; format 1 (checkpoints only) still decodes.
-const STATE_FORMAT: u8 = 2;
+/// State format 3 adds kept batches, pinned leases and the gate (ADR-0003 rev 4.3 §9.2, rev 4.2 §2.3); format 2 adds
+/// the framework records; formats 1 and 2 still decode.
+const STATE_FORMAT: u8 = 3;
+const STATE_FORMAT_V2: u8 = 2;
 const STATE_FORMAT_V1: u8 = 1;
+
+fn encode_stored(s: &StoredBatch, w: &mut Writer) -> Result<(), EncodeError> {
+    s.writer.encode(w)?;
+    w.write_u64(s.index)?;
+    let bytes = encode_batch(&s.batch)?;
+    w.write_bytes(&bytes, MAX_BATCH_BYTES)
+}
+
+fn decode_stored(r: &mut Reader<'_>) -> Result<StoredBatch, DecodeError> {
+    let writer = NodeId::decode(r)?;
+    let index = r.read_u64()?;
+    let bytes = r.read_bytes(MAX_BATCH_BYTES)?;
+    let batch = decode_batch(bytes)?;
+    Ok(StoredBatch {
+        writer,
+        index,
+        batch: Arc::new(batch),
+    })
+}
 
 impl Encode for CheckpointCore {
     fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
@@ -443,11 +625,18 @@ impl Encode for CheckpointCore {
                 None => w.write_u8(0)?,
                 Some(s) => {
                     w.write_u8(1)?;
-                    s.writer.encode(w)?;
-                    w.write_u64(s.index)?;
-                    let bytes = encode_batch(&s.batch)?;
-                    w.write_bytes(&bytes, MAX_BATCH_BYTES)?;
+                    encode_stored(s, w)?;
                 }
+            }
+            st.gate.encode(w)?;
+            w.write_seq_len(st.pinned.len(), MAX_KEPT_PER_CELL.saturating_mul(2))?;
+            for l in &st.pinned {
+                l.encode(w)?;
+            }
+            w.write_seq_len(st.kept.len(), MAX_KEPT_PER_CELL)?;
+            for (l, s) in &st.kept {
+                l.encode(w)?;
+                encode_stored(s, w)?;
             }
         }
         self.records.encode(w)
@@ -457,7 +646,7 @@ impl Encode for CheckpointCore {
 impl<'de> Decode<'de> for CheckpointCore {
     fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
         let format = r.read_u8()?;
-        if format != STATE_FORMAT && format != STATE_FORMAT_V1 {
+        if format != STATE_FORMAT && format != STATE_FORMAT_V2 && format != STATE_FORMAT_V1 {
             return Err(DecodeError::InvalidValue {
                 what: "CheckpointCore format",
             });
@@ -469,36 +658,46 @@ impl<'de> Decode<'de> for CheckpointCore {
             let floor = Option::<LeaseEpoch>::decode(r)?;
             let latest = match r.read_u8()? {
                 0 => None,
-                1 => {
-                    let writer = NodeId::decode(r)?;
-                    let index = r.read_u64()?;
-                    let bytes = r.read_bytes(MAX_BATCH_BYTES)?;
-                    let batch = decode_batch(bytes)?;
-                    Some(StoredBatch {
-                        writer,
-                        index,
-                        batch: Arc::new(batch),
-                    })
-                }
+                1 => Some(decode_stored(r)?),
                 _ => {
                     return Err(DecodeError::InvalidValue {
                         what: "CheckpointCore slot",
                     });
                 }
             };
-            if cells
-                .insert(cell, CellCheckpoint { floor, latest })
-                .is_some()
-            {
+            let mut slot = CellCheckpoint {
+                floor,
+                latest,
+                ..CellCheckpoint::default()
+            };
+            if format == STATE_FORMAT {
+                slot.gate = Option::<LeaseEpoch>::decode(r)?;
+                let pinned = r.read_seq_len(MAX_KEPT_PER_CELL.saturating_mul(2))?;
+                for _ in 0..pinned {
+                    slot.pinned.insert(LeaseEpoch::decode(r)?);
+                }
+                let kept = r.read_seq_len(MAX_KEPT_PER_CELL)?;
+                for _ in 0..kept {
+                    let l = LeaseEpoch::decode(r)?;
+                    let s = decode_stored(r)?;
+                    if s.batch.cell != cell || s.batch.lease_epoch != l {
+                        return Err(DecodeError::InvalidValue {
+                            what: "CheckpointCore kept batch",
+                        });
+                    }
+                    slot.kept.insert(l, s);
+                }
+            }
+            if cells.insert(cell, slot).is_some() {
                 return Err(DecodeError::InvalidValue {
                     what: "CheckpointCore duplicate cell",
                 });
             }
         }
-        let records = if format == STATE_FORMAT {
-            crate::records::FrameworkRecords::decode(r)?
-        } else {
+        let records = if format == STATE_FORMAT_V1 {
             crate::records::FrameworkRecords::default()
+        } else {
+            crate::records::FrameworkRecords::decode(r)?
         };
         Ok(Self { cells, records })
     }

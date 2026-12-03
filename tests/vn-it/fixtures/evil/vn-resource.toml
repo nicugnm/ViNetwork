@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Test fixture (tests/vn-it/tests/m2_primitives.rs, R0-1): a hostile resource next to `test-prim`. It declares its
+# own look-alike of `test-prim`'s deposit event, attested for `test-prim`'s vault, and spends the receipts it gets at
+# the vault's `receipt=` method (open to dependents). Not an example.
+
+[resource]
+name = "test-evil"
+version = "0.1.0"
+api = "0.2"
+publisher = "test"
+schema = "schema.wit"
+
+[dependencies]
+test-prim = "^0.1"
+
+[sides.sim]
+entry = "src/sim/main.luau"
+
+[sides.client]
+entry = "src/client/main.luau"

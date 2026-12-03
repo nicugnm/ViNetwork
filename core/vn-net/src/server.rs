@@ -75,12 +75,17 @@ pub struct RouteConfig {
     pub ticket_lifetime_secs: u32,
 }
 
+/// Most connect-token keys a server trial-opens with `[INVENTED]`: a fixed key (the gateway group's dev or local key)
+/// plus `auth`'s rotating accept set (current, prepared, previous; T3).
+pub const MAX_CONNECT_TOKEN_KEYS: usize = 4;
+
 /// Server configuration. Every number is an `[INVENTED]` default from ADR-0002 / contracts §5.11 unless noted.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Protocol id ([`vn_proto::PROTOCOL_ID`]).
     pub protocol_id: u64,
-    /// Connect-token keys: current first, then the overlapping previous key (T3). At most 2.
+    /// Connect-token keys, current first (T3), 1..=[`MAX_CONNECT_TOKEN_KEYS`]; replaced at run time with
+    /// [`Server::set_connect_token_keys`] as `auth` rotates.
     pub connect_token_keys: Vec<Key>,
     /// Addresses this server answers for; a token must list one (its index is the VN-E1 address index).
     pub public_addresses: Vec<SocketAddr>,
@@ -189,8 +194,8 @@ impl ServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// 1 or 2 connect-token keys are required.
-    #[error("1 or 2 connect-token keys are required")]
+    /// 1 to [`MAX_CONNECT_TOKEN_KEYS`] connect-token keys are required.
+    #[error("1 to 4 connect-token keys are required")]
     Keys,
     /// At least one public address is required.
     #[error("at least one public address is required")]
@@ -476,7 +481,9 @@ impl Server {
     /// A server started at `now`, whose wall clock reads `unix_now_secs` (the restart rule's anchor; token expiry is
     /// checked against `cfg.wall_clock` at every request, [`crate::wallclock`]).
     pub fn new(cfg: ServerConfig, now: Instant, unix_now_secs: u64) -> Result<Self, ConfigError> {
-        if cfg.connect_token_keys.is_empty() || cfg.connect_token_keys.len() > 2 {
+        if cfg.connect_token_keys.is_empty()
+            || cfg.connect_token_keys.len() > MAX_CONNECT_TOKEN_KEYS
+        {
             return Err(ConfigError::Keys);
         }
         if cfg.public_addresses.is_empty() {
@@ -537,6 +544,18 @@ impl Server {
             wall_clock_steps: self.clock.steps(),
             ..self.stats
         }
+    }
+
+    /// Replaces the connect-token keys new connection requests are opened with (T3 rotation at run time: the
+    /// gateway takes `auth`'s accept set whenever it changes). Connected clients and handshakes already past the
+    /// request are unaffected; a token sealed under a key no longer in the set is refused from now on. Refused
+    /// (keys unchanged) unless 1..=[`MAX_CONNECT_TOKEN_KEYS`] keys are given.
+    pub fn set_connect_token_keys(&mut self, keys: Vec<Key>) -> Result<(), ConfigError> {
+        if keys.is_empty() || keys.len() > MAX_CONNECT_TOKEN_KEYS {
+            return Err(ConfigError::Keys);
+        }
+        self.cfg.connect_token_keys = keys;
+        Ok(())
     }
 
     /// The wall-clock source token expiry is checked against ([`ServerConfig::wall_clock`] resolved at start).

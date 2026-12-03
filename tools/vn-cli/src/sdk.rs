@@ -143,7 +143,7 @@ mod tests {
     fn this_checkout_is_an_sdk() {
         let sdk = Sdk::locate(None).unwrap();
         assert!(sdk.api_dir().join("api.lock.json").is_file());
-        assert_eq!(sdk.api_version().unwrap().to_string(), "0.1");
+        assert_eq!(sdk.api_version().unwrap().to_string(), "0.2");
         let pinned = sdk.pinned_tsc().unwrap();
         assert_eq!(pinned.lualib.len(), 64);
         assert!(Sdk::locate(Some(Path::new("/nonexistent"))).is_err());

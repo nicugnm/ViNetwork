@@ -113,8 +113,8 @@ pub use identity::{
     ProviderRegistry,
 };
 pub use join::{
-    BindGrant, Denial, JoinConfig, JoinDeps, JoinGrant, JoinOutcome, JoinRequest, JoinService,
-    ResumeDenial, ResumeGrant, ResumeOutcome, ResumeRequest, TickReport,
+    BindGrant, Denial, JoinConfig, JoinDeps, JoinGrant, JoinOutcome, JoinRequest, JoinRevision,
+    JoinService, JoinState, ResumeDenial, ResumeGrant, ResumeOutcome, ResumeRequest, TickReport,
 };
 pub use oidc::{
     FetchedJwks, HttpsFetcher, JwksCachePolicy, JwksLocation, JwksSource, JwsAlg, OidcConfig,

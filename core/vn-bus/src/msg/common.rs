@@ -189,10 +189,25 @@ wire_struct! {
     }
 }
 
+/// Longest receipt event type: the event's schema id `<ns>:<name>/<interface>.<record>` (receipt v2, ADR-0006
+/// revision 4.3, `[INVENTED]`).
+pub const RECEIPT_EVENT_TYPE_MAX: usize = 160;
+/// Longest receipt audience (`plugin:<p>/<svc>`, `service:<resource>/<service>` or `https://<host>`).
+pub const RECEIPT_AUDIENCE_MAX: usize = 128;
+/// Longest attested event record a receipt digests and a spending call carries (ADR-0006 revision 4.3: `@vn attest`
+/// events are ≤512 B, `[INVENTED]`; was 768).
+pub const RECEIPT_RECORD_MAX: usize = 512;
+/// The domain separator of the receipt signing input (receipt v2; no version-1 reader remains: the B1 clean break of
+/// contracts revision 4.4).
+pub const RECEIPT_DOMAIN: &[u8] = b"vn-bus/receipt/v2\0";
+
 wire_struct! {
-    /// A gateway receipt (P6, ADR-0002 §D3): signed by the session's bound gateway with its own Ed25519 receipt key.
-    /// Verification (key set, audience, expiry, single use, bound arguments) is the callee's job; the bus only checks
-    /// that a receipt relayed by a gateway names that gateway and a session bound to it.
+    /// A gateway receipt, version 2 (P6, ADR-0002 §D3, ADR-0006 revision 4.3): signed by the session's bound gateway
+    /// with its own Ed25519 receipt key over every field but `sig` ([`Receipt::signing_input`]). Version 2 adds the
+    /// **declaring resource**: the resource under which the gateway's event registry found the event (its routing
+    /// key, never parsed from the id), which every verifier checks against the package of `event_type` (W6secu-3).
+    /// Verification (key set, resource, audience, event, expiry, single use, bound arguments) is the callee's job;
+    /// the bus only checks that a receipt relayed by a gateway names that gateway and a session bound to it.
     pub struct Receipt {
         /// World.
         pub world: WorldId,
@@ -202,13 +217,15 @@ wire_struct! {
         pub session: SessionId,
         /// Player.
         pub player: PlayerId,
-        /// Event type.
-        pub event_type: BoundedString<64>,
-        /// Audience (`plugin:<p>/<svc>` or `https://<host>`).
-        pub audience: BoundedString<128>,
+        /// The declaring resource: the gateway registry's key for the event (receipt v2).
+        pub resource: ResourceId,
+        /// Event type: the event's schema id `<ns>:<name>/<interface>.<record>` (≤160 B).
+        pub event_type: BoundedString<RECEIPT_EVENT_TYPE_MAX>,
+        /// Audience (`plugin:<p>/<svc>`, `service:<resource>/<service>` or `https://<host>`).
+        pub audience: BoundedString<RECEIPT_AUDIENCE_MAX>,
         /// SHA-256 of the attested payload.
         pub payload_digest: Digest32,
-        /// Gateway counter per session.
+        /// The signing gateway's counter (one per gateway, never repeated).
         pub attest_seq: u64,
         /// Tick of issue.
         pub tick: Tick,
@@ -220,14 +237,15 @@ wire_struct! {
 }
 
 impl Receipt {
-    /// The bytes the gateway signs: every field except `sig`, domain-separated.
+    /// The bytes the gateway signs: [`RECEIPT_DOMAIN`] ‖ every field except `sig`, in wire order.
     pub fn signing_input(&self) -> Result<Vec<u8>, EncodeError> {
-        let mut w = Writer::new(512);
-        w.write_raw(b"vn-bus/receipt/v1\0")?;
+        let mut w = Writer::new(640);
+        w.write_raw(RECEIPT_DOMAIN)?;
         self.world.encode(&mut w)?;
         self.gateway.encode(&mut w)?;
         self.session.encode(&mut w)?;
         self.player.encode(&mut w)?;
+        self.resource.encode(&mut w)?;
         self.event_type.encode(&mut w)?;
         self.audience.encode(&mut w)?;
         self.payload_digest.encode(&mut w)?;

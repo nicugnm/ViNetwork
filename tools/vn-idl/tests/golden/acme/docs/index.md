@@ -3,7 +3,7 @@
 
 # ViNetwork API reference
 
-Version train `0.1.1` (ADR-0006 §4). Generated from the WIT sources; one page per interface.
+Version train `0.2.0` (ADR-0006 §4). Generated from the WIT sources; one page per interface.
 
 Capabilities marked *grant* need a manifest request and an operator grant; *baseline* interfaces are available on their sides. *server-only* interfaces never reach the client world (G2).
 

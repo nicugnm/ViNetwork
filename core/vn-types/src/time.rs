@@ -770,10 +770,17 @@ impl ClusterClock {
         })
     }
     /// Raises the horizon to `horizon` (ADR-0012 D5: the reference's committed clock mark). Never lowers it; returns
-    /// true if it rose. A horizon of zero (a reference that knows none) is ignored.
+    /// true if it rose.
+    ///
+    /// Zero and [`Tick::MAX`] say "the reference knows no horizon" (`Tick::MAX` is what a version-1 `HeartbeatAck`
+    /// decodes to, and this clock's own "none known yet") and are ignored: "none known" never replaces a known
+    /// horizon, so it can never lift the clamp (ADR-0012 F1, W6code-23).
     pub fn observe_horizon(&self, horizon: Tick) -> bool {
+        if horizon == Tick::ZERO || horizon == Tick::MAX {
+            return false;
+        }
         self.with(|s| {
-            if horizon == Tick::ZERO || (s.horizon != Tick::MAX && horizon <= s.horizon) {
+            if s.horizon != Tick::MAX && horizon <= s.horizon {
                 return false;
             }
             s.horizon = horizon;
@@ -1107,6 +1114,37 @@ mod tests {
             c.tick_at(past),
             Tick::from_elapsed(Duration::from_secs(109))
         );
+    }
+
+    /// W6code-23 (ADR-0012 F1): "no horizon known" never lowers a known horizon. A version-1 `HeartbeatAck` decodes
+    /// its horizon as `Tick::MAX` (none known); before the fix that value replaced the known horizon, which lifted
+    /// the clamp: a HELD clock was released and read ticks at and beyond the committed mark.
+    #[test]
+    fn no_horizon_known_never_replaces_a_known_horizon() {
+        let i0 = Instant::now();
+        let c = ClusterClock::new(Timeline::new(i0, Duration::from_secs(100)));
+        let horizon = Tick::from_elapsed(Duration::from_secs(105));
+        assert!(c.observe_horizon(horizon));
+        let past = i0 + Duration::from_secs(9);
+        assert!(c.held_at(past));
+        // A v1 answer ("none known") arrives: nothing changes, the clock stays HELD below the horizon.
+        c.observe_horizon(Tick::MAX);
+        assert_eq!(c.horizon(), Some(horizon), "a known horizon was replaced");
+        assert!(c.held_at(past));
+        assert!(!c.observe_horizon(Tick::MAX), "\"none known\" is no rise");
+        assert_eq!(c.tick_at(past).get(), horizon.get() - 1);
+        let next = c.start_of(horizon);
+        assert!(
+            next <= Instant::now() + HELD_RECHECK,
+            "the horizon tick never starts"
+        );
+        // A real, higher mark still releases it.
+        assert!(c.observe_horizon(Tick::from_elapsed(Duration::from_secs(200))));
+        assert!(!c.held_at(past));
+        // Before any horizon is known, "none known" leaves it unknown.
+        let fresh = ClusterClock::new(Timeline::new(i0, Duration::from_secs(100)));
+        assert!(!fresh.observe_horizon(Tick::MAX));
+        assert_eq!(fresh.horizon(), None);
     }
 
     /// ADR-0012 F4 (test S4): an instant source that runs back 1 s, or a re-base backwards, never gives any reader a

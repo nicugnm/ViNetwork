@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e697909c1268a1a6a5a81f02479a48795fc98a7e8c98fafe23fbea10a1e38b31 # shrinks to seed = 2141106825688608726, workers = 4, entities = 39, speed = 18.514225, world = World { nx: 2, ny: 1, edge: 128.0, cell: 64.0 }, plan = [CrashRestart { at: 1285, after: 295 }, Crash { at: 1045 }, KillTarget { at: 932, frac: 0.700291252963292 }, KillTarget { at: 399, frac: 0.8843356944244539 }]

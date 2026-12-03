@@ -30,9 +30,17 @@
 //! - **Admissions and views are reads** ([`LeaseAuthority::admit`], [`LeaseAuthority::view`]). They see only
 //!   committed grants; a grant whose journal write is still in flight is not visible yet (its linearization point is
 //!   the journal commit).
-//! - **Grants, releases and Space moves are journaled first** ([`LeaseAuthority::take_journal`], then
+//! - **Grants, releases, expiries and Space moves are journaled first** ([`LeaseAuthority::take_journal`], then
 //!   [`LeaseAuthority::journaled`]). While a key has a write in flight its further mutations wait in a bounded queue
 //!   (one non-reentrant activation per key). Renewals are not journaled (contracts §5.4 "never renewals").
+//! - **Expiry is a journaled end, like a release (W6code-12).** Once a lease's deadline passes, the authority
+//!   journals an `Expired` record at the first operation that touches the key (or at the next [`LeaseAuthority::
+//!   tick`]); its linearization point is that record's commit. Between the deadline and the commit the lease is
+//!   neither admitted nor reported ended: admissions, views and holder checks answer `Unavailable` (retry), and
+//!   mutations of the key wait behind the write. So nothing ever observes an ended lease that a reload could bring
+//!   back: a reload replays the `Expired` record (cooldown included), and a lease whose expiry never committed was
+//!   never reported ended. [`compact`] drops expired keys whose cooldown is over, as it does released ones, so the
+//!   journal is bounded by the live and cooling keys.
 //!
 //! ## Time
 //!
@@ -45,7 +53,8 @@
 //! ## `[INVENTED]` values
 //! 2^21 grants per partition incarnation, 1,024 live leases per resource (the `quota` error), 64 queued mutations per
 //! key, a 20,000-entry dedupe table per resource kept 24 h (each with its own eviction watermark, ADR-0008 §D7), an
-//! attachment group of ≤64 entities, the journal record layout and the authority service name `vn.leases/authority`.
+//! attachment group of ≤64 entities, the journal record layout, at most 1,024 expiries journaled per upkeep pass and
+//! the authority service name `vn.leases/authority`.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -71,6 +80,9 @@ pub const MAX_WAITING_PER_KEY: usize = 64;
 pub const MAX_TTL: Duration = Duration::from_secs(86_400);
 /// Longest cooldown (WIT `range=0..604800` s).
 pub const MAX_COOLDOWN: Duration = Duration::from_secs(604_800);
+/// Expiries one [`LeaseAuthority::tick`] journals at most (`[INVENTED]`; the rest follow at the next pass, and any
+/// operation on an expired key journals its expiry at once).
+pub const MAX_EXPIRIES_PER_TICK: usize = 1024;
 
 /// A call id of a mutation (the caller's CallId, stable across retries, P3).
 pub type CallId = [u8; 16];
@@ -234,7 +246,8 @@ pub enum Admission {
     NotMember,
     /// The actor is a member but not in the active Space (the other half of a split holder, or a stale copy).
     WrongSpace,
-    /// This authority does not serve the key's partition.
+    /// This authority does not serve the key's partition, or the lease's deadline passed and its expiry is not
+    /// journaled yet (retry: it answers `Stale` once the expiry commits).
     Unavailable,
 }
 
@@ -320,6 +333,16 @@ pub enum JournalRecord {
         /// New active Space.
         to: SpaceRef,
     },
+    /// The lease at `epoch` expired (its deadline passed unrenewed); the cooldown starts at `at_world_ms`
+    /// (W6code-12: expiry is journaled like a release, so a reload never brings an expired lease back).
+    Expired {
+        /// Key.
+        key: ScopedKey,
+        /// Epoch.
+        epoch: FenceEpoch,
+        /// World time of the deadline (tick-derived ms).
+        at_world_ms: u64,
+    },
 }
 
 /// Largest encoded journal record.
@@ -331,7 +354,21 @@ impl JournalRecord {
         match self {
             JournalRecord::Granted { key, .. }
             | JournalRecord::Released { key, .. }
-            | JournalRecord::Moved { key, .. } => key,
+            | JournalRecord::Moved { key, .. }
+            | JournalRecord::Expired { key, .. } => key,
+        }
+    }
+
+    /// The end of a lease (release or expiry): its epoch and world time, from which the cooldown runs.
+    fn end(&self) -> Option<(FenceEpoch, u64)> {
+        match self {
+            JournalRecord::Released {
+                epoch, at_world_ms, ..
+            }
+            | JournalRecord::Expired {
+                epoch, at_world_ms, ..
+            } => Some((*epoch, *at_world_ms)),
+            JournalRecord::Granted { .. } | JournalRecord::Moved { .. } => None,
         }
     }
 
@@ -452,6 +489,16 @@ impl Encode for JournalRecord {
                 epoch.encode(w)?;
                 to.encode(w)
             }
+            JournalRecord::Expired {
+                key,
+                epoch,
+                at_world_ms,
+            } => {
+                w.write_u8(3)?;
+                encode_key(key, w)?;
+                epoch.encode(w)?;
+                w.write_u64(*at_world_ms)
+            }
         }
     }
 }
@@ -479,6 +526,11 @@ impl<'de> Decode<'de> for JournalRecord {
                 epoch: FenceEpoch::decode(r)?,
                 to: SpaceRef::decode(r)?,
             },
+            3 => JournalRecord::Expired {
+                key: decode_key(r)?,
+                epoch: FenceEpoch::decode(r)?,
+                at_world_ms: r.read_u64()?,
+            },
             _ => {
                 return Err(DecodeError::InvalidValue {
                     what: "fence journal record",
@@ -488,47 +540,87 @@ impl<'de> Decode<'de> for JournalRecord {
     }
 }
 
-/// Keeps what a reload needs: the latest grant of each key and the release or moves that follow it; drops keys
-/// whose release and cooldown ended before `now_world_ms`. The embedder may compact its log with it.
+/// Keeps what a reload needs, in log order (a subsequence of `records` that rebuilds the same state): per key its
+/// latest grant and, after it, either the end of that grant (release or expiry: the cooldown runs from it) or, while
+/// it is live, its last Space move. A key whose lease ended (released **or expired**, W6code-12) and whose cooldown
+/// is over before `now_world_ms` is dropped entirely, so the journal holds only live and cooling keys. The embedder
+/// may compact its log with it.
 pub fn compact(records: &[JournalRecord], now_world_ms: u64) -> Vec<JournalRecord> {
-    let mut last_grant: HashMap<&ScopedKey, usize> = HashMap::new();
+    /// What a reload needs of one key: its latest grant, that grant's last move and its end.
+    struct Last {
+        grant: usize,
+        epoch: FenceEpoch,
+        cooldown_ms: u64,
+        moved: Option<usize>,
+        end: Option<(usize, u64)>,
+    }
+    let mut last: HashMap<&ScopedKey, Last> = HashMap::new();
     for (i, r) in records.iter().enumerate() {
-        if let JournalRecord::Granted { key, .. } = r {
-            last_grant.insert(key, i);
+        match r {
+            JournalRecord::Granted {
+                key,
+                epoch,
+                cooldown_ms,
+                ..
+            } => {
+                last.insert(
+                    key,
+                    Last {
+                        grant: i,
+                        epoch: *epoch,
+                        cooldown_ms: *cooldown_ms,
+                        moved: None,
+                        end: None,
+                    },
+                );
+            }
+            JournalRecord::Moved { key, epoch, .. } => {
+                // A reload applies a move only to the live grant of its epoch; the last one decides the Space.
+                if let Some(l) = last.get_mut(key)
+                    && l.epoch == *epoch
+                    && l.end.is_none()
+                {
+                    l.moved = Some(i);
+                }
+            }
+            JournalRecord::Released { .. } | JournalRecord::Expired { .. } => {
+                // A reload ends the grant at its first end record of the same epoch (later ones change nothing).
+                if let (Some(l), Some((epoch, at))) = (last.get_mut(r.key()), r.end())
+                    && l.epoch == epoch
+                    && l.end.is_none()
+                {
+                    l.end = Some((i, at));
+                }
+            }
         }
     }
-    let mut out = Vec::new();
-    for (i, r) in records.iter().enumerate() {
-        let Some(&g) = last_grant.get(r.key()) else {
-            continue;
-        };
-        if i < g {
-            continue;
-        }
-        out.push(r.clone());
-    }
-    // Drop keys released long enough ago that their cooldown is over.
-    let mut ended: BTreeSet<ScopedKey> = BTreeSet::new();
-    let mut cooldowns: HashMap<&ScopedKey, u64> = HashMap::new();
-    for r in records {
-        if let JournalRecord::Granted {
-            key, cooldown_ms, ..
-        } = r
-        {
-            cooldowns.insert(key, *cooldown_ms);
-        }
-    }
-    for r in &out {
-        if let JournalRecord::Released {
-            key, at_world_ms, ..
-        } = r
-            && at_world_ms.saturating_add(cooldowns.get(key).copied().unwrap_or(0)) < now_world_ms
-        {
-            ended.insert(key.clone());
+    let mut keep = vec![false; records.len()];
+    for l in last.values() {
+        match l.end {
+            // Ended and cooled down: nothing of the key is needed.
+            Some((_, at)) if at.saturating_add(l.cooldown_ms) < now_world_ms => {}
+            Some((end, _)) => {
+                for i in [l.grant, end] {
+                    if let Some(k) = keep.get_mut(i) {
+                        *k = true;
+                    }
+                }
+            }
+            None => {
+                for i in std::iter::once(l.grant).chain(l.moved) {
+                    if let Some(k) = keep.get_mut(i) {
+                        *k = true;
+                    }
+                }
+            }
         }
     }
-    out.retain(|r| !ended.contains(r.key()));
-    out
+    records
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(r, _)| r.clone())
+        .collect()
 }
 
 /// A journal write the embedder must make durable before calling [`LeaseAuthority::journaled`].
@@ -619,6 +711,8 @@ pub struct AuthorityStats {
     pub dedupe_hits: u64,
     /// Journal writes refused by the log (the partition moved on).
     pub journal_refused: u64,
+    /// Expiries committed to the journal (W6code-12).
+    pub expiries: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -665,6 +759,13 @@ enum Pending {
         epoch: FenceEpoch,
         to: SpaceRef,
     },
+    /// The journaled end of a lease whose deadline passed (W6code-12).
+    Expire {
+        key: ScopedKey,
+        epoch: FenceEpoch,
+        at_world_ms: u64,
+        cooldown: Duration,
+    },
 }
 
 impl Pending {
@@ -672,9 +773,17 @@ impl Pending {
         match self {
             Pending::Grant { key, .. }
             | Pending::Release { key, .. }
-            | Pending::Move { key, .. } => key,
+            | Pending::Move { key, .. }
+            | Pending::Expire { key, .. } => key,
         }
     }
+}
+
+/// The monotonic instant a cooldown that runs until world time `end_world_ms` ends, seen from `now`.
+fn cooldown_end(now: Now, end_world_ms: u64) -> Option<Instant> {
+    now.mono.checked_add(Duration::from_millis(
+        end_world_ms.saturating_sub(now.world_ms),
+    ))
 }
 
 /// The authority.
@@ -828,7 +937,11 @@ impl LeaseAuthority {
                     };
                     self.install(&key, grant);
                 }
+                // A release or an expiry ends the grant; the cooldown runs from its journaled world time.
                 JournalRecord::Released {
+                    epoch, at_world_ms, ..
+                }
+                | JournalRecord::Expired {
                     epoch, at_world_ms, ..
                 } => {
                     let cooldown = self
@@ -840,9 +953,8 @@ impl LeaseAuthority {
                     if let Some(cooldown) = cooldown {
                         self.uninstall(&key);
                         let end = at_world_ms.saturating_add(dur_ms(cooldown));
-                        let left = Duration::from_millis(end.saturating_sub(now.world_ms));
                         let st = self.keys.entry(key).or_default();
-                        st.cooldown_until = now.mono.checked_add(left);
+                        st.cooldown_until = cooldown_end(now, end);
                     }
                 }
                 JournalRecord::Moved { epoch, to, .. } => {
@@ -898,6 +1010,60 @@ impl LeaseAuthority {
         self.journal_out.retain(|w| w.partition != p);
     }
 
+    /// Journals the end of `key`'s lease if its deadline passed at `now` and the key has no write in flight
+    /// (W6code-12: expiry is journaled like a release; the cooldown starts at the deadline). Returns true if the
+    /// write was queued (the key is busy until it is acknowledged). Until then the expired grant stays installed:
+    /// admissions, views and holder checks answer `Unavailable`, and mutations of the key wait behind the write.
+    fn begin_expiry(&mut self, key: &ScopedKey, now: Now) -> bool {
+        let p = self.partition_of(key);
+        if !self.parts.contains_key(&p) {
+            return false;
+        }
+        let Some(st) = self.keys.get(key) else {
+            return false;
+        };
+        if st.busy.is_some() {
+            return false;
+        }
+        let Some((epoch, cooldown, expires)) = st
+            .current
+            .as_ref()
+            .filter(|g| now.mono >= g.expires)
+            .map(|g| (g.epoch, g.cooldown, g.expires))
+        else {
+            return false;
+        };
+        // The deadline on the world timeline: `now` minus how long ago it passed.
+        let late = dur_ms(now.mono.saturating_duration_since(expires));
+        let at_world_ms = now.world_ms.saturating_sub(late);
+        let ticket = self.ticket();
+        let record = JournalRecord::Expired {
+            key: key.clone(),
+            epoch,
+            at_world_ms,
+        };
+        self.write(
+            p,
+            ticket,
+            record,
+            Pending::Expire {
+                key: key.clone(),
+                epoch,
+                at_world_ms,
+                cooldown,
+            },
+        );
+        true
+    }
+
+    /// Journals the expiry of `key`'s lease now if its deadline passed (see [`Self::admit`]). An embedder that answers
+    /// synchronously (the in-process [`crate::fence_host::LocalAuthority`]) calls it, flushes the journal, then reads,
+    /// so a read after the deadline sees the committed end instead of `Unavailable`. Returns true if a write was
+    /// queued.
+    pub fn expire_now(&mut self, key: &ScopedKey, now: Now) -> bool {
+        self.begin_expiry(key, now)
+    }
+
     fn install(&mut self, key: &ScopedKey, grant: Grant) {
         self.uninstall(key);
         for m in grant.holder.members() {
@@ -918,22 +1084,6 @@ impl LeaseAuthority {
                 if set.is_empty() {
                     self.by_member.remove(m);
                 }
-            }
-        }
-    }
-
-    /// Ends `key`'s lease if it expired at `now` (cooldown follows expiry).
-    fn expire(&mut self, key: &ScopedKey, now: Instant) {
-        let expired = self
-            .keys
-            .get(key)
-            .and_then(|k| k.current.as_ref())
-            .filter(|g| now >= g.expires)
-            .map(|g| (g.expires, g.cooldown));
-        if let Some((at, cooldown)) = expired {
-            self.uninstall(key);
-            if let Some(st) = self.keys.get_mut(key) {
-                st.cooldown_until = at.checked_add(cooldown);
             }
         }
     }
@@ -1036,7 +1186,14 @@ impl LeaseAuthority {
     }
 
     fn process(&mut self, m: Mutation, p: PartitionId, ticket: u64, now: Now) -> Option<Answer> {
-        self.expire(&m.key, now.mono);
+        if self.begin_expiry(&m.key, now) {
+            // The lease's deadline passed: its expiry is journaled first, and this mutation is decided after it
+            // commits (at the head of the key's queue, so the order of the key's mutations is kept).
+            if let Some(st) = self.keys.get_mut(&m.key) {
+                st.waiting.push_front((m, now.mono, now.world_ms));
+            }
+            return None;
+        }
         let Mutation {
             call,
             key,
@@ -1235,6 +1392,27 @@ impl LeaseAuthority {
                     g.active_space = to;
                 }
             }
+            Pending::Expire {
+                key,
+                epoch,
+                at_world_ms,
+                cooldown,
+            } => {
+                // The linearization point of the expiry: from here the lease is ended, as a reload sees it.
+                let still = self
+                    .keys
+                    .get(&key)
+                    .and_then(|k| k.current.as_ref())
+                    .is_some_and(|g| g.epoch == epoch);
+                if still {
+                    self.uninstall(&key);
+                    let end = at_world_ms.saturating_add(dur_ms(cooldown));
+                    if let Some(st) = self.keys.get_mut(&key) {
+                        st.cooldown_until = cooldown_end(now, end);
+                    }
+                    self.stats.expiries = self.stats.expiries.saturating_add(1);
+                }
+            }
         }
         self.drain_waiting(&key, now);
     }
@@ -1277,8 +1455,13 @@ impl LeaseAuthority {
         let Some(g) = self.keys.get(key).and_then(|k| k.current.as_ref()) else {
             return Admission::Stale;
         };
-        if g.epoch != epoch || now >= g.expires {
+        if g.epoch != epoch {
             return Admission::Stale;
+        }
+        if now >= g.expires {
+            // Past its deadline, its expiry not journaled yet (W6code-12): never admitted, but not reported ended
+            // either until the end is durable (a reload would bring back a lease whose expiry never committed).
+            return Admission::Unavailable;
         }
         if !g.holder.contains(actor.entity) {
             return Admission::NotMember;
@@ -1292,8 +1475,14 @@ impl LeaseAuthority {
     /// The admission check of a fenced operation (the linearization point): `lease` is current and not expired, the
     /// actor is a member of the holder and in the active Space. Requested by the receiving host for its TD5-bound
     /// actor.
+    ///
+    /// A lease whose deadline passed answers [`Admission::Unavailable`] until its expiry is journaled (this call
+    /// queues that write if the key has none in flight; the embedder flushes [`Self::take_journal`]), then
+    /// [`Admission::Stale`].
     pub fn admit(&mut self, lease: &FencedLease, actor: &Actor, now: Now) -> Admission {
-        let a = self.fenced(&ScopedKey::of(lease), lease.epoch, actor, now.mono);
+        let key = ScopedKey::of(lease);
+        self.begin_expiry(&key, now);
+        let a = self.fenced(&key, lease.epoch, actor, now.mono);
         if a.admitted() {
             self.stats.admitted = self.stats.admitted.saturating_add(1);
         } else {
@@ -1302,22 +1491,24 @@ impl LeaseAuthority {
         a
     }
 
-    /// `leases.view(key)`: the current grant (a linearizable read of committed state).
+    /// `leases.view(key)`: the current grant (a linearizable read of committed state). `Err(Unavailable)` for a lease
+    /// past its deadline whose expiry is not journaled yet (see [`Self::admit`]; [`Self::expire_now`] queues it).
     pub fn view(&self, key: &ScopedKey, now: Now) -> Result<Option<View>, Answer> {
         if !self.parts.contains_key(&self.partition_of(key)) {
             return Err(Answer::Unavailable);
         }
-        Ok(self
-            .keys
-            .get(key)
-            .and_then(|k| k.current.as_ref())
-            .filter(|g| now.mono < g.expires)
-            .map(|g| View {
-                lease: lease_of(key, g.epoch),
-                active_space: g.active_space,
-                expires_in: g.expires.saturating_duration_since(now.mono),
-                holder: g.holder.clone(),
-            }))
+        let Some(g) = self.keys.get(key).and_then(|k| k.current.as_ref()) else {
+            return Ok(None);
+        };
+        if now.mono >= g.expires {
+            return Err(Answer::Unavailable);
+        }
+        Ok(Some(View {
+            lease: lease_of(key, g.epoch),
+            active_space: g.active_space,
+            expires_in: g.expires.saturating_duration_since(now.mono),
+            holder: g.holder.clone(),
+        }))
     }
 
     /// The placer moved `entities` to `to`. Every live lease whose **whole** holder component is in `entities` moves
@@ -1333,11 +1524,13 @@ impl LeaseAuthority {
             }
         }
         for key in keys {
-            self.expire(&key, now.mono);
+            self.begin_expiry(&key, now);
+            // A lease past its deadline is ending (its expiry journaled or about to be): it does not move.
             let Some((epoch, all_moved, same)) = self
                 .keys
                 .get(&key)
                 .and_then(|k| k.current.as_ref())
+                .filter(|g| now.mono < g.expires)
                 .map(|g| {
                     (
                         g.epoch,
@@ -1388,7 +1581,8 @@ impl LeaseAuthority {
     /// anchored on `entity` has an active Space other than `space`. Leases that only list the entity as a scene member
     /// or a non-anchor attachment member are ignored (see [`HolderCheck`]). `Unavailable` while the authority does
     /// not serve every partition: an entity's leases may live in any partition, so a partial view could miss the
-    /// lease that makes this copy stale.
+    /// lease that makes this copy stale. `Unavailable` also while an anchored lease is past its deadline and its
+    /// expiry is not journaled yet (it is neither live nor ended until then; this call queues the write).
     pub fn holder_check(&mut self, entity: EntityId, space: SpaceRef, now: Now) -> HolderCheck {
         if !self.serves_all_partitions() {
             return HolderCheck::Unavailable;
@@ -1400,12 +1594,17 @@ impl LeaseAuthority {
             .unwrap_or_default();
         let mut live = Vec::new();
         let mut stale = Vec::new();
+        let mut ending = false;
         for key in keys {
-            self.expire(&key, now.mono);
+            self.begin_expiry(&key, now);
             if let Some(g) = self.keys.get(&key).and_then(|k| k.current.as_ref()) {
                 let anchored =
                     matches!(&g.holder, Holder::Entity { anchor, .. } if *anchor == entity);
                 if !anchored {
+                    continue;
+                }
+                if now.mono >= g.expires {
+                    ending = true;
                     continue;
                 }
                 let lease = lease_of(&key, g.epoch);
@@ -1418,6 +1617,9 @@ impl LeaseAuthority {
         }
         if !stale.is_empty() {
             HolderCheck::Stale(stale)
+        } else if ending {
+            // Fail closed: re-checked once the expiry is journaled.
+            HolderCheck::Unavailable
         } else if !live.is_empty() {
             HolderCheck::Live(live)
         } else {
@@ -1425,11 +1627,20 @@ impl LeaseAuthority {
         }
     }
 
-    /// Periodic upkeep: ends expired leases (starting their cooldown), forgets idle keys and old dedupe entries.
+    /// Periodic upkeep: journals the expiry of leases whose deadline passed (at most [`MAX_EXPIRIES_PER_TICK`] per
+    /// pass; the cooldown starts when each commits), forgets idle keys and old dedupe entries.
     pub fn tick(&mut self, now: Now) {
-        let keys: Vec<ScopedKey> = self.keys.keys().cloned().collect();
-        for k in &keys {
-            self.expire(k, now.mono);
+        let expired: Vec<ScopedKey> = self
+            .keys
+            .iter()
+            .filter(|(_, s)| {
+                s.busy.is_none() && s.current.as_ref().is_some_and(|g| now.mono >= g.expires)
+            })
+            .map(|(k, _)| k.clone())
+            .take(MAX_EXPIRIES_PER_TICK)
+            .collect();
+        for k in &expired {
+            self.begin_expiry(k, now);
         }
         self.keys.retain(|_, s| {
             s.current.is_some()
@@ -1501,9 +1712,14 @@ mod tests {
                 at_world_ms: 80,
             },
             JournalRecord::Moved {
-                key,
+                key: key.clone(),
                 epoch: FenceEpoch::new(9),
                 to: SpaceRef::BASE,
+            },
+            JournalRecord::Expired {
+                key,
+                epoch: FenceEpoch::new(9),
+                at_world_ms: 1077,
             },
         ];
         for r in recs {

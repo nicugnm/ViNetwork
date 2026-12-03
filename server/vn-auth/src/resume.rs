@@ -178,6 +178,31 @@ impl ResumeTicketKeys {
         })
     }
 
+    /// A ring restored from `state` (an `auth` restart within one world boot, W6code-7: tickets issued before the
+    /// restart still open).
+    pub fn with_ring_state(
+        world: WorldId,
+        policy: RotationPolicy,
+        lifetime: Duration,
+        state: &crate::keys::RingState,
+    ) -> Self {
+        Self {
+            world,
+            ring: KeyRing::from_state(policy, state),
+            lifetime: lifetime.min(MAX_TICKET_LIFETIME),
+        }
+    }
+
+    /// The ring's state (see [`KeyRing::export_state`]).
+    pub fn export_state(&self) -> crate::keys::RingState {
+        self.ring.export_state()
+    }
+
+    /// The ring's generations (changes on every rotation step).
+    pub fn generations(&self) -> (KeyGeneration, Option<KeyGeneration>, Option<KeyGeneration>) {
+        self.ring.generations()
+    }
+
     /// Ticket lifetime.
     pub const fn lifetime(&self) -> Duration {
         self.lifetime

@@ -1180,11 +1180,13 @@ impl Gateway {
         // delivered, without a receipt (runtime-architect ruling, wave 5); a sustained excess kicks.
         let receipt = match schema.attest.as_deref() {
             None => None,
-            Some(audience) => match self.attest(conn, &ev.event, audience, &payload, now) {
-                Attest::Minted(r) => Some(r),
-                Attest::Without => None,
-                Attest::Kicked => return,
-            },
+            Some(audience) => {
+                match self.attest(conn, &ev.resource, &ev.event, audience, &payload, now) {
+                    Attest::Minted(r) => Some(r),
+                    Attest::Without => None,
+                    Attest::Kicked => return,
+                }
+            }
         };
         self.stats.script_events_in = self.stats.script_events_in.saturating_add(1);
         self.route_to_player_cell(
@@ -1204,6 +1206,7 @@ impl Gateway {
     fn attest(
         &mut self,
         conn: ClientId,
+        resource: &vn_types::ResourceId,
         event: &str,
         audience: &str,
         record: &[u8],
@@ -1230,13 +1233,16 @@ impl Gateway {
             return Attest::Without;
         };
         if record.len() > vn_receipt::MAX_RECORD {
-            // The IDL lint keeps `@vn attest` events ≤768 B; a larger record cannot be attested.
+            // The IDL lint keeps `@vn attest` events ≤512 B; a larger record cannot be attested.
             self.stats.receipts_unavailable = self.stats.receipts_unavailable.saturating_add(1);
             return Attest::Without;
         }
         let minted = minter.mint(&vn_receipt::MintRequest {
             session,
             player,
+            // Receipt v2: the declaring resource is the registry key the event was found under (the registry holds
+            // only events in their resource's own package), never derived from the id.
+            resource,
             event_type: event,
             audience,
             record,

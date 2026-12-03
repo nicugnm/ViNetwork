@@ -33,7 +33,7 @@ const MANIFEST: &str = r#"
 [resource]
 name = "acme-heist"
 version = "1.0.0"
-api = "0.1"
+api = "0.2"
 [sides.sim]
 entry = "main.luau"
 "#;

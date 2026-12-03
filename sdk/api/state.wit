@@ -3,16 +3,16 @@
 /// Replicated key/value state on a Space, Region or the world, typed by records tagged
 /// `@vn state scope=... max-bytes=...`. Last committed value wins; a crash may lose <= C = 5 s
 /// (C§5.2). Not a ledger (contracts F6). Entity-scoped state is components (`vn:entities`).
-package vn:state@0.1.1;
+package vn:state@0.2.0;
 
 /// Server side: versioned reads and writes, views and change subscriptions.
 /// @vn server-only
 @since(version = 0.1.0)
 interface state {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{schema-id, handler, subscription};
+  use vn:types/core@0.2.0.{schema-id, handler, subscription};
   @since(version = 0.1.0)
-  use vn:types/server@0.1.1.{space-ref, region-id};
+  use vn:types/server@0.2.0.{space-ref, region-id};
 
   /// Where a record lives. Base-Space writes are <= 1/s per resource and replicate only to
   /// subscribers (C§2.4).
@@ -89,7 +89,7 @@ interface state-dispatch {
 @since(version = 0.1.0)
 interface client-view {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{schema-id, handler, subscription};
+  use vn:types/core@0.2.0.{schema-id, handler, subscription};
 
   /// @vn typed=schema payload=result cost=cheap
   /// @vn param=key max-len=128

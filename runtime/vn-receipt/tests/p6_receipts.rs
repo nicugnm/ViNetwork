@@ -11,15 +11,17 @@ use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
 use vn_receipt::{
-    Expect, GatewayKey, KeySet, KeySetError, MintRequest, Minter, ReceiptEnvelope, ReceiptError,
+    GatewayKey, KeySet, KeySetError, MintRequest, Minter, ReceiptEnvelope, ReceiptError, Spend,
     Verifier, VerifierConfig, WallAndMono,
 };
-use vn_types::{NodeId, PlayerId, SessionId, Tick, WorldId};
+use vn_types::{NodeId, PlayerId, ResourceId, SessionId, Tick, WorldId};
 
 const WORLD: WorldId = WorldId::new(42);
 const T0: u64 = 1_800_000_000_000;
 const AUD: &str = "plugin:acme-bank/shop";
 const EVENT: &str = "acme:shop/types.buy-request";
+/// The resource that declares [`EVENT`] (the package rule: `acme:shop` is `acme-shop`).
+const RESOURCE: &str = "acme-shop";
 
 struct World {
     root: SigningKey,
@@ -65,7 +67,7 @@ fn verifier(w: &World, audience: &str) -> Verifier {
         VerifierConfig::new(WORLD, audience, w.root.verifying_key().to_bytes()),
         w.start,
     );
-    v.install_keyset(&keyset(w, 1)).unwrap();
+    v.install_keyset(&keyset(w, T0), T0).unwrap();
     v
 }
 
@@ -87,6 +89,7 @@ fn mint(
     m.mint(&MintRequest {
         session: SessionId::new(session).unwrap(),
         player: PlayerId::new(player).unwrap(),
+        resource: &ResourceId::new(RESOURCE).unwrap(),
         event_type: EVENT,
         audience,
         record,
@@ -97,9 +100,9 @@ fn mint(
     .unwrap()
 }
 
-fn expect(gw: u64) -> Expect<'static> {
-    Expect {
-        event_type: Some(EVENT),
+fn expect(gw: u64) -> Spend<'static> {
+    Spend {
+        event_type: EVENT,
         bound_gateway: Some(NodeId::new(gw as u32)),
         player: None,
         spend_as: None,
@@ -126,13 +129,13 @@ fn a_retry_under_the_spending_call_id_is_not_a_replay_but_another_call_id_is() {
     let mut w = world();
     let mut v = verifier(&w, AUD);
     let r = mint(&mut w.gw_a, 7, 70, AUD, b"x", T0 + 60_000);
-    let first = Expect {
+    let first = Spend {
         spend_as: Some([1; 16]),
         ..expect(10)
     };
     assert!(!v.verify(&r, &first, at(&w, 60, T0 + 60_000)).unwrap().retry);
     assert!(v.verify(&r, &first, at(&w, 61, T0 + 61_000)).unwrap().retry);
-    let other = Expect {
+    let other = Spend {
         spend_as: Some([2; 16]),
         ..expect(10)
     };
@@ -253,15 +256,15 @@ fn wrong_event_foreign_player_tampered_record_and_missing_keyset_are_refused() {
     let mut w = world();
     let mut v = verifier(&w, AUD);
     let r = mint(&mut w.gw_a, 7, 70, AUD, b"x", T0 + 60_000);
-    let wrong_event = Expect {
-        event_type: Some("acme:shop/types.sell-request"),
+    let wrong_event = Spend {
+        event_type: "acme:shop/types.sell-request",
         ..expect(10)
     };
     assert_eq!(
         v.verify(&r, &wrong_event, at(&w, 60, T0 + 60_000)),
         Err(ReceiptError::WrongEvent)
     );
-    let foreign = Expect {
+    let foreign = Spend {
         player: Some(PlayerId::new(71).unwrap()),
         ..expect(10)
     };
@@ -309,7 +312,7 @@ fn receipts_issued_before_a_restart_are_refused_unless_the_replay_cache_persists
         VerifierConfig::new(WORLD, AUD, w.root.verifying_key().to_bytes()),
         restarted,
     );
-    v.install_keyset(&keyset(&w, 1)).unwrap();
+    v.install_keyset(&keyset(&w, T0), T0).unwrap();
     let now = WallAndMono {
         wall_ms: T0 + 6_000,
         mono: restarted + Duration::from_secs(1),
@@ -329,7 +332,7 @@ fn receipts_issued_before_a_restart_are_refused_unless_the_replay_cache_persists
     let mut cfg = VerifierConfig::new(WORLD, AUD, w.root.verifying_key().to_bytes());
     cfg.persistent_replay = true;
     let mut p = Verifier::new(cfg, restarted);
-    p.install_keyset(&keyset(&w, 1)).unwrap();
+    p.install_keyset(&keyset(&w, T0), T0).unwrap();
     assert!(p.verify(&r, &expect(10), now).is_ok());
 }
 
@@ -337,31 +340,37 @@ fn receipts_issued_before_a_restart_are_refused_unless_the_replay_cache_persists
 fn key_sets_cannot_be_rolled_back_or_come_from_another_world_or_root() {
     let w = world();
     let mut v = verifier(&w, AUD);
-    assert_eq!(v.install_keyset(&keyset(&w, 3)), Ok(3));
+    assert_eq!(v.install_keyset(&keyset(&w, T0 + 3), T0), Ok(T0 + 3));
     assert_eq!(
-        v.install_keyset(&keyset(&w, 2)),
-        Err(KeySetError::Rollback { got: 2, held: 3 })
+        v.install_keyset(&keyset(&w, T0 + 2), T0),
+        Err(KeySetError::Rollback {
+            got: T0 + 2,
+            held: T0 + 3
+        })
     );
     // Another world signs with its own attestation root: it never verifies against this world's pinned root.
     let other_world_root = SigningKey::from_bytes(&[2; 32]);
     let other = KeySet {
-        version: 9,
+        version: T0 + 9,
         keys: vec![],
     }
     .sign(&other_world_root)
     .unwrap();
-    assert_eq!(v.install_keyset(&other), Err(KeySetError::BadSignature));
+    assert_eq!(v.install_keyset(&other, T0), Err(KeySetError::BadSignature));
     // The bus message auth sends (ReceiptKeySet 0x2105) installs through the same checks.
     let msg = KeySet {
-        version: 4,
+        version: T0 + 4,
         keys: vec![],
     }
     .sign_message(&w.root)
     .unwrap();
-    assert_eq!(v.install_keyset_message(&msg), Ok(4));
+    assert_eq!(v.install_keyset_message(&msg, T0), Ok(T0 + 4));
     assert_eq!(
-        v.install_keyset_message(&msg),
-        Err(KeySetError::Rollback { got: 4, held: 4 })
+        v.install_keyset_message(&msg, T0),
+        Err(KeySetError::Rollback {
+            got: T0 + 4,
+            held: T0 + 4
+        })
     );
 }
 
@@ -399,7 +408,7 @@ fn a_full_replay_cache_fails_closed() {
     let mut cfg = VerifierConfig::new(WORLD, AUD, w.root.verifying_key().to_bytes());
     cfg.replay_capacity = 2;
     let mut v = Verifier::new(cfg, w.start);
-    v.install_keyset(&keyset(&w, 1)).unwrap();
+    v.install_keyset(&keyset(&w, T0), T0).unwrap();
     for s in 1..=2 {
         let r = mint(&mut w.gw_a, s, s, AUD, b"x", T0 + 60_000);
         v.verify(&r, &expect(10), at(&w, 60, T0 + 60_000)).unwrap();
@@ -531,4 +540,209 @@ fn the_minter_and_the_bus_agree_on_the_signed_bytes() {
     assert_eq!(env.receipt.exp.get(), T0 + 30_000);
     let r2 = mint(&mut w.gw_a, 7, 70, AUD, b"abc", T0);
     assert_eq!(ReceiptEnvelope::decode(&r2).unwrap().receipt.attest_seq, 2);
+}
+
+/// Mints like a gateway whose registry put `event_type` under `resource` (an honest gateway never does that for a
+/// foreign package; this is a compromised or buggy one, or the attack of W6secu-3 against a v1 verifier).
+fn mint_as(m: &mut Minter, resource: &str, event_type: &str, audience: &str, now: u64) -> Vec<u8> {
+    m.mint(&MintRequest {
+        session: SessionId::new(7).unwrap(),
+        player: PlayerId::new(70).unwrap(),
+        resource: &ResourceId::new(resource).unwrap(),
+        event_type,
+        audience,
+        record: b"x",
+        tick: Tick::new(9_000),
+        now_wall_ms: now,
+        lifetime_ms: 30_000,
+    })
+    .unwrap()
+}
+
+/// R0-1 (W6secu-3): a correctly signed v2 receipt whose declaring resource is not its event's package is refused
+/// `P6.resource` by spend and evidence alike; the same receipt naming the package's resource verifies.
+#[test]
+fn a_receipt_whose_resource_differs_from_its_package_is_refused() {
+    let mut w = world();
+    let mut v = verifier(&w, AUD);
+    let thief = mint_as(&mut w.gw_a, "test-thief", EVENT, AUD, T0 + 60_000);
+    let now = at(&w, 60, T0 + 60_000);
+    assert_eq!(
+        v.verify(&thief, &expect(10), now),
+        Err(ReceiptError::WrongResource)
+    );
+    assert_eq!(ReceiptError::WrongResource.rule(), "P6.resource");
+    assert_eq!(
+        v.evidence(&thief, Some(NodeId::new(10)), None, now),
+        Err(ReceiptError::WrongResource)
+    );
+    assert!(ReceiptError::WrongResource.is_forgery());
+    // A versioned or package-less event type has no resource at all.
+    for bad in ["acme:shop@1.0.0/types.buy-request", "buy-request"] {
+        let r = mint_as(&mut w.gw_a, RESOURCE, bad, AUD, T0 + 60_000);
+        assert_eq!(
+            v.verify(&r, &Spend::of(bad), now),
+            Err(ReceiptError::WrongResource)
+        );
+    }
+    let honest = mint_as(&mut w.gw_a, RESOURCE, EVENT, AUD, T0 + 60_000);
+    let ok = v.verify(&honest, &expect(10), now).unwrap();
+    assert_eq!(ok.resource, ResourceId::new(RESOURCE).unwrap());
+}
+
+/// R2's attack on W6secu-3 at the verifier: resource B declares a look-alike event in its own package with A's
+/// audience; A's `receipt=` method names A's event, so B's receipt fails `P6.event` even though audience, player and
+/// signature are right.
+#[test]
+fn a_look_alike_event_of_another_resource_fails_the_event_check() {
+    let mut w = world();
+    let mut v = verifier(&w, "service:acme-shop/orders");
+    let r = mint_as(
+        &mut w.gw_a,
+        "test-thief",
+        "test:thief/types.buy-request",
+        "service:acme-shop/orders",
+        T0 + 60_000,
+    );
+    assert_eq!(
+        v.verify(&r, &expect(10), at(&w, 60, T0 + 60_000)),
+        Err(ReceiptError::WrongEvent)
+    );
+}
+
+/// R0-1: a version-1 envelope (version byte 1) is `P6.malformed`.
+#[test]
+fn a_version_1_envelope_is_malformed() {
+    let mut w = world();
+    let mut v = verifier(&w, AUD);
+    let r = mint(&mut w.gw_a, 7, 70, AUD, b"x", T0 + 60_000);
+    let mut v1 = r.clone();
+    v1[0] = 1;
+    let e = v.verify(&v1, &expect(10), at(&w, 60, T0 + 60_000));
+    assert_eq!(e, Err(ReceiptError::Malformed));
+    assert_eq!(ReceiptError::Malformed.rule(), "P6.malformed");
+}
+
+/// R0-3 (W6secu-2): evidence proves the player without spending. A foreign audience and an already spent receipt
+/// pass; nothing is recorded; a hand-built envelope with a zero signature, an expired receipt, a session bound
+/// elsewhere and another player fail — and only the forgeries are security events.
+#[test]
+fn evidence_proves_the_player_without_spending() {
+    let mut w = world();
+    let mut v = verifier(&w, AUD);
+    let now = at(&w, 60, T0 + 60_000);
+    let other_audience = mint(
+        &mut w.gw_a,
+        7,
+        70,
+        "service:acme-shop/orders",
+        b"x",
+        T0 + 60_000,
+    );
+    let ev = v
+        .evidence(
+            &other_audience,
+            Some(NodeId::new(10)),
+            Some(PlayerId::new(70).unwrap()),
+            now,
+        )
+        .unwrap();
+    assert_eq!(
+        (ev.player, ev.session),
+        (PlayerId::new(70).unwrap(), SessionId::new(7).unwrap())
+    );
+    // Evidence records nothing: a receipt for this audience is checked as evidence twice, then still spends once.
+    let mine = mint(&mut w.gw_a, 7, 70, AUD, b"x", T0 + 60_000);
+    for _ in 0..2 {
+        assert!(v.evidence(&mine, Some(NodeId::new(10)), None, now).is_ok());
+    }
+    assert_eq!(v.spent(), 0);
+    v.verify(&mine, &expect(10), now).unwrap();
+    // A spent receipt is still evidence of its player (single use is not checked).
+    assert!(v.evidence(&mine, Some(NodeId::new(10)), None, now).is_ok());
+    // R2's forgery: a hand-built envelope naming another player with a zero signature.
+    let mut forged = ReceiptEnvelope::decode(&mine).unwrap();
+    forged.receipt.player = PlayerId::new(71).unwrap();
+    forged.receipt.sig = vn_bus::msg::Signature::ZERO;
+    let forged = forged.encode().unwrap();
+    let e = v
+        .evidence(
+            &forged,
+            Some(NodeId::new(10)),
+            Some(PlayerId::new(71).unwrap()),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(e, ReceiptError::BadSignature);
+    assert!(e.is_forgery());
+    // Another player than the asserted one.
+    let e = v
+        .evidence(
+            &mine,
+            Some(NodeId::new(10)),
+            Some(PlayerId::new(71).unwrap()),
+            now,
+        )
+        .unwrap_err();
+    assert_eq!(e, ReceiptError::ForeignPlayer);
+    // Expired, or the session now bound to another gateway: refused, not forgeries (counted only).
+    let e = v
+        .evidence(
+            &mine,
+            Some(NodeId::new(10)),
+            None,
+            at(&w, 100, T0 + 100_000),
+        )
+        .unwrap_err();
+    assert_eq!(e, ReceiptError::Expired);
+    assert!(!e.is_forgery());
+    let e = v
+        .evidence(&mine, Some(NodeId::new(11)), None, now)
+        .unwrap_err();
+    assert_eq!(e, ReceiptError::ForeignGateway);
+    assert!(!e.is_forgery());
+}
+
+/// R0-8 (W6secu-11): a key set's version is its signing instant; a validly signed set 11 min old is refused at
+/// install, and receipts are refused `P6.keyset_stale` once the installed set ages past 10 min. Before the fix the
+/// old set installed and receipts verified under it for ever.
+#[test]
+fn stale_key_sets_are_refused_at_install_and_at_verification() {
+    let mut w = world();
+    let root = w.root.verifying_key().to_bytes();
+    let mut v = Verifier::new(VerifierConfig::new(WORLD, AUD, root), w.start);
+    let now = T0 + 60_000;
+    let eleven_min = now - 11 * 60_000;
+    assert!(matches!(
+        v.install_keyset(&keyset(&w, eleven_min), now),
+        Err(KeySetError::Stale { .. })
+    ));
+    assert_eq!(v.keyset_version(), None);
+    // A set signed now installs; while fresh it verifies.
+    assert_eq!(v.install_keyset(&keyset(&w, now), now), Ok(now));
+    let r = mint(&mut w.gw_a, 7, 70, AUD, b"x", now);
+    assert!(v.evidence(&r, None, None, at(&w, 60, now)).is_ok());
+    // Ten minutes and a bit later with no newer set: every receipt is refused, even a fresh one.
+    let later = now + 600_000 + 2_001 + 1;
+    let fresh = mint(&mut w.gw_a, 8, 80, AUD, b"x", later);
+    assert_eq!(
+        v.verify(&fresh, &expect(10), at(&w, 700, later)),
+        Err(ReceiptError::KeySetStale)
+    );
+    assert_eq!(ReceiptError::KeySetStale.rule(), "P6.keyset_stale");
+    assert_eq!(
+        v.evidence(&fresh, None, None, at(&w, 700, later)),
+        Err(ReceiptError::KeySetStale)
+    );
+    // A newer set restores it.
+    assert_eq!(v.install_keyset(&keyset(&w, later), later), Ok(later));
+    assert!(v.verify(&fresh, &expect(10), at(&w, 700, later)).is_ok());
+    // An owner may configure up to 1 h, never more.
+    let mut cfg = VerifierConfig::new(WORLD, AUD, root);
+    cfg.keyset_max_age_ms = u64::MAX;
+    let mut long = Verifier::new(cfg, w.start);
+    assert!(matches!(
+        long.install_keyset(&keyset(&w, now), now + 3_600_000 + 2_001 + 1),
+        Err(KeySetError::Stale { .. })
+    ));
 }

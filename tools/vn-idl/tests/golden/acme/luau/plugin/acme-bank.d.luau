@@ -61,6 +61,7 @@ export type CallError =
 	| { tag: "invalid-result" }
 	| { tag: "stale-lease" }
 	| { tag: "receipt-rejected" }
+	| { tag: "duplicate" }
 
 -- plugin service `acme:bank/shop` (grant `plugin:acme-bank/shop[#<method>]`)
 export type ShopPlugin = {

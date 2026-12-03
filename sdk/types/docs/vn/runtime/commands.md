@@ -3,14 +3,14 @@
 
 # `vn:runtime/commands`
 
-> unstable (feature `vn-runtime-commands`) · capability baseline
+> since 0.2.0 · capability baseline · sides: client, service, sim · role: import
 
 Command registration on every side (`commands.register(name, { permission, help, console })`). Commands are owner
 policy, not management RBAC, so they belong to the script runtime (ADR-0006 revision 4.2 §11, ADR-0007 delta 16).
-This is the new home of `vn:mgmt/commands`, unchanged: the side worlds switch to it when the train moves to 0.2.0;
-until then it is unstable and no world imports it.
+Train 0.2.0 moved it here unchanged from `vn:mgmt/commands` (0.1.x); `vn:mgmt` is reserved for the management
+catalogue (`sdk/mgmt`, its own train), which no script world may import.
 
-Scripts reach it as `commands` from `@vn/sim` (TS: `import { commands } from "@vn/sim"`).
+Scripts reach it as `commands` from `@vn/client` (TS: `import { commands } from "@vn/client"`).
 
 ## Functions
 
@@ -19,42 +19,42 @@ Scripts reach it as `commands` from `@vn/sim` (TS: `import { commands } from "@v
 | | |
 |---|---|
 | Script name | `commands.register` |
-| Gate | unstable (feature `vn-runtime-commands`) |
+| Gate | since 0.2.0 |
 | Capability | baseline (`commands`) |
 
 **TypeScript**
 
 ```ts
-register(name: CommandsCommandName, opts: CommandsCommandOpts, fn: (this: void, inv: CommandsDispatchInvocation) => void): Subscription
+register(name: CommandName, opts: CommandOpts, fn: (this: void, inv: Invocation) => void): Subscription
 ```
 
 **Luau**
 
 ```luau
-register: (name: CommandsCommandName, opts: CommandsCommandOpts, fn: ((inv: CommandsDispatchInvocation) -> ())) -> Subscription
+register: (name: CommandName, opts: CommandOpts, fn: ((inv: Invocation) -> ())) -> Subscription
 ```
 
 ## Types
 
 ### `command-name` (type)
 
-unstable (feature `vn-runtime-commands`) · `@vn max-len=32`
+since 0.2.0 · `@vn max-len=32`
 
 **TypeScript**
 
 ```ts
-export type CommandsCommandName = string;
+export type CommandName = string;
 ```
 
 **Luau**
 
 ```luau
-export type CommandsCommandName = string
+export type CommandName = string
 ```
 
 ### `command-opts` (record)
 
-unstable (feature `vn-runtime-commands`) · `@vn options`
+since 0.2.0 · `@vn options`
 
 | Field | WIT type | Constraints | Notes |
 |---|---|---|---|
@@ -65,7 +65,7 @@ unstable (feature `vn-runtime-commands`) · `@vn options`
 **TypeScript**
 
 ```ts
-export interface CommandsCommandOpts {
+export interface CommandOpts {
     readonly permission?: string;
     readonly help?: string;
     readonly console?: boolean;
@@ -75,7 +75,7 @@ export interface CommandsCommandOpts {
 **Luau**
 
 ```luau
-export type CommandsCommandOpts = {
+export type CommandOpts = {
 	permission: string?,
 	help: string?,
 	console: boolean?,

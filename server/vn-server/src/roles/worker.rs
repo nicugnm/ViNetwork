@@ -157,6 +157,10 @@ pub struct WorkerStats {
     pub census_xor: AtomicU64,
     /// Entity census: wrapping sum of the same hashes.
     pub census_sum: AtomicU64,
+    /// Entities this worker holds OFFERING (a handoff waiting for its Accept): they are in no census (the census
+    /// counts ACTIVE and ARRIVING holdings), so a census short by n while `offering` is n is a handoff in flight,
+    /// not a loss (A2-authority; QA's census-over-time reads both).
+    pub offering: AtomicU64,
     /// Avatars despawned because their session closed.
     pub despawned: AtomicU64,
     /// Passes skipped because the clock had not moved past the last tick run (HELD at the horizon, I1).
@@ -461,6 +465,7 @@ pub fn run_blocking(
         // Gauges.
         let mut cells = 0u64;
         let mut entities = 0u64;
+        let mut offering = 0u64;
         let (mut cx, mut cs) = (0u64, 0u64);
         let mut now_where: HashMap<EntityId, CellId> = HashMap::with_capacity(where_.len());
         for c in w.cells() {
@@ -468,6 +473,7 @@ pub fn run_blocking(
                 cells += 1;
                 for (e, h) in c.entities() {
                     if !h.is_held() {
+                        offering += 1;
                         continue;
                     }
                     entities += 1;
@@ -488,6 +494,7 @@ pub fn run_blocking(
         where_ = now_where;
         stats.cells.store(cells, Ordering::Relaxed);
         stats.entities.store(entities, Ordering::Relaxed);
+        stats.offering.store(offering, Ordering::Relaxed);
         stats.census_xor.store(cx, Ordering::Relaxed);
         stats.census_sum.store(cs, Ordering::Relaxed);
         if scripts.is_none() {

@@ -17,6 +17,9 @@ TypeScript.
 
 - **Spawn:** the framework places the player's ped; on `player.joined` the executor that hosts the ped sets a
   `nameplate` (replicated to nearby clients) and a `rider` component that remembers the arrival point.
+- **Send after placement:** the gateway drops a client event that arrives before the sender's ped exists
+  (at-most-once). The client therefore holds the event of a command typed before `vn.entities.localPed()` returns a
+  ped. Once the ped exists, held events go out in order, 1 s apart (the schema's 1/s rates); at most 8 are held.
 - **Chat:** `chat-say` is validated by its schema (≤140 bytes, ≤1/s with a burst of 3) before the handler runs; the
   handler trims it, drops control characters and relays it with `net.emitNear`, so a line reaches only players who
   can see the speaker. There is no broadcast to every player by design.

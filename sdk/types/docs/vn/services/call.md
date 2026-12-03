@@ -58,7 +58,8 @@ export type CallError =
     | { readonly tag: "invalid-arguments" }
     | { readonly tag: "invalid-result" }
     | { readonly tag: "stale-lease" }
-    | { readonly tag: "receipt-rejected" };
+    | { readonly tag: "receipt-rejected" }
+    | { readonly tag: "duplicate" };
 ```
 
 **Luau**
@@ -73,6 +74,7 @@ export type CallError =
 	| { tag: "invalid-result" }
 	| { tag: "stale-lease" }
 	| { tag: "receipt-rejected" }
+	| { tag: "duplicate" }
 ```
 
 ## Uses

@@ -28,8 +28,22 @@ use vn_types::{NodeId, UnixMillis, WorldId};
 
 /// A gateway re-announces its key this often (an `auth` restart loses nothing for longer) `[INVENTED]`.
 pub const ANNOUNCE_EVERY: Duration = Duration::from_secs(10);
-/// `auth` broadcasts the signed set at least this often (contracts P6: verifiers re-fetch ≤60 s) `[INVENTED]`.
+/// `auth` re-signs and broadcasts the set at least this often, also with no key change (contracts P6 revision 4.4
+/// "Key-set freshness": ≤60 s; the version is the signing instant, so verifiers can refuse a set older than 10 min)
+/// `[INVENTED]`.
 pub const BROADCAST_EVERY: Duration = Duration::from_secs(30);
+/// A gateway whose key was not re-announced for this long is dropped from the set (W6secu-4: a killed gateway's key
+/// stops verifying within this bound plus one broadcast, even if no deny-list reaches `auth`) `[INVENTED]`.
+pub const KEY_LIVENESS: Duration = Duration::from_secs(45);
+/// New keys one gateway may add in a burst, then one per [`NEW_KEY_EVERY`] (a rotation is daily; a restart adds one)
+/// `[INVENTED]`.
+pub const NEW_KEY_BURST: u32 = 4;
+/// The refill period of the new-key budget.
+pub const NEW_KEY_EVERY: Duration = Duration::from_secs(300);
+/// Announcements one gateway may make per second (beyond: refused unprocessed) `[INVENTED]`.
+pub const ANNOUNCES_PER_S: u32 = 4;
+/// Deny-listed gateways remembered (their later announcements are refused) `[INVENTED]`.
+pub const MAX_REVOKED: usize = 4096;
 /// A gateway receipt key is replaced after this long (contracts P6: "keys rotate daily") `[INVENTED]`.
 pub const KEY_ROTATE: Duration = Duration::from_secs(24 * 3600);
 /// A key is announced valid for the rotation period plus this overlap (receipts signed just before a rotation
@@ -132,12 +146,44 @@ impl GatewaySigner {
 /// Why an announcement was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AnnounceError {
-    /// The validity window is empty, already over, or longer than a rotation plus its overlap (plus a day of slack).
+    /// The validity window is empty, already over, starts in the future, or is longer than a rotation plus its
+    /// overlap (plus a minute of slack).
     #[error("receipt key validity window refused")]
     Window,
     /// Too many gateways.
     #[error("too many gateways in the receipt key set")]
     Full,
+    /// Not a valid Ed25519 point, or a weak (small-order) key that verifies forged signatures (W6secu-4).
+    #[error("weak or invalid receipt key refused")]
+    WeakKey,
+    /// The gateway announces too often or adds new keys too fast (W6secu-4).
+    #[error("receipt key announcements of this gateway are rate-limited")]
+    RateLimited,
+    /// The gateway was deny-listed (its child exited); it announces nothing any more (W6secu-4).
+    #[error("receipt key of a deny-listed gateway refused")]
+    Revoked,
+}
+
+/// Per-gateway announcement budget.
+#[derive(Debug, Clone, Copy)]
+struct Budget {
+    /// Announcements in the current second.
+    window_start: Instant,
+    in_window: u32,
+    /// New-key tokens.
+    new_keys: f64,
+    refilled: Instant,
+}
+
+impl Budget {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            in_window: 0,
+            new_keys: f64::from(NEW_KEY_BURST),
+            refilled: now,
+        }
+    }
 }
 
 /// Verifier links remembered at most (the bus has far fewer links; a bound against a misbehaving caller).
@@ -157,6 +203,12 @@ pub struct KeySetAuthority<L = vn_bus::LinkId> {
     /// The version last sent on each link: `ReceiptKeySet` is a monotonic bus type (B11), so a link never gets the
     /// same version twice (receivers raise `bus.version_regression` otherwise).
     sent: BTreeMap<L, u64>,
+    /// When each gateway last announced (its keys leave the set after [`KEY_LIVENESS`] without one).
+    last_seen: BTreeMap<NodeId, Instant>,
+    /// Announcement budgets per gateway.
+    budgets: BTreeMap<NodeId, Budget>,
+    /// Deny-listed gateways (bounded; oldest forgotten first).
+    revoked: std::collections::VecDeque<NodeId>,
 }
 
 impl<L: Copy + Ord> KeySetAuthority<L> {
@@ -176,7 +228,60 @@ impl<L: Copy + Ord> KeySetAuthority<L> {
             dirty: true,
             last_broadcast: None,
             sent: BTreeMap::new(),
+            last_seen: BTreeMap::new(),
+            budgets: BTreeMap::new(),
+            revoked: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Revokes the receipt keys of `nodes` (W6secu-4; called with the cell manager's deny-list, `CertDenyList`: their
+    /// children exited): their keys leave the set, the set is re-signed at once (the next [`KeySetAuthority::pass`]
+    /// broadcasts it) and their later announcements are refused. Returns true if a key was dropped.
+    pub fn revoke(&mut self, nodes: &[NodeId]) -> bool {
+        let mut dropped = false;
+        for n in nodes {
+            if self.keys.remove(n).is_some() {
+                dropped = true;
+                tracing::info!(gateway = %n, "auth: receipt keys of a deny-listed gateway revoked");
+            }
+            self.last_seen.remove(n);
+            self.budgets.remove(n);
+            if !self.revoked.contains(n) {
+                if self.revoked.len() >= MAX_REVOKED {
+                    self.revoked.pop_front();
+                }
+                self.revoked.push_back(*n);
+            }
+        }
+        if dropped {
+            self.dirty = true;
+            self.resign();
+        }
+        dropped
+    }
+
+    /// Drops the keys of gateways that stopped announcing (W6secu-4: a dead gateway's key stops verifying even when no
+    /// deny-list reaches `auth`). Returns true if a key was dropped.
+    fn expire_silent(&mut self, now: Instant) -> bool {
+        let silent: Vec<NodeId> = self
+            .keys
+            .keys()
+            .filter(|g| {
+                self.last_seen
+                    .get(g)
+                    .is_none_or(|t| now.saturating_duration_since(*t) >= KEY_LIVENESS)
+            })
+            .copied()
+            .collect();
+        for g in &silent {
+            self.keys.remove(g);
+            self.last_seen.remove(g);
+            tracing::info!(gateway = %g, "auth: receipt keys of a gateway that stopped announcing dropped");
+        }
+        if !silent.is_empty() {
+            self.dirty = true;
+        }
+        !silent.is_empty()
     }
 
     /// True (and records it) if `link` has not been sent version `version` or a newer one yet.
@@ -204,6 +309,7 @@ impl<L: Copy + Ord> KeySetAuthority<L> {
     /// id). Sending is the caller's; a send that fails is not retried at the same version (the link gets the next).
     pub fn pass(&mut self, verifiers: &[L], now: Instant) -> Vec<(L, ReceiptKeySet)> {
         self.expire();
+        self.expire_silent(now);
         let mut out = Vec::new();
         if let Some(m) = self.due(now) {
             for l in verifiers {
@@ -230,21 +336,78 @@ impl<L: Copy + Ord> KeySetAuthority<L> {
         gateway: NodeId,
         a: &ReceiptKeyAnnounce,
     ) -> Result<bool, AnnounceError> {
+        self.announce_at(gateway, a, Instant::now())
+    }
+
+    /// [`KeySetAuthority::announce`] at monotonic `now`. Refuses (W6secu-4): a deny-listed gateway; more than
+    /// [`ANNOUNCES_PER_S`] announcements a second; a weak or invalid key; a validity window that is empty, already
+    /// over, starts more than a minute ahead or lasts longer than a rotation plus its overlap (plus a minute); a new
+    /// key beyond the gateway's new-key budget. A key already held only refreshes the gateway's liveness.
+    pub fn announce_at(
+        &mut self,
+        gateway: NodeId,
+        a: &ReceiptKeyAnnounce,
+        now: Instant,
+    ) -> Result<bool, AnnounceError> {
+        if self.revoked.contains(&gateway) {
+            return Err(AnnounceError::Revoked);
+        }
+        if !self.budgets.contains_key(&gateway) && self.budgets.len() >= MAX_GATEWAYS {
+            return Err(AnnounceError::Full);
+        }
+        let budget = self
+            .budgets
+            .entry(gateway)
+            .or_insert_with(|| Budget::new(now));
+        if now.saturating_duration_since(budget.window_start) >= Duration::from_secs(1) {
+            budget.window_start = now;
+            budget.in_window = 0;
+        }
+        budget.in_window = budget.in_window.saturating_add(1);
+        if budget.in_window > ANNOUNCES_PER_S {
+            return Err(AnnounceError::RateLimited);
+        }
+        let weak =
+            ed25519_dalek::VerifyingKey::from_bytes(&a.public_key).map_or(true, |vk| vk.is_weak());
+        if weak {
+            return Err(AnnounceError::WeakKey);
+        }
         let (nb, na) = (a.not_before.get(), a.not_after.get());
-        let max_window = KEY_ROTATE
-            .saturating_add(KEY_OVERLAP)
-            .saturating_add(Duration::from_secs(24 * 3600));
-        let max_ms = u64::try_from(max_window.as_millis()).unwrap_or(u64::MAX);
-        if na <= nb || na <= wall_ms() || na.saturating_sub(nb) > max_ms {
+        let slack_ms = 60_000u64;
+        let max_ms = u64::try_from(KEY_ROTATE.saturating_add(KEY_OVERLAP).as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_add(slack_ms);
+        let wall = wall_ms();
+        if na <= nb
+            || na <= wall
+            || nb > wall.saturating_add(slack_ms)
+            || na.saturating_sub(nb) > max_ms
+            || na > wall.saturating_add(max_ms)
+        {
             return Err(AnnounceError::Window);
         }
         if !self.keys.contains_key(&gateway) && self.keys.len() >= MAX_GATEWAYS {
             return Err(AnnounceError::Full);
         }
-        let list = self.keys.entry(gateway).or_default();
-        if list.iter().any(|k| k.key == a.public_key) {
+        if self
+            .keys
+            .get(&gateway)
+            .is_some_and(|l| l.iter().any(|k| k.key == a.public_key))
+        {
+            self.last_seen.insert(gateway, now);
             return Ok(false);
         }
+        // A new key: within the gateway's new-key budget.
+        let refill = now.saturating_duration_since(budget.refilled).as_secs_f64()
+            / NEW_KEY_EVERY.as_secs_f64();
+        budget.new_keys = (budget.new_keys + refill).min(f64::from(NEW_KEY_BURST));
+        budget.refilled = now;
+        if budget.new_keys < 1.0 {
+            return Err(AnnounceError::RateLimited);
+        }
+        budget.new_keys -= 1.0;
+        self.last_seen.insert(gateway, now);
+        let list = self.keys.entry(gateway).or_default();
         list.push(GatewayKey {
             gateway,
             key: a.public_key,
@@ -368,6 +531,7 @@ mod tests {
             .mint(&vn_receipt::MintRequest {
                 session: vn_types::SessionId::new(5).unwrap(),
                 player: vn_types::PlayerId::new(6).unwrap(),
+                resource: &vn_types::ResourceId::new("acme-app").unwrap(),
                 event_type: "acme:app/t.e",
                 audience: "service:acme-app/s",
                 record: &record,
@@ -384,9 +548,9 @@ mod tests {
             ),
             Instant::now() - Duration::from_secs(5),
         );
-        v.install_keyset_message(&msg).unwrap();
-        let expect = |g| vn_receipt::Expect {
-            event_type: None,
+        v.install_keyset_message(&msg, wall_ms()).unwrap();
+        let expect = |g| vn_receipt::Spend {
+            event_type: "acme:app/t.e",
             bound_gateway: Some(g),
             player: None,
             spend_as: None,
@@ -430,7 +594,7 @@ mod tests {
         );
         let now = wall_ms();
         let bad = |nb: u64, na: u64| ReceiptKeyAnnounce {
-            public_key: [1; 32],
+            public_key: SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes(),
             not_before: UnixMillis::new(nb),
             not_after: UnixMillis::new(na),
         };
@@ -472,7 +636,7 @@ mod tests {
     fn key(n: u8) -> ReceiptKeyAnnounce {
         let now = wall_ms();
         ReceiptKeyAnnounce {
-            public_key: [n; 32],
+            public_key: SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes(),
             not_before: UnixMillis::new(now.saturating_sub(1_000)),
             not_after: UnixMillis::new(now + 3_600_000),
         }
@@ -543,5 +707,154 @@ mod tests {
         for (l, versions) in &rx2.0 {
             assert_eq!(versions.len(), 1, "link {l}: {versions:?}");
         }
+    }
+
+    fn listed(m: &ReceiptKeySet, gw: NodeId) -> bool {
+        KeySet::verify_message(m, &root().verifying_key().to_bytes())
+            .unwrap()
+            .keys
+            .iter()
+            .any(|k| k.gateway == gw)
+    }
+
+    /// W6secu-4: a deny-listed gateway's keys leave the set at once (re-signed with a newer version, broadcast at the
+    /// next pass), its later announcements are refused, and a gateway that stops announcing (killed, no deny-list) is
+    /// dropped after [`KEY_LIVENESS`]. Before the fix the keys stayed until their 25 h window ended.
+    #[test]
+    fn deny_listed_and_silent_gateways_lose_their_keys() {
+        let t0 = Instant::now();
+        let mut ks: KeySetAuthority<u32> = KeySetAuthority::new(root(), None);
+        let (dead, alive, silent) = (NodeId::new(20), NodeId::new(21), NodeId::new(22));
+        assert_eq!(ks.announce_at(dead, &key(1), t0), Ok(true));
+        assert_eq!(ks.announce_at(alive, &key(2), t0), Ok(true));
+        assert_eq!(ks.announce_at(silent, &key(3), t0), Ok(true));
+        let first = ks.pass(&[1], t0);
+        assert!(listed(&first[0].1, dead));
+        let v1 = ks.version();
+        // The cell manager deny-lists `dead` (its child exited).
+        assert!(ks.revoke(&[dead]));
+        assert!(ks.version() > v1, "re-signed at once");
+        let out = ks.pass(&[1], t0 + Duration::from_secs(1));
+        assert_eq!(out.len(), 1, "broadcast at the next pass");
+        assert!(!listed(&out[0].1, dead));
+        assert!(listed(&out[0].1, alive));
+        assert_eq!(
+            ks.announce_at(dead, &key(1), t0 + Duration::from_secs(2)),
+            Err(AnnounceError::Revoked)
+        );
+        // `alive` keeps announcing every 10 s; `silent` stops.
+        for s in [10, 20, 30, 40] {
+            assert_eq!(
+                ks.announce_at(alive, &key(2), t0 + Duration::from_secs(s)),
+                Ok(false)
+            );
+        }
+        let out = ks.pass(&[1], t0 + KEY_LIVENESS + Duration::from_secs(1));
+        assert_eq!(out.len(), 1);
+        assert!(!listed(&out[0].1, silent), "a silent gateway is dropped");
+        assert!(listed(&out[0].1, alive));
+    }
+
+    /// W6secu-4: weak keys, over-long windows and announcement floods are refused.
+    #[test]
+    fn weak_keys_long_windows_and_floods_are_refused() {
+        let t0 = Instant::now();
+        let mut ks: KeySetAuthority<u32> = KeySetAuthority::new(root(), None);
+        let gw = NodeId::new(30);
+        let now = wall_ms();
+        let with = |public_key: [u8; 32], nb: u64, na: u64| ReceiptKeyAnnounce {
+            public_key,
+            not_before: UnixMillis::new(nb),
+            not_after: UnixMillis::new(na),
+        };
+        // The identity point (small order): any signature of the form (R = identity, s = 0) verifies non-strictly.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        assert_eq!(
+            ks.announce_at(gw, &with(identity, now, now + 60_000), t0),
+            Err(AnnounceError::WeakKey)
+        );
+        let good = SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+        let rotation = u64::try_from(KEY_ROTATE.saturating_add(KEY_OVERLAP).as_millis()).unwrap();
+        // A window of rotation + overlap + 2 min, or one starting an hour ahead: refused (was: up to 49 h).
+        assert_eq!(
+            ks.announce_at(gw, &with(good, now, now + rotation + 120_000), t0),
+            Err(AnnounceError::Window)
+        );
+        assert_eq!(
+            ks.announce_at(gw, &with(good, now + 3_600_000, now + 7_200_000), t0),
+            Err(AnnounceError::Window)
+        );
+        // Five announcements in one second: the fifth is refused.
+        let t1 = t0 + Duration::from_secs(5);
+        let ok = with(good, now - 1_000, now + rotation);
+        assert_eq!(ks.announce_at(gw, &ok, t1), Ok(true));
+        for _ in 0..3 {
+            assert_eq!(ks.announce_at(gw, &ok, t1), Ok(false));
+        }
+        assert_eq!(ks.announce_at(gw, &ok, t1), Err(AnnounceError::RateLimited));
+        // New keys: a burst of four (one already used), then one per NEW_KEY_EVERY.
+        let mut t = t1;
+        for n in 10..13u8 {
+            t += Duration::from_secs(1);
+            let k = SigningKey::from_bytes(&[n; 32]).verifying_key().to_bytes();
+            assert_eq!(
+                ks.announce_at(gw, &with(k, now - 1_000, now + 60_000), t),
+                Ok(true)
+            );
+        }
+        t += Duration::from_secs(1);
+        let k = SigningKey::from_bytes(&[20; 32]).verifying_key().to_bytes();
+        assert_eq!(
+            ks.announce_at(gw, &with(k, now - 1_000, now + 60_000), t),
+            Err(AnnounceError::RateLimited)
+        );
+        assert_eq!(
+            ks.announce_at(gw, &with(k, now - 1_000, now + 60_000), t + NEW_KEY_EVERY),
+            Ok(true)
+        );
+    }
+
+    /// R0-8 (W6secu-11): the version is the signing instant (UTC ms), and `auth` re-signs with a newer version within
+    /// 60 s even when no key changed, so verifiers can refuse sets older than 10 min.
+    #[test]
+    fn the_set_is_re_signed_with_its_signing_instant_at_least_every_minute() {
+        let t0 = Instant::now();
+        let mut ks: KeySetAuthority<u32> = KeySetAuthority::new(root(), None);
+        assert_eq!(ks.announce_at(NodeId::new(4), &key(1), t0), Ok(true));
+        let before = wall_ms();
+        let first = ks.pass(&[1], t0);
+        let v1 = first[0].1.version;
+        assert!(
+            v1 >= before && v1 <= wall_ms() + 1,
+            "version {v1} is the signing instant"
+        );
+        // No change for BROADCAST_EVERY (≤ 60 s): a newer version anyway.
+        let mut t = t0;
+        let mut newer = None;
+        while t <= t0 + Duration::from_secs(60) {
+            t += Duration::from_secs(1);
+            let _ = ks.announce_at(NodeId::new(4), &key(1), t);
+            if let Some((_, m)) = ks.pass(&[1], t).into_iter().next() {
+                newer = Some((t, m.version));
+                break;
+            }
+        }
+        let (at, v2) = newer.expect("re-signed within 60 s");
+        assert!(at.saturating_duration_since(t0) <= Duration::from_secs(60));
+        assert!(v2 > v1);
+        // A verifier accepts it as fresh.
+        let mut v = vn_receipt::Verifier::new(
+            vn_receipt::VerifierConfig::new(
+                WorldId::new(1),
+                "x",
+                root().verifying_key().to_bytes(),
+            ),
+            t0,
+        );
+        assert!(
+            v.install_keyset_message(&ks.current().unwrap(), wall_ms())
+                .is_ok()
+        );
     }
 }

@@ -34,7 +34,8 @@ interface vault {
     other,
   }
 
-  /// @vn mutating callers=self-sim receipt=test:prim/types.deposit receipt-bind(req.item = item)
+  /// Open to dependents too (`test-evil`, R0-1): only the receipt's event and resource keep their look-alikes out.
+  /// @vn mutating callers=self-sim,dependents receipt=test:prim/types.deposit receipt-bind(req.item = item)
   put: async func(req: put-req) -> result<string, vault-error>;
 
   /// @vn mutating fenced callers=self-sim

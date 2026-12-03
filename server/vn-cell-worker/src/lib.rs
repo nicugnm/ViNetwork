@@ -85,6 +85,9 @@ pub use config::WorkerConfig;
 pub use ctx::{ClusterView, KeyRing};
 pub use events::SecurityEvent;
 pub use hook::{NoHook, SimHook};
-pub use msg::{Endpoint, Envelope, GrantMode, LeaseGrant, Message, OwnerUpdate, SweepAction};
+pub use msg::{
+    Endpoint, Envelope, EscalateSide, GrantMode, LeaseGrant, Message, OwnerUpdate, RelayVerdict,
+    SweepAction,
+};
 pub use quarantine::{AttributionSlot, FaultContext, QuarantineAction, QuarantineBook};
 pub use worker::{Backpressure, CellWorker, SpawnError};

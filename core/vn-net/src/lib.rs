@@ -87,8 +87,8 @@ pub use event::{
     Transmit,
 };
 pub use server::{
-    ClientId, LinkStats, RouteConfig, RoutedTransmit, Server, ServerConfig, ServerEvent,
-    ServerStats,
+    ClientId, LinkStats, MAX_CONNECT_TOKEN_KEYS, RouteConfig, RoutedTransmit, Server, ServerConfig,
+    ServerEvent, ServerStats,
 };
 pub use transport::Transport;
 pub use wallclock::{WallClock, WallSource};

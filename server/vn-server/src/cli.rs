@@ -58,6 +58,13 @@ enum Command {
         /// Profile of the world (default: the world's, else production).
         #[arg(long)]
         profile: Option<String>,
+        /// Also trust archives signed by this backup public key (64 hex digits, or a file holding them); the
+        /// world's own key (`secrets/store/backup.key`) is always trusted when present. Repeatable.
+        #[arg(long = "trust-key", value_name = "HEX|FILE")]
+        trust_key: Vec<String>,
+        /// Restore an archive older than the newest snapshot this world wrote or restored.
+        #[arg(long)]
+        force_older: bool,
     },
 }
 
@@ -133,8 +140,23 @@ pub fn main() -> ExitCode {
             data_dir,
             from,
             profile,
+            trust_key,
+            force_older,
         } => {
             init_tracing(cli.log.as_deref());
+            let mut opts = crate::backup::RestoreOptions {
+                trust_keys: Vec::with_capacity(trust_key.len()),
+                force_older,
+            };
+            for k in &trust_key {
+                match crate::backup::parse_trust_key(k) {
+                    Ok(k) => opts.trust_keys.push(k),
+                    Err(m) => {
+                        eprintln!("vn-server: restore: {m}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             let a = RunArgs {
                 profile,
                 data_dir,
@@ -173,16 +195,36 @@ pub fn main() -> ExitCode {
                 cfg.world,
                 cfg.partitions,
                 &from,
+                &opts,
             )) {
                 Ok(s) => {
                     println!(
-                        "restored: {} cells, snapshot {} ms, SessionId floor {}; start the world normally",
-                        s.cells, s.snapshot_unix_ms, s.session_floor
+                        "restored: {} cells, snapshot {} ms ({}, age {}), signed by key {}, SessionId floor {}{}; \
+                         start the world normally",
+                        s.cells,
+                        s.snapshot_unix_ms,
+                        crate::backup::fmt_utc(s.snapshot_unix_ms),
+                        crate::backup::fmt_age(s.age_ms),
+                        s.signer,
+                        s.session_floor,
+                        if s.older_than_newest {
+                            " (older than the newest snapshot: --force-older)"
+                        } else {
+                            ""
+                        }
                     );
                     ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("vn-server: restore: {e:#}");
+                Err(e @ crate::backup::RestoreError::Refused(_)) => {
+                    eprintln!("vn-server: restore refused (nothing was changed): {e}");
+                    ExitCode::from(2)
+                }
+                Err(e @ crate::backup::RestoreError::Failed(_)) => {
+                    eprintln!(
+                        "vn-server: restore failed: {e}. The world does not start until a restore completes \
+                         (data/{}); run the restore again",
+                        crate::backup::MARKER_FILE
+                    );
                     ExitCode::from(1)
                 }
             }
@@ -247,6 +289,8 @@ fn resolve(a: &RunArgs) -> Result<RunConfig, RunError> {
 
 fn run(a: RunArgs) -> Result<(), RunError> {
     let cfg = resolve(&a)?;
+    // W6code-4: a world whose restore did not complete never starts.
+    crate::backup::refuse_incomplete_restore(&cfg.world_dir).map_err(RunError::Usage)?;
     let seed_abort = match a.seed_abort.as_deref() {
         None => None,
         Some(_) if cfg.single_process => {

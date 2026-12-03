@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // ViNetwork v0 API: runtime basics on every side (ADR-0004 §c, §d.1; contracts §5.5, §5.6).
-/// Logging, time, call ids and durable keys, resource config and the resource lifecycle hooks.
-package vn:runtime@0.1.1;
+/// Logging, time, call ids and durable keys, resource config, the resource lifecycle hooks and command registration.
+package vn:runtime@0.2.0;
 
 /// Logging to the node's log, tagged with resource and side. Rate-limited per resource.
 /// @vn namespace=log
@@ -50,7 +50,7 @@ interface log {
 @since(version = 0.1.0)
 interface time {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{time-ms, tick as tick-number};
+  use vn:types/core@0.2.0.{time-ms, tick as tick-number};
 
   /// `vn.time.now()` returns **world time** in milliseconds: the current tick × 1000 / 30. On the server every script
   /// that runs in the same tick sees the same value; on clients it is the session's estimate and is not authoritative.
@@ -87,7 +87,7 @@ interface time {
 @since(version = 0.1.0)
 interface ids {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{call-id as call-id-value, idem-key};
+  use vn:types/core@0.2.0.{call-id as call-id-value, idem-key};
 
   /// The CallId of the current entry (stable across retries of an at-least-once call).
   /// @vn cost=cheap
@@ -126,7 +126,7 @@ interface config {
 @since(version = 0.1.0)
 interface lifecycle {
   @since(version = 0.1.0)
-  use vn:types/core@0.1.1.{handler, subscription};
+  use vn:types/core@0.2.0.{handler, subscription};
 
   /// @vn hook=resource.start handler=fn:lifecycle-dispatch.on-start
   @since(version = 0.1.0)
@@ -199,19 +199,19 @@ interface eval {
 
 /// Command registration on every side (`commands.register(name, { permission, help, console })`). Commands are owner
 /// policy, not management RBAC, so they belong to the script runtime (ADR-0006 revision 4.2 §11, ADR-0007 delta 16).
-/// This is the new home of `vn:mgmt/commands`, unchanged: the side worlds switch to it when the train moves to 0.2.0;
-/// until then it is unstable and no world imports it.
-@unstable(feature = vn-runtime-commands)
+/// Train 0.2.0 moved it here unchanged from `vn:mgmt/commands` (0.1.x); `vn:mgmt` is reserved for the management
+/// catalogue (`sdk/mgmt`, its own train), which no script world may import.
+@since(version = 0.2.0)
 interface commands {
-  @unstable(feature = vn-runtime-commands)
-  use vn:types/core@0.1.1.{handler, subscription};
+  @since(version = 0.2.0)
+  use vn:types/core@0.2.0.{handler, subscription};
 
   /// @vn max-len=32
-  @unstable(feature = vn-runtime-commands)
+  @since(version = 0.2.0)
   type command-name = string;
 
   /// @vn options
-  @unstable(feature = vn-runtime-commands)
+  @since(version = 0.2.0)
   record command-opts {
     /// A world-config permission the invoker must hold; none = everyone on this side.
     /// @vn max-len=64
@@ -224,17 +224,17 @@ interface commands {
   }
 
   /// @vn handler=fn:commands-dispatch.on-command
-  @unstable(feature = vn-runtime-commands)
+  @since(version = 0.2.0)
   register: func(name: command-name, opts: command-opts, fn: handler) -> subscription;
 }
 
 /// Host -> script delivery of commands. Arguments are untrusted text (<= 16 args of <= 256 B).
-@unstable(feature = vn-runtime-commands)
+@since(version = 0.2.0)
 interface commands-dispatch {
-  @unstable(feature = vn-runtime-commands)
-  use vn:types/core@0.1.1.{player-id};
+  @since(version = 0.2.0)
+  use vn:types/core@0.2.0.{player-id};
 
-  @unstable(feature = vn-runtime-commands)
+  @since(version = 0.2.0)
   record invocation {
     /// None when invoked from the `vn admin` console.
     player: option<player-id>,
@@ -242,6 +242,6 @@ interface commands-dispatch {
     args: list<string>,
   }
 
-  @unstable(feature = vn-runtime-commands)
+  @since(version = 0.2.0)
   on-command: func(inv: invocation);
 }

@@ -244,6 +244,11 @@ impl ResourceHub {
         self.world
     }
 
+    /// `[resources]` of the world file this hub loads under (fixed for its lifetime).
+    pub fn section(&self) -> &ResourcesSection {
+        &self.section
+    }
+
     /// The runtime profile of the world's executors.
     pub fn profile(&self) -> vn_runtime_core::Profile {
         if self.dev {

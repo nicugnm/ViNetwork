@@ -714,11 +714,11 @@ return function(host, prelude)
 			M["connection"] = table.freeze(ns)
 		end
 	end
-	-- namespace commands (vn:mgmt/commands)
+	-- namespace commands (vn:runtime/commands)
 	do
 		local ns = {}
 		do
-			local raw = host["vn:mgmt/commands#register"]
+			local raw = host["vn:runtime/commands#register"]
 			if raw ~= nil then
 				ns["register"] = function(name, opts, fn)
 					return raw(name, opts, prelude.handler(fn))

@@ -39,7 +39,9 @@ use vn_runtime_core::idl::ApiHosts;
 use vn_runtime_core::provenance::PublisherId;
 use vn_runtime_luau::LuauFactory;
 use vn_services::fence_host::AuthorityClient;
-use vn_services::script::{ScriptConfig, ScriptServices, ServiceDecl, SessionDirectory};
+use vn_services::script::{
+    OwnerClaim, OwnerKeys, ScriptConfig, ScriptServices, ServiceDecl, SessionDirectory,
+};
 use vn_services::{
     CallId, CallerContext, CallerKind, PartitionId, PartitionLease, ServiceCall, ServiceError,
     ServiceName, Submitted, partition_of,
@@ -96,6 +98,11 @@ pub mod code {
     pub const BEHIND_WATERMARK: u16 = 14;
     /// Anything else.
     pub const OTHER: u16 = 15;
+    /// The owner idempotency key was already claimed within its horizon (P3 revision 4.4, `spec/net.md` N-A1;
+    /// final; scripts see `call-error.duplicate`).
+    pub const DUPLICATE: u16 = 16;
+    /// The calling resource is over its owner-key claim rate or its table is full (final; scripts see `unavailable`).
+    pub const IDEM_UNAVAILABLE: u16 = 17;
 
     /// True if the caller retries the call (same CallId) until its deadline.
     pub const fn retryable(c: u16) -> bool {
@@ -121,6 +128,8 @@ fn error_code(e: &ServiceError) -> (u16, String) {
         ServiceError::BehindDedupeWatermark => (code::BEHIND_WATERMARK, String::new()),
         ServiceError::InvalidArguments => (code::INVALID_ARGUMENTS, String::new()),
         ServiceError::UnknownRetry => (code::BEHIND_WATERMARK, "unknown retry".into()),
+        ServiceError::Duplicate => (code::DUPLICATE, String::new()),
+        ServiceError::IdemUnavailable => (code::IDEM_UNAVAILABLE, String::new()),
         #[allow(unreachable_patterns)]
         other => (code::OTHER, other.to_string()),
     }
@@ -199,8 +208,9 @@ pub struct ServicesSpec {
     pub partitions: u16,
     /// Name (`services`; logs and reload acknowledgements).
     pub name: String,
-    /// The store's durable idempotency keys (`crate::idem_lane`): every new call (attempt 0) is claimed there before
-    /// it runs, so a call that may have run before this node restarted is refused (P3). `None`: in-memory only.
+    /// The store's durable owner idempotency keys (`crate::idem_lane`, P3 revision 4.4): a call carrying an owner key
+    /// claims it there as the last check before its turn. CallId-keyed calls take no durable record. `None`: owner-keyed
+    /// calls are refused `unavailable` (fail closed).
     pub idem: Option<crate::idem_lane::IdemClient>,
 }
 
@@ -342,24 +352,42 @@ struct Node {
     granted: BTreeMap<u16, LeaseEpoch>,
     pending: HashMap<CallId, Vec<(vn_bus::msg::CallId, Inbound)>>,
     log_cursor: crate::scripts::LogCursor,
-    /// CallIds this node claimed durably (bounded; the oldest are forgotten first).
-    claimed: HashSet<CallId>,
-    claimed_order: std::collections::VecDeque<CallId>,
-    /// New calls waiting for their durable claim.
-    claiming: Vec<Claiming>,
 }
 
-/// A new call waiting for the store's answer to its idempotency-key claim.
-struct Claiming {
-    rx: tokio::sync::oneshot::Receiver<crate::idem_lane::IdemOutcome>,
-    call: ServiceCall,
-    inb: Inbound,
-    bus_id: vn_bus::msg::CallId,
-}
+/// The store's owner-key table over the idem lane (`crate::idem_lane`), as the services runtime claims it (P3
+/// revision 4.4: the last check before the turn; a release for calls that end "not run" before their turn).
+struct StoreOwnerKeys(crate::idem_lane::IdemClient);
 
-/// CallIds remembered as claimed by this node `[INVENTED]` (beyond: a duplicate first attempt asks the store again and
-/// is refused as seen).
-const MAX_CLAIMED: usize = 1 << 18;
+impl OwnerKeys for StoreOwnerKeys {
+    fn claim(
+        &self,
+        resource: &str,
+        target: &str,
+        key: &str,
+        quota: usize,
+        horizon_ms: u64,
+    ) -> vn_runtime_core::vn_api::support::HostFuture<OwnerClaim> {
+        use crate::idem_lane::IdemOutcome;
+        let rx = self.0.claim(
+            resource,
+            target,
+            key.as_bytes(),
+            u64::try_from(quota).unwrap_or(u64::MAX),
+            horizon_ms,
+        );
+        Box::pin(async move {
+            match rx.await {
+                Ok(IdemOutcome::Fresh) => OwnerClaim::Fresh,
+                Ok(IdemOutcome::Seen) => OwnerClaim::Seen,
+                Ok(IdemOutcome::Full) => OwnerClaim::Full,
+                Ok(IdemOutcome::Failed) | Err(_) => OwnerClaim::Failed,
+            }
+        })
+    }
+    fn release(&self, resource: &str, target: &str, key: &str) {
+        self.0.release(resource, target, key.as_bytes());
+    }
+}
 
 fn kind_of(side: vn_bus::msg::ScriptSide) -> CallerKind {
     match side {
@@ -367,6 +395,15 @@ fn kind_of(side: vn_bus::msg::ScriptSide) -> CallerKind {
         vn_bus::msg::ScriptSide::Service => CallerKind::Service,
         vn_bus::msg::ScriptSide::Client => CallerKind::Client,
     }
+}
+
+/// The services runtime's configuration for `spec`: the defaults, with the world's per-resource owner-key quotas and
+/// horizons (`[resources.<r>] idem_keys` / `idem_horizon_h`, contracts P3 revision 4.4). Before wave 7 they were
+/// never read: every resource got Q = 100,000 and H = 24 h whatever the world file said.
+fn script_config(spec: &ServicesSpec) -> ScriptConfig {
+    let mut cfg = ScriptConfig::new(spec.node, spec.world, spec.attestation_root);
+    cfg.idem.per_resource = spec.hub.section().idem_per_resource();
+    cfg
 }
 
 impl Node {
@@ -394,15 +431,14 @@ impl Node {
             }),
             Rc::new(NoEntities),
         );
-        let mut host = ScriptServices::new(ScriptConfig::new(
-            spec.node,
-            spec.world,
-            spec.attestation_root,
-        ));
+        let mut host = ScriptServices::new(script_config(&spec));
         let dir = Rc::new(Directory::default());
         host.set_sessions(dir.clone());
         if let Some(a) = &spec.authority {
             host.set_authority(a.clone());
+        }
+        if let Some(idem) = &spec.idem {
+            host.set_owner_keys(Rc::new(StoreOwnerKeys(idem.clone())));
         }
         host.set_resource_policy(Rc::new(WorldPolicy(spec.hub.clone())));
         let mut me = Self {
@@ -418,9 +454,6 @@ impl Node {
             granted: BTreeMap::new(),
             pending: HashMap::new(),
             log_cursor: crate::scripts::LogCursor::default(),
-            claimed: HashSet::new(),
-            claimed_order: std::collections::VecDeque::new(),
-            claiming: Vec::new(),
         };
         me.sync();
         me
@@ -697,71 +730,11 @@ impl Node {
             receipt,
             // P3: a retry (≥1) of a CallId this node does not know is refused (it may have run before a restart).
             attempt,
+            // P3 revision 4.4: CallId calls take no durable record (in-memory outcomes, unknown retries refused); an
+            // owner key is claimed by the services runtime as the last check before the turn (W6secu-1, W6code-11).
+            idem: m.idem.as_ref().map(|k| k.as_str().to_owned()),
         };
-        // P3 across restarts: a first attempt this node has not claimed is claimed in the store's durable table
-        // before it runs (a retry, attempt ≥ 1, of an unknown call is refused by `submit`).
-        if attempt == 0
-            && !self.claimed.contains(&call_id)
-            && let Some(idem) = &self.spec.idem
-        {
-            if self.claiming.len() >= MAX_PENDING {
-                return refuse(self, inb, ServiceError::Overloaded);
-            }
-            let rx = idem.claim(call.service.as_str(), &call_id.bytes());
-            self.claiming.push(Claiming {
-                rx,
-                call,
-                inb,
-                bus_id,
-            });
-            return;
-        }
         self.submit_call(call, inb, bus_id, now);
-    }
-
-    /// The answers to durable claims: fresh calls run, seen ones are refused (they may have run before a restart),
-    /// a full table refuses, a failed claim answers "not run" (the caller retries under the same CallId).
-    fn poll_claims(&mut self, now: Instant) {
-        use crate::idem_lane::IdemOutcome;
-        let waiting = std::mem::take(&mut self.claiming);
-        for mut c in waiting {
-            let outcome = match c.rx.try_recv() {
-                Ok(o) => o,
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    self.claiming.push(c);
-                    continue;
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => IdemOutcome::Failed,
-            };
-            let call_id = c.call.call_id;
-            match outcome {
-                IdemOutcome::Fresh => {
-                    if self.claimed_order.len() >= MAX_CLAIMED
-                        && let Some(old) = self.claimed_order.pop_front()
-                    {
-                        self.claimed.remove(&old);
-                    }
-                    if self.claimed.insert(call_id) {
-                        self.claimed_order.push_back(call_id);
-                    }
-                    self.submit_call(c.call, c.inb, c.bus_id, now);
-                }
-                IdemOutcome::Seen => {
-                    tracing::warn!(target: "vn::security", r#type = "svc.idem_replay", action = "refuse", rule = "P3", service = %c.call.service, "service call already claimed before a restart: refused, never run twice");
-                    self.answer(c.inb, c.bus_id, &Err(ServiceError::BehindDedupeWatermark));
-                }
-                IdemOutcome::Full => {
-                    self.answer(
-                        c.inb,
-                        c.bus_id,
-                        &Err(ServiceError::App("idempotency-table-full".into())),
-                    );
-                }
-                IdemOutcome::Failed => {
-                    self.answer(c.inb, c.bus_id, &Err(ServiceError::Overloaded));
-                }
-            }
-        }
     }
 
     fn submit_call(
@@ -790,9 +763,6 @@ impl Node {
 
     fn pass(&mut self) {
         let now = Instant::now();
-        if !self.claiming.is_empty() {
-            self.poll_claims(now);
-        }
         if self.spec.hub.generation() != self.generation {
             self.sync();
         }
@@ -925,4 +895,53 @@ pub fn run_blocking(
         }
     }
     tracing::info!(node = %node.spec.node, stats = ?node.host.stats(), "services node stopped");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// R0-2 / G4 follow-up (wave 7): the world's `[resources.<r>] idem_keys` / `idem_horizon_h` reach the services
+    /// runtime's owner-key policy (quota and horizon per calling resource); other resources keep the defaults.
+    /// Before, `ScriptConfig::new` was used as is and the world file's limits were never read.
+    #[test]
+    fn the_worlds_per_resource_owner_key_limits_reach_the_services_runtime() {
+        let w = tempfile::tempdir().unwrap();
+        crate::resources::tests::write_bundle(
+            &w.path().join("resources/shop"),
+            "shop",
+            "return 1\n",
+            "",
+        );
+        let mut section = crate::resources::ResourcesSection::default();
+        section.limits.insert(
+            "shop".into(),
+            crate::resources::ResourceLimits {
+                idem_keys: Some(5),
+                idem_horizon_h: Some(2),
+            },
+        );
+        let hub = ResourceHub::open(WorldId::new(7), w.path(), true, section).unwrap();
+        let spec = ServicesSpec {
+            node: NodeId::new(3),
+            world: WorldId::new(7),
+            cm: NodeId::new(1),
+            attestation_root: [0; 32],
+            hub,
+            clock: vn_cell_worker::driver::TickClock::new(Instant::now()),
+            authority: None,
+            partitions: 1,
+            name: "services".into(),
+            idem: None,
+        };
+        let cfg = script_config(&spec);
+        assert_eq!(cfg.idem.of("shop"), (5, 2 * 3600 * 1000));
+        assert_eq!(
+            cfg.idem.of("bank"),
+            (
+                vn_store::idem::DEFAULT_QUOTA,
+                vn_store::idem::DEFAULT_HORIZON_MS
+            )
+        );
+    }
 }

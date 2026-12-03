@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Test fixture (tests/vn-it/tests/m2_primitives.rs): R0-1 (W6secu-3), a look-alike event. `test-evil` cannot declare
+// `test:prim/types.deposit` (the package rule refuses the world), so it declares the same record in its own package
+// with the vault's audience: the gateway signs receipts for it, and the vault must refuse them (`P6.event`: the
+// receipt's event is not the one its `receipt=` names).
+/// The look-alike fixture.
+package test:evil@0.1.0;
+
+/// Net events of the fixture.
+interface types {
+  /// The look-alike of `test:prim/types.deposit`, attested for the vault (P6).
+  /// @vn net-event dir=client->sim rate=4/s burst=8 max-bytes=32 attest audience=service:test-prim/vault
+  record deposit {
+    /// @vn max-len=8
+    item: string,
+  }
+}

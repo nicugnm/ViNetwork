@@ -2,12 +2,14 @@
 //! Native plugins through the real `vn-server` (ADR-0001 rev 4 §2 "isolated by default", contracts §3.1
 //! `plugin-host`, §5.3 P6/P8; the role API of `vn-plugin-host`): the plugin-rust template (`sdk/templates/plugin-rust`,
 //! the `acme-garage` example plugin) is approved in `world.toml`, loaded by the world's plugin host into a worker
-//! process, and called from a Luau sim script of the fixture resource `tests/vn-it/fixtures/plug`.
+//! process, and called from a Luau sim script of the fixture resource `tests/vn-it/fixtures/plug` (the template's
+//! `acme-parking` resource: `park` and `take` declare `receipt=` its events and bind the plate, ADR-0006 rev 4.3).
 //!
 //! | Criterion | Here |
 //! |---|---|
 //! | a Luau script calls a native plugin; the call acts for the verified player (receipt of an attested event) | `plug park ok 00`, `plug vehicles ok` with the parked vehicle |
 //! | arguments are validated against the pinned IR before the plugin runs | `plug invalid refused invalid-arguments` (plate over `max-len=8`) |
+//! | a forged envelope gives a plugin no acting player and spends nothing (P6 "Evidence", `receipt=`) | the entry's receipt with its attested record changed: `vehicles` answers `no-player` (`plug forged-read ok 0104000000`), `park` is refused (`plug forged-park refused receipt-rejected`) |
 //! | a crashed plugin worker is contained (no other process restarts) and restarted by the plugin host | SIGKILL of the worker; the sim, services and plugin host keep their pids; the next call is served by a new worker (its in-memory garage is empty) |
 //! | child layout: the worker is a sandboxed `plugin-0` child (seccomp, Landlock, self-test) | the worker's `Ready` with no failed check |
 //!
@@ -60,7 +62,7 @@ fn prepare(world: &Path) {
         .arg("build")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/plug"))
         .arg("--out")
-        .arg(world.join("resources").join("test-plug"))
+        .arg(world.join("resources").join("acme-parking"))
         .output()
         .unwrap();
     assert!(
@@ -267,7 +269,7 @@ fn run(children: bool) {
         &w,
         &world,
         "11",
-        "1100",
+        "1400",
         // After the join-time burst of Cell placements: the supervisor relays at most 200 lines/s per child.
         &[
             "420:g 0 VN1",
@@ -275,16 +277,22 @@ fn run(children: bool) {
             "660:g 3 TOOLONGPLATE",
             "780:g 1",
             "900:g 3 TOOLONGPLATE",
+            "1020:g 4",
+            "1140:g 4",
         ],
     );
     let complete = wait_for(Duration::from_secs(20), || {
         let l = w.log();
-        outcomes(&l, "invalid").len() == 2 && outcomes(&l, "vehicles").len() == 2
+        outcomes(&l, "invalid").len() == 2
+            && outcomes(&l, "vehicles").len() == 2
+            && outcomes(&l, "forged-park").len() == 2
     });
     let log = w.log();
     let (vehicles, invalid) = (outcomes(&log, "vehicles"), outcomes(&log, "invalid"));
+    let (forged_read, forged_park) = (outcomes(&log, "forged-read"), outcomes(&log, "forged-park"));
     eprintln!(
-        "session 1: park {:?} vehicles {vehicles:?} invalid {invalid:?} (all lines: {})",
+        "session 1: park {:?} vehicles {vehicles:?} invalid {invalid:?} forged-read {forged_read:?} forged-park \
+         {forged_park:?} (all lines: {})",
         outcomes(&log, "park"),
         complete.is_some()
     );
@@ -303,10 +311,29 @@ fn run(children: bool) {
         invalid.iter().all(|v| v == "refused invalid-arguments"),
         "{invalid:?}"
     );
+    // `park` spends the receipt of the player's park-request and binds its plate (the vehicles list above proves it
+    // ran for that player even when its one log line is lost in the child layout's relay).
+    let park = outcomes(&log, "park");
     assert!(
-        outcomes(&log, "park").iter().all(|p| p == "ok 00"),
-        "{}",
+        park.iter().all(|p| p == "ok 00"),
+        "{park:?}\n{}",
         w.tail(80)
+    );
+    // G4 follow-up (wave 7) negative cases: a forged envelope (the attested record changed after signing) proves no
+    // player: the read is answered `no-player` (the host stripped `ctx.player`), the spend is refused.
+    assert!(
+        !forged_read.is_empty() && forged_read.iter().all(|v| v == "ok 0104000000"),
+        "a forged envelope must give the plugin no acting player: {forged_read:?}\n{}",
+        w.tail(80)
+    );
+    assert!(
+        !forged_park.is_empty() && forged_park.iter().all(|v| v == "refused receipt-rejected"),
+        "a forged envelope must not be spent: {forged_park:?}\n{}",
+        w.tail(80)
+    );
+    assert!(
+        !log.contains("plug forged-read refused no-receipt"),
+        "the list-request carried no receipt"
     );
 
     // Crash containment: kill the worker; nothing else restarts; the plugin host starts a new worker.

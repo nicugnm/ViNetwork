@@ -14,6 +14,7 @@
 //! | Module | What it gives the tests |
 //! |---|---|
 //! | [`cluster`] | a cluster of one on the **real** `vn-bus` (in-process serialize-always, or UDS with mTLS and `vn-ca` certificates): the real cell manager (`CmBus`), the real store (`StoreService`, in memory or redb on disk), ≥2 real cell workers (`WorkerBinding`), owner clients, crash and supervisor-reported exit, census (duplicates, losses) |
+//! | [`loss`] | the bounded "no lost entity" oracle for the deterministic simulator: an entity stuck in a handoff (OFFERING or ARRIVING) beyond a bound fails, which `Sim::check_no_loss` accepts (W6code-15) |
 //! | [`gateway`] | a bus-side **test gateway** (role `gateway`): subscribes to chosen Cells, mirrors their streams (`vn_repl::StreamMirror`), runs the A3 receiver view (`vn_repl::AuthorityView` over the worker's `ClusterView`), fetches gaps from the cell manager and routes owner updates as `ClientBatch` |
 //! | [`stats`] | tick-time histograms, RSS samples and a one-line summary format for the report |
 //! | [`process`] | locating and driving the `vn-server` binary for the process-level tests (child kills, RTO, orphans) |
@@ -38,6 +39,7 @@
 
 pub mod cluster;
 pub mod gateway;
+pub mod loss;
 pub mod process;
 pub mod runtime;
 pub mod server;

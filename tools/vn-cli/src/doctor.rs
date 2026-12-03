@@ -8,9 +8,12 @@
 //! | `perm.secrets`, `perm.data`, `perm.run` | an entry is a symlink, not owned by this user, or open to group/others |
 //! | `root-key` | the offline root CA key (`offline/root-ca.key.pem`) or another private key lies in the world directory outside `secrets/` (production: fail; dev: warning) |
 //! | `exposure.bind` | (warnings only) the edge listens beyond loopback, `public` disagrees with the bind, or a dev world is reachable beyond loopback (`vn dev --lan` has no barrier, W3secu-8) |
-//! | `env.secrets` | an environment variable carries key material (contracts §5.7: never in config, environment or argv; rules in [`secrets`]) |
+//! | `env.secrets` | the environment of a running `vn-server` of this world (`/proc/<pid>/environ`; this shell's while none runs) carries key material (contracts §5.7: never in config, environment or argv; rules in [`secrets`]) |
 //! | `config.secrets` | a TOML or `.env` file of the world directory (outside `secrets/`, `data/`, `run/`, `offline/`) carries key material ([`secrets`]) |
 //! | `argv.secrets` | (Linux) a running `vn-server` of this world carries key material on its command line ([`secrets`]) |
+//! | `client.secrets` | a file the world's resources ship to every player (client tree, built manifest, `events.json`) carries key material ([`secrets`]) |
+//! | `connection.hook` | `[connection] hook` names a resource or plugin that is not loaded, has no service side or is not approved for `connection.hook`, or is missing while a loaded resource requests it (warning: `fail = "open"`, or `hook = "none"` while a resource requests it) ([`connection`]) |
+//! | `resources.grants` | a `[resources.grants]` key names no loaded resource, or a grant is not a known capability ([`connection`]) |
 //! | `ca.expiry` | the intermediate (`secrets/ca/`) or root CA certificate has expired (warning 30 / 180 days ahead) ([`cert`]) |
 //! | `sandbox.landlock` | (Linux) no Landlock, or an ABI below 3, on a public world (vn-server refuses its public exposure); a warning otherwise and below ABI 6 |
 //! | `sandbox.self-test` | `vn-server self-test` refuses public exposure on a public world (warning on a loopback world) |
@@ -21,6 +24,7 @@
 //! The host facts come from [`host::Host`], which tests point at fixture trees.
 
 mod cert;
+mod connection;
 mod dns;
 mod exposure;
 pub mod host;
@@ -700,26 +704,11 @@ pub fn run_with(o: &Options, host: &Host) -> Vec<Check> {
     if let Ok(v) = &view {
         out.push(bind_check(v));
     }
-    let leaked = secret_env_names(std::env::vars_os());
-    if leaked.is_empty() {
-        out.push(check(
-            "env.secrets",
-            Status::Ok,
-            "no key material in the environment",
-        ));
-    } else {
-        out.push(check(
-            "env.secrets",
-            Status::Fail,
-            format!(
-                "environment variables look like key material: {} (contracts §5.7: secrets live in secrets/, never \
-                 in config, environment or argv; pass a *_FILE path instead)",
-                leaked.join(", ")
-            ),
-        ));
-    }
+    out.push(secrets::env_check(host, w, std::env::vars_os().collect()));
     out.push(secrets::config_check(w));
     out.push(secrets::argv_check(host, w));
+    out.push(secrets::client_check(w));
+    out.extend(connection::checks(w));
     out.push(cert::expiry_check(w, unix_now()));
     out.push(landlock_check(host, public));
     let self_test = self_test_check(o, public);

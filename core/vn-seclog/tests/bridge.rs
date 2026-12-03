@@ -170,10 +170,9 @@ fn lane_malformed_reaches_the_writer() {
     assert_eq!(r["detail"]["lane"], "sim-0/ctl");
 }
 
-/// Every security event type the workspace emits (literal `r#type`, `ty`, `family` + `event` and `const fn event`
-/// values, grepped on 2026-12-01 across vn-auth, vn-ca, vn-mgmt, vn-store, vn-cell-manager, vn-cell-worker,
-/// vn-gateway, vn-relay, vn-egress, vn-kv, vn-assets, vn-services and vn-server) is in the catalogue, so the writer
-/// never refuses a real event as unknown. Regression (wave 4b): vn-server's supervisor emits
+/// A spot check kept from wave 4b: types grepped on 2026-12-01 are in the catalogue. The normative check is the source
+/// scan in `tests/catalogue_scan.rs` (threat model §9 rev 4.2: "a scan of the sources, not a hand-kept list"), which
+/// also sees types added after this list was written. Regression (wave 4b): vn-server's supervisor emits
 /// `sup.control_malformed` (a child that sends unreadable control messages is killed), which was missing, so that
 /// event was dropped and only counted in `log.dropped`.
 #[test]

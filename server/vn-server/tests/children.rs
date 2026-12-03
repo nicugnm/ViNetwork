@@ -832,10 +832,86 @@ fn killing_the_supervisor_kills_every_child() {
     );
 }
 
+/// `src` re-signed with the world's backup key around a cell-manager image that does not decode: it passes the
+/// signature and the checks, and fails in the second half of the restore (W6code-4).
+fn with_corrupt_cm_image(world: &std::path::Path, src: &std::path::Path, out: &std::path::Path) {
+    use vn_store::archive::{
+        ArchiveInput, BackupSigningKey, CmPart, ReadLimits, read_archive, write_archive,
+    };
+    use vn_store::partition::{PartitionImage, StoreCut};
+    let key = BackupSigningKey::load(&world.join("secrets/store/backup.key")).unwrap();
+    let c = read_archive(
+        std::fs::File::open(src).unwrap(),
+        &[key.public()],
+        &ReadLimits::default(),
+    )
+    .unwrap();
+    let marks = c.manifest.high_water_marks().unwrap();
+    let cut = StoreCut {
+        tick: vn_types::Tick::new(c.manifest.store_tick),
+        partitions: c
+            .partitions
+            .iter()
+            .enumerate()
+            .map(|(i, state)| PartitionImage {
+                id: u16::try_from(i).unwrap(),
+                state: state.clone(),
+            })
+            .collect(),
+        marks: marks.clone(),
+    };
+    let cm = CmPart {
+        image: b"not a cell-manager image".to_vec(),
+        tick: vn_types::Tick::new(c.manifest.cm_tick),
+        marks,
+    };
+    let mut bytes = Vec::new();
+    write_archive(
+        &mut bytes,
+        &ArchiveInput {
+            world: c.manifest.world_id(),
+            snapshot_time: c.manifest.snapshot_time(),
+            store: &cut,
+            cm: &cm,
+            extra: &c.extra,
+        },
+        &key,
+    )
+    .unwrap();
+    std::fs::write(out, bytes).unwrap();
+}
+
+/// `vn-server restore --profile dev --data-dir <w> --from <archive>`.
+fn server_restore(w: &std::path::Path, archive: &std::path::Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_vn-server"))
+        .args(["restore", "--profile", "dev", "--data-dir"])
+        .arg(w)
+        .arg("--from")
+        .arg(archive)
+        .output()
+        .unwrap()
+}
+
+/// True if `dir` holds a file at any depth.
+fn holds_files(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            e.file_type()
+                .is_ok_and(|t| !t.is_dir() || holds_files(&e.path()))
+        })
+    })
+}
+
 /// `vn admin backup` over the management socket, then `vn-server restore` into fresh data directories (ADR-0008
 /// §D6): a backup taken while 8 clients play holds every checkpointed entity; the restored world starts with exactly
 /// that set (recovered from the restored checkpoints, no avatar placed). An unencrypted backup without `plaintext`
 /// is refused.
+///
+/// W6code-4/-5: a restore that fails in its cell-manager half changes no live data and leaves the world refusing to
+/// start; the next restore completes. The restored world must then be a working world, not only show the id set: a
+/// steady window of two checkpoint intervals with every checkpoint batch accepted and no security event (a world
+/// whose store refuses every Cell fails here), new clients join and are placed, and after a stop the world comes
+/// back with the restored and the new entities from its own checkpoints.
 fn backup_and_restore(children: bool) {
     let layout = if children {
         "child layout"
@@ -872,28 +948,54 @@ fn backup_and_restore(children: bool) {
     let len = std::fs::metadata(&path).unwrap().len();
     assert_eq!(out["bytes"].as_u64(), Some(len), "{layout}: {out}");
     assert!(out["sha256"].as_str().unwrap().starts_with("sha256:"));
-    let _ = bots.join().unwrap();
+    let r = bots.join().unwrap();
+    assert_eq!(r.connected, 8, "{layout}: {}", r.to_text());
     let (code, v) = s.stop();
     assert_eq!(code, Some(0), "{v:#}");
     // The whole data directory is lost; the archive (moved aside) and the world's secrets remain.
     let archive = dir.path().join(&file);
     std::fs::rename(&path, &archive).unwrap();
     std::fs::remove_dir_all(w.join("data")).unwrap();
+    // W6code-4: a restore failing in its second half changes no live data and the world refuses to start.
+    let corrupt = dir.path().join("corrupt-cm.vnbak");
+    with_corrupt_cm_image(&w, &archive, &corrupt);
+    let o = server_restore(&w, &corrupt);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{layout}: {err}");
+    assert!(err.contains("RESTORE_INCOMPLETE"), "{layout}: {err}");
+    for d in ["store", "raft"] {
+        assert!(
+            !holds_files(&w.join("data").join(d)),
+            "{layout}: data/{d} written by a failed restore"
+        );
+    }
     let o = std::process::Command::new(env!("CARGO_BIN_EXE_vn-server"))
-        .args(["restore", "--profile", "dev", "--data-dir"])
+        .args(["run", "--profile", "dev", "--duration", "5", "--data-dir"])
         .arg(&w)
-        .arg("--from")
-        .arg(&archive)
         .output()
         .unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "{layout}: a half-restored world started: {err}"
+    );
+    assert!(err.contains("RESTORE_INCOMPLETE"), "{layout}: {err}");
+    let o = server_restore(&w, &archive);
     assert!(
         o.status.success(),
         "{layout}: vn-server restore: {}{}",
         String::from_utf8_lossy(&o.stdout),
         String::from_utf8_lossy(&o.stderr)
     );
+    let summary = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        summary.contains("age ") && summary.contains("signed by key"),
+        "{summary}"
+    );
+    assert!(!w.join("data/RESTORE_INCOMPLETE").exists());
     // The restored world starts with the backed-up entities (restored, not placed).
-    let s = Server::start_layout(&w, free_udp(), 60, children, &[]);
+    let s = Server::start_layout(&w, free_udp(), 240, children, &[]);
     s.wait_ready(READY);
     let ok = wait_for(Duration::from_secs(30), || {
         s.census()
@@ -909,6 +1011,68 @@ fn backup_and_restore(children: bool) {
         Server::avatars_spawned(&s.census().unwrap()),
         0,
         "{layout}: avatars placed instead of restored"
+    );
+    // W6code-5: the restored world checkpoints. One interval to settle, then two with every batch accepted and no
+    // security event; it still holds the restored set.
+    std::thread::sleep(checkpointed());
+    let from = s.log().len();
+    std::thread::sleep(checkpointed() * 2);
+    let log = s.log();
+    let window = log.get(from..).unwrap_or_default();
+    let refused: Vec<&str> = window
+        .lines()
+        .filter(|l| l.contains("checkpoint batch refused") || l.contains("stale_lease"))
+        .take(5)
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "{layout}: the restored world does not checkpoint: {refused:#?}\n{}",
+        s.tail(40)
+    );
+    let events: Vec<&str> = common::security_lines(window)
+        .into_iter()
+        .take(10)
+        .collect();
+    assert!(
+        events.is_empty(),
+        "{layout}: security events in the restored world: {events:#?}"
+    );
+    assert!(
+        s.census().is_some_and(|c| c.same_set(&at_backup)),
+        "{layout}: the restored set did not hold: {:?}",
+        s.census()
+    );
+    // New clients join the restored world and are placed (their avatars on top of the restored set).
+    let r = fleet(s.addr, s.key(), s.world_id(), 101, 4, Scenario::Walk, 6.0);
+    assert_eq!(r.connected, 4, "{layout}: {}", r.to_text());
+    let grown = s.stable_census(at_backup.entities + 4, STABLE);
+    assert!(
+        Server::avatars_spawned(&grown) >= 4,
+        "{layout}: new clients were not placed: {grown:?}"
+    );
+    std::thread::sleep(checkpointed());
+    let (code, v) = s.stop();
+    assert_eq!(code, Some(0), "{v:#}");
+    // Safe mode is the supervisor's (child layout); the one-process summary has no `safe_mode` key.
+    if children {
+        no_safe_mode(&v);
+    }
+    // Its own checkpoints bring it back: the restored and the new entities.
+    let t0 = Instant::now();
+    let s = Server::start_layout(&w, free_udp(), 60, children, &[]);
+    s.wait_ready(READY);
+    let back = s.census_matches(
+        &grown,
+        0,
+        false,
+        t0,
+        rto(ChildKind::Cm) + Duration::from_secs(10),
+    );
+    assert!(
+        back.is_some(),
+        "{layout}: the restored world did not keep its entities over a restart (want {grown:?}, last {:?}):\n{}",
+        s.census(),
+        s.tail(80)
     );
     let (code, v) = s.stop();
     assert_eq!(code, Some(0), "{v:#}");

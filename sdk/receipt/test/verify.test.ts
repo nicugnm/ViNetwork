@@ -9,17 +9,21 @@ import { test } from "node:test";
 
 import { decompress, isSmallOrder, isWeakKey, verifyStrict } from "../src/ed25519.ts";
 import {
+    ConfigError,
     KeySetError,
     MAX_ENVELOPE,
     ReceiptError,
     ReceiptVerifier,
     decodeEnvelope,
+    packageResource,
     verifyKeySet,
 } from "../src/index.ts";
 
 interface ReceiptCase {
     name: string;
-    keyset: boolean;
+    mode: "spend" | "evidence";
+    keyset: string | null;
+    installed_at_ms: string;
     envelope: string;
     now_wall_ms: string;
     expect: { event_type?: string; player?: number; bound_gateway?: number };
@@ -28,6 +32,7 @@ interface ReceiptCase {
         gateway: number;
         session: number;
         player: number;
+        resource: string;
         event_type: string;
         record: string;
         attest_seq: string;
@@ -38,6 +43,7 @@ interface ReceiptCase {
 interface KeySetCase {
     name: string;
     root: string;
+    now_wall_ms: string;
     bytes?: string;
     zeros?: number;
     held_version?: string;
@@ -52,8 +58,11 @@ interface Vectors {
     root: string;
     skew_ms: number;
     max_lifetime_ms: number;
+    keyset_max_age_ms: number;
     keyset: string;
+    keyset_version: string;
     receipts: ReceiptCase[];
+    evidence: ReceiptCase[];
     keysets: KeySetCase[];
     points: { key: string; decodes: boolean; weak: boolean }[];
 }
@@ -72,25 +81,34 @@ function verifier(root = vectors.root): ReceiptVerifier {
     return new ReceiptVerifier({ world: vectors.world, audience: vectors.audience, root: bytes(root) });
 }
 
+const KEYSET_VERSION = BigInt(vectors.keyset_version);
+const NOW = BigInt(vectors.keysets[0]?.now_wall_ms ?? "0");
+
 test("the vectors were produced with the defaults this verifier uses", () => {
     assert.equal(vectors.skew_ms, 2000);
     assert.equal(vectors.max_lifetime_ms, 30000);
-    assert.ok(vectors.receipts.length >= 30, "receipt vectors");
-    assert.ok(vectors.keysets.length >= 10, "key-set vectors");
+    assert.equal(vectors.keyset_max_age_ms, 600000);
+    assert.ok(vectors.receipts.length >= 35, "receipt vectors");
+    assert.ok(vectors.evidence.length >= 5, "evidence vectors");
+    assert.ok(vectors.keysets.length >= 12, "key-set vectors");
 });
 
-for (const c of vectors.receipts) {
-    test(`receipt vector ${c.name}: ${c.result}`, () => {
+for (const c of [...vectors.receipts, ...vectors.evidence]) {
+    test(`${c.mode} vector ${c.name}: ${c.result}`, () => {
         const v = verifier();
-        if (c.keyset) {
-            assert.equal(v.installKeySet(bytes(vectors.keyset)), 5n);
+        if (c.keyset !== null) {
+            v.installKeySet(bytes(c.keyset), BigInt(c.installed_at_ms));
         }
         const expect = {
             eventType: c.expect.event_type,
             player: c.expect.player,
             boundGateway: c.expect.bound_gateway,
         };
-        const run = () => v.verify(bytes(c.envelope), expect, BigInt(c.now_wall_ms));
+        const now = BigInt(c.now_wall_ms);
+        const run = () =>
+            c.mode === "evidence"
+                ? v.evidence(bytes(c.envelope), { player: expect.player, boundGateway: expect.boundGateway }, now)
+                : v.verify(bytes(c.envelope), expect, now);
         if (c.result === "ok") {
             const got = run();
             const want = c.verified;
@@ -98,6 +116,7 @@ for (const c of vectors.receipts) {
             assert.equal(got.gateway, want.gateway);
             assert.equal(got.session, want.session);
             assert.equal(got.player, want.player);
+            assert.equal(got.resource, want.resource);
             assert.equal(got.eventType, want.event_type);
             assert.equal(hex(got.record), want.record);
             assert.equal(got.attestSeq, BigInt(want.attest_seq));
@@ -110,17 +129,66 @@ for (const c of vectors.receipts) {
     });
 }
 
+test("verify without an event type is a configuration error, not a verdict (R0-1)", () => {
+    const good = vectors.receipts.find((c) => c.name === "ok");
+    assert.ok(good);
+    const v = verifier();
+    v.installKeySet(bytes(vectors.keyset), NOW);
+    assert.throws(() => v.verify(bytes(good.envelope), {}, BigInt(good.now_wall_ms)), ConfigError);
+    // @ts-expect-error: the expectation itself is required.
+    assert.throws(() => v.verify(bytes(good.envelope), undefined, BigInt(good.now_wall_ms)), ConfigError);
+    const ok = v.verify(bytes(good.envelope), { eventType: good.expect.event_type }, BigInt(good.now_wall_ms));
+    assert.equal(ok.resource, "acme-shop");
+});
+
+test("the package rule names the declaring resource", () => {
+    assert.equal(packageResource("acme:shop/types.buy-request"), "acme-shop");
+    assert.equal(packageResource("example:freeroam-luau/types.chat-say"), "example-freeroam-luau");
+    for (const bad of ["acme:shop@1.0.0/types.buy", "acme/types.buy", "acme:shop/", "a:b:c/t.e", "Acme:shop/t.e", ":x/t.e"]) {
+        assert.equal(packageResource(bad), undefined, bad);
+    }
+});
+
+test("a restarted verifier given minVersion refuses an older key set; the installed version is returned (R0-8)", () => {
+    const cfg = { world: vectors.world, audience: vectors.audience, root: bytes(vectors.root) };
+    const first = new ReceiptVerifier(cfg);
+    const persisted = first.installKeySet(bytes(vectors.keyset), NOW);
+    assert.equal(persisted, KEYSET_VERSION);
+    assert.equal(first.keySetVersion, KEYSET_VERSION);
+    const newer = vectors.keysets.find((c) => c.name === "newer_version");
+    const older = vectors.keysets.find((c) => c.name === "rollback");
+    assert.ok(newer?.bytes && older?.bytes);
+    // Restarted with the persisted version: an older (still fresh) set is refused, the same or a newer one installs.
+    const restarted = new ReceiptVerifier({ ...cfg, minVersion: persisted });
+    assert.throws(
+        () => restarted.installKeySet(bytes(older.bytes ?? ""), NOW),
+        (e: unknown) => e instanceof KeySetError && e.rule === "rollback",
+    );
+    assert.equal(restarted.installKeySet(bytes(newer.bytes ?? ""), NOW), KEYSET_VERSION + 1n);
+    // Without minVersion the older set would have installed (the ≤10 min window the README states).
+    assert.equal(new ReceiptVerifier(cfg).installKeySet(bytes(older.bytes ?? ""), NOW), KEYSET_VERSION - 1n);
+    // The set ages out: receipts are refused P6.keyset_stale after 10 min without a newer set.
+    const good = vectors.receipts.find((c) => c.name === "ok");
+    assert.ok(good);
+    const later = NOW + 600_000n;
+    assert.throws(
+        () => first.verify(bytes(good.envelope), { eventType: good.expect.event_type }, later),
+        (e: unknown) => e instanceof ReceiptError && e.rule === "P6.keyset_stale",
+    );
+});
+
 for (const c of vectors.keysets) {
     test(`key-set vector ${c.name}: ${c.result}`, () => {
         const v = verifier(c.root);
+        const now = BigInt(c.now_wall_ms);
         if (c.held_version !== undefined) {
-            // The held set is the vectors' top-level set (version 5).
-            assert.equal(c.held_version, "5");
-            assert.equal(v.installKeySet(bytes(vectors.keyset)), 5n);
+            // The held set is the vectors' top-level set.
+            assert.equal(c.held_version, vectors.keyset_version);
+            assert.equal(v.installKeySet(bytes(vectors.keyset), now), KEYSET_VERSION);
         }
         const input = c.bytes !== undefined ? bytes(c.bytes) : new Uint8Array(c.zeros ?? 0);
         if (c.result === "ok") {
-            assert.equal(v.installKeySet(input), BigInt(c.version ?? "-1"));
+            assert.equal(v.installKeySet(input, now), BigInt(c.version ?? "-1"));
             const set = verifyKeySet(input, bytes(c.root));
             assert.deepEqual(
                 set.keys.map((k) => ({
@@ -133,7 +201,7 @@ for (const c of vectors.keysets) {
             );
         } else {
             assert.throws(
-                () => v.installKeySet(input),
+                () => v.installKeySet(input, now),
                 (e: unknown) => e instanceof KeySetError && e.rule === c.result,
             );
         }
@@ -142,11 +210,11 @@ for (const c of vectors.keysets) {
 
 test("a refused key set leaves the installed one in place", () => {
     const v = verifier();
-    v.installKeySet(bytes(vectors.keyset));
+    v.installKeySet(bytes(vectors.keyset), NOW);
     const bad = vectors.keysets.find((c) => c.name === "tampered_key");
     assert.ok(bad?.bytes);
-    assert.throws(() => v.installKeySet(bytes(bad.bytes ?? "")), KeySetError);
-    assert.equal(v.keySetVersion, 5n);
+    assert.throws(() => v.installKeySet(bytes(bad.bytes ?? ""), NOW), KeySetError);
+    assert.equal(v.keySetVersion, KEYSET_VERSION);
 });
 
 test("weak (small-order) points are detected, including non-canonical encodings", () => {
@@ -204,7 +272,7 @@ test("hostile envelopes only ever raise ReceiptError", () => {
     assert.ok(good);
     const base = bytes(good.envelope);
     const v = verifier();
-    v.installKeySet(bytes(vectors.keyset));
+    v.installKeySet(bytes(vectors.keyset), NOW);
     let seed = 0x2545f491;
     const rand = () => {
         seed ^= seed << 13;
@@ -220,7 +288,7 @@ test("hostile envelopes only ever raise ReceiptError", () => {
         }
         const cut = rand() % 3 === 0 ? m.subarray(0, rand() % m.length) : m;
         try {
-            v.verify(cut, {}, BigInt(good.now_wall_ms));
+            v.verify(cut, { eventType: good.expect.event_type }, BigInt(good.now_wall_ms));
         } catch (e) {
             assert.ok(e instanceof ReceiptError, String(e));
         }
@@ -235,4 +303,8 @@ test("configuration bounds", () => {
         RangeError,
     );
     assert.throws(() => new ReceiptVerifier({ world: -1, audience: "https://x", root: new Uint8Array(32) }), RangeError);
+    assert.throws(
+        () => new ReceiptVerifier({ world: 9, audience: "https://x", root: new Uint8Array(32), maxAgeMs: 3_600_001 }),
+        RangeError,
+    );
 });

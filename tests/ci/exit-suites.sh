@@ -32,6 +32,10 @@
 #                                       a signal on these safe-Rust binaries is a suspected host fault, Q1-simcrash)
 #   sh tests/ci/exit-suites.sh all      perf, m1, m2, fuzz, tsdiff, plugins, simstress (not known)
 #
+# Automated: .github/workflows/nightly.yml runs `m1 m2 plugins` every night (02:17 UTC) and on demand on a GitHub
+# ubuntu-24.04 runner, with VN_REQUIRE_TSC=1 (W6code-14). perf, fuzz, tsdiff and simstress are not in it: perf needs a
+# quiet dedicated host, fuzz the nightly toolchain; run them by hand before an exit.
+#
 # Why perf is separate: the tick gate and the honest-movement checks are release-build numbers. Under parallel
 # debug load the harness's own loop stalls and the tests fail for reasons a deployment does not have (T4code-17),
 # so debug builds list them as `ignored` (cfg_attr(debug_assertions, ignore), never as passed) and only this serial
@@ -83,9 +87,11 @@ perf() {
 }
 
 m1() {
+    # m1_loss_oracle (W6code-15): the bounded loss oracle fails an entity stuck in a handoff and passes an honest
+    # crash recovery (deterministic simulator, no binary).
     run m1-vn-it cargo test --no-fail-fast -p vn-it --test m1_edge_chaos --test m1_gap_routing --test m1_quarantine \
         --test m1_rtj_chaos_bus --test m1_rtj_chaos_sim --test m1_serialize_always --test m1_store_latency \
-        --test m1_tick_p99
+        --test m1_tick_p99 --test m1_loss_oracle
     run m1-build cargo build -p vn-server -p vn-bot
     run m1-process cargo test -p vn-it --test m1_process -- --ignored --skip known_failure --skip binary_dev_200 \
         --test-threads 2 --nocapture
@@ -124,9 +130,12 @@ m2() {
     # P4 and P6 end to end through vn-server (wave 5): gating, in both layouts. They need the vn, vn-server,
     # vn-mock-client and vn-adapter-mock binaries.
     run m2-primitives-build cargo build -p vn-cli -p vn-server -p vn-mock-client -p vn-adapter-mock
+    # The look-alike attack (R0-1, W6secu-3): a hostile resource's look-alike event never spends at another
+    # resource's receipt= method (both layouts; the filter matches both tests).
     run m2-primitives cargo test -p vn-it --test m2_primitives -- --ignored --test-threads 1 \
         p6_replayed_expired_substituted_and_cross_audience_receipts_are_refused_in_one_process \
         p6_replayed_expired_substituted_and_cross_audience_receipts_are_refused_in_the_child_layout \
+        p6_a_look_alike_event_of_another_resource_cannot_spend_at_its_receipt_method_in_ \
         p4_fenced_calls_are_admitted_only_for_the_live_epoch_in_one_process \
         p4_fenced_calls_are_admitted_only_for_the_live_epoch_in_the_child_layout
     # Listed, not gating: the criteria still BLOCKED end to end (two Spaces, stale copy, foreign gateway, P9) fail with
@@ -174,6 +183,9 @@ plugins() {
 
 known() {
     run known cargo test -p vn-it --test m1_process -- --ignored --nocapture known_failure
+    # QA7 (wave 7): a planned migration of recovered Cells raises repl.resolve_fail on honest receivers (both transports).
+    run known-rebalance cargo test -p vn-it --test m1_rebalance_after_recovery -- --ignored --test-threads 1 \
+        --nocapture known_failure
 }
 
 simstress() { run sim-stress sh "$here/sim-stress.sh" "${VN_SIM_STRESS_RUNS:-30}"; }
@@ -190,7 +202,7 @@ for step in "$@"; do
         known) known ;;
         simstress) simstress ;;
         all) perf; m1; m2; fuzz; tsdiff; plugins; simstress ;;
-        -h | --help) sed -n '3,44p' "$0"; exit 0 ;;
+        -h | --help) sed -n '3,48p' "$0"; exit 0 ;;
         *) echo "exit-suites: unknown step: $step" >&2; exit 2 ;;
     esac
 done

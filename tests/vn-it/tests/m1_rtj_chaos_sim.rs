@@ -197,7 +197,16 @@ fn run_case(
             "duplicate authority at tick {t}: {dup:?} (seed {seed}, plan {plan:?})"
         );
     }
-    sim.run(SETTLE);
+    // W6code-15: the bounded oracle (an entity stuck OFFERING/ARRIVING beyond the handoff bound is a failure).
+    let loss = vn_it::loss::settle_and_check(
+        &mut sim,
+        SETTLE,
+        vn_cell_worker::testkit::HANDOFF_BOUND.get(),
+    );
+    prop_assert!(
+        loss.is_empty(),
+        "seed {seed} world {w:?} workers {workers} entities {entities} plan {plan:?}: {loss:?}"
+    );
     sim.check_no_loss();
     prop_assert!(
         sim.violations.is_empty(),

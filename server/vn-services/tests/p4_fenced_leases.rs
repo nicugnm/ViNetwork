@@ -725,9 +725,25 @@ fn p4_lifecycle_cooldown_after_expiry_and_release() {
         w.auth.admit(&l, &actor, w.now()).admitted(),
         "renewed at 8 s, alive at 16 s"
     );
-    // Expiry at 18 s starts the 100 s cooldown.
+    // Expiry at 18 s starts the 100 s cooldown. Past the deadline the lease is never admitted; it is reported ended
+    // (`Stale`) only once its expiry is journaled (W6code-12), so a reload can never bring it back.
     w.advance(2_001);
+    assert_eq!(w.auth.admit(&l, &actor, w.now()), Admission::Unavailable);
+    assert!(
+        matches!(
+            &w.auth.take_journal()[..],
+            [jw] if matches!(jw.record, JournalRecord::Expired { epoch, .. } if epoch == l.epoch)
+        ),
+        "the admission queued exactly the expiry record"
+    );
+    w.failover();
+    // The write was lost with the crash: never reported ended, the lease is back (renewals are not journaled).
+    assert!(w.auth.admit(&l, &actor, w.now()).admitted());
+    w.advance(10_001);
+    assert_eq!(w.auth.admit(&l, &actor, w.now()), Admission::Unavailable);
+    w.flush(false);
     assert_eq!(w.auth.admit(&l, &actor, w.now()), Admission::Stale);
+    assert_eq!(w.auth.stats().expiries, 1);
     assert_eq!(renew(&mut w, call(18, 4), l.epoch, actor), Answer::Stale);
     match acquire(&mut w, call(18, 5), 10, 100) {
         Answer::Denied { retry_after } => {
@@ -1118,4 +1134,265 @@ fn p4_journal_compaction_keeps_what_a_reload_needs() {
         3,
         "within the cooldown everything is kept"
     );
+}
+
+// ---- W6code-12: expiry is journaled ------------------------------------------------------------------------------
+
+/// W6code-12 regression (b): an expired lease never comes back after an authority failover (a cell-manager restart
+/// rebuilds the authority from the journal). Before the fix an expiry changed memory only, so the reload reinstalled
+/// the grant with a full new TTL ("renewals are not journaled"): its holder was admitted again after it had been
+/// refused as stale, and another acquirer was denied for a TTL.
+#[test]
+fn p4_an_expired_lease_never_comes_back_after_a_failover() {
+    let mut w = World::new();
+    let k = key("door/9");
+    let holder = Actor {
+        entity: e(7),
+        space: SpaceRef::BASE,
+    };
+    let l = granted(w.mutate(Mutation {
+        call: call(1, 1),
+        key: k.clone(),
+        actor: holder,
+        op: Op::Acquire {
+            holder: Holder::Entity {
+                anchor: e(7),
+                group: vec![e(7)],
+            },
+            ttl: Duration::from_secs(10),
+            cooldown: Duration::from_secs(5),
+        },
+    }));
+    // Left to expire: the upkeep pass journals the expiry at the deadline (11 s).
+    w.advance(10_000);
+    let now = w.now();
+    w.auth.tick(now);
+    w.flush(false);
+    assert_eq!(w.auth.admit(&l, &holder, w.now()), Admission::Stale);
+    assert_eq!(w.auth.view(&k, w.now()), Ok(None));
+    // The authority fails over (a cell-manager restart) one second later and is rebuilt from the journal.
+    w.advance(1_000);
+    w.failover();
+    assert_eq!(
+        w.auth.admit(&l, &holder, w.now()),
+        Admission::Stale,
+        "the expired lease came back after the failover"
+    );
+    assert_eq!(w.auth.view(&k, w.now()), Ok(None));
+    assert_eq!(
+        w.auth.holder_check(e(7), space(3), w.now()),
+        HolderCheck::NoLease
+    );
+    assert_eq!(
+        w.mutate(Mutation {
+            call: call(12, 2),
+            key: k.clone(),
+            actor: holder,
+            op: Op::Renew { epoch: l.epoch },
+        }),
+        Answer::Stale
+    );
+    // The cooldown runs from the journaled deadline (11 s + 5 s), across the failover; then another holder may take it.
+    let other = Actor {
+        entity: e(8),
+        space: SpaceRef::BASE,
+    };
+    let take = |w: &mut World, c| {
+        w.mutate(Mutation {
+            call: c,
+            key: k.clone(),
+            actor: other,
+            op: Op::Acquire {
+                holder: Holder::Scene {
+                    members: vec![e(8)],
+                },
+                ttl: Duration::from_secs(10),
+                cooldown: Duration::ZERO,
+            },
+        })
+    };
+    assert_eq!(
+        take(&mut w, call(12, 3)),
+        Answer::Denied {
+            retry_after: Duration::from_secs(4)
+        }
+    );
+    w.advance(4_000);
+    let l2 = granted(take(&mut w, call(16, 4)));
+    assert!(l2.epoch > l.epoch);
+}
+
+/// W6code-12: a mutation after a lease's deadline waits behind the journaled expiry and is decided after it, in the
+/// key's order; nothing reports the lease ended before the expiry commits.
+#[test]
+fn p4_mutations_after_the_deadline_are_decided_after_the_journaled_expiry() {
+    let mut w = World::new();
+    let k = key("gate/1");
+    let a = Actor {
+        entity: e(1),
+        space: SpaceRef::BASE,
+    };
+    let b = Actor {
+        entity: e(2),
+        space: SpaceRef::BASE,
+    };
+    let acquire = |c, who: Actor| Mutation {
+        call: c,
+        key: k.clone(),
+        actor: who,
+        op: Op::Acquire {
+            holder: Holder::Scene {
+                members: vec![who.entity],
+            },
+            ttl: Duration::from_secs(10),
+            cooldown: Duration::ZERO,
+        },
+    };
+    let l = granted(w.mutate(acquire(call(1, 1), a)));
+    w.advance(10_000);
+    let now = w.now();
+    // b's acquire after the deadline: the expiry is journaled first, b waits.
+    assert_eq!(w.auth.submit(acquire(call(11, 2), b), now), None);
+    // a's renew arrives meanwhile and waits too; the lease is neither admitted nor reported ended or absent.
+    let renew = Mutation {
+        call: call(11, 3),
+        key: k.clone(),
+        actor: a,
+        op: Op::Renew { epoch: l.epoch },
+    };
+    assert_eq!(w.auth.submit(renew, now), None);
+    assert_eq!(w.auth.admit(&l, &a, now), Admission::Unavailable);
+    assert_eq!(w.auth.view(&k, now), Err(Answer::Unavailable));
+    let writes = w.auth.take_journal();
+    assert!(
+        matches!(&writes[..], [jw] if matches!(jw.record, JournalRecord::Expired { epoch, .. } if epoch == l.epoch)),
+        "{writes:?}"
+    );
+    for jw in &writes {
+        let ok = w.log.append(jw);
+        w.auth.journaled(jw.ticket, ok, now);
+    }
+    assert!(
+        w.auth.take_answers().is_empty(),
+        "the second grant is not journaled yet"
+    );
+    let answers = w.flush(false);
+    assert!(
+        matches!(&answers[..], [(c1, Answer::Granted(l2)), (c2, Answer::Stale)]
+            if *c1 == call(11, 2) && *c2 == call(11, 3) && l2.epoch > l.epoch),
+        "{answers:?}"
+    );
+    assert_eq!(w.auth.stats().expiries, 1);
+}
+
+/// W6code-12 regression (a): keys acquired and left to expire leave the journal once their cooldown is over. Before
+/// the fix no expiry was journaled and compaction dropped a key only after a release, so every such key cost one
+/// record for ever, until the partition's journal was full and refused every append (and the partition was dropped).
+#[test]
+fn p4_compaction_drops_keys_left_to_expire_and_keeps_the_state() {
+    let mut w = World::new();
+    let actor = Actor {
+        entity: e(1),
+        space: SpaceRef::BASE,
+    };
+    for i in 0..50u64 {
+        granted(w.mutate(Mutation {
+            call: call(1, 100 + i),
+            key: key(&format!("crate/{i}")),
+            actor,
+            op: Op::Acquire {
+                holder: Holder::Scene {
+                    members: vec![e(1)],
+                },
+                ttl: Duration::from_secs(1),
+                cooldown: Duration::from_secs(2),
+            },
+        }));
+    }
+    let live = granted(w.acquire(
+        &key("live"),
+        actor,
+        Holder::Scene {
+            members: vec![e(1)],
+        },
+        call(1, 1),
+    ));
+    w.advance(1_000);
+    let now = w.now();
+    w.auth.tick(now);
+    w.flush(false);
+    assert_eq!(w.auth.stats().expiries, 50);
+    assert_eq!(w.log.records.len(), 101);
+    let compacted = |w: &World, at: u64| -> Vec<(u16, JournalRecord)> {
+        (0..4u16)
+            .flat_map(|p| compact(&w.log.of(p), at).into_iter().map(move |r| (p, r)))
+            .collect()
+    };
+    // Within the cooldown every expired key is kept (a reload must keep its cooldown).
+    assert_eq!(compacted(&w, w.ms).len(), 101);
+    // Once it is over only the live lease remains.
+    let kept = compacted(&w, w.ms + 2_001);
+    assert!(
+        matches!(&kept[..], [(_, JournalRecord::Granted { key: kk, epoch, .. })] if *kk == key("live") && *epoch == live.epoch),
+        "{kept:?}"
+    );
+    // The compacted journal rebuilds the same state: the live lease survives, the expired keys are free.
+    w.log.records = kept;
+    w.advance(2_001);
+    w.failover();
+    assert!(w.auth.admit(&live, &actor, w.now()).admitted());
+    granted(w.mutate(Mutation {
+        call: call(5, 1),
+        key: key("crate/7"),
+        actor,
+        op: Op::Acquire {
+            holder: Holder::Scene {
+                members: vec![e(1)],
+            },
+            ttl: Duration::from_secs(1),
+            cooldown: Duration::ZERO,
+        },
+    }));
+}
+
+/// Compaction keeps only the last Space move of a live grant (each placer move used to cost one record for the
+/// lease's whole life), and the result rebuilds the same active Space.
+#[test]
+fn p4_compaction_keeps_only_the_last_move_of_a_live_grant() {
+    let mut w = World::new();
+    let members = [e(1), e(2)];
+    let actor = Actor {
+        entity: e(1),
+        space: space(2),
+    };
+    let l = granted(w.acquire(
+        &key("convoy"),
+        actor,
+        Holder::Scene {
+            members: members.to_vec(),
+        },
+        call(1, 1),
+    ));
+    for s in 3..=9u64 {
+        let now = w.now();
+        w.auth.placer_moved(&members, space(s), now);
+        w.flush(false);
+    }
+    assert_eq!(w.log.records.len(), 8);
+    let p = w.auth.partition_of(&key("convoy")).0;
+    let kept = compact(&w.log.of(p), w.ms);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(matches!(kept[1], JournalRecord::Moved { to, .. } if to == space(9)));
+    w.log.records = kept.into_iter().map(|r| (p, r)).collect();
+    w.failover();
+    let in_9 = Actor {
+        entity: e(2),
+        space: space(9),
+    };
+    assert!(w.auth.admit(&l, &in_9, w.now()).admitted());
+    let in_8 = Actor {
+        entity: e(2),
+        space: space(8),
+    };
+    assert_eq!(w.auth.admit(&l, &in_8, w.now()), Admission::WrongSpace);
 }

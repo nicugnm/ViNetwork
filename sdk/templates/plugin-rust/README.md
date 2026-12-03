@@ -7,9 +7,17 @@ strings or connection handles cross the interface; a resource granted `plugin:ac
 take vehicles of the acting player, nothing else. Idempotency keys are scoped per (player, method, key), so a retry is
 answered once and one caller's key never replays another player's answer.
 
+**Acting player (contracts revision 4.4 P6 "Evidence", P8).** `park` and `take` change state, so they act only for
+`ctx.attested`: the player of a receipt the plugin host spent for the call. Add `@vn receipt=<your attest event>` (and
+`receipt-bind`/`unbound` for their arguments) to `park` and `take` in your WIT, naming the `@vn attest
+audience=plugin:acme-garage/garage` event of your resource; without it they answer `no-player`. `vehicles` (a read) may
+use `ctx.player`, which the host sets only from a receipt it verified as evidence ("a player who sent some attested
+event in the last 30 s in this call chain"), never from what the caller asserted.
+
 | Path | What |
 |---|---|
 | `wit/acme-garage.wit` | the plugin's WIT package (`@vn plugin-service` interfaces) |
+| `wit/acme-parking.wit` | a copy of the events of the resource that uses the plugin (`acme-parking`): `park` and `take` spend their receipts (`receipt=`, `receipt-bind` of the plate) |
 | `build.rs` | generates the bindings (types, the `Garage` trait, the dispatcher) from `wit/` with the vn-idl plugin generator |
 | `src/lib.rs` | the plugin: `Driver` (your database), `Garage` (domain rules), `export_plugin!` |
 | `fuzz/` | generated cargo-fuzz targets, one per entry point, and their seed corpus (`fuzz/corpus/<target>/zero`) |

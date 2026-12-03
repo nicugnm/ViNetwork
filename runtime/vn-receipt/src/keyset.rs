@@ -8,6 +8,13 @@
 //! HTTPS, so one verifier serves every audience. The set names no world: the attestation root is per world, so a set
 //! of another world never verifies against this world's pinned root. Versions only grow: a verifier refuses a set
 //! that is not newer than the one it holds (no rollback to a set that still lists a revoked gateway).
+//!
+//! **Freshness** (contracts revision 4.4 P6 "Key-set freshness"): `version` is the set's signing instant in UTC ms,
+//! strictly above every version signed before (`auth`: `max(prev + 1, wall ms)`, persisted), and `auth` re-signs at
+//! least every 60 s and at once on announce, expiry or revocation. A verifier refuses at install a set not newer than
+//! the installed one or older than its maximum age (10 min by default, [`KeySet::check_fresh`]) and refuses receipts
+//! (`P6.keyset_stale`) while the installed set is that old, so a verifier cut off from `auth` (or fed an old set
+//! after a restart) stops accepting keys `auth` has since revoked.
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use vn_bus::msg::{ReceiptKey, ReceiptKeySet, Signature as BusSignature};
@@ -34,7 +41,7 @@ pub struct GatewayKey {
 /// A verified receipt key set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySet {
-    /// Monotonic version (a newer set replaces an older one, never the reverse).
+    /// The signing instant in UTC ms, strictly increasing (a newer set replaces an older one, never the reverse).
     pub version: u64,
     /// Keys.
     pub keys: Vec<GatewayKey>,
@@ -59,6 +66,16 @@ pub enum KeySetError {
         got: u64,
         /// Installed version.
         held: u64,
+    },
+    /// Signed longer ago than the verifier's maximum key-set age (contracts P6 "Key-set freshness").
+    #[error("receipt key set version {version} is older than {max_age_ms} ms at {now_ms}")]
+    Stale {
+        /// The set's version (its signing instant, UTC ms).
+        version: u64,
+        /// The verifier's wall clock.
+        now_ms: u64,
+        /// The maximum age.
+        max_age_ms: u64,
     },
 }
 
@@ -129,6 +146,29 @@ impl KeySet {
         let msg: ReceiptKeySet =
             vn_types::codec::decode_exact(signed).map_err(|_| KeySetError::Malformed)?;
         Self::verify_message(&msg, root)
+    }
+
+    /// Refuses a set signed more than `max_age_ms` (+ `skew_ms`) before `now_ms` (its `version` is its signing instant,
+    /// UTC ms). A version ahead of the clock is not stale.
+    pub fn check_fresh(
+        &self,
+        now_ms: u64,
+        max_age_ms: u64,
+        skew_ms: u64,
+    ) -> Result<(), KeySetError> {
+        if now_ms
+            > self
+                .version
+                .saturating_add(max_age_ms)
+                .saturating_add(skew_ms)
+        {
+            return Err(KeySetError::Stale {
+                version: self.version,
+                now_ms,
+                max_age_ms,
+            });
+        }
+        Ok(())
     }
 
     /// The keys of `gateway` valid at `now_ms` within `skew_ms` (a key stays usable for verification for

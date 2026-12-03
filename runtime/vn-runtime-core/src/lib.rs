@@ -87,7 +87,7 @@ pub use error::{ErrorKind, VnError};
 
 /// The script API the hosts of this build offer: the generated SDK's train (`vn_api::TRAIN`, `major.minor`), the
 /// `api = "..."` a resource built against `sdk/api` declares (ADR-0006 §4.2).
-pub const HOST_API: manifest::ApiVersion = manifest::ApiVersion { major: 0, minor: 1 };
+pub const HOST_API: manifest::ApiVersion = manifest::ApiVersion { major: 0, minor: 2 };
 pub use side::{Profile, Side, VmUnit};
 pub use value::Value;
 /// The generated host API (`sdk/types/rust/vn_api.rs`): types, host and dispatch traits, validators, the binding.

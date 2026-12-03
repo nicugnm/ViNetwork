@@ -165,7 +165,10 @@ impl CellWorker {
         let Some(c) = self.cells.get_mut(&cell) else {
             return Err(SpawnError::NoCell);
         };
-        if c.phase() != CellPhase::Active {
+        // W6code-1: a draining Cell is leaving this worker; its final checkpoint is what the successor restores, so
+        // an entity spawned after it would vanish. Refused like a Cell that is not here (placement retries at the
+        // successor; a script gets `NotAuthority`).
+        if c.phase() != CellPhase::Active || c.is_draining() {
             return Err(SpawnError::NoCell);
         }
         let id = self.ids.issue(now).map_err(|_| SpawnError::NoId)?;
@@ -186,6 +189,11 @@ impl CellWorker {
         gateway: NodeId,
     ) -> Option<OwnershipEpoch> {
         let c = self.cells.get_mut(&cell)?;
+        // W6code-1: a grant made after a drain's final checkpoint would be rolled back by the successor (the gateway
+        // would hold an ownership epoch the restored record does not have).
+        if c.is_draining() {
+            return None;
+        }
         let token = c.token();
         let h = c.hosted_mut(entity)?;
         if !h.is_active() {
@@ -251,7 +259,9 @@ impl CellWorker {
         v
     }
 
-    /// Despawns an entity (tombstoned if it was checkpointed).
+    /// Despawns an entity (tombstoned if it was checkpointed). In a draining Cell this reopens the final checkpoint
+    /// (W6code-1): the surrender waits for a final batch written after the despawn, so the successor does not
+    /// restore the entity.
     pub fn despawn(&mut self, cell: CellId, entity: EntityId, now: Tick) -> bool {
         self.cells
             .get_mut(&cell)
@@ -322,13 +332,22 @@ impl CellWorker {
                     // An ARRIVING entity answers like a holder, with its (uncommitted) Offer as the evidence (rev 4.2
                     // §3.2 item 1; the walk's proof rules are step 4).
                     crate::cell::EntityState::Active | crate::cell::EntityState::Arriving(_) => {
-                        match h.inbound {
-                            // The evidence it arrived by, so a chain broken at a fenced Cell can still be corroborated.
-                            vn_repl::InboundLink::Offer(link) => AnswerKind::HolderVia {
+                        // The evidence it arrived by, so a chain broken at a fenced Cell can still be corroborated: the
+                        // inbound Offer itself, or for a committed proof (which keeps no Offer signature) the
+                        // lineage's last element, which is that Offer.
+                        let via = match h.inbound {
+                            vn_repl::InboundLink::Offer(link) => Some(link),
+                            vn_repl::InboundLink::Committed(_) => {
+                                h.lineage.last().copied().filter(|o| h.inbound.names(o))
+                            }
+                            _ => None,
+                        };
+                        match via {
+                            Some(link) => AnswerKind::HolderVia {
                                 epoch: h.record.authority_epoch,
                                 link,
                             },
-                            _ => AnswerKind::Holder {
+                            None => AnswerKind::Holder {
                                 epoch: h.record.authority_epoch,
                             },
                         }
@@ -339,6 +358,12 @@ impl CellWorker {
         }
         for c in self.cells.values() {
             let rtj = c.rtj();
+            // The Commit rides along (from the outgoing entry of that Offer) so the cell manager can relay it.
+            let commit_of = |o: &vn_repl::SignedOffer| {
+                rtj.outgoing(entity)
+                    .filter(|x| x.offer == *o)
+                    .and_then(|x| x.commit)
+            };
             if let Some(f) = rtj.forward(entity) {
                 return Some((
                     c.token(),
@@ -346,6 +371,7 @@ impl CellWorker {
                         epoch: f.epoch,
                         to: f.target,
                         link: f.offer,
+                        commit: commit_of(&f.offer),
                     },
                 ));
             }
@@ -358,6 +384,7 @@ impl CellWorker {
                         epoch: next,
                         to: o.offer.header.target.cell,
                         link: o.offer,
+                        commit: o.commit,
                     },
                 ));
             }
@@ -494,15 +521,16 @@ impl CellWorker {
                 }
                 // H6-11: the fenced lease's signatures are dead from now on (continuity above it), at once.
                 self.view.fence(cell, lease_epoch);
+                // Rev 4.3 §9.3: arrivals from the fenced lease stay ARRIVING (no promotion) and are reported.
                 let fenced = vn_types::CellLeaseToken { cell, lease_epoch };
                 for c in self.cells.values_mut() {
-                    c.source_fenced(fenced, now);
+                    c.source_fenced(fenced);
                 }
                 let named: BTreeSet<EntityId> = named.into_iter().collect();
                 let reports = self
                     .cells
                     .values()
-                    .flat_map(|c| c.live_reports(cell, &named))
+                    .flat_map(|c| c.live_reports(cell, lease_epoch, &named))
                     .collect();
                 out.push(Envelope {
                     from: Endpoint::Worker(self.node),
@@ -524,6 +552,7 @@ impl CellWorker {
         match (&env.to, &env.body) {
             (Endpoint::Cell(c), _) => Some(*c),
             (_, Message::Sweep { cell, .. })
+            | (_, Message::Relay { cell, .. })
             | (_, Message::CheckpointWritten { cell, .. })
             | (_, Message::CheckpointRefused { cell, .. })
             | (_, Message::CheckpointRecovered { cell, .. }) => Some(*cell),

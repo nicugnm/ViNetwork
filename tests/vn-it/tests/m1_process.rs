@@ -9,7 +9,7 @@
 //! | `binary_two_worker_kills_restore_every_entity_and_checkpoints_stay_accepted` | M1 recovery durability (W3code-1, W3code-6): two consecutive kills, the second of the replacement once it hosts and checkpointed entities; the same set back each time, no refused checkpoint batch after the first kill, no security event in the steady windows, every client still in session |
 //! | `binary_cm_kill_recovers_within_rto_with_no_lost_or_duplicate_entity` | cell-manager kill: tree within RTO, the same set back and stable within the cm RTO, no duplicate, no avatar placed again |
 //! | `binary_store_kill_restores_every_entity_without_duplicates` | store kill: tree within the store RTO, the same set back within the cascade's cm RTO |
-//! | `known_failure_binary_store_kill_entities_back_within_the_store_rto` | store kill: entities back within the store's own RTO |
+//! | `binary_store_kill_entities_back_within_the_store_rto` | store kill: entities back within the store's own RTO (a known failure until wave 7) |
 //! | `binary_cm_kill_keeps_every_connected_session` / `binary_store_kill_keeps_every_connected_session` / `binary_auth_kill_keeps_every_connected_session_and_its_avatar` | ADR-0001 death table for sessions (W3code-3): clients connected through the kill stay in session, keep their avatars, and raise no security event once the recovery settled |
 //! | `binary_auth_kill_recovers_within_rto_cells_keep_ticking_and_rebinds_leave_one_avatar_each` | auth kill: tree within RTO, the census unchanged right after the kill, re-binding every session leaves one avatar each |
 //! | `binary_disconnected_clients_end_their_sessions_and_lose_their_avatars_in_the_child_layout` / `_dev_layout` | M1 session end (T4code-21, T4secu-4): a client that disconnects from a live gateway ends its session; its avatar goes after the linger; the player can join again |
@@ -906,7 +906,8 @@ fn binary_cm_kill_recovers_within_rto_with_no_lost_or_duplicate_entity() {
 
 /// The store's death cascades to cm (ADR-0001 death table as implemented in wave 3, pending chief-architect
 /// ratification): the tree must be back within the store's RTO and every entity must come back with no duplicate,
-/// bounded by the restarted cm's RTO. The store's own deadline for the entities is the `known_failure_` test.
+/// bounded by the restarted cm's RTO. The store's own deadline for the entities is
+/// `binary_store_kill_entities_back_within_the_store_rto`.
 #[test]
 #[ignore = "needs the vn-server binary (production child layout); run with --ignored"]
 fn binary_store_kill_restores_every_entity_without_duplicates() {
@@ -925,11 +926,12 @@ fn binary_store_kill_restores_every_entity_without_duplicates() {
 }
 
 /// The strict M1 reading: after a store kill the entities are back within the store's RTO (ADR-0001: "Cells keep
-/// ticking" on a store death). Fails while the store death cascades to cm and the restarted cm waits 6 s before
-/// re-granting Cells (F1 wave-3 report; NEEDS vn-cell-manager / vn-cell-worker runtime peer updates).
+/// ticking" on a store death). A known failure from wave 3 to wave 6 (the store death cascaded to cm and the restarted
+/// cm waited 6 s before re-granting Cells: ~8.5 s, F1 wave-3 report); promoted to the m1 gate in wave 7 (QA7-exit):
+/// 3/3 runs had the same 8 entities back and stable after 3.03 s (store tree back in ~975 ms).
 #[test]
-#[ignore = "KNOWN FAILURE (wave 3): store kill cascades to cm, entities return after ~8.5 s > the 5 s store RTO; run with --ignored"]
-fn known_failure_binary_store_kill_entities_back_within_the_store_rto() {
+#[ignore = "needs the vn-server binary (production child layout); run with --ignored"]
+fn binary_store_kill_entities_back_within_the_store_rto() {
     let k = core_kill(
         ChildKind::Store,
         rto(ChildKind::Cm) + Duration::from_secs(5),

@@ -110,7 +110,7 @@ pub use handle::{CallError, CallHandle, CallResult, Failure};
 #[cfg(target_os = "linux")]
 pub use host::{
     Builder, CallRequest, Caller, CommandSpawner, FailClosed, Gatekeeper, HostFunctions,
-    NoHostFunctions, PluginHost, PluginInfo, PluginStatus, Spawner, WorkerProcess,
+    NoHostFunctions, PluginHost, PluginInfo, PluginStatus, Spawner, SpentReceipt, WorkerProcess,
 };
 pub use vn_plugin::abi::Status;
 pub use vn_plugin::ipc::{AttestedWire, CallCtxWire};

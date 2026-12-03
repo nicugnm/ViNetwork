@@ -221,6 +221,9 @@ fn h6_1_late_refused_ignored() {
             {
                 Fault::Drop
             }
+            // And the cell manager's relay answer to A's escalation (rev 4.3 §9.4: that answer is not bound by the
+            // window; this test is about the target's own late Refused).
+            (_, _, Message::Relay { cell, .. }) if *cell == a => Fault::Drop,
             _ => Fault::Deliver,
         }
     }));
@@ -365,13 +368,15 @@ fn h6_2_cancelled_arrival_is_discarded() {
 #[test]
 fn h6_6_replacement_drops_predecessor_query() {
     let mut sim = sim(None, 19);
-    let (e, _a, b) = steer_across(&mut sim);
+    let (e, a, b) = steer_across(&mut sim);
+    // The answers that would let A commit are lost: B's Accept/Have and the cell manager's relay to A.
     sim.fault = Some(Box::new(move |env: &Envelope, _| match &env.body {
         Message::Accept { entity, .. } | Message::Have { entity, .. }
             if *entity == e && env.from == Endpoint::Cell(b) =>
         {
             Fault::Drop
         }
+        Message::Relay { entity, cell, .. } if *entity == e && *cell == a => Fault::Drop,
         _ => Fault::Deliver,
     }));
     assert!(
@@ -392,7 +397,11 @@ fn h6_6_replacement_drops_predecessor_query() {
     });
     let b_node = sim.holder_of(b).unwrap();
     sim.crash(b_node);
-    sim.fault = None;
+    // Still no relay answer to A (it would end A's Offer before A queries the replacement).
+    sim.fault = Some(Box::new(move |env: &Envelope, _| match &env.body {
+        Message::Relay { entity, cell, .. } if *entity == e && *cell == a => Fault::Drop,
+        _ => Fault::Deliver,
+    }));
     let replacement = |s: &Sim| {
         s.workers
             .values()
@@ -455,4 +464,328 @@ fn h6_2_handoff_is_announced_before_the_source_removes_the_entity() {
         announced.unwrap() <= removed.unwrap(),
         "the source removed e (tick {removed:?}) before the target announced it (tick {announced:?})"
     );
+}
+
+/// W6code-19 (ADR-0003 rev 4.2 §3.2 items 1, 3): an ARRIVING entity may be written to a checkpoint (as a record whose
+/// proof is the bare Offer) but is acknowledged to its source with `ArrivalCheckpointed` only from the first committed
+/// checkpoint after its Commit. Every Commit is held back for 60 ticks after B accepted while B checkpoints every 10:
+/// no `ArrivalCheckpointed` for e leaves B while it is ARRIVING; after the Commit one does.
+#[test]
+fn w6_19_an_arriving_entity_is_not_acknowledged_before_its_commit() {
+    let mut sim = sim(
+        Some(|c: &mut WorkerConfig| c.checkpoint_interval = TickSpan::from_ticks(10)),
+        19,
+    );
+    let (e, a, b) = steer_across(&mut sim);
+    let acks_while_arriving = Rc::new(RefCell::new(0u32));
+    let acks = Rc::new(RefCell::new(0u32));
+    let arriving = Rc::new(RefCell::new(false));
+    let since: Rc<RefCell<Option<vn_types::Tick>>> = Rc::new(RefCell::new(None));
+    let (w, n, arr, s0) = (
+        acks_while_arriving.clone(),
+        acks.clone(),
+        arriving.clone(),
+        since.clone(),
+    );
+    sim.fault = Some(Box::new(move |env: &Envelope, now| match &env.body {
+        Message::Commit { entity, .. }
+            if *entity == e
+                && env.from == Endpoint::Cell(a)
+                && s0.borrow().is_none_or(|t| {
+                    now.checked_since(t)
+                        .is_none_or(|d| d < TickSpan::from_ticks(60))
+                }) =>
+        {
+            Fault::Drop
+        }
+        Message::ArrivalCheckpointed { entity, .. }
+            if *entity == e && env.from == Endpoint::Cell(b) =>
+        {
+            *n.borrow_mut() += 1;
+            if *arr.borrow() {
+                *w.borrow_mut() += 1;
+            }
+            Fault::Deliver
+        }
+        _ => Fault::Deliver,
+    }));
+    let mut checkpoints_while_arriving = 0u64;
+    let settled = run_checked(&mut sim, e, 1500, |s| {
+        let now_arriving = s
+            .workers
+            .values()
+            .filter_map(|w| w.cell(b))
+            .any(|c| c.entities().get(&e).is_some_and(|h| h.is_arriving()));
+        if now_arriving {
+            since.borrow_mut().get_or_insert(s.now);
+            if s.store
+                .last(b)
+                .is_some_and(|x| x.entities.iter().any(|r| r.record.id == e))
+            {
+                checkpoints_while_arriving += 1;
+            }
+        }
+        *arriving.borrow_mut() = now_arriving;
+        active(s, e) == vec![b] && *acks.borrow() > 0
+    });
+    assert!(
+        since.borrow().is_some(),
+        "B was ARRIVING while the Commit was held back"
+    );
+    assert!(
+        checkpoints_while_arriving > 0,
+        "B checkpointed the ARRIVING entity (the case under test); store refusals {:?}",
+        sim.store.refusals
+    );
+    assert_eq!(
+        *acks_while_arriving.borrow(),
+        0,
+        "ArrivalCheckpointed sent for an ARRIVING entity"
+    );
+    assert!(settled, "B never acknowledged the arrival after its Commit");
+}
+
+/// W6code-15: the loss oracle counted an entity held only OFFERING or ARRIVING as present, so a handoff stuck for
+/// ever passed. Every Commit for e is lost, and so is every relay answer to B (the target-side escalation and the cm
+/// relay of brief step 5 would otherwise deliver the Commit: `authority_n1::target_escalation_relays_a_lost_commit`):
+/// B holds e ARRIVING and nobody holds it ACTIVE. `check_no_loss` reports it once its handoff is older than the bound.
+#[test]
+fn w6_15_a_handoff_stuck_arriving_is_reported_by_the_loss_oracle() {
+    use vn_cell_worker::testkit::{HANDOFF_BOUND, Violation};
+    let mut sim = sim(None, 23);
+    let (e, a, b) = steer_across(&mut sim);
+    sim.fault = Some(Box::new(move |env: &Envelope, _| match &env.body {
+        Message::Commit { entity, .. } if *entity == e && env.from == Endpoint::Cell(a) => {
+            Fault::Drop
+        }
+        Message::Relay { entity, cell, .. } if *entity == e && *cell == b => Fault::Drop,
+        _ => Fault::Deliver,
+    }));
+    let arriving = |s: &Sim| {
+        s.workers
+            .values()
+            .filter_map(|w| w.cell(b))
+            .any(|c| c.entities().get(&e).is_some_and(|h| h.is_arriving()))
+    };
+    assert!(
+        run_checked(&mut sim, e, 900, arriving),
+        "B never accepted e"
+    );
+    // Inside the bound: still a handoff in progress, not a loss.
+    sim.check_no_loss();
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+    sim.run(HANDOFF_BOUND.get() + 30);
+    assert!(arriving(&sim), "e left ARRIVING without a Commit");
+    sim.check_no_loss();
+    assert!(
+        sim.violations
+            .iter()
+            .any(|v| matches!(v, Violation::StuckInHandoff { entity, .. } if *entity == e)),
+        "the stuck handoff passed the oracle: {:?}",
+        sim.violations
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// H6-8 (ADR-0003 rev 4.2 §3.8): equivocation, trace b6
+// ---------------------------------------------------------------------------------------------------------------
+
+fn arriving_at(sim: &Sim, c: CellId, e: EntityId) -> bool {
+    sim.workers
+        .values()
+        .filter_map(|w| w.cell(c))
+        .any(|x| x.entities().get(&e).is_some_and(|h| h.is_arriving()))
+}
+
+/// A Cell other than `z` and `a`, held by another node than `z`'s, whose bounds are within one Cell edge of `pos`.
+fn second_target(sim: &Sim, pos: Vec3, z: CellId, a: CellId) -> Option<CellId> {
+    let map = partition(&grid_world(2, 2, 256.0, 64.0));
+    let zn = sim.holder_of(z)?;
+    for (dx, dy) in [
+        (1.0f64, 0.0f64),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (1.0, 1.0),
+        (-1.0, -1.0),
+        (1.0, -1.0),
+        (-1.0, 1.0),
+    ] {
+        let p = Vec2::new(f64::from(pos.x) + dx * 40.0, f64::from(pos.y) + dy * 40.0);
+        if let Some(c) = map.cell_at(SpaceId::BASE, p)
+            && c != z
+            && c != a
+            && sim.holder_of(c).is_some_and(|n| n != zn)
+        {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// b6: Byzantine source Z offers e at k to A (its honest Offer, attempt n) and to B (a second Offer it signs itself,
+/// attempt `n + delta`); neither is committed while both ends are live (A's and B's answers are lost; with
+/// `cut_relay` the relay's answers to Z too). Returns the sim, e, Z, A, B and Z's node.
+fn b6(
+    seed: u64,
+    delta: u32,
+    cut_relay: bool,
+) -> Option<(Sim, EntityId, CellId, CellId, CellId, vn_types::NodeId)> {
+    let mut sim = sim(None, seed);
+    let (e, z, a) = steer_across(&mut sim);
+    let pos = sim.clients[0].pos;
+    let b = second_target(&sim, pos, z, a)?;
+    let zn = sim.holder_of(z)?;
+    let tb = token(&sim, b);
+    let forged_once = Rc::new(RefCell::new(false));
+    let f2 = Rc::clone(&forged_once);
+    sim.fault = Some(Box::new(move |env: &Envelope, _| match &env.body {
+        Message::Offer(o)
+            if o.offer.header.entity == e
+                && env.from == Endpoint::Cell(z)
+                && env.to == Endpoint::Cell(a)
+                && !*f2.borrow() =>
+        {
+            *f2.borrow_mut() = true;
+            let mut h = o.offer.header;
+            h.target = tb;
+            h.attempt = h.attempt.saturating_add(delta);
+            let mut second = (**o).clone();
+            second.offer = h.sign(&vn_cell_worker::testkit::TestSigner(zn));
+            Fault::Replace(vec![
+                (0, env.clone()),
+                (
+                    0,
+                    Envelope {
+                        to: Endpoint::Cell(b),
+                        body: Message::Offer(Box::new(second)),
+                        ..env.clone()
+                    },
+                ),
+            ])
+        }
+        Message::Accept { entity, .. } | Message::Have { entity, .. }
+            if *entity == e && (env.from == Endpoint::Cell(a) || env.from == Endpoint::Cell(b)) =>
+        {
+            Fault::Drop
+        }
+        Message::Relay { entity, cell, .. } if cut_relay && *entity == e && *cell == z => {
+            Fault::Drop
+        }
+        _ => Fault::Deliver,
+    }));
+    let both = run_checked(&mut sim, e, 900, |s| {
+        arriving_at(s, a, e) && arriving_at(s, b, e)
+    });
+    if !both {
+        return None;
+    }
+    sim.clients[0].target_vel = Vec3::ZERO;
+    Some((sim, e, z, a, b, zn))
+}
+
+/// b6 (iv) (`h6_8_iv`): Z uses attempt n for both Offers. Both targets escalate; the cell manager holds two Offers
+/// with one (source lease, attempt): P3. Z's node is deny-listed and its Cells fenced; after the sweep exactly one
+/// Cell holds e.
+#[test]
+fn h6_8_iv_one_attempt_two_targets_is_p3() {
+    let (mut sim, e, z, a, b, zn) = (1..40)
+        .find_map(|seed| b6(seed, 0, true))
+        .expect("a seed with a second target");
+    let z_lease = token(&sim, z).lease_epoch;
+    let proven = run_checked(&mut sim, e, 300, |s| !s.cm.stats.equivocations.is_empty());
+    assert!(proven, "no proof: escalations {}", sim.cm.stats.escalations);
+    assert_eq!(
+        sim.cm.stats.equivocations,
+        vec![(vn_repl::ProofKind::P3, zn)],
+        "P3 against Z's node"
+    );
+    assert!(
+        !sim.workers.contains_key(&zn),
+        "Z's node is deny-listed (cut off)"
+    );
+    assert!(token(&sim, z).lease_epoch > z_lease, "Z's Cell was fenced");
+    sim.fault = None;
+    let settled = run_checked(&mut sim, e, 900, |s| {
+        active(s, e).len() == 1 && !arriving_at(s, a, e) && !arriving_at(s, b, e)
+    });
+    assert!(settled, "not settled: {:?}", sim.holders(e));
+    sim.run(60);
+    assert_eq!(
+        active(&sim, e).len(),
+        1,
+        "exactly one holder: {:?}",
+        sim.holders(e)
+    );
+}
+
+/// b6 (iii) (`h6_8_iii`): Z uses attempts n and n + 1 and commits neither: both escalate, there is **no** proof (two
+/// bare Offers), nobody is fenced, a `repl.transfer_conflict` is counted, and the relay leaves exactly one holder.
+#[test]
+fn h6_8_iii_two_bare_offers_are_no_proof() {
+    let (mut sim, e, z, a, b, zn) = (1..40)
+        .find_map(|seed| b6(seed, 1, false))
+        .expect("a seed with a second target");
+    let z_lease = token(&sim, z).lease_epoch;
+    let settled = run_checked(&mut sim, e, 900, |s| {
+        active(s, e).len() == 1 && !arriving_at(s, a, e) && !arriving_at(s, b, e)
+    });
+    assert!(settled, "not settled: {:?}", sim.holders(e));
+    assert!(sim.cm.stats.equivocations.is_empty(), "no proof");
+    assert!(sim.cm.stats.transfer_conflicts >= 1, "transfer_conflict");
+    assert!(sim.workers.contains_key(&zn), "nobody deny-listed");
+    assert_eq!(token(&sim, z).lease_epoch, z_lease, "nobody fenced");
+    sim.fault = None;
+    sim.run(60);
+    assert_eq!(
+        active(&sim, e).len(),
+        1,
+        "exactly one holder: {:?}",
+        sim.holders(e)
+    );
+}
+
+/// `h6_8_honest_retry_is_not_equivocation`: honest A's first Offer is refused (attempt n), the retry (n + 1) is
+/// accepted and committed; every escalation and relay of the run is fed to the index: no event, nobody fenced.
+#[test]
+fn h6_8_honest_retry_is_not_equivocation() {
+    let mut sim = sim(None, 13);
+    let (e, a, b) = steer_across(&mut sim);
+    let ta = token(&sim, a);
+    let refused_once = Rc::new(RefCell::new(false));
+    let r2 = Rc::clone(&refused_once);
+    // B's first answer is turned into a refusal of attempt n; the retry goes through.
+    sim.fault = Some(Box::new(move |env: &Envelope, _| match &env.body {
+        Message::Accept {
+            entity,
+            epoch,
+            attempt,
+            ..
+        } if *entity == e && env.from == Endpoint::Cell(b) && !*r2.borrow() => {
+            *r2.borrow_mut() = true;
+            let k = vn_types::AuthorityEpoch::new(epoch.get().saturating_sub(1));
+            Fault::Replace(vec![(
+                0,
+                Envelope {
+                    body: Message::Refused {
+                        entity: *entity,
+                        epoch: k,
+                        attempt: *attempt,
+                        to: ta,
+                    },
+                    ..env.clone()
+                },
+            )])
+        }
+        _ => Fault::Deliver,
+    }));
+    assert!(
+        run_checked(&mut sim, e, 1200, |s| active(s, e) == vec![b]),
+        "the retry never committed: {:?}",
+        sim.holders(e)
+    );
+    assert!(*refused_once.borrow(), "the first attempt was refused");
+    sim.run(120);
+    assert!(sim.cm.stats.equivocations.is_empty(), "no proof");
+    assert_eq!(token(&sim, a).lease_epoch, ta.lease_epoch, "nobody fenced");
 }

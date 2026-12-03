@@ -10,9 +10,12 @@ authors.workspace = true
 publish.workspace = true
 
 # Every dependency is an existing [workspace.dependencies] entry (licences checked there, D10):
-# vn-types, vn-bus (workspace crates); ed25519-dalek BSD-3-Clause; sha2, thiserror MIT OR Apache-2.0.
+# vn-types, vn-bus, vn-runtime-core (workspace crates); ed25519-dalek BSD-3-Clause; sha2, thiserror MIT OR Apache-2.0.
 [dependencies]
 vn-types = { workspace = true }
+# The package rule (`vn_runtime_core::schema::package_resource`, contracts revision 4.4 P6): one helper for the world
+# loader, the gateway registry and every verifier.
+vn-runtime-core = { workspace = true }
 # The one definition of the receipt wire struct and its signing input (vn_bus::msg::Receipt).
 vn-bus = { workspace = true }
 ed25519-dalek = { workspace = true }

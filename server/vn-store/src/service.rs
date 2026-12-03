@@ -23,9 +23,9 @@ use std::time::Instant;
 
 use tokio::sync::watch;
 use vn_bus::msg::{
-    BusErrorCode, CheckpointLatest, CheckpointLatestResult, CheckpointRecover, CheckpointRecovered,
-    CheckpointWrite, CheckpointWriteResult, MapChange, PartitionMapDelta, SessionRecord,
-    WriteOutcome,
+    BusErrorCode, CheckpointControlAck, CheckpointLatest, CheckpointLatestResult, CheckpointOpen,
+    CheckpointRecover, CheckpointRecovered, CheckpointWrite, CheckpointWriteResult, MapChange,
+    PartitionMapDelta, SessionRecord, SweepClosed, WriteOutcome,
 };
 use vn_bus::{Bus, BusMessage, Inbound, Inbox, MapMirror, PeerKeys, SendMeta};
 use vn_repl::{DecisionId, Digest32, Signature64};
@@ -294,14 +294,68 @@ impl StoreService {
                 self.store.view().add_id_block(n.block);
                 self.store.view().prune_id_blocks(self.now());
             }
-            BusMessage::CheckpointLatest(CheckpointLatest { cell }) if from_cm => {
-                let (floor, batch) = self.store.latest(*cell);
-                let msg = CheckpointLatestResult {
-                    cell: *cell,
-                    floor,
-                    batch: batch.map(|b| (*b).clone()),
+            BusMessage::CheckpointLatest(CheckpointLatest {
+                cell,
+                lease_epoch,
+                fenced,
+            }) if from_cm => {
+                // A fenced read is a replicated command (rev 4.2 §2.3, rev 4.3 §9.2): one task, bounded like writes.
+                let (cell, lease_epoch, fenced) = (*cell, *lease_epoch, *fenced);
+                let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+                    let _ = inbound.respond_error(BusErrorCode::Busy, "store busy");
+                    return;
                 };
-                let _ = inbound.respond(&msg, SendMeta::at(self.now()));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match self.store.latest_at(cell, lease_epoch, fenced).await {
+                        Ok((floor, batch)) => {
+                            let msg = CheckpointLatestResult {
+                                cell,
+                                floor,
+                                batch: batch.map(|b| (*b).clone()),
+                            };
+                            let _ = inbound.respond(&msg, SendMeta::at(self.now()));
+                        }
+                        Err(e) => {
+                            tracing::warn!(%cell, %lease_epoch, fenced, error = %e, "checkpoint latest not served");
+                            let _ =
+                                inbound.respond_error(BusErrorCode::Internal, "store unavailable");
+                        }
+                    }
+                });
+            }
+            BusMessage::CheckpointOpen(CheckpointOpen { cell, lease_epoch })
+            | BusMessage::SweepClosed(SweepClosed { cell, lease_epoch })
+                if from_cm =>
+            {
+                let open = matches!(inbound.message, BusMessage::CheckpointOpen(_));
+                let (cell, lease_epoch) = (*cell, *lease_epoch);
+                let Ok(permit) = Arc::clone(&self.inflight).try_acquire_owned() else {
+                    let _ = inbound.respond_error(BusErrorCode::Busy, "store busy");
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let r = if open {
+                        self.store.open_lease(cell, lease_epoch).await
+                    } else {
+                        self.store.close_lease(cell, lease_epoch).await
+                    };
+                    match r {
+                        Ok(()) => {
+                            tracing::debug!(%cell, %lease_epoch, open, "checkpoint gate command applied");
+                            let _ = inbound.respond(
+                                &CheckpointControlAck { cell, lease_epoch },
+                                SendMeta::at(self.now()),
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(%cell, %lease_epoch, open, error = %e, "checkpoint gate command failed");
+                            let _ =
+                                inbound.respond_error(BusErrorCode::Internal, "store unavailable");
+                        }
+                    }
+                });
             }
             BusMessage::CheckpointWrite(_) | BusMessage::CheckpointRecover(_)
                 if peer.has_role(Role::CellWorker) =>
@@ -336,6 +390,8 @@ impl StoreService {
                     }
                 });
             }
+            // H6-11 / rev 4.3 §9.1: a fence kills the lease's signatures at once (dead-proof skip).
+            BusMessage::CellFenced(f) if from_cm => self.store.view().fenced(f.cell, f.lease_epoch),
             BusMessage::CellFenced(_) => {}
             other => {
                 tracing::debug!(ty = ?other.message_type(), peer = %peer, "message not handled by the store");
@@ -359,8 +415,13 @@ impl StoreService {
                     bounds,
                     holder,
                     lease_epoch,
+                    continuity_epoch,
                     ..
                 } => {
+                    // ADR-0003 rev 4.2: the lease table follows continuity (rev 4.3 §9.1 dead proofs).
+                    self.store
+                        .view()
+                        .raise_continuity(cell, continuity_epoch.min(lease_epoch));
                     let Some(bounds) = Aabb::new(bounds.min(), bounds.max()) else {
                         continue;
                     };
@@ -409,10 +470,13 @@ impl StoreService {
                 }
                 let outcome = match self
                     .store
-                    .write_batch(writer, batch, &*self.links, now)
+                    .write_batch_skipping(writer, batch, &*self.links, now)
                     .await
                 {
-                    Ok(_) => WriteOutcome::Applied,
+                    Ok(w) => WriteOutcome::Applied {
+                        skipped: vn_types::BoundedVec::new(w.skipped).unwrap_or_default(),
+                    },
+                    Err(CheckpointError::Recovering) => WriteOutcome::Recovering,
                     Err(CheckpointError::Fenced { floor })
                     | Err(CheckpointError::Rejected(Rejection::Fenced { floor })) => {
                         WriteOutcome::Fenced { floor }
@@ -430,7 +494,7 @@ impl StoreService {
                         reason: reason("repl.pair_violation"),
                     },
                 };
-                let counter = if outcome == WriteOutcome::Applied {
+                let counter = if outcome.is_applied() {
                     &self.stats.written
                 } else {
                     &self.stats.refused
