@@ -5,6 +5,9 @@
   requested) and ADR-0001 rev 4. Precondition of the round-4 T4 sign-off (contracts §5.19, RED-9).
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
   `../adr/reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
+- Revision 4.2 (2026-12-02, R2-security-review-w6): row and catalogue additions only — T-31a..h, T-43a, T-44a..b,
+  T-46..T-53 and the MT pointer (§4), RES-19..20, TMR-9..11 and the residual-id note (§8), the §9 catalogue
+  extension with its audit rule, FZ-28..FZ-35 (§10). No existing row was changed; changelog at the end.
 - Normative here: §6 action ladders, §9 event schema, §10 fuzz list, §11 process, §12 checklist. Everything else cites
   contracts (§n.m, P4, TD5, T9 …; a bare §n is this file) or ADR sections. Tags: `[CONFIRMED](URL, date)`,
   `[ASSUMED]`, `[UNKNOWN]`; our numbers are `[INVENTED]` data-file budgets. Game facts stay behind the adapter (D1).
@@ -124,6 +127,14 @@ Threats, most exploitable first. "Mitigation" cites the binding clause; "Test" i
 | T-29 | E2 | AC1 on path relays the REBIND challenge to move a session onto its path | A4 | AEAD; availability only | TLA+ path model; TMR-3 |
 | T-30 | E2 | operator error: `vn dev`, metrics or DAP exposed; secrets inline in config or env | A2, A4 | §3.2 loopback-only dev, no UPnP; §5.7, §5.18 | `vn doctor` tests |
 | T-31 | E3 | AC5 Byzantine cell worker forges AuthorityChanged ("+1 with correct previous" anywhere in the world, or an inflated epoch on a gap), replays an old Resolve, spawns with foreign ids | A5 | A3: +1 only with bounds, reachability and a signed decision link; gaps only via a cm `AuthorityRecord`; Resolve tuple, time-scoped id blocks, A4; RES-18 | FZ-7; TLA+ (Byzantine holder, partial observers, loss); M1 chaos |
+| T-31a | E3 | AC5 (H6-2) replays a **bare** signed Offer (one its target refused, or a refuser's copy of it) as the "+1 with correct previous" link, so third parties move authority to a Cell that never accepted | A5 | A3 rev 4.2: the link is the **committed link** (the source's Commit over the Offer header, signed once on Accept or Have); the target is ARRIVING, no holder of record, until it holds the Commit; `attempt` is in the signed digest and Refused is final (H6-1) | trace replays b1, b2; FZ-7 case "Offer signature in the Commit slot"; TLA+ *(added 2026-12-02, R2-security-review-w6, as are T-31b..h)* |
+| T-31b | E3 | AC5 (H6-3) reuses a cm decision link issued for (entity, holder) to justify another transfer: a different k, source lease or target Cell | A5 | the decision record binds (entity, k, source lease, target Cell); the link is the committed Offer carrying its id. Rule in force, code lands with M2 decisions | H6-3 tests (open); FZ-7 |
+| T-31c | E3 | AC5 (H6-4, H6-5) answers the cm's fetch walk with a bare `Holder{epoch}` (inflated, or stale but once proven) and gets it certified in an AuthorityRecord | A5 | walk answers carry the proof of their epoch; the fetch carries the claim, refuted only by a Commit or a Resolve; the walk starts at the newest Resolve's winner and follows the refuting link | `authority_a3.rs` and `cluster_seam.rs` walk-start tests; H6-4 proof tests (open); TLA+ |
+| T-31d | E3 | AC5 (H6-9, H6-10) lies in a C4 sweep report: a self-signed Offer copy with a genuine Offer as lineage (s4), or a claim that is stale by the time the cm acts (x1), so the cm drops the honest holder | A5 | reports are verified like batches (every Offer signature, Commit and Resolve; only Cells the reporter holds); an uncommitted arrival is evidence only with one end fenced and the source's own evidence showing that Offer, else it is pending and the relay settles it; actions are compare-and-set on `was`; Activate only after every live loser acknowledged its Drop | `h6_9_selfsigned_copy_refused`, `h6_10_report_goes_stale`, `h6_9_cas_nack` (open, brief step 5); TLA+ x1 |
+| T-31e | E3 | AC5 (H6-11) omits an entity from its report, lets the sweep restore the fenced source's copy, then hands its hidden copy on under signatures of the fenced lease (laundering): duplicate | A5 | fencing kills the lease's signatures: a link whose source lease is below the Cell's `continuity_epoch` is dead in `check_offer`, `on_authority_changed`, the walk and `validate_batch`; `CellFenced` raises it at every receiver at once; winners with a dead proof get a Resolve | `h6_11_omitted_report_cannot_launder` and its variant (open); TLA+ x1 |
+| T-31f | E3 | AC5 (H6-6, H6-12) is the **replacement** holder of a crashed Cell: uses links addressed to the previous lease, or writes an empty batch before its sweep result to erase the Cell's entities | A5 | every Cell-to-Cell frame names the receiver's (cell, lease_epoch) and the Offer digest the target lease; a link serves only the lease it names (a later lease only in the same continuity, never across a fence); the store accepts no batch of a lease before its sweep result (`StoreRefusal::Recovering`) | `h6_12_replacement_cannot_overwrite_batch` (open); m18; TLA+ x2. Until the 57-byte header lands the body `to` is checked with the same drop rule (net.md N-A9) |
+| T-31g | E3 | AC5 (H6-8, equivocation) offers one entity at epoch k to two targets, under two attempts or one attempt number used twice, so two honest Cells accept it | A5 | C5 restated: ARRIVING is no holder of record. The cm's equivocation index proves P1 (two Commits, different digests), P2 (a Commit and a higher attempt) or P3 (one (source lease, attempt), two digests): `repl.equivocation` (critical, audit), the signer's node deny-listed (B11), its Cells fenced and swept. Two bare Offers with different attempts are **not** a proof (an honest retry). Unprovable cases (at most one Commit) go to the relay: `repl.transfer_conflict` | trace b6 (i)-(iv), `h6_8_honest_retry_is_not_equivocation` (open: no emitter at 69956f9); RES-20 |
+| T-31h | E3 | AC5, **two rejected designs** (rev 4.3). (1) An arrival promoted to ACTIVE without a Commit when its source is fenced. (2) Missing evidence counted for an arrival (ArrivalFallback). Attack on both: two bare Offers, then stop. The run for (2) (`sc1`, 19 states): Byzantine creator Z offers e@0 to B (attempt 2) and commits; B hands e on to C, Commit in flight; B's incoming entry for Z's Offer expires (12 s) and the Z link in C's lineage ages out (24 s); Z offers e@0 to A (attempt 1, A's view is stale), writes a batch without e and dies. In the sweep A reports its arrival; B and C are outside C4's report scope and say nothing about e. With the fallback A is activated under a Resolve, then C receives B's Commit: **A and C both ACTIVE, and nothing Z signed is a proof P1-P3** | A5 | ARRIVING until a Commit, a Cancelled or a sweep result; the absence of evidence never counts for an arrival (a fenced source that left nothing may have committed e elsewhere), so A gets Discard; a "passed on" report counts only with its Commit; settled before closed | TLA+ `sc1_arrival_fallback_scope` fails with the option on, `sc2_scope_ruled` passes; `p1_promote_equivocation` (8 states), `p2_promote_keeprin` (15); gate: no `EntityState::Active` without a Commit or a Resolve (`grep`); regression test of the sc1 shape (open, A3) |
 | T-32 | E3 | AC5 compromised gateway forges inputs and receipts for its sessions, mints tokens, double-binds | A3, A5 | T4 (Hello vs `/join` record), T12, edge sandbox; F-4(e) | token-without-record test; key-revocation drill; RES-4 |
 | T-33 | E3 | AC5 compromised relay logs IPs, drops, forges route tickets for every relay, gets `auth`'s certificate, spoofs PROXY v2 | A3, A4, A6 | T7 key split, T11, B11 (no control-plane RPCs); F-3 | Attack E′ with a key-holding relay; CAA check |
 | T-34 | E3 | AC5 compromised `front` reads resume requests, assertions and tokens, swaps resume keys, spoofs client IPs to `auth` | A3 | §3.1 `front` holds only HTTPS keys; T5 proof-of-possession resume, J1 nonce-, audience- and key-bound proofs (F-2 adopted) | FZ-16; resume-proof test; TMR-6 |
@@ -137,7 +148,12 @@ Threats, most exploitable first. "Mitigation" cites the binding clause; "Test" i
 | T-42 | E3 | network management takeover | A4, A5 | §5.18 local socket only until ADR-0007 | socket-permission tests; RES-15 |
 | T-43 | E3 | fault or AC7: two writers after a `cm` restart, partition or clock drift | A5 | §5.4 node sessions, B8, A4 re-grant at lease_epoch + 1 | Jepsen-style chaos (M3); RES-12 |
 | T-44 | E3 | AC5 Byzantine cell worker writes batches with foreign EntityIds, out-of-bounds positions, inflated epochs or foreign tombstones, to capture or delete entities at the next cold start or C4 recovery | A5 | C6: write-time bounds and link checks in `store`; cold start from the lease table, pair evidence, else Resolve; never highest epoch | M1 power cut with a poisoned batch; FZ-27; TLA+ |
+| T-43a | E3 | AC5 or root on a worker host lies about time (ADR-0012 §D10, pending acceptance): heartbeat positions, `mono_us`, or ticks stamped up to 1 s ahead on its frames, batches and Offers; NTP spoofing of a gateway or `auth` host | A4, A5 | nobody adopts a sender's tick: the reference is never corrected by a child, the store follows only the cm's frames; store acceptance compares `(lease_epoch, tick)` epoch first, so an inflated tick cannot block the next holder; frames more than `MAX_FUTURE_SKEW` (1 s) ahead are refused (`repl.future_tick`); wall time never drives ticks or leases (a forward step expires tokens early, a backward step revives nothing: purge floor, receipt watermark). Clock faults widen liveness windows (dual activity ≤4 s, T-43), never acceptance of state | ADR-0012 tests S1-S6 and T1-T9; RES-18 bounds what it does to entities it holds *(added 2026-12-02, R2-security-review-w6)* |
+| T-44a | E3 | AC5 Byzantine checkpoint writer after the rev 4.2/4.3 rules: a batch with a new record whose proof is dead (signed under a fenced lease), or a replacement's batch before its sweep result | A5 | C6 in two steps: the dead-proof record is left out, the rest committed and the skipped ids named in the write answer (no security event: an honest batch can carry one, trace h1); the store gate (T-31f); the cm keeps a decision open and the store the fenced batches until the entity is in a committed batch again (settled before closed, k1, k4); the cold start also reads the kept batches (zW0) | FZ-27 with the new Offer header (open: not built or replayed since the header change; R2 could not run it); TLA+ h1, k3, w6; m15, m16 *(added 2026-12-02, R2-security-review-w6, as is T-44b)* |
+| T-44b | E3 | AC5 Byzantine sweep **winner** never checkpoints an entity it won, so the decision never settles | A4 | bounded cost, no capture: it pins one kept batch per fenced lease (≤8 MiB each; gauge and warning, brief §9.2 item 8) and loses only what it holds; re-decisions are capped (3) and silent Cells are fenced into the sweep (`repl.sweep_stalled`, a warning) | chaos brief §9.8; liveness is not model-checked (Q-039); RES-19 |
 | T-45 | E3 | attacker with write access to off-site backups plants an archive (age needs only the public recipient), injecting secrets or shrinking S6 advancement | A2, A5 | decoders treat backups as untrusted; `--secrets` restores refused unless encrypted; **proposed:** signed manifests (ADR-0008 §D6, NEEDS) | FZ-24 forged-archive case (M2) |
+| T-46..T-53 | E1-E3 | **Voice (ADR-0011 §D7, pending acceptance; added 2026-12-02, R2-security-review-w6).** T-46 cross-layer or forged-target eavesdropping; T-47 crafted frames against the listener's decoder (libopus in the game process); T-48 hot mic, loudness and floor hogging; T-49 hostile world vs microphone and recording; T-50 amplification; T-51 compromised voice role; T-52 traffic analysis at third-party relays; T-53 resources surveilling talk patterns or abusing moderation | A1, A4, A6 | ADR-0011 §D4, §D7: push-only delivery with the SessionRoute binding and a listener-side re-check; ingress admits only 20 ms mono code-0 frames ≤160 B; core-drawn consent, a visible indicator, scripts never start transmission; no server decoder and no script API that carries audio; caps and spurt limits; listener-side normaliser, blocks and mutes | VA1-VA13, VL1-VL2, VN1-VN4; FZ-31..FZ-33; TMR-9..TMR-11 |
+| MT-1..MT-19 | E1-E3 | **Network management (ADR-0007 §D14, pending acceptance; pointer added 2026-12-02, R2-security-review-w6).** The MT table of the ADR is the threat table of the management API and keeps its ids; it refines T-42 | A2, A4, A5, A6 | ADR-0007 §D1-§D8: separate `front-mgmt` child, proof-of-possession sessions (rule N1), signed requests and responses, digest-bound step-up, store-apply audit chain with witnessed checkpoints | ADR-0007 §D16; FZ-26, FZ-28..FZ-30. Review notes: handoff/wave6 R2 (unambiguous `op_digest` encoding, response-key pinning, residual ids) |
 
 ## 5. New findings from this review (v0), most exploitable first
 
@@ -267,6 +283,10 @@ Bounds are [INVENTED] planning values unless sourced; RES, TMR and R8 ids are al
 | TMR-6 | Compromised `front` | F-2 adopted (T5, J1): it can hijack each join or resume passing through it during the compromise, for that one connection; resume keys never transit it and cannot be swapped, so it resumes no session after cleanup | network-architect | M2 (`front` ships; resume-proof negative test) |
 | TMR-7 | Probation fault loop | One Cell rollback ≤5 s per fresh identity per RTO until F-7 | server-engineer | before any public M3 world |
 | TMR-8 | Release-key collusion | 2 of 3 target holders plus both builders must collude | tooling-engineer | M5 |
+| RES-19 | Handoff rollback (contracts register, rev 4.3; row added 2026-12-02, R2-security-review-w6, as are the rows below) | A source that dies after the target accepted and before the target holds the Commit, a sweep winner or a whole handoff chain that dies before any batch holds the entity, or an arrival whose proof died with its source lease: rollback to the newest committed batch that holds the entity, ≤2C + sweep time; never a duplicate or a loss. A Byzantine winner that never checkpoints pins one kept batch per fenced lease, ≤8 MiB each (T-44b) | network-architect | M1 chaos |
+| RES-20 | Equivocation by a Byzantine holder (contracts register) | With a proof P1-P3: fenced and swept. Without one: at most one announced holder, the others ARRIVING and discarded ≤1 s + relay; a hidden copy carries a dead proof no honest Cell admits (T-31e, T-31g) | network-architect + security-engineer | M1 tests; TLA+ before M3 |
+| TMR-9..TMR-11 | Voice (ADR-0011, pending acceptance) | TMR-9: the world's servers relay voice in plaintext, so an operator can technically record it (stated in the consent prompt); TMR-10: libopus parses remote frames in the game process (exposure window = engine patch SLA); TMR-11: talk-start timing leaks to third-party relays | network-architect + security-engineer | M5 |
+| Id note | ADR-0007 rev 1 names its residuals RES-19..RES-24 | Those ids collide with RES-19 and RES-20 above. Until chief-architect renumbers them in the ADR and the contracts register (proposed: RES-21..RES-26, in the ADR's order), cite them as "ADR-0007 RES-n" | chief-architect | before ADR-0007 is accepted |
 
 ## 9. Security event schema (normative)
 
@@ -309,6 +329,40 @@ chooses; the project receives nothing (D3). Record `vn:security/event` v1, JSON 
 | `mgmt` (audit) | login, step_up, placement_power, mass_action, kick, grant_change, config_reload, backup, restore |
 | `node`, `log` | enroll, cert_revoked, child_exit, membership_change; dropped |
 
+**Catalogue extension, revision 4.2 (2026-12-02, R2-security-review-w6).** Types the code emits, or that a ruling
+names, and the table above lacks. They are catalogue types from now on (all mandatory). Default severities are the
+[INVENTED] ones of `core/vn-seclog/src/catalogue.rs`; those marked * are set here because the code has none.
+
+| Family | Added types (default severity) | Emitter or rule |
+|---|---|---|
+| `auth` | quarantine (high) | Q2 quarantine of a session |
+| `bus` (new) | assignment_denied, body_mismatch, cert_invalid, domain_denied, role_denied, session_denied (high); bad_response, kind_violation, version_regression (medium); misrouted (low) | receiver-side authorization of bus frames (B4, B11, TD5, T12) |
+| `flt` | child_abort, quarantine_kick (high) | crash-ring attribution; kick of a quarantined session. `ring_refused` in code is a misspelling of `ring_reject`: the writer accepts both until the emitter is renamed |
+| `lane` (new) | malformed (medium) | unreadable message on a supervisor-passed lane (interim transports) |
+| `mgmt` (audit) | reload (medium) | a resource hot reload; `config_reload` stays the world-config reload |
+| `node` (audit) | clock_drift (medium), denied_heartbeat (high), unknown_heartbeat (medium) | B8 drift; heartbeats from deny-listed or unknown nodes |
+| `sup` (new) | child_not_reading, control_flood, control_malformed, control_violation (high) | the supervisor's control channel |
+| `val` | kick (high); fence_refused (medium*, rule `P4.fence`) | ADR-0003 §D8 ladder; a fenced call refused at admission. Emitted by the plugin gate today; the services node and the KV and egress hosts MUST emit it too |
+| `svc` (new) | idem_replay (medium*, rule `P3`); idem_full (high*) | a service call already claimed before a restart, refused (never run twice); the durable idempotency table refuses new calls |
+| `log` | chain_broken (high*, audit) | a child's audit chain does not verify at (re)spawn; emitted by the supervisor, which moves the files aside |
+| `repl` | equivocation (critical, audit); transfer_conflict (medium*); future_tick (low*; ADR-0012 §D10, pending) | a proof P1-P3 with both artefacts (T-31g); two accepting targets without a proof; a frame stamped more than 1 s ahead (T-43a) |
+| `sbx` | plugin_malformed (medium*; proposed by this review) | a malformed result or frame from a plugin worker |
+| `auth` | hook_unconfigured (info*, audit; proposed by this review) | at start and at every reload while no resource is approved for `connection.hook`: every identity is admitted without an owner hook |
+| reserved until their ADRs are accepted | `voice`: frame_reject, rate_exceeded, spurt_limit, slot_reject, forward_reject, route_mismatch (high), mute_applied, report. `mgmt`: account_change, credential_change, credential_clone_suspected, recovery_used, session_revoke, approval, key_rotate, audit_checkpoint, audit_export, listing, reputation_override, privacy, kv_write, stop, step_up_fail | ADR-0011 §D7; ADR-0007 §D8 |
+
+Rules that come with the extension (normative, same date and label):
+
+- `rule` stays required for val, net and sbx only.
+- **A security event is a catalogue `type` on the `vn::security` tracing target.** A free-text warning on any other
+  target is not one and never reaches the log.
+- **Audit families are never aggregated, sampled or rate-dropped** (the question H2 routed). They are written one
+  record per event from a reserved budget, separate from the 200 events/s and 1 GB/day quotas [INVENTED: 50 records/s
+  and 256 MB/day per child]; only an exhausted reserve drops one, and that `log.dropped` names the types. `high` and
+  `critical` types of other families use the same reserve and aggregate only on (type, subject, rule, action). For
+  every other type the aggregation key includes `rule`. Reason: the per-child file is the only copy until the store's
+  audit log exists, and a first low-interest event must not hide a later one under the same (type, subject).
+- The writer's "every emitted type is catalogued" test is a scan of the sources, not a hand-kept list.
+
 ## 10. Fuzz targets (cargo-fuzz / libFuzzer)
 
 cargo-fuzz drives libFuzzer via `libfuzzer-sys` (S-CF): PR smoke `-max_total_time=60` per target, continuous `-fork=N`
@@ -345,6 +399,14 @@ every crash joins the regression corpus.
 | FZ-25 | supervisor control pipes | `vn-server` | fixed format only | M1 |
 | FZ-26 | management socket commands; network API later | `vn-mgmt` | peer-credential checks precede parsing | M1; M5 |
 | FZ-27 | checkpoint batch decode, write validation and cold-start merge | `vn-store`, `vn-storage` | model: no out-of-bounds, foreign or epoch-jumped record accepted; merge never by highest epoch (C6) | M1 |
+| FZ-28 | WebAuthn clientDataJSON, authenticator data, SPKI, assertion and step-up verification, cursors (ADR-0007, pending; rows FZ-28..FZ-35 added 2026-12-02, R2-security-review-w6) | `vn-mgmt`, `core/vn-webauthn` | no assertion verifies for another origin, challenge or operation digest | M5 |
+| FZ-29 | world descriptors, heartbeats, identity assertions, issuer key sets (ADR-0007, pending) | `vn-list`, `vn-auth` | unsigned or re-bound descriptors refused; address classes | M5 |
+| FZ-30 | `mgmt-front` HTTP binding and SSE (ADR-0007, pending) | `vn-front` | size caps; nothing unsigned reaches `mgmt` as signed | M5 |
+| FZ-31 | VOICE decode and ingress (ADR-0011 proposed it as FZ-28; renumbered, the id was taken) | `vn-proto`, `vn-voice` | only valid 20 ms mono code-0 frames pass; decode∘encode round-trips | M5 |
+| FZ-32 | stateful voice role with a hostile peer (ADR-0011's FZ-29) | `vn-voice` | a frame reaches a listener only if the model's `hears` holds at both ends | M5 |
+| FZ-33 | client voice receive path: VOICE, CONTROL, jitter buffer, libopus under ASan (ADR-0011's FZ-30) | `vn-client-core` | bounded buffers; no memory error | M5 |
+| FZ-34 | plugin host IPC from a hostile worker: `FromWorker` frames, descriptors where none are allowed, replies for unknown or foreign sequence numbers, host calls. Complements FZ-11, which fuzzes plugin entry points | `vn-plugin-host`, `vn-plugin` | the host never panics or blocks; undeclared host calls refused; no caller gets two completions | M3 |
+| FZ-35 | service-call gate: `schema.json` and `api.json` parsers, wire arguments against the IDL, `receipt-bind` paths including `$key`, `$player` and both spellings of a name; differential Rust and Node receipt verifiers on generated envelopes and key sets (extends FZ-15) | `vn-services`, `vn-idl-ir`, `vn-runtime-core`, `sdk/receipt` | the value that was checked is the value the handler receives; both verifiers agree on every input | M2 |
 
 ## 11. Security process
 
@@ -420,3 +482,21 @@ tables record each outcome.
 | SEC4-3 per-kind sandbox identities | T-24, §7 hosting, §12 self-test item (sibling probes, per-instance identities) |
 | SEC4-4 cold-start "highest epoch wins" | T-44, FZ-27, store entry row (C6) |
 | Minors in the same paragraphs | RES-3 fenced line (receiving-host admission, RED4-7); RES-3/RES-4 sizing (≈330 per sim child, ≈5,000 per gateway; RED4-16, SEC4-17 b/c); gates on F-1, F-3..F-6, F-8 (SEC4-17 d); R8-1..R8-6 bounded (RED4-5); §9 retention as operator-extendable defaults; security events in per-child files, audit families only in the store, world-wide cap (SEC4-6 parts 1-3); T-45 backup tampering (fix proposed, NEEDS) |
+
+## Revision 4.2 — 2026-12-02 (R2-security-review-w6: additions only)
+
+Review of `8d4af0a..69956f9` (waves 4b and 5). Nothing above was reworded; the findings W6secu-N and the proposed
+rewording of F-4 (2 s skew as implemented), RES-3 (`service:` audiences) and RES-4 (`https:` audiences have no
+bound-gateway check) are in the review report `../handoff/wave6/R2-security-review.md`, for a later revision.
+
+| Request | Added here |
+|---|---|
+| authority-amendments §8 (H6-2, H6-3, H6-4, H6-9..H6-12, equivocation) | T-31a..T-31g; `repl.equivocation`, `repl.transfer_conflict`; RES-19, RES-20 rows |
+| authority-amendments §9.9 and N2-tla3 (rejected designs, the sc1 run, the Byzantine winner) | T-31h, T-44a, T-44b |
+| ADR-0012 §D10 (Byzantine time stamps; pending acceptance) | T-43a; `repl.future_tick` |
+| ADR-0011 (voice; pending acceptance) | T-46..T-53, TMR-9..TMR-11, reserved `voice` types, FZ-31..FZ-33 (renumbered from the ADR's 28..30) |
+| ADR-0007 (network management; pending acceptance) | MT pointer row, reserved `mgmt` types, FZ-28..FZ-30, the residual-id note |
+| H2: the 24 emitted types missing from §9 | catalogue extension: `auth.quarantine`, `bus.*` (10), `flt.child_abort`, `flt.quarantine_kick`, `flt.ring_refused` (alias), `lane.malformed`, `mgmt.reload`, `node.clock_drift`, `node.denied_heartbeat`, `node.unknown_heartbeat`, `sup.*` (4), `val.kick` |
+| I1, I2, brief §8 | `log.chain_broken`, `svc.idem_full`, `svc.idem_replay`, `val.fence_refused`, `repl.equivocation` |
+| H2: may audit families be aggregated or rate-dropped | no: the audit rule under the catalogue extension |
+| This review | `sbx.plugin_malformed`, `auth.hook_unconfigured` (proposed types); FZ-34, FZ-35 |

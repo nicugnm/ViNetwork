@@ -1,6 +1,7 @@
 # ADR-0006: Public API IDL, code generation, SDKs, versioning and docs
 
-- Status: **Proposed** (revision 4.2, 2026-12-01; wave-5 rulings, changelog at the end). Author: runtime-architect. Reviewers: chief-architect,
+- Status: **Proposed** (revision 4.3, 2026-12-02; wave-6 rulings on receipts, the package rule and argument spelling,
+  changelog at the end). Author: runtime-architect. Reviewers: chief-architect,
   scripting-engineer (generators, harness), network-architect (codecs, wire ids, receipts), security-engineer
   (validation, receipts, natives classes, plugin harnesses), tooling-engineer (docs site, CI).
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
@@ -85,14 +86,14 @@ Syntax: `/// @vn key[=value] ...` as an item's last doc lines; `vn idl lint` rej
 | `component replicate=owner\|nearby\|space\|none persist=<bool> max-bytes=<n> space-change=keep\|drop` (record) | ECS component; default `owner`; `max-bytes` required (ADR-0003 rich-state term); `drop` only on real Space changes |
 | `state scope=space\|region\|world max-bytes=<n> view=<bool>` (record) | replicated state record (4§c.2) |
 | `net-event dir=client->sim\|client->service\|sim->client\|service->client rate=<n>/s burst=<n> max-bytes=<n>` (record) | typed event; `client->*` needs `rate`, `burst`, `max-bytes`, `range` on numbers, `max-len` on strings and lists |
-| `attest audience=<plugin:<p>/<svc>\|service:<resource>/<service>\|https://<host>>` (`client->*` event) | the session's bound gateway signs a receipt per accepted event for that one audience (P6), within the ≤2/s attest cap (C§5.11); names kebab-case, the whole audience ≤128 B; rules under "Receipt audiences" |
+| `attest audience=<plugin:<p>/<svc>\|service:<resource>/<service>\|https://<host>>` (`client->*` event) | the session's bound gateway signs a receipt per accepted event for that one audience (P6), within the ≤2/s attest cap (C§5.11); names kebab-case, the whole audience ≤128 B; the receipt names the declaring resource (rev 4.3); rules under "Receipt audiences" |
 | `reach=<kind>` (`entity-id` field of a `client->sim` event) | V5: before dispatch the host checks mutual visibility at the claim tick, the kind's reach radius and line of sight |
 | `ui-message dir=script->view\|view->script max-bytes=<n>` (record) | typed UI traffic (4§j) |
 | `export` / `service placement=singleton\|keyed key=<type>` / `plugin-service` (interface) | sync exports; async resource services (C§5.4); plugin services (P8) behind `plugin:<id>/<service>[#<fn>]` |
 | `callers=<list>` (export or service function) | ACL: `self` (export default), `self-sim`, `self-service`, `dependents`, `granted` (`svc:` grant), `any-resource` (warning); required on services |
-| `mutating` (function) | at-least-once: the runtime supplies an idempotency key (the CallId by default; a typed field for plugins) and dedupes resource services ≥24 h (P3) |
+| `mutating` (function) | at-least-once: the runtime supplies an idempotency key (the CallId by default; a typed field for plugins) and dedupes resource services per P3 (rev 4.3: CallIds in memory with unknown retries refused, owner keys durably per calling resource, ≥24 h by default) |
 | `fenced` (`mutating` function) | needs a `fence` option; the receiving host (plugin host, service runtime, `store`, `egress`) requests admission at the lease authority, which admits only if the epoch is current and the TD5-bound actor is in the holder and its active Space (P4); the callee gets (key, epoch) |
-| `receipt=<event>` + `receipt-bind(<arg path> = <event field>, …)` (service or plugin function) | the call carries a fresh, unused receipt and the attested event record; before invoking, the plugin host (or the service runtime) checks the signature, the bound gateway, audience = self, `exp` and single use, recomputes the payload digest and refuses unless every bound argument equals its attested field (P6). The callee gets `ctx.attested` (verified player and event) and acts only for that player. Reserved paths: `$key` (the service key) on the left, `$player` (the attested PlayerId) on the right; a `receipt=` method of a `placement=keyed` service must bind `$key` |
+| `receipt=<event>` + `receipt-bind(<arg path> = <event field>, …)` (service or plugin function) | the call carries a fresh, unused receipt and the attested event record; before invoking, the plugin host (or the service runtime) checks the signature, the bound gateway, the declaring resource (= the event's package, rev 4.3), audience = self, event type = `<event>`, `exp` and single use, recomputes the payload digest and refuses unless every bound argument equals its attested field (P6). The callee gets `ctx.attested` (verified player and event) and acts only for that player. Reserved paths: `$key` (the service key) on the left, `$player` (the attested PlayerId) on the right; a `receipt=` method of a `placement=keyed` service must bind `$key` |
 | `unbound` (field of a `receipt=` function's argument) | the owner accepts that this field is not tied to the player's event (docs badge) |
 | `server-only`, `exclusive-with=<cap>`, `provenance=first-party` (interface) | never in the client world; not requestable together (`script.eval` ⟂ `http`, also across dependencies and callers); first-party provenance only (TD2) |
 | `spatial`, `errors=value`, `yields` (function) | visibility-bounded (V6; joins the cheat-bot isolation cases); results as values; yielding badge |
@@ -103,14 +104,16 @@ Syntax: `/// @vn key[=value] ...` as an item's last doc lines; `vn idl lint` rej
 of the causal chain). Scripts cannot forge it. Receivers accept the resource principal only if the cell manager's
 assignment says the sender hosts it, and the acting player only if the sender holds its authority Cell or the call
 carries that player's receipt (TD5); nested calls forward the inbound receipt, and a service child without one sends a
-service-originated call with no acting player (P6). A compromised script child can still assert what it hosts and
-spend receipts it received, once per audience, within 30 s, only with the arguments the player sent (RES-3).
+service-originated call with no acting player (P6). The callee's `player` and `session` are set by the receiving host
+only from a receipt it verified, spent or as evidence (rev 4.3, C§5.3 P6); otherwise they are absent. A compromised
+script child can still assert what it hosts and spend receipts it received, once per audience, within 30 s, only with
+the arguments the player sent (RES-3).
 
 **Receipt audiences (revision 4.2).** One event, one audience, one receipt. `plugin:<p>/<svc>` is verified by the
 plugin host, `https://<host>` by the owner backend (SDK verifier), `service:<resource>/<service>` by that service's
 runtime before the turn (`<service>` = a `[sides.service.<name>]` of `<resource>`). A receipt is **spent** only where
-audience = self (every other verifier refuses it as cross-audience); every hop may **carry** it, and any receipt ≤30 s
-old is acting-player evidence for nested calls. `service:` receipts are verified inside the script domain (the callee's
+audience = self and only by a `receipt=` function naming its event (every other function verifies it as evidence
+only, rev 4.3); every hop may **carry** it, and any receipt ≤30 s old is acting-player evidence for nested calls. `service:` receipts are verified inside the script domain (the callee's
 script child), so they bound compromised *callers* only; against a compromised child hosting the audience use
 `plugin:`/`https:` or `isolation = "dedicated"` (RES-3). Single use per audience is enforced per activation (its replay
 cache; a new activation incarnation refuses receipts minted before it started), and binding `$key` sends each receipt
@@ -122,8 +125,9 @@ and follows the explicit rules (refused over the cap). `vn check` warns when no 
 
 **Lint gate** (`vn idl lint`, CI; error unless noted): unknown or misplaced tag; bare 64-bit integer in a script world;
 a `client->*` event missing `rate`/`burst`/`max-bytes`, `range` or `max-len`; `attest`, `reach` or `receipt=` in the
-wrong place or naming a non-`attest` event; `attest` without `audience`, with an audience outside the three forms or >128 B, or with `max-bytes` > 768
-[INVENTED]; a `receipt=` method of a keyed service without `receipt-bind($key = …)`; a
+wrong place or naming a non-`attest` event; `attest` without `audience`, with an audience outside the three forms or >128 B, or with `max-bytes` > 512
+[INVENTED, rev 4.3; was 768]; a resource schema declaring an item outside its own package (`<ns>:<name>` for resource
+`<ns>-<name>`, rev 4.3); a `receipt=` method of a keyed service without `receipt-bind($key = …)`; a
 `receipt=` function with an argument field neither bound by `receipt-bind` nor marked `unbound`, a `receipt-bind` path
 or field that does not type-match, or a `player-id` argument (the callee uses `ctx.attested`); `fenced` without
 `mutating`; a component without `max-bytes`; a service function without `callers`; `any-resource` (warning); an `open`
@@ -150,7 +154,8 @@ interface core {
   type idem-key = string;
   /// Fencing token (P4).
   record lease { key: string, epoch: epoch }
-  /// Gateway receipt plus its attested event record (P6, C§5.3), opaque to scripts; `attest` events are <= 768 B.
+  /// Gateway receipt plus its attested event record (P6, C§5.3), opaque to scripts; `attest` events are <= 512 B
+  /// (rev 4.3; envelope v2).
   /// @vn max-len=1024
   type receipt = list<u8>;
 }
@@ -330,6 +335,10 @@ these signatures (`shop.buy({ item, count }, { receipt })`, `bank.credit({ fence
   validated too; from revision 4.2 the service runtime validates **every** service call's arguments before the turn
   and before `receipt-bind` (M2 exit), results from M3. Marshalling: depth ≤64, ≤65,536 elements, ≤16 MB per value [INVENTED], cycles rejected, never an
   abort. Rejections are dropped, counted and logged (C§5.8). Validation is not authorization.
+- **One spelling (revision 4.3).** On the script wire every record field and parameter is spelled as the generated
+  binding spells it (camelCase of the WIT name); validators of script-wire values accept that spelling only, at every
+  depth, and treat any other spelling as an unknown field. What the handler receives is the value that was validated,
+  never the raw bytes; `receipt-bind` paths are resolved to that spelling when declarations load.
 - **Fuzzing:** a cargo-fuzz target and boundary corpus (min−1, min, max, max+1, NaN, ±Inf, −0, `max-len`+1, invalid
   UTF-8, unknown case) per first-party `client->*` event, 60 s per PR and continuous; `vn check --fuzz-events` and
   `vn plugin fuzz` for third parties; marshalling and wire codecs too.
@@ -475,3 +484,50 @@ Wave-5 rulings (runtime-architect; report `handoff/wave5/RA-rulings.md`; contrac
    client core renders them as text only. No other conflict: interfaces with an explicit capability are server-only
    grants, `vn:voice/client` without one is the client baseline (profile capability rule), and no PlayerId or
    channel-id reaches clients (u16 handles), which fits G2 and L10.
+
+## Revision 4.3 — 2026-12-02
+Chief-architect ruling (T3) on the wave-6 reviews (`handoff/wave6/R2-security-review.md` W6secu-2, -3, -7, -11;
+contract text `spec/contracts.md` revision 4.4 P6; implementation `handoff/wave6/fix-plan.md` "Step 0 rulings"). Clean
+break before the first release: no version-1 envelope or receipt reader remains.
+
+| Item | Resolution |
+|---|---|
+| W6secu-3 (major): a resource declared a look-alike event (another resource's event id, or its own with another's audience) and got valid receipts for that resource's `receipt=` functions | **Package rule** (§2 lint, contracts P6): a resource's schema `<ns>:<name>` belongs to resource `<ns>-<name>`, and every item it declares lies in that package; `vn idl lint`/`vn build` refuse others, and so do the world loader (the resource fails to load; production refuses to start or to reload) and the gateway's event registry (never signs for one). Event ids are therefore unique per world. **Receipt v2** signs the declaring resource; every verifier checks it against the event's package and checks the event type against the callee's `receipt=` |
+| W6secu-2 (major): unverified receipts set the acting player | "Caller context" and "Receipt audiences": spend only at a `receipt=` function naming the event; elsewhere evidence only; `player`/`session` only from a verified receipt (ADR-0004 revision 4.3 item 2) |
+| W6secu-7 (minor): both spellings of a parameter | §8 "One spelling" |
+| W6secu-11 (minor): key sets without freshness | verifier rules below (contracts P6 "Key-set freshness") |
+| S1-api02 (wave 6): deprecation of an interface could never be removed | recorded: §4.4 deprecation covers an interface's or world's members and the world entries naming a deprecated interface, which leave with it at a breaking bump (`tools/vn-idl` diff `deprecated_paths`); lint `world-mgmt` refuses any world outside `vn:mgmt` that imports or exports a `vn:mgmt` interface (§11) |
+
+**Receipt envelope v2** (`runtime/vn-receipt`; vn-types codec, little-endian, strings varint-length-prefixed; all
+sizes [INVENTED]):
+
+```
+envelope  = version u8 (= 2) ‖ receipt ‖ record (varint length, ≤ 512 B)          total ≤ 1,024 B
+receipt   = world WorldId ‖ gateway NodeId ‖ session SessionId ‖ player PlayerId ‖
+            resource ResourceId (≤ 64 B) ‖ event_type (schema id, ≤ 160 B) ‖ audience (≤ 128 B) ‖
+            payload_digest [32] ‖ attest_seq u64 ‖ tick u64 ‖ exp UnixMillis ‖ sig [64]
+signed    = "vn-bus/receipt/v2\0" ‖ every receipt field except sig, in this order
+```
+
+The gateway fills `resource` with the resource under which its registry found the event (the routing key), never by
+parsing the id. A worst-case envelope (every string at its bound, record at 512 B) must encode within 1,024 B (unit
+test); `vn:types/core.receipt` keeps `max-len=1024`. `MAX_RECORD` = 512.
+
+**Verifier (Rust `vn_receipt::Verifier`, Node `@vinetwork/receipt`), in order.** *Spend* (a `receipt=` function, an
+owner backend): decode (version ≠ 2 → `P6.malformed`); world; a key set installed and fresh (`P6.keyset`,
+`P6.keyset_stale`); a valid key of the signing gateway (`P6.signer`) and a strict signature (`P6.signature`);
+`resource` = `<ns>-<name>` of the event type's package (`P6.resource`); bound gateway where the host knows it
+(`P6.bound_gateway`); audience = self (`P6.audience`); event type = the expected one, which is now **required**
+(`P6.event`; a Node `verify` without `eventType` throws a configuration error); player if asserted (`P6.player`);
+`exp` and lifetime; payload digest; issued-before-start; single use per (gateway, session, `attest_seq`). *Evidence*
+(new `Verifier::evidence(&self, …)`, no state change): the same checks up to the signature and resource, bound
+gateway, `exp`, lifetime and digest; never audience, event, issued-before-start or single use. Both return the
+declaring resource with the player, session, event type and record.
+
+**Key sets.** `install` refuses a set whose `version` is not above the installed one or is older than
+`max_age` = 10 min [INVENTED] by the verifier's wall clock (+ skew); spends and evidence checks fail `P6.keyset_stale`
+while the installed set is older than `max_age`. The Node verifier takes `minVersion` (the version its backend
+persisted) and returns the installed version for the backend to persist; its README makes persisting it a MUST for
+production backends and states the ≤10 min window otherwise. Shared vectors (`sdk/receipt/vectors`) are regenerated
+for v2 and gain: a v1 envelope, a foreign-package receipt (resource ≠ package), a missing `eventType`, a stale and a
+rolled-back key set, an evidence pass with a foreign audience.

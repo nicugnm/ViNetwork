@@ -308,3 +308,74 @@ the review/CI follow-ups take their tasks from here. Status: open unless marked.
 - chief-architect decision: child layout while the services child is down — auth can't tell "no hook" from "hook
   down" → joins get `retry`; options: supervisor passes the last answer in auth's spec, or auth keeps it per boot.
 - tooling-engineer: nextest override `threads-required = "num-test-threads"` for wall-clock latency tests.
+
+## Added from S1-api02 (wave 6)
+
+- DONE in source: SDK API 0.2.0 (commands → `vn:runtime`, `world-mgmt` lint), vn-idl diff gate fix (deprecation covers
+  members/world entries), freeroam clients hold events until `localPed()`.
+- PENDING verification (next gate run, ≥ 1 GB free on C:): `cargo test -p vn-it --test m2_examples --test m2_demo --
+  --ignored --test-threads 1`; clippy/fmt on touched crates; re-run vn-idl diff/lint tests and runtime-luau embedding.
+- qa-engineer: stale comment above `wait_placement_cell` in tests/vn-it/tests/m2_demo.rs.
+- chief-architect: ADR-0006 §4 deprecation rule as enforced by the diff gate + `world-mgmt` lint; sdk/mgmt catalogue
+  stays with ADR-0007 slice A.
+
+## Added from N3-docs (wave 7)
+
+- chief-architect ratify: `ServiceReply` codes 16 DUPLICATE / 17 IDEM_UNAVAILABLE; removing `PluginHost` from
+  `ServiceCall.from` (B12 gives it no side); bus check `receipt.resource` == item resource in `ClientBatch`;
+  `attested_record` ≤ 512 B; refusing at decode an `idem` equal to the CallId; for ADR-0011 acceptance: capability
+  `voice.long-spurt`, new `[voice]` config keys, event `voice.limit_changed`.
+- security-engineer: differential oracle in threat-model FZ-33; is aggregate voice telemetry personal data?
+
+## Added from G2-lease (wave 7)
+
+- DONE: W6code-23 (horizon MAX ignored), W6code-12 (lease expiry journaled, tag 3, compaction, full-journal compaction
+  retry), W6code-2 cm side (surrender.rs, retries, migration escalation re-send at 1× / fence at 2× migration_timeout).
+- Routed to G1: worker-side surrender re-send for FAULTED Cells; net.md ConsensusLog tag 3 `Expired`.
+- chief-architect: ADR-0003 §D3 — may an unfinished planned drain be fenced after 2× migration_timeout as `Released`
+  (immediate re-grant; safety on CellLeaseRevoke{Fenced}, CellFenced, bus/store lease checks, A4 sweep)?
+- New [INVENTED]: ≤ 1,024 expiries per authority pass; surrender retry 200 ms doubling to 5 s; escalation 1×/2×.
+
+## Added from G3-sessions and G4-receipts (wave 7)
+
+- Verification pending for both (disk line): vn-server clippy + lib/integration tests (children, front_join,
+  dev_cluster), vn-it m1_process, m2_primitives, m3_plugins, fail-first revert runs; touch vn-plugin-host sources first
+  (stale shared-target artifacts).
+- G3 → G4 seam: in `roles/auth.rs` `CertDenyList`: `state.with_receipts(|ks| ks.revoke(&nodes)); send_keysets(...)`.
+- G3/store: `vn_store::idem::BACKUP_MEMBER` into the archive allow-list; wire `IdemTable::export`/`idem::import` into
+  backup/restore; `[resources.<r>] idem_keys`/`idem_horizon_h` → `ScriptConfig.idem.per_resource`; KV host refuses
+  owner keys once KV is hosted.
+- G1: map `Denial::Assignment` details starting `B12:` to rule `B12` in `authz.rs` `clause()`.
+- W6secu-12 rest: seccomp forbidding PROT_EXEC after plugin load (needs an "all loaded" IPC signal); plugins child reads
+  manifests only.
+- tooling: `vn idl lint` attest max-bytes ≤ 512 + package rule; `vn restore --trust-key/--force-older` passthrough.
+- m3 `park`/`take` now answer `no-player` (act only for `ctx.attested`): declare `receipt=` in a pinned garage WIT and
+  regenerate plugin artifacts; write the R0-1 m2 attack test and m3 negative tests.
+- vn-store: streaming archive reader + per-partition restore.
+- Decided (orchestrator): `hook = "none"` + a resource requesting `connection.hook` → server admits; doctor WARNS.
+- chief-architect ratify (G4): codes 16/17, PluginHost not a ServiceCall sender, receipt.resource == item resource,
+  idem ≠ CallId at decode, 45 s key liveness, announce limits, evidence-failure classes; (G3) 4 accepted connect-token
+  keys, `LaneMsg::TokenKeys` interim path; auth snapshot size (~25 MB at 60k sessions, 250 ms rewrite), `first_join`
+  after restart, `plugin:<id>` hooks (TODO M3).
+
+## Added from F2-followups (wave 7)
+
+- DONE: typed security events (KNOWN_TYPELESS empty), deny-list → receipt-key revoke, idem keys in backups + per-resource
+  config, m3 plugin receipt= end to end (bug: auth never sent SessionRecord to the plugin host), R0-1 look-alike attack
+  test + m3 forged-envelope tests, vn restore flags, census `offering`, 4 clippy items.
+- security-engineer: review `plugins.rs` `check_plugin_binds`, the auth SessionRecord receiver change, the edge `net.*`
+  action/rule mapping.
+- chief-architect: item 5 (W6secu-12 rest) — approve the plugin-worker seal design (ToWorker::Seal/FromWorker::Sealed,
+  seccomp TSYNC PROT_EXEC filter, per-plugin `exec = true` opt-out) and the manifest-only plugins child (ADR); ratify
+  that `[resources.<r>]` keys share a namespace with `[resources]` field names.
+- Routed to A5: `repl.sweep_stalled` uncatalogued; children two-kill sees `repl.resolve_fail` with A5's in-flight code.
+
+## Added from A5-authority (wave 7)
+
+- chief-architect: rule A5's deviations — store gate closed by the cm's sweep read (no Open on grant); §9.2 item 5
+  narrowed to sweeps that fence a watched Cell (does TLA `ReopenSweep` still hold?); network-architect: ids
+  0x1307/0x1308/0x1309, `CheckpointLatest` v2 `{cell, lease_epoch, fenced}`.
+- Next authority engineer: H6-4/H6-5/H6-3, gateway on `vn_repl::AuthorityView` + b1/b2 replays,
+  `n1_2_cm_restart_with_open_decision` (cm-restart harness), `n1_2_world_crash_with_open_decision`,
+  `n1_3_chain_lost_commit_two_crashes`, mutation-checked test for an already-sent Activate staying with its run.
+- qa-engineer: §9.8 chaos items on the real bus.

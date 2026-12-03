@@ -1,10 +1,13 @@
 # ADR-0004: Scripting runtimes, sandbox, and the distributed programming model
 
-- Status: **Proposed** (revision 4.2, 2026-12-01). Author: runtime-architect. Reviewers: chief-architect,
-- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
-  Revision 4.2 (2026-12-01) records wave-5 rulings: J3 deferral (§d.4), world time (SR9), `mgmt.*` and
-  `mgmt.notify` (§h), P3 and service-validation M2 gates (§k); changelog at the end.
+- Status: **Proposed** (revision 4.3, 2026-12-02). Author: runtime-architect. Reviewers: chief-architect,
   security-engineer (T4 on §h), network-architect (§c, §d.3), scripting-engineer, gameplay-designer (§d.3).
+- Revision 4.3 (2026-12-02, chief-architect ruling on the wave-6 reviews, runtime items): P3 for services, the acting
+  player at receivers, one argument spelling, the configured connection hook; changelog at the end (supersedes the
+  revision 4.2 "P3 for resource services at M2" paragraph where they differ).
+- Revision 4.2 (2026-12-01) records wave-5 rulings: J3 deferral (§d.4), world time (SR9), `mgmt.*` and
+  `mgmt.notify` (§h), P3 and service-validation M2 gates (§k); changelog at the end.
+- Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see `reviews/2026-11-29-review-r4.md`.
 - Reviews: rounds 1-3 in `reviews/`. Revision 4 applies D11 and `spec/contracts.md` rev 3 and maps every r3 finding
   aimed here (changelog at the end). Proposed until the human accepts it with contracts rev 3 and acknowledges the
   X1-X15 dialect (§b.3, pending), and security-engineer signs off §h against `spec/threat-model.md` v0.
@@ -206,10 +209,10 @@ Base-Space rules (it is world-wide): `net.emitSpace` on it is refused (use `net.
 | Primitive | API | Rules |
 |---|---|---|
 | P1, P2 events, delivery | `net.on`, `events.on` over IDL records; each generated member documents its C§5.2 class | gateway and executor validate (C§5.13); `@vn reach` fields checked per V5 before dispatch |
-| P3 idempotency | `vn.callId()`; `vn.durableKey(...parts)` → `IdemKey`; option `idem` on KV writes and service, plugin, HTTP calls (default: the CallId) | runtime dedupes `mutating` methods, KV writes and lease calls ≥24 h; plugins get the key as a typed field, HTTP as `Idempotency-Key`; `durableKey(lease.key, lease.epoch, slot)` = at-most-once per lease and slot |
+| P3 idempotency | `vn.callId()`; `vn.durableKey(...parts)` → `IdemKey`; option `idem` on KV writes and service, plugin, HTTP calls (default: the CallId) | rev 4.3 (C§5.3 P3): CallIds dedupe in memory and unknown retries are refused; owner keys are durable records per calling resource (quota, horizon ≥24 h by default, derived claim rate), claimed last before the effect; plugins get the key as a typed field, HTTP as `Idempotency-Key`; `durableKey(lease.key, lease.epoch, slot)` = at-most-once per lease and slot |
 | P4 fenced leases | `leases.acquire(key, { holder: { scene: members } \| { entity: e }, ttlS, cooldownS? })` → `Lease` or `Denied{until}`; `lease.renew/release()`; `leases.view(key)`; option `fence: lease` | key ≤128 B under the resource prefix; holder: a scene of the members present in the caller's Space, or one entity with its attachment group, never a crew; one active Space, moved only by the placer with the whole component; admitted only if, at one linearization point, (key, epoch) is current and the actor is in the holder and the active Space (else `StaleLeaseError`); KV rejects stale epochs atomically; plugin and HTTP receivers get (key, epoch) and refuse lower epochs (F6); entity leases are re-checked on `recovered` |
 | P5 links, locks | `links.set(kind, members, { ttlS })`, `locks.set(e, kind, { ttlS, pauseOffline, restoreOnReconnect })` | kinds in data; §d.3 |
-| P6 caller context | `ctx`: resource, side, node, acting player or entity, `space`, `callId`, trace, `receipt?`, `fence?`; option `receipt` on plugin, service, HTTP calls | asserted by the runtime, bound to assignment by receivers (TD5). Receipts exist only for `@vn attest` events: Ed25519 by the gateway group's key, single use per (session, sequence), ≤30 s; verified by the plugin host for `receipt=` functions and by owner backends with the SDK verifier |
+| P6 caller context | `ctx`: resource, side, node, acting player or entity, `space`, `callId`, trace, `receipt?`, `fence?`; option `receipt` on plugin, service, HTTP calls | asserted by the runtime, bound to assignment by receivers (TD5). Receipts exist only for `@vn attest` events: Ed25519 by the gateway group's key, single use per (gateway, session, sequence), ≤30 s; spent by the plugin host or service runtime for `receipt=` functions and by owner backends with the SDK verifier; elsewhere verified as evidence only, and the callee's `ctx.player`/`ctx.session` come only from a verified receipt (rev 4.3) |
 | P7 HTTP | `http.fetch(url, { method, headers, body, idempotent?, idem?, fence?, receipt? })` | §h; `egress` opens every connection (TD3); at-most-once unless `idempotent` |
 | P8 plugins | `import { bank } from "@plugin/acme-bank"` (Luau `require`) | needs the world-config grant `plugin:acme-bank/bank[#method]`; typed by the plugin's WIT; at-least-once, SR5; context, key, fence and receipt are typed fields; plugin host validates both ways |
 | P9 KV | `kv.get(k)` → `{ value, version }?`; `kv.set(k, v, { ifVersion?, fence?, idem? })`; `kv.delete`; `kv.list(prefix, { cursor?, limit })`; `kv.typed(S)` | sim and service only; per-resource namespace; keys ≤256 B, values ≤16 KB, 64 MB, ≤200 writes/s, 2 s burst [INVENTED]; single key, linearizable, durable on ack, so no lock spans a yield; `kv:<res>/<prefix>:r\|rw` for others; owners MAY disable it |
@@ -231,7 +234,8 @@ nested KV write is refused, the outer effect lands within the deadline or not at
 | `instances.create(opts)`, `instances.move(e, inst)`, `instances.moveComponent(e, inst)`, `world.teleport(e, pos, space?)` | sim, service | L11: `instances.create` (quota); `instances.move` (+ `.others` beyond the acting player's ped and attachment group); locked entities fail with `LockedError` except via the audited `.locked` whole-component move |
 
 #### d.4 Identity and connection (C§5.20)
-- One handler per world (service-side resource or plugin, named in world config):
+- One handler per world (service-side resource or plugin, named in world config `[connection] hook`; required once
+  named, see revision 4.3 item 4):
   `connection.onRequest(async (player, claims, build, join) => ...)` (claims per `identity.claims`; IPs only with
   `identity.ip`) returns `{ tag: "accept" }` or `{ tag: "deny", val: message }`; `join.defer(message)` and
   `join.update(message)` defer the join, which must then be decided within 5 min [INVENTED] (§d.4.1). Messages are
@@ -504,3 +508,80 @@ docs guide "Time").**
 > restarts (a ban that ends at a given hour, a daily reward) and for every timestamp you store in KV, send over HTTP or
 > write to your database. The wall clock can step when the host's clock is corrected, so do not use it to measure
 > short intervals; use `vn.time.now()` for that.
+
+## Revision 4.3 — 2026-12-02
+Chief-architect ruling (T3) on the runtime items of the wave-6 reviews (`handoff/wave6/R2-security-review.md`
+W6secu-1, -2, -7, -8; `R1-code-review.md` W6code-11; F1's open decision in `handoff/wave5/F1-gatefix.md`). Contract
+text: `spec/contracts.md` revision 4.4 (P3, P6, P8, J3, B12, TD5). Implementation, code sites and regression tests:
+`handoff/wave6/fix-plan.md` "Step 0 rulings". Where this section and the revision 4.2 "P3 for resource services at
+M2" paragraph differ, this section wins.
+
+| Item | Ruling |
+|---|---|
+| W6secu-1 (major), W6code-11 (major): every first attempt took a durable claim in one world-wide 262,144-key table before any check; `idem` not carried | **1** below: CallIds get no durable record; owner keys are carried, claimed last, per calling resource, rate-bounded |
+| W6secu-2 (major): an unsigned, script-built receipt set the acting player at plugins | **2** below: evidence verification; receivers strip unverified players |
+| W6secu-7 (minor): `to-account` and `toAccount` both accepted, the handler saw both | **3** below: one spelling, the handler gets the validated value |
+| W6secu-8 (minor) + F1: "configured hook" inferred from grants; `auth` could not tell "no hook" from "hook down" | **4** below: `[connection] hook` names the handler; `auth` decides from config |
+
+**1. P3 for resource services (replaces revision 4.2 (b); (a) stands).**
+- *CallId calls* (no `idem`, or `idem` = the CallId): **no durable claim.** The services node keeps each outcome in
+  memory ≥10 min [INVENTED] and answers duplicates from it; attempt ≥1 of an unknown CallId → `BehindDedupeWatermark`
+  (final). A partition lost before a queued call started answers that call "not run" (`NotHolder`), so the caller
+  retries at the same attempt and the new holder runs it. The durable CallId claim added in wave 5 is removed: it buys
+  no safety (a caller's runtime raises the attempt on every unanswered send, and a hostile caller can mint new CallIds
+  anyway) and it was the W6secu-1 outage.
+- *Owner-keyed calls*: `ServiceCall` carries `idem: option<idem-key>` (≤64 B; set only when it differs from the
+  CallId). The services node claims `(calling resource, target service, key)` in the store **after** bus admission
+  (B4, TD5, B12), service and method lookup, `callers` and `svc:` grants, argument validation (item 3), the partition
+  holder check, receipt verification with `receipt-bind` (the spend is recorded under the CallId, so the same CallId
+  may present it again), and P4 fence admission — immediately before the turn. `Fresh` → run; `Seen` → `duplicate`
+  (final, `svc.idem_replay`); the store-side table per calling resource has quota Q and horizon H (`[resources.<r>]
+  idem_keys`, `idem_horizon_h`; defaults 100,000 and 24, H ≥ 1 [INVENTED]); the services node limits each calling
+  resource's claims to (Q − 1,000)/H per second with a 1,000 burst [INVENTED], answering excess calls `unavailable` at
+  once (a non-retryable code), so the table cannot fill. If it is full anyway (an operator lowered Q), only that
+  resource's owner-keyed calls are refused (`svc.idem_full`, once per resource per minute). A claimed call answered
+  "not run" before its turn started (queue deadline, lost partition) is **released**: the release is sent to the
+  store before the answer and is not awaited; a crash before it is durable leaves the key claimed (refused, never
+  twice). The store group-commits claims and releases (one fsync per batch, ≤2 ms or 256 records [INVENTED], KV
+  priority, per-resource round robin) and includes the table in backups.
+- *M2 test*: P3 never-twice across a services-child kill and a partition handoff, for CallId and owner-keyed calls; an
+  unauthorized, invalid, receipt-refused or fence-refused call claims nothing; a hostile resource at its claim rate
+  leaves another resource's owner-keyed calls accepted; "not run" releases. M3 keeps durable stored results.
+
+**2. The acting player at receivers (P6 evidence, P8).** The runtime sends the receipt it was given (`opts.receipt` or
+the entry's) and asserts its player, as today; receivers do not trust either. Before a call reaches its handler, the
+service runtime and the plugin host compute the callee's `ctx.player` and `ctx.session`:
+- a `receipt=` function **spends** the receipt (C§5.3 P6 verification, now including the declaring resource and the
+  `receipt=` event) and takes player, session and `ctx.attested` from it;
+- any other function **verifies the carried receipt as evidence**: v2 envelope, world, key set fresh, signer key valid
+  and strict signature, declaring resource = the event's package, signer = the session's current bound gateway (both
+  hosts hold the session directory), `exp` (+ skew) and lifetime ≤30 s, payload digest; not audience, event or single
+  use; nothing recorded. Pass and the receipt's player equals the asserted player → `ctx.player`/`ctx.session` from
+  it. Anything else → both stripped and the call runs as resource-originated; a signature, world, resource or digest
+  failure also logs `val.attest_invalid` (rule `P6.evidence`), an expiry only counts;
+- entity actors and fences are unchanged (TD5, P4 admission).
+Plugin authors: mutating functions that act for a player declare `receipt=` and use `ctx.attested`; `ctx.player` alone
+is "a player who sent some attested event ≤30 s ago in this call chain" (RES-3 class), good for reads. The template's
+`acting_player` must not fall back from `ctx.attested` to `ctx.player` for mutating functions.
+
+**3. One canonical argument spelling (W6secu-7).** The script wire spells every record field and parameter exactly as
+the generated binding does: the camelCase of its WIT name (`to-account` → `toAccount`; one-word names unchanged).
+Every validator on a script-wire value (gateway and executor for client events, service runtime for arguments,
+`receipt-bind` on the attested record) accepts that spelling only, at every depth; the WIT spelling of a multi-word
+name is an unknown field (`invalid-arguments` / `val.idl_reject`). The wire decoder already refuses repeated and
+unsorted map keys. The handler receives the decoded value that was validated (or its canonical re-encoding), never the
+raw bytes; `receipt-bind` paths are converted to the canonical spelling once, when the declarations load, and looked
+up only in that spelling.
+
+**4. Configured connection hook (W6secu-8) and F1's decision.** C§5.20 J3 "Configured" is normative:
+`[connection] hook = "<resource>" | "plugin:<id>" | "none"` (with `fail = "closed" | "open"`) in world config names
+the one handler of `connection.onRequest` and `connection.onWaitlist`; only that resource's service side may register
+them. **F1's decision: neither "the supervisor passes the services child's last answer" nor "auth keeps it per boot":
+`auth` decides from the `[connection]` section it receives in its spec**, a core-domain input, so a services-child
+restart is a hook failure when a hook is configured (fail policy, as for any absent handler) and irrelevant when none
+is. A `NotConfigured` answer from the hook lane counts as a failure whenever `auth`'s config names a handler, and
+`auth` never asks the lane when it names none. Start and reload refuse a named handler that is not loaded, has no
+service side or lacks the `connection.hook` approval, and refuse a missing key while a loaded resource requests
+`connection.hook`; unknown grant keys or capability names under `[resources.grants]` refuse the start. With
+`hook = "none"`, `auth` logs `auth.hook_unconfigured` (info, audit; rule `J3`) at start and at every config reload.
+`vn doctor` check `connection.hook`: fail on each refusal above, warn on `fail = "open"`, info on `hook = "none"`.

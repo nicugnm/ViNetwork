@@ -1,7 +1,11 @@
 # ViNetwork contracts sheet: canonical vocabulary and cross-ADR contracts
 
-- Status: **Proposed** (rev 3, revision 4.3). Owner: chief-architect. Date: 2026-11-29. Written against the human
+- Status: **Proposed** (rev 3, revision 4.4). Owner: chief-architect. Date: 2026-11-29. Written against the human
   decisions D1-D11 and the orchestrator's binding reading of D11 (`instruction/decisions.md`; D6 is superseded by D9).
+- Revision 4.4 (2026-12-02) answers the wave-6 reviews (`../handoff/wave6/R1-code-review.md`,
+  `R2-security-review.md`): TD5 interim and its gate, B1 note, new B12, P3, P6 (receipt v2, evidence, key-set
+  freshness), P8, J3 and the register; the changelog entry is at the end. Implementation: `../handoff/wave6/fix-plan.md`
+  "Step 0 rulings".
 - Revision 4.2 (2026-12-01) rewrites the authority rules (§2.6, B1, B7, A3, A4, C3-C6) after the TLA+ findings
   H6-1…H6-12; the ruling is ADR-0003 "Revision 4.2", the changelog entry is at the end.
 - Revision 4.3 (2026-12-01) amends A3, A4, C3, C5 and C6 after the second model round (N1-1…N1-5) and the arrival
@@ -302,6 +306,14 @@ Domains (mechanism ADR-0001 rev 4 §4 I5); certificates carry (world, node, role
 - **TD5 Principals are bound to assignment.** A receiver accepts a resource principal only if the cell manager's
   assignment says the sender hosts that resource, and an acting player or entity only if the sender holds its authority
   Cell or the context carries a receipt for that player (P6; service children and nested calls per P6).
+  **Interim (rev 4.4).** While every script child of a cluster of one hosts every resource of its side, receivers MAY
+  count every script node as hosting every resource and every cell worker as acting for any entity. While that view is
+  in use the world MUST refuse to start with an `isolation = "dedicated"` resource or plugin, a script child that hosts
+  a subset of its side's resources, or a script role on another host. **Gate:** the interim ends before any of those
+  ships and at the latest at the M3 exit. Its replacement: the cell manager publishes a signed, versioned per-node
+  assignment (role, resources, plugins) that receivers check; an entity actor names the (cell, lease_epoch) of its
+  authority Cell, the receiver checks that the sender holds that lease, and the lease authority takes the actor's Space
+  from that Cell at P4 admission.
 
 `vn-list` is a separate binary and trust domain: no tokens, no world keys, not needed by any world; it delists worlds
 below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉) [INVENTED].
@@ -332,7 +344,9 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
 ### 3.3 Bus rules
 
 - **B1** Messages are `vn-proto` schemas (`type u16, ver u8`); readers accept N and N−1 (until the first release a
-  recorded clean break may drop N−1: revision 4.2 does so for the authority messages). **B2** Role crates depend only
+  recorded clean break may drop N−1: revision 4.2 does so for the authority messages, revision 4.4 for the bodies that
+  carry a receipt or the owner idempotency key; the bus link ALPN is `vn-bus/2` with no `vn-bus/1` fallback, so an
+  old peer fails the TLS handshake instead of mis-parsing a frame). **B2** Role crates depend only
   on `core/*`, `runtime/*` and `vn-bus`; only `vn-server` depends on all roles (CI lint). **B3** Both buses give
   per-link FIFO, at-most-once on link failure and bounded queues with RESYNC.
 - **B4** Receiver-side authorization by role, domain, assignment (TD5), session and lease in both buses; the in-process
@@ -357,6 +371,11 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
   only from `cell-manager`, signing only via `ca` enrollment. Relays have no control-plane RPCs; they receive only
   signed snapshots (membership, allow-maps) over their link. The CA never runs in the cell manager's process. Placer
   inputs are fuzzed.
+- **B12 Side follows role** (rev 4.4). The `side` of an asserted caller context is fixed by the sender certificate's
+  roles: `cell-worker` → `sim`, `services` → `service` (a dedicated child carries the role of the executor it runs); a
+  gateway relays only `client` calls, each with a receipt (P6). A side that none of the sender's roles gives is refused
+  (`bus.assignment_denied`, rule `B12`); plugin hosts, core roles and other edge roles assert no script side.
+  `callers=self-sim|self-service` and P6's service-child rule read this bound side.
 
 ### 3.4 Authority invariants
 
@@ -605,10 +624,26 @@ The IDL declares each member's class (ADR-0006).
   Gateways validate client input before it reaches a Cell; hosts validate plugin arguments and results. Validation is
   not authorization.
 - **P2 Delivery semantics** per class (§5.2).
-- **P3 Idempotency keys.** Every at-least-once call carries a CallId; `vn.durableKey(parts…)` derives deterministic
-  keys (lease key ‖ epoch ‖ slot gives at-most-once per lease and slot). A retry is deduplicated or refused, never
-  applied twice: KV, lease and service helpers dedupe for ≥24 h [INVENTED] within bounded tables and refuse calls behind
-  an eviction watermark (ADR-0008 §D7); plugins get the key as a typed field, HTTP as `Idempotency-Key`.
+- **P3 Idempotency keys** (rewritten in rev 4.4). Every at-least-once call carries a CallId (UUIDv7) and an attempt
+  number; `vn.durableKey(parts…)` derives deterministic **owner keys** (lease key ‖ epoch ‖ slot gives at-most-once
+  per lease and slot), passed as the call's `idem`. A retry is deduplicated or refused, never applied twice.
+  - *CallId keys* (the default `idem`) need no durable record. The receiving host keeps each outcome in memory ≥10 min
+    [INVENTED] (≫ the 20 s deadline) and answers a duplicate with it; it refuses a retry (attempt ≥1) of a CallId it
+    does not remember (`BehindDedupeWatermark`, final). An explicit "not run" answer keeps the attempt number, a
+    missing answer raises it; a host that loses a partition answers "not run" for the calls it had not started. KV keeps
+    its per-resource CallId table with an eviction watermark (ADR-0008 §D7).
+  - *Owner keys* (`idem` ≠ CallId; the call carries the key) get a durable record in the store before the effect,
+    scoped (calling resource, target, key). The claim is the **last** check before the effect: after bus admission
+    (B4, TD5, B12), the method lookup, `callers` and grants, argument validation, receipt verification and fence
+    admission, so a call refused by any of them claims nothing. A key seen within its horizon is refused (`duplicate`,
+    final; replaying the stored result is M3). Each calling resource has a non-evicting quota Q and horizon H
+    (defaults 100,000 keys and 24 h; H ≥ 1 h [INVENTED, world config]) and a claim rate of at most (Q − B)/H with burst B
+    = 1,000 [INVENTED], so its table cannot fill and no resource's claims refuse another's calls; over the rate a call is
+    answered `unavailable` at once and not retried by the caller's runtime. A claim whose call is answered "not run"
+    before its effect started is released. Claims are group-committed (one fsync per batch, at KV priority below
+    checkpoints) and are part of backups. KV writes and lease calls take owner keys under the same rule; a host that
+    does not implement it yet refuses an owner key (`invalid-arguments`) instead of deduping it as a CallId.
+  - Plugins get the key as a typed field and dedupe in the owner's system; HTTP sends it as `Idempotency-Key`.
 - **P4 Fenced leases.** `leases.acquire(key, {holder, ttlS, cooldownS?})` → `Lease{key, epoch}` or `Denied{until}`.
   - The holder is an engagement component: a **scene** (acquire with members pins the members present in the caller's
     Space) or one **entity** with its attachment group (one live copy of a persistent object). Crews, friends and other
@@ -634,18 +669,36 @@ The IDL declares each member's class (ADR-0006).
     receivers bind it to assignment (TD5). A compromised script child can assert the resources and players it hosts.
     Nested calls forward the inbound receipt; gateways attach one (audience = the target service) to
     `client->service` events too, and a service child asserts a player only with that player's receipt ≤30 s old,
-    else the call is service-originated.
-  - **Attested:** for client events tagged `@vn attest audience=<plugin:<p>/<svc> | https://<host>>` the session's
-    bound gateway (T12) issues a receipt: an Ed25519 signature by its own receipt key over (world, gateway, session,
-    PlayerId, event type, audience, payload digest, gateway `attest_seq`, tick, UTC `exp` ≤30 s [INVENTED]). A call
-    that spends it also carries the attested event record (≤ its max-bytes).
+    else the call is service-originated. A receiver exposes an acting player only as verified evidence (below).
+  - **Attested:** for client events tagged `@vn attest audience=<plugin:<p>/<svc> | service:<r>/<svc> |
+    https://<host>>` the session's bound gateway (T12) issues a receipt (envelope v2, rev 4.4): an Ed25519 signature by
+    its own receipt key over (world, gateway, session, PlayerId, **declaring resource**, event type, audience, payload
+    digest, gateway `attest_seq`, tick, UTC `exp` ≤30 s [INVENTED]). The event type is the event's schema id
+    `<ns>:<name>/<interface>.<record>`. **Package rule:** a resource's own WIT package is `<ns>:<name>` with ResourceId
+    `<ns>-<name>`, and every schema id a resource declares (events, components, state records, services) lies in that
+    package; the world loader refuses a resource that declares one elsewhere or twice, and the gateway never signs for
+    such a declaration, so event ids are unique per world and name their resource. The gateway signs the resource under
+    which it found the event, never one derived from the id. A call that spends the receipt also carries the attested
+    event record (≤512 B [INVENTED]).
   - **Verification, before invoking** (the plugin host, the service runtime, or owner backends with the SDK's
     reference verifier): the key set `auth` signs under a per-world attestation root that owners pin (keys rotate
-    daily; the set is re-fetched ≤60 s [INVENTED]); signer = the session's bound gateway; audience = self; `exp`;
-    single use per (session, `attest_seq`), refusing receipts older than the verifier's start unless its replay cache
-    persists; the payload digest recomputed from the carried record; and every argument bound by `receipt-bind(...)`
-    (ADR-0006) equal to its attested field. The callee gets the verified player and event (`ctx.attested`) and acts
-    only for that player.
+    daily); signer = the session's bound gateway; declaring resource = the resource of the event type's package;
+    audience = self; event type = the callee's `receipt=` event (an owner backend names the one it accepts); `exp`;
+    single use per (gateway, session, `attest_seq`), refusing receipts older than the verifier's start unless its
+    replay cache persists; the payload digest recomputed from the carried record; and every argument bound by
+    `receipt-bind(...)` (ADR-0006) equal to its attested field. The callee gets the verified player and event
+    (`ctx.attested`) and acts only for that player.
+  - **Key-set freshness** (rev 4.4). The set's `version` is its signing instant in UTC ms, strictly above every version
+    signed before; `auth` re-signs it at least every 60 s and at once on any change. Verifiers re-fetch ≤60 s, refuse a
+    set not newer than the installed one or older than 10 min [INVENTED, owner-configurable ≤1 h], and refuse receipts
+    (`P6.keyset_stale`) while their installed set is older than that. Owner backends persist the highest version they
+    installed; a verifier that does not may, after a restart, accept a set up to 10 min old.
+  - **Evidence, without spending** (rev 4.4). A receipt carried to a function that does not spend it proves only its
+    player: the receiving host runs every verification check except audience, event type and single use, records
+    nothing, and raises no event for a foreign audience. The service runtime and the plugin host set the callee's
+    `ctx.player` and `ctx.session` only from a receipt that passed the spend or the evidence check and names the
+    asserted player; otherwise they strip both, and a failed signature, world, resource or digest check also raises
+    `val.attest_invalid` (rule `P6.evidence`). Nothing else a caller sends sets an acting player at a receiver.
   - **Bound:** a compromised child can spend only receipts it received, once per audience, within `exp`, on calls whose
     bound arguments equal what the player sent; `vn idl lint` makes every unbound argument an explicit owner choice.
     Owners choose what to require.
@@ -654,8 +707,10 @@ The IDL declares each member's class (ADR-0006).
   one only with the world-config grant `plugin:<plugin>/<service>[#<method>]`. The plugin's signed manifest declares
   what it provides and needs (egress destinations, `net.direct` for drivers that open their own sockets, its data
   directory, its secrets), and the plugin host enforces it; plugins receive caller context and the host-verified
-  `ctx.attested` (P6). Code that must not share a principal with co-hosted code runs with `isolation = "dedicated"` in
-  its own child.
+  `ctx.attested` (P6); `ctx.player` and `ctx.session` come only from a receipt the host verified (P6 evidence), so a
+  plugin that acts for a player on a mutating call uses `receipt=` and `ctx.attested`. Code that must not share a
+  principal with co-hosted code runs with `isolation = "dedicated"` in its own child (TD5 interim: refused until its
+  gate).
 - **P9 KV.** One namespace per resource: get, set, delete, compare-and-set on a version, paged prefix list; keys
   ≤256 B, values ≤16 KB, 64 MB and ≤200 writes/s per resource with a 2 s burst [INVENTED, config]. Single-key only, so
   no lock spans a script yield. Durable on ack; a fair per-resource write queue below checkpoint priority (conformance:
@@ -936,6 +991,16 @@ service turn, A6).
   accept, deny{message} or defer{message}; deferrals MAY update the message and end within 5 min [INVENTED]. Messages
   are plain text ≤512 B or a schema-validated card rendered by the client core (no HTML, no script). A configured hook
   that fails or times out (20 s) denies with a retry message unless the owner set `fail = open`.
+  **Configured** (rev 4.4): world config `[connection] hook = "<resource>" | "plugin:<id>" | "none"` names the one
+  handler of `connection.request` and `connection.waitlist`, and `auth` decides from that config alone, never from a
+  script child's answer. A named handler is **required**: the world refuses to start, and a reload is refused, while
+  it is not loaded, has no service side (or is no loaded plugin providing the hooks) or lacks the `connection.hook`
+  approval; at run time its absence (not started, failed, never registered, its child down or restarting) is a failure
+  of a configured hook and meets the fail policy. Only the named handler can register. `hook = "none"`, or no key while
+  no loaded resource requests `connection.hook`, admits every identity without step 4 and emits
+  `auth.hook_unconfigured` at start and at every config reload; no key while a loaded resource requests
+  `connection.hook` refuses to start. Grant keys under `[resources.grants]` must name a loaded resource and known
+  capabilities, else the world refuses to start. `vn doctor` checks each rule.
 - **J4** A full world answers `DENIED{world_full, retry_after}` and the client retries with backoff and jitter. With an
   owner `connection.waitlist` hook the join is deferred at login and the hook orders admission; an admitted player holds
   a reservation for ≤60 s [INVENTED]. Never an in-world queue.
@@ -1050,8 +1115,8 @@ AppContainer and restricted tokens with inherited pipes); tooling-engineer (lice
 |---|---|---|---|---|
 | RES-1 | Hot-spot fill inside a group (V7 c) | L5(f), approach seams, venues; L13 budgets | network-architect + gameplay-designer | M4 |
 | RES-2 | Blind strip, "moved by nobody", no precedent at vehicle speed | chokepoint edges; L10 on the worst class; prototype | network-architect | prototype M3, budget M4 |
-| RES-3 | A compromised script child asserts context for what it hosts (≈330 players per sim child at 50k) and spends receipts it received once per audience within 30 s, only with the arguments the player sent | TD3-TD5, P4 receiving-host admission, P6 binding, dedicated isolation | security-engineer | M2 (receipt conformance) |
-| RES-4 | A compromised gateway signs receipts for its own sessions (≈5,000) | per-gateway keys, bound-gateway check, daily rotation, edge sandbox | security-engineer | M2 drill; M3 runbook |
+| RES-3 | A compromised script child asserts context for what it hosts (≈330 players per sim child at 50k) and spends receipts it received once per audience within 30 s, only with the arguments the player sent. Rev 4.4: under the TD5 interim it also asserts any resource and any entity and uses any lease until the interim's gate | TD3-TD5, P4 receiving-host admission, P6 binding and evidence, dedicated isolation (after the TD5 gate) | security-engineer | M2 (receipt conformance); TD5 gate before dedicated isolation, multi-host or M3 exit |
+| RES-4 | A compromised gateway signs receipts for its own sessions (≈5,000) | per-gateway keys, bound-gateway check, daily rotation, edge sandbox; rev 4.4: a revoked key can return at a restarted verifier that does not persist the key-set version for ≤10 min (P6 freshness) | security-engineer | M2 drill; M3 runbook |
 | RES-5 | A fenced operation admitted just before its actor leaves lands later | ≤20 s call deadline | runtime-architect | M2 |
 | RES-6 | Hosts with no barrier (TD4) cannot open public listeners | refusal, `vn doctor` guidance | tooling-engineer | M2 |
 | RES-7 | Windows AppContainer with inherited pipes is [ASSUMED] | M2 spike, primary sources | server-engineer + security-engineer | M2 |
@@ -1076,6 +1141,7 @@ AppContainer and restricted tokens with inherited pipes); tooling-engineer (lice
 | R8-1, R8-2 | redb 5.0 maturity; drives that ignore fsync | exact pin, 2PC, tags, crash suite, SQLite fallback (human licence approval); 3 voters on distinct hosts | server-engineer | M1; M3 |
 | R8-3, R8-4, R8-5 | Distributed backup cut needs skew < C; restore advancement relies on caps and the clock; erasure cannot reach backups | skew retried; ×2 + 24 h margin; erasure log re-applied, `backup.keep` | server-engineer (+ security-engineer for R8-4) | M3; M2; M2 |
 | R8-6 | A compromised script child reaches the KV and plugin grants of the resources it hosts | TD5, `isolation = "dedicated"` | security-engineer | M2 |
+| RES-21..RES-26 | Reserved (rev 4.4) for ADR-0007's six residuals, which its revision 1 numbered RES-19..RES-24 (those ids are this register's); entered here when ADR-0007 is accepted (its delta 11) | — | chief-architect | ADR-0007 acceptance |
 
 Threat-model findings: F-1 M2 (J3); F-2 adopted (T5, J1; TMR-6); F-3 M3; F-4 and F-5 adopted in P6 (M2 tests); F-6 M2
 (egress ships); F-7 before any public M3 world (TMR-7); F-8 M3.
@@ -1146,3 +1212,23 @@ which names skipped entities.
 | Re-binding found in the implementation (`spec/net.md` N-A10) | accepted: A3 "a receiver's verified record follows its holder to a later lease of the same continuity" |
 | Found while ruling: a whole-world crash with an open decision | C6: a cold start also reads the kept fenced-lease batches |
 | Bookkeeping | W11; RES-19 |
+
+## Revision 4.4 — 2026-12-02 (wave-6 review rulings; chief-architect, T3)
+
+Rulings on the wave-6 reviews (`../handoff/wave6/R1-code-review.md`, `R2-security-review.md`); per-item behaviour,
+code sites and regression tests are in `../handoff/wave6/fix-plan.md` "Step 0 rulings". Clean break of the changed bus
+bodies before the first release (B1); no world is deployed. ADR-0004 revision 4.3, ADR-0006 revision 4.3 and ADR-0007
+revision 1.1 carry the detail.
+
+| Finding | Change |
+|---|---|
+| W6secu-1 (major) / W6code-11 (major): one world-wide durable table claimed before any check, filled by ordinary load; owner keys not carried | P3 rewritten: CallId keys need no durable record (in-memory outcome ≥10 min, unknown retry refused); owner keys carried in the call and claimed last, after admission, authorization, validation, receipt and fence; per calling resource quota, horizon and derived claim rate; release on "not run"; group commit; in backups |
+| W6secu-2 (major): an unsigned receipt made the acting player at plugins | P6 "Evidence, without spending": receivers set `ctx.player`/`ctx.session` only from a verified receipt; P8 sentence |
+| W6secu-3 (major): a look-alike event minted receipts for another resource's audience | P6: package rule refused at world load and in the gateway; the declaring resource signed into the receipt (envelope v2) and checked by every verifier; the event type checked against `receipt=` (owner backends name theirs) |
+| W6secu-7 (minor): two spellings of one argument | ADR-0006 revision 4.3 §8 (one spelling on the script wire, handler gets the validated value); no contract text |
+| W6secu-8 (minor) and F1's open decision: "configured hook" inferred from grants, fails open on operator error; `auth` cannot tell "no hook" from "hook down" | J3 "Configured": named in `[connection] hook`, required, decided by `auth` from its config; `auth.hook_unconfigured`; grant keys checked at load; `vn doctor` |
+| W6secu-9 (minor): `ctx.side` not bound to role | B12 |
+| W6secu-10 (minor): TD5 interim | TD5 interim paragraph with fail-closed guards and the gate (before dedicated isolation, subset hosting or multi-host; at the latest the M3 exit); RES-3 wording |
+| W6secu-11 (minor): key sets carry no freshness | P6 "Key-set freshness"; RES-4 wording |
+| W6secu-16 (minor): ADR-0007's residual ids collide | register: RES-21..RES-26 reserved; ADR-0007 revision 1.1 renumbers them |
+| W6code-26 (minor): bus ALPN still `vn-bus/1` | B1 note: `vn-bus/2`, no fallback (as `spec/net.md` N-A1 already states) |

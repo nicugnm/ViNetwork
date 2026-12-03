@@ -1,6 +1,7 @@
 # ADR-0011: Voice — proximity audibility (V6) and script-controlled audiences (role `voice`, crate `vn-voice`)
 
-- Status: **Proposed** (rev 1). Date: 2026-12-01. Author: network-architect. Reviewers: chief-architect (accepts; owns
+- Status: **Proposed** (rev 2, 2026-12-02: defaults per Q-0004, codec and usage per Q-0005, the ten WIT fixes of
+  ADR-0006 revision 4.2, fuzz ids FZ-31..FZ-33; see "Revision history"). Date: 2026-12-01. Author: network-architect. Reviewers: chief-architect (accepts; owns
   the contract deltas), security-engineer (T4: privacy, decoder exposure, abuse, DoS), server-engineer (gateway
   co-location, bus), client-engineer (client core voice), runtime-architect and scripting-engineer (`vn:voice` IDL,
   capabilities, hooks), qa-engineer (simulation plan), gameplay-designer (default values).
@@ -42,8 +43,9 @@
 | VF6 | alt:V had server `VoiceChannel(isSpatial, maxDistance)` with add, remove, mute, priority and filter. RageMP had a server-side `enableVoiceTo(target)` listen edge per player pair. Both platforms shut down in 2026 (Q-001 note) | [CONFIRMED](https://docs.altv.mp/js/api/alt-server.VoiceChannel.html, 2026-12-01; https://web.archive.org/web/20241207234704/https://wiki.rage.mp/index.php?title=Player::enableVoiceTo) |
 | VF7 | Jitsi Videobridge caps the streams per receiver (LastN), ordered by speech activity, dominant speaker first | [CONFIRMED](https://github.com/jitsi/jitsi-videobridge/blob/master/doc/allocation.md, 2026-12-01) |
 | VF8 | Discord DAVE: end-to-end encrypted SFU calls via an MLS group in which the voice gateway acts as delivery and authentication service; senders encrypt encoded frames; deployed from 2024-09 | [CONFIRMED](https://github.com/discord/dave-protocol/blob/main/protocol.md, v1.1, 2026-12-01) |
-| VF9 | libopus is BSD-3-Clause and is fuzzed in OSS-Fuzz (libFuzzer, AFL, honggfuzz; ASan, UBSan, MSan). CVE-2017-0381: SILK NLSF information disclosure. CVE-2026-63633: an integrator sized the wrong output buffer for `opus_decode` | [CONFIRMED](https://github.com/xiph/opus/blob/main/COPYING, https://github.com/google/oss-fuzz/blob/master/projects/opus/project.yaml, https://nvd.nist.gov, 2026-12-01) |
-| VF10 | Crates: `opus` 0.4.0 (MIT/Apache-2.0) over `opusic-sys` 0.7 (BSD-3-Clause, bundles libopus); `cpal` 0.18.2 (Apache-2.0); `nnnoiseless` 0.5.2 (BSD-3-Clause); `str0m` 0.26.0 and `webrtc` 0.21.2 (MIT/Apache); pure-Rust Opus: `opus-decoder` 0.1.1 (MIT OR Apache-2.0), `opus-pure` 0.2.6, `rusty-opus` 1.2.1, `opus-rs` 0.1.42 (BSD-3-Clause), all first published in 2026; `neteq` 1.0.4. ViSQOL is Apache-2.0. All are on the `deny.toml` allow-list; maturity of the 2026 crates is [UNKNOWN] (Q-032) | [CONFIRMED](https://crates.io/api/v1/crates/, https://api.github.com/repos/google/visqol, 2026-12-01) |
+| VF9 | libopus is BSD-3-Clause and is fuzzed in OSS-Fuzz (libFuzzer, AFL, honggfuzz; ASan, UBSan, MSan). NVD lists two decoder-core entries in ≈13 years: CVE-2013-0899 (integer overflow in the padding handling of `opus_packet_parse_impl`, before 1.0.2) and CVE-2017-0381 (SILK `NLSF_stabilize` information disclosure, as shipped in Android). GitHub lists no security advisories for `xiph/opus`. **Correction (rev 2):** CVE-2026-63633 is a FreeRDP bug (an integrator sized the wrong output buffer), not libopus; CVE-2022-47021 is in `opusfile`. OSS-Fuzz finds are usually fixed without a CVE, so NVD undercounts [ASSUMED] | [CONFIRMED](https://github.com/xiph/opus/blob/main/COPYING, https://github.com/google/oss-fuzz/blob/master/projects/opus/project.yaml, https://services.nvd.nist.gov/rest/json/cves/2.0, https://github.com/xiph/opus/security/advisories, 2026-12-01; Q-0005) |
+| VF10 | Crates: `opus` 0.4.0 (MIT/Apache-2.0) over `opusic-sys` 0.7 (BSD-3-Clause, bundles libopus); `cpal` 0.18.2 (Apache-2.0); `nnnoiseless` 0.5.2 (BSD-3-Clause); `str0m` 0.26.0 and `webrtc` 0.21.2 (MIT/Apache); `neteq` 1.0.4. ViSQOL is Apache-2.0. Pure-Rust Opus, all first published in 2026 (rev 2, Q-0005): `opus-rs` 0.1.42 (BSD-3-Clause; `#![forbid(unsafe_code)]`; 22 fuzz targets incl. 8 differential vs libopus; decoder FEC and PLC; 40+ releases); `opus-decoder` 0.1.1 (MIT OR Apache-2.0, a port of BSD-3 libopus so the BSD notice stays; forbid unsafe; no fuzzing; last push 2026-07); `rusty-opus` 1.2.1 (BSD-3-Clause; 192 `unsafe` SIMD blocks) and `opus-pure` 0.2.6 (BSD-3-Clause; 134 `unsafe`), both unsafe-SIMD; `ruopus` 0.1.2 (MIT). Conformance claims are the authors' and not reproduced by us. RustSec has no entry for any of them or for `opus`/`opusic-sys`; RUSTSEC-2026-0150 (unmaintained) concerns `audiopus_sys`, not our `opusic-sys`. All licences are on the `deny.toml` allow-list | [CONFIRMED](https://crates.io/api/v1/crates/, https://github.com/RustSec/advisory-db, https://api.github.com/repos/google/visqol, 2026-12-01; Q-0005) |
+| VF11 | Usage (rev 2, Q-0005): one public TeamSpeak server used by gamers, 3 months: 90% of talk spurts <5.4 s, 90% of silences <70.11 s, modal group 5, largest 24 (≈7% duty per logged-in user if exponential [ASSUMED derivation]); conversational models put a participant at ≈40% talk inside a conversation. No public data exists for RP/freeroam servers on any platform | [CONFIRMED](https://www.cs.du.edu/~chrisg/publications/papp-sigmetrics08.pdf, 2026-12-01); RP data [UNKNOWN] (Q-033) |
 
 **Internal inputs.** ADR-0003 §D9 already puts "voice within 30 m" in tier T0 and §D12 excludes voice from the
 32 KB/s budget. ADR-0002 relays are packet-bound (2.75 Mpps at 50k). V6 makes proximity voice audible iff mutually
@@ -133,13 +135,21 @@ applies. Neural codecs were not evaluated (revisit).
 | Packetization `packet_ms` | **40** (2 frames per datagram) | 20 (low latency, ≈3× the extra packets, §D6) or 60 |
 | FEC | in-band, `packet_loss_perc = max(5, measured uplink loss %)` | VF1; PLC for the rest |
 | DTX | off; the transmit gate sends nothing outside talk spurts | VF1 |
-| Gate | push-to-talk per talk slot (default); voice activation only if the player opts in, and only for slot 0 | §D7 |
+| Gate | push-to-talk per talk slot (default), as **hold or toggle (latch)** per slot, keyboard or gamepad; voice activation only if the player opts in, and only for slot 0 (with a "use a headset" note) | §D7; every mode is player-triggered (§D1) |
 | Spurt end | random overhang, exponential, half-life 200 ms, cap 600 ms | VF2 |
+| Spurt limit (rev 2) | `max_spurt_s` 60 s per spurt, then `spurt_gap_ms` **300 ms** of silence (was 1 s; range 250-1,000); a slot binding may raise its own limit up to `max_spurt_s_hard` (600 s) through a separate, capability-gated function (§D8) | Q-0004 §4; the hot-mic bound stays 60 s by default, the abuse bound is the 55 frames/s bucket |
+| Noise suppression (rev 2) | client-local setting, the owner cannot force it, the server never sees it; **default ON only if the Q-034 measurement passes** (speech-onset loss <3% on a quiet-speech clip and CPU inside the 1 ms/frame budget [INVENTED thresholds]), else OFF; a local **raw/music mode** turns off suppression, AGC and the high-pass | Q-0004 §8; Q-034 |
 
-- **Capture** (client core, after consent): device → resample to 48 kHz → high-pass → AGC → optional noise suppression
-  (`nnnoiseless`, measured, Q-034) → gate → encode → `VOICE` chunk in the next datagram. While transmitting, the core's
-  send loop runs at `packet_ms` and merges due OWNER/INPUT data into those datagrams. Acoustic echo cancellation is
-  deferred (headsets assumed, Q-034).
+- **Capture** (client core, after consent): device → resample to 48 kHz → high-pass → AGC → noise suppression
+  (`nnnoiseless`, default per the row above) → gate → encode → `VOICE` chunk in the next datagram. While
+  transmitting, the core's send loop runs at `packet_ms` and merges due OWNER/INPUT data into those datagrams. Acoustic
+  echo cancellation is deferred (headsets assumed, Q-034).
+- **Spurt roll-over (rev 2):** 10 s before a slot's limit the core shows "transmit limit in 10 s"; at the limit it
+  sends `end`, waits `spurt_gap_ms` and starts a new spurt (`start`) while the key is still held, so a long speech
+  loses ≤300 ms instead of being cut. The server's rule is unchanged: a spurt longer than its limit is refused.
+- **Local settings (rev 2, client core; no script can change them):** "effects off" (always honoured, accessibility),
+  optional core-generated squelch and roger tones for the `radio` preset (no PCM reaches scripts), hold/toggle per
+  slot, gamepad bindings, noise suppression on/off, raw/music mode.
 - **Playback, per source:** jitter buffer → decode (FEC from the next packet, else PLC) → **loudness normaliser and
   limiter** (max +12 dB gain, −1 dBFS ceiling; scripts cannot disable it) → spatializer → effect preset → mixer →
   device.
@@ -156,8 +166,25 @@ applies. Neural codecs were not evaluated (revisit).
   `adapter`, reserved for adapter capabilities `VOICE_OUTPUT_3D` and `VOICE_INPUT` (game 3D audio and submixes as in
   VF4), [UNKNOWN] for GTA VI (Q-031). Audio threads never call the adapter (ADR-0005 §6); the pump copies the listener
   pose and source positions into a lock-free snapshot each frame.
-- **Library:** libopus via `opus` → `opusic-sys` (client only, VF10), pinned. It joins the §5.19 engine watch and the
-  72 h / 7 day patch SLA. A memory-safe decoder replaces it on the receive path once Q-032 qualifies one.
+- **Library (rev 2, Q-0005):** decoding goes through a client-core **`VoiceDecoder` trait** (decode one admitted
+  20 ms frame, decode FEC from the next frame, PLC; output buffers of the Opus maximum) with two backends:
+  - `libopus` via `opus` → `opusic-sys` (client only, VF10), pinned: **the default at M5**. It joins the §5.19 engine
+    watch and the 72 h / 7 day patch SLA. The encoder is always libopus.
+  - `pure-rust`: **`opus-rs`** is the qualification candidate (fallback `opus-decoder`; the unsafe-SIMD crates are not
+    candidates, VF10). It is built behind a cargo feature and runs at M5 only in **shadow mode** (decodes the same
+    frames, discards the output, reports differences and panics as metrics) in `vn-mock-client` and opt-in test builds.
+  - **Gate to make `pure-rust` the receive-path default** (all eight, [INVENTED] thresholds for network-architect and
+    security-engineer): (1) our CI runs the RFC 8251 vectors with `opus_compare`, 12/12 pass; (2) differential test vs
+    libopus over every packet shape ingress admits (TOC configs 1, 5, 9, 13, 15, 19, 23, 27, 31; len 1-160; mono;
+    code 0) and loss patterns: samples within `opus_compare`, identical reject decisions; (3) FZ-33 runs the candidate
+    ≥72 CPU-hours with zero panics, hangs or non-finite output, seeded from libopus's OSS-Fuzz corpus; (4) ViSQOL
+    delta ≤0.1 MOS-LQO vs libopus at 1/5/10% loss (VL2); (5) CPU ≤1.5× libopus at N = 4; (6) decode runs inside
+    `catch_unwind` on the audio thread and a panic drops the source, not the process (the client profile must not be
+    `panic = "abort"` for that crate, client-engineer confirms [ASSUMED]); (7) pinned, vendored, `cargo vet`-audited
+    by us, upstream ≥2 maintainers or our own fork; (8) ≥6 months of public history after our vector run. **No switch
+    before 2027-06.**
+  - The CI "no codec in server binaries" check covers every Opus crate, pure Rust included (§D2).
+  - If the gate slips, a sandboxed libopus (separate process or WASM) is the alternative to spike (Q-0005 alt. 3).
 
 ### D4 Wire (inside the netcode payload; byte layouts and vectors go to `spec/net.md`)
 - **Negotiation:** a Hello/Welcome feature bit `voice`. A peer that did not negotiate it never receives `0x0A` (unknown
@@ -177,18 +204,19 @@ applies. Neural codecs were not evaluated (revisit).
   3. Per-session bucket: ≤55 frames/s and ≤6 KB/s, 2 s burst.
   4. Slot mask ⊆ the server-bound slots.
   5. seq increasing within a spurt (window 64).
-  6. Spurt ≤ `max_spurt_s` (60 s), then ≥1 s of silence is required.
+  6. Spurt ≤ the slot's limit (`max_spurt_s` 60 s, or the binding's override ≤ `max_spurt_s_hard` 600 s; with several
+     slots pressed, the smallest limit among them), then ≥ `spurt_gap_ms` (300 ms) of silence is required (rev 2).
   7. Server mute.
   - 10 s of sustained excess → kick and security event (§5.11 pattern).
 - **CONTROL** (registry range `0x0300-0x031F`, today "reserved for future framework client messages"):
 
 | Id | Message | Dir | Body |
 |---|---|---|---|
-| 0x0300 | VoiceConfig | S→C | enabled, packet_ms, bitrate, fec floor, max_streams, 4 × slot {bound, label ≤32 B}, server mute and deaf flags |
+| 0x0300 | VoiceConfig | S→C | enabled, packet_ms, bitrate, fec floor, max_streams, spurt_gap_ms, 4 × slot {bound, label ≤32 B, max_spurt_s u16}, server mute and deaf flags; with `enabled = false` the client shows "voice is not enabled on this server" (rev 2) |
 | 0x0301 | VoiceSource | S→C | source u8, map or unmap, reasons {proximity → wire entity id; channel handles + member tag ≤32 B}, range_dm u16, rolloff u8, gain u8 (/128), effect u8 |
 | 0x0302 | VoiceChannelView | S→C | handle u16, op, label ≤32 B, kind, rights (speak, listen), floor, effect |
 | 0x0303 | VoiceFloor | S→C | channel handle, busy |
-| 0x0304 | VoiceBlock | C→S | source u8 or block token (16 B), on/off; ≤256 per session |
+| 0x0304 | VoiceBlock | C→S | source u8 or block token (16 B), on/off, scope u8 (0 = block, persisted by the core as a token; 1 = **local mute**, this session only, never persisted; rev 2); ≤256 per session. Both scopes free the listener's stream slot at its voice role (§D5) |
 | 0x0305 | VoiceStats | C→S | every 5 s: loss ‰, late ‰, jitter p95 ms, playout delay ms |
 | 0x0306 | VoiceConsent | C→S | granted, denied or unavailable; ≤1/s |
 
@@ -231,13 +259,24 @@ applies. Neural codecs were not evaluated (revisit).
   - Slot 0 defaults to `{proximity}`. Server scripts bind each slot to `{proximity?, ≤4 channels, label}`.
   - The player chooses the keys (core settings). A frame goes to the union of the targets of the slots pressed.
   - The client cannot name a target and cannot transmit on an unbound slot (unlike VF5's client-registered targets).
+  - Rev 2: 4 slots stay fixed at M5 (the wire mask has 4 bits). A slot's spurt limit is raised only through
+    `talk-limits.set-spurt-limit` (§D8). A phone call needs no extra key: the script binds slot 0 to {proximity, call
+    channel} for the call's duration (stated in the non-normative example).
 - **Dedupe:** one stream per (listener, speaker). VoiceSource lists all reasons. The client renders positionally when
   a proximity reason exists, else non-positionally with the channel effect; owner client scripts may override this
   locally.
 - **Selection per listener (top-N, VF7):**
-  - N = `max_streams` (4; 1-8).
-  - Order: (1) streams already held keep their slot until their spurt ends; (2) priority class (member priority u8,
-    proximity default 100), where preemption needs ≥ +50; (3) nearer first; (4) earlier spurt start.
+  - N = `max_streams` (4; 1-8). **`max_streams` vs `down_cap` (rev 2):** the world loader computes the per-source
+    downlink cost from `bitrate_kbps` and `packet_ms` as in §D6 (≈2.7 KB/s at the defaults, plus ≈0.6 KB/s chunk and
+    datagram overhead) and refuses a start or reload where `max_streams` × cost + overhead exceeds `down_cap_kbps`.
+    At the defaults, 12 KB/s (96 kbit/s) admits N ≤ 4; N = 6 needs ≥16.8 KB/s (≈135 kbit/s), N = 8 ≥22.2 KB/s
+    (≈178 kbit/s) [computed from §D6]. The 40%-of-budget bound (§D4) still applies at run time.
+  - Candidates exclude every source the listener blocked **or muted locally** (`VoiceBlock` scope 1, §D4): a local
+    mute frees the slot at the listener's voice role (rev 2; Q-0004 §3).
+  - Order: (1) streams already held keep their slot until their spurt ends, except that a **proximity-only** stream
+    (no channel reason) that has held its slot for ≥ `max_hold_s` (**8 s**) of one spurt yields to a waiting
+    proximity stream of the same or a higher priority class (nearest waiting first; rev 2); (2) priority class (member
+    priority, proximity default 100), where preemption needs ≥ +50; (3) nearer first; (4) earlier spurt start.
   - Client-reported loudness is never used, so a liar cannot win slots.
   - `floor = single` channels deliver one speaker per channel per listener (first spurt wins) and send `VoiceFloor`
     busy to the speakers that voice role hosts. This is per-listener floor control without cross-gateway arbitration
@@ -245,7 +284,9 @@ applies. Neural codecs were not evaluated (revisit).
 - **Interest coupling:** a speaker selected into L's streams counts as "interacting" for L (T0 within 50 m, else T1;
   ADR-0003 §D9), so the client has its position.
 - **Audience caps [INVENTED]:**
-  - Range: default 15 m, `max_range_m` 50 m (hard cap 100 m).
+  - Range: default **10 m** (rev 2, Q-0004 §1: normal talk; was 15 m), `max_range_m` 50 m (hard cap 100 m). Owners
+    set whisper, talk and shout per player through `voice.proximity`; templates ship a non-normative 3-mode example
+    (≈3 / 10 / 30 m).
   - Proximity audience: ≤256 nearest per speaker.
   - Channel listeners: ≤512, or ≤10,000 with `voice.broadcast`.
   - Per player: ≤16 memberships.
@@ -266,7 +307,11 @@ Packet overhead of an extra datagram is 56 B on IPv4 (28 IP/UDP + ≈4 netcode p
 | 20 ms mode, 1 / 4 sources (≈25 more pps each way) | | | ≈4.5 / ≈13.3 |
 
 **Assumption set A [ASSUMED]:** 15% of players talking at any instant (τ); 0.8 active audible sources per client on
-average, radio channels included; 45% of clients hearing at least one source.
+average, radio channels included; 45% of clients hearing at least one source. Rev 2 (VF11, Q-0005): τ = 15% sits
+between the measured ≈7% (all logged-in users of one TeamSpeak server, 2008) and the ≈40% of a participant inside a
+conversation; no RP data exists. The 0.8 and 45% figures are [UNKNOWN] products of density and τ, computed at the
+old 15 m range (the 10 m default lowers them). The tables below are planning values; §D12 replaces them with a τ
+sweep and opt-in aggregate telemetry.
 
 | World | 2k (cluster of one) | 10k | 25k | 50k |
 |---|---|---|---|---|
@@ -276,15 +321,19 @@ average, radio channels included; 45% of clients hearing at least one source.
 | Cross-gateway bus (≈4 remote gateways per speaker packet at 12 gateways, ≈130 B) | 0 (one gateway) | ≈0.04-0.08 Gbit/s (2-3 gateways) | ≈0.29 Gbit/s (5 gateways, ≈3 remote) | ≈0.78 Gbit/s total, ≈65 Mbit/s per gateway each way; ≤13.2k batched messages/s |
 | Worst bound: every client at the cap | 24 MB/s | 0.96 Gbit/s | 2.4 Gbit/s | 4.8 Gbit/s |
 
-| Crowd (D4), default 15 m range | Players within 15 m | Active (τ) | Streams delivered (N = 4) | Down per listener |
+| Crowd (D4), default **10 m** range (rev 2) | Players within 10 m | Active (τ = 15%) | Streams delivered (N = 4) | Down per listener |
 |---|---|---|---|---|
-| Layered hot spot at ADR-0003's cap (1,500 per 250 m per layer ≈ 7,640/km²) | 5.4 | 0.81 | ≈0.8 | ≈2.5 KB/s |
-| 5,000 unlayered within 250 m (`l_max = 1`, worst) | 18 | 2.7 | ≈2.5 (cap binds 14% of the time) | ≈7.3 KB/s |
+| Layered hot spot at ADR-0003's cap (1,500 per 250 m per layer ≈ 7,640/km²) | 2.4 | 0.36 | ≈0.36 | ≈1.1 KB/s |
+| 5,000 unlayered within 250 m (`l_max = 1`, worst) | 8.0 | 1.2 | ≈1.2 (cap binds 0.8% of the time) | ≈3.5 KB/s |
+| Same crowd at the rev-1 15 m range (for comparison) | 18 | 2.7 | ≈2.5 (cap binds 14%) | ≈7.3 KB/s |
 | Same crowd, 40 m shout | 128 | 19 | 4 | 11.4 KB/s; audience 128 ≤ 256 |
 
+[computed: density × πr²; active ~ Poisson(τ × players); "cap binds" = P(active ≥ 5); bytes scaled from the rev-1 rows
+at ≈2.9-3.1 KB/s per delivered stream.]
+
 - Layers cut audible density linearly and V6 keeps them apart. Voice never feeds the P metric, so it never opens a
-  layer. For one gateway with the unlayered 5k crowd: ≈125k datagrams/s and ≈37 MB/s, ≈0.4 core at ≈3 µs per datagram
-  [ASSUMED].
+  layer. For one gateway with the unlayered 5k crowd at the rev-1 15 m range: ≈125k datagrams/s and ≈37 MB/s, ≈0.4 core
+  at ≈3 µs per datagram [ASSUMED]; at 10 m the bytes fall to ≈18 MB/s [computed], datagrams less (not modelled).
 - **Gateway CPU** [ASSUMED]: ≈35 µs per client-second at set A, against ≈400 µs for game traffic (≈+9%). The gate is
   ≤ +25% (§D12).
 
@@ -327,7 +376,9 @@ latency choose 20 ms and pay the packets.
   - Release clients grant `dev` worlds no consent tier, so no voice; dev client builds may enable it for local testing.
   - The resource `microphone` capability (raw access) is unchanged and is not needed for voice.
 - **Abuse:**
-  - Ingress caps and the spurt limit (§D4).
+  - Ingress caps and the spurt limit (§D4); raising a slot's spurt limit is a separate audited function with its own
+    capability `voice.long-spurt` (§D8), bounded by `max_spurt_s_hard`.
+  - Slot hogging: the 8 s hold limit for proximity streams and local mute freeing the slot (§D5).
   - The listener-side loudness normaliser and limiter (§D3), which is robust because it never trusts the speaker.
   - Per-source local volume and mute.
   - Listener **blocks**, applied at the listener's voice role. To persist them, the client stores opaque **block
@@ -343,8 +394,9 @@ latency choose 20 ms and pay the packets.
   (VF2). The talk-start time still leaks (TMR-11).
 - **Decoder exposure (T-47):** every player's frames reach listeners' libopus inside the game process (A1).
   Mitigations: ingress allows only 20 ms mono code-0 frames ≤160 B; libopus is under OSS-Fuzz (VF9) and our client
-  target FZ-30; the 120 ms output buffers; the engine watch and patch SLA; a pure-Rust decoder later (Q-032). Residual
-  TMR-10.
+  target FZ-33 (with a differential oracle against the `pure-rust` backend and a shadow-decode mode); the 120 ms
+  output buffers; decode inside panic containment that drops the source; the engine watch and patch SLA; the
+  `pure-rust` receive path once its §D3 gate passes (not before 2027-06). Residual TMR-10.
 - **Compromised gateway or voice role (T-51, RES-4 class):**
   - Push-only plus the SessionRoute binding check plus the listener re-check bound it.
   - It hears only its own sessions and what other voice roles legitimately push to them.
@@ -352,56 +404,123 @@ latency choose 20 ms and pay the packets.
 - **Security events**, family `voice` (threat-model §9): `frame_reject`, `rate_exceeded`, `spurt_limit`,
   `slot_reject`, `forward_reject`, `route_mismatch` (high), `mute_applied` (info, resource + subject), `report` (info,
   metadata).
-- **Threat-model deltas** (security-engineer owns them; FZ-28/29/30 are proposed ids):
+- **Threat-model deltas** (security-engineer owns them; the threat model holds them as T-46..T-53, TMR-9..TMR-11 and
+  **FZ-31..FZ-33**, renumbered in rev 2 from this ADR's FZ-28..FZ-30, which ADR-0007 took):
   - Threats: T-46 cross-layer or forged-target eavesdropping; T-47 crafted frames against the decoder; T-48 hot mic,
     loudness and floor hogging; T-49 hostile world vs microphone and recording; T-50 amplification; T-51 compromised
     voice role; T-52 relay traffic analysis; T-53 resources surveilling talk patterns or abusing moderation.
   - Residuals: TMR-9 operator-side recording; TMR-10 libopus in the game process; TMR-11 talk-timing metadata.
   - Fuzz targets:
-    - FZ-28: VOICE decode and ingress. Oracle: only valid 20 ms mono code-0 frames pass; decode∘encode round-trips.
-    - FZ-29: stateful voice role with a hostile peer. Oracle: a frame reaches L only if the model's `hears` holds at
+    - FZ-31: VOICE decode and ingress. Oracle: only valid 20 ms mono code-0 frames pass; decode∘encode round-trips.
+    - FZ-32: stateful voice role with a hostile peer. Oracle: a frame reaches L only if the model's `hears` holds at
       both ends.
-    - FZ-30: the client receive path (VOICE, CONTROL, jitter buffer, libopus under ASan).
+    - FZ-33: the client receive path (VOICE, CONTROL, jitter buffer, each `VoiceDecoder` backend; libopus under ASan).
+      Oracles: bounded buffers, no memory error, no panic escaping the containment, finite output; differential
+      (rev 2): `pure-rust` vs libopus on every admitted frame agree within `opus_compare` and on rejects.
 
-### D8 Scripting surface (WIT, ADR-0006 profile; gates elided)
-Sketch only: an inline `/** @vn … */` on a field or parameter stands for the `///` line form of ADR-0006 §2. `vn idl
-lint` and the W11 parse check run on the real `sdk/api/voice.wit` in slice V0.
+### D8 Scripting surface (WIT, ADR-0006 profile)
+Sketch in the ADR-0006 profile. Rev 2 applies the ten fixes of ADR-0006 revision 4.2 ("ADR-0011 D8 against this
+profile"): (1) `vn:voice` joins the API train and every item is gated `@unstable(feature = vn-voice)` until the voice
+slices ship (written on each interface below, elided on members); (2) tags on `///` lines, parameter tags as
+`@vn param=<name>`; (3) every number bounded; (4) `finite` on floats; (5) no tuples, `members` paged; (6)
+`create-broadcast` with its own capability; (7) `rolloff` and `floor` open with `other` first; (8) reads of state held
+at the voice role are `async`; (9) hooks as registrations with a dispatch interface; (10) client lists bounded and
+labels rendered as text only. `vn idl lint` and the W11 parse check run on the real `sdk/api/voice.wit` in slice V0.
 ```wit
-package vn:voice@1.0.0;
+package vn:voice@0.2.0;   // the train's version at slice V0 (ADR-0006 §4.5), not 1.0.0
+
+/// Shared by the server interfaces and `client`.
+@unstable(feature = vn-voice)
 interface types {
   /// @vn open
   enum effect { other, none, radio, phone, muffled }
-  enum rolloff { linear, inverse, none }
-  enum floor { open, single }
+  /// @vn open
+  enum rolloff { other, linear, inverse, none }
+  /// @vn open
+  enum floor { other, open, single }
   /// @vn open
   enum channel-kind { other, radio, phone, group, broadcast }
   /// @vn open
   variant voice-error { other, not-found, not-owner, limit, not-permitted }
 }
+
 /// @vn server-only capability=voice.proximity
+@unstable(feature = vn-voice)
 interface proximity {
-  use vn:types/core@1.0.0.{player-id};
+  use vn:types/core@0.2.0.{player-id};
   use types.{effect, rolloff, voice-error};
-  /// range-m is capped by world config `voice.max_range_m`.
-  record proximity-opts { /** @vn range=0..100 */ range-m: f32, rolloff: rolloff, /** @vn range=0..2 */ gain: f32, effect: effect }
+  record proximity-opts {
+    /// Capped by world config `voice.max_range_m`.
+    /// @vn range=0..100 finite
+    range-m: f32,
+    rolloff: rolloff,
+    /// @vn range=0..2 finite
+    gain: f32,
+    effect: effect,
+  }
   /// @vn mutating errors=value
   set: async func(player: player-id, opts: proximity-opts) -> result<_, voice-error>;
-  get: func(player: player-id) -> option<proximity-opts>;
+  /// Reads the voice directory (§D9) at its record authority, so it is async (fix 8).
+  get: async func(player: player-id) -> option<proximity-opts>;
 }
+
 /// Channels belong to the creating resource; others use its exports.
 /// @vn server-only capability=voice.channels
+@unstable(feature = vn-voice)
 interface channels {
-  use vn:types/core@1.0.0.{player-id};
+  use vn:types/core@0.2.0.{player-id};
   use types.{effect, floor, channel-kind, voice-error};
   /// @vn safe-int
   type channel-id = u64;
-  /// More than world `voice.channel_max_listeners` needs the function grant voice.broadcast.
-  record channel-opts { kind: channel-kind, floor: floor, effect: effect, /** @vn max-len=32 */ label: string, max-listeners: u32 }
-  /// tag: shown with the speaker's audio (e.g. a callsign); never a PlayerId.
-  record member-opts { speak: bool, listen: bool, priority: u8, /** @vn max-len=32 */ tag: option<string> }
-  record talk-binding { proximity: bool, /** @vn max-len=4 */ channels: list<channel-id>, /** @vn max-len=32 */ label: string }
+  record channel-opts {
+    kind: channel-kind,
+    floor: floor,
+    effect: effect,
+    /// @vn max-len=32
+    label: string,
+    /// `create` refuses more than world `voice.channel_max_listeners`; `create-broadcast` allows up to
+    /// `voice.broadcast_max_listeners`.
+    /// @vn range=1..10000
+    max-listeners: u32,
+  }
+  record member-opts {
+    speak: bool,
+    listen: bool,
+    /// Proximity streams rank at 100; preemption needs +50 (§D5).
+    /// @vn range=0..250
+    priority: u8,
+    /// Shown with the speaker's audio (e.g. a callsign); never a PlayerId.
+    /// @vn max-len=32
+    tag: option<string>,
+  }
+  record member {
+    player: player-id,
+    opts: member-opts,
+  }
+  /// @vn options
+  record page-opts {
+    /// @vn max-len=512
+    cursor: option<string>,
+    /// @vn range=1..1024
+    limit: option<u32>,
+  }
+  record member-page {
+    members: list<member>,
+    /// @vn max-len=512
+    cursor: option<string>,
+  }
+  record talk-binding {
+    proximity: bool,
+    /// @vn max-len=4
+    channels: list<channel-id>,
+    /// @vn max-len=32
+    label: string,
+  }
   /// @vn mutating errors=value
   create: async func(opts: channel-opts) -> result<channel-id, voice-error>;
+  /// Channels above `voice.channel_max_listeners` (fix 6: a per-function grant, not a value-dependent one).
+  /// @vn mutating errors=value capability=voice.broadcast
+  create-broadcast: async func(opts: channel-opts) -> result<channel-id, voice-error>;
   /// @vn mutating
   destroy: async func(ch: channel-id);
   /// @vn mutating errors=value
@@ -409,68 +528,178 @@ interface channels {
   /// @vn mutating
   remove-member: async func(ch: channel-id, player: player-id);
   /// @vn max-results=1024
-  members: async func(ch: channel-id) -> list<tuple<player-id, member-opts>>;
-  /// slot 0..3; slot 0 defaults to { proximity }.
+  members: async func(ch: channel-id, opts: option<page-opts>) -> result<member-page, voice-error>;
+  /// Slot 0 defaults to { proximity }.
   /// @vn mutating errors=value
+  /// @vn param=slot range=0..3
   bind-talk-slot: async func(player: player-id, slot: u8, binding: talk-binding) -> result<_, voice-error>;
 }
+
+/// Raising a slot's spurt limit weakens the hot-mic bound (§D7), so it is its own audited function and capability
+/// (rev 2, Q-0004 §4).
+/// @vn server-only capability=voice.long-spurt
+@unstable(feature = vn-voice)
+interface talk-limits {
+  use vn:types/core@0.2.0.{player-id};
+  use types.{voice-error};
+  /// `none` restores world `max_spurt_s`; above world `max_spurt_s_hard` → `limit`.
+  /// @vn mutating errors=value
+  /// @vn param=slot range=0..3
+  /// @vn param=max-spurt-s range=1..3600
+  set-spurt-limit: async func(player: player-id, slot: u8, max-spurt-s: option<u32>) -> result<_, voice-error>;
+}
+
 /// Audited; enforced at the speaker's (mute) or listener's (deafen) voice role.
 /// @vn server-only capability=voice.moderate
+@unstable(feature = vn-voice)
 interface moderation {
-  use vn:types/core@1.0.0.{player-id, time-ms};
+  use vn:types/core@0.2.0.{player-id, time-ms};
   use channels.{channel-id};
   variant scope { all, proximity, channel(channel-id) }
-  record report { reporter: player-id, reported: player-id, reason: u8, note: string, at: time-ms,
-    proximity: bool, channel: option<channel-id> }
+  record report {
+    reporter: player-id,
+    reported: player-id,
+    /// @vn range=0..15
+    reason: u8,
+    /// @vn max-len=256
+    note: string,
+    at: time-ms,
+    proximity: bool,
+    channel: option<channel-id>,
+  }
   /// @vn mutating
+  /// @vn param=ttl-s range=1..86400
   mute: async func(player: player-id, s: scope, ttl-s: u32);
   /// @vn mutating
+  /// @vn param=ttl-s range=1..86400
   deafen: async func(player: player-id, s: scope, ttl-s: u32);
   /// @vn mutating
   clear: async func(player: player-id, s: scope);
 }
+
 /// @vn server-only capability=voice.observe
+@unstable(feature = vn-voice)
 interface observe {
-  use vn:types/core@1.0.0.{player-id};
+  use vn:types/core@0.2.0.{player-id};
   enum consent { granted, denied, unavailable }
-  is-speaking: func(player: player-id) -> bool;
-  consent-of: func(player: player-id) -> consent;
+  /// Async for the same reason as `proximity.get`.
+  is-speaking: async func(player: player-id) -> bool;
+  consent-of: async func(player: player-id) -> consent;
 }
-/// Client, always available: local rendering only; no PCM, no transmit control.
+
+/// Hook registrations (§5.5 pattern; fix 9).
+/// @vn server-only
+@unstable(feature = vn-voice)
+interface voice-hooks {
+  use vn:types/core@0.2.0.{handler, subscription};
+  /// On sim (the ped's authority executor) and on subscribed services; needs `voice.observe`.
+  /// @vn hook=voice.speakingChanged handler=fn:voice-dispatch.on-speaking-changed capability=voice.observe
+  on-speaking-changed: func(fn: handler) -> subscription;
+  /// @vn hook=voice.consentChanged handler=fn:voice-dispatch.on-consent-changed capability=voice.observe
+  on-consent-changed: func(fn: handler) -> subscription;
+  /// Service side only; needs `voice.moderate`.
+  /// @vn hook=voice.reported handler=fn:voice-dispatch.on-reported capability=voice.moderate
+  on-reported: func(fn: handler) -> subscription;
+}
+
+/// Host -> script deliveries of voice hooks.
+/// @vn server-only
+@unstable(feature = vn-voice)
+interface voice-dispatch {
+  use vn:types/core@0.2.0.{player-id, receipt};
+  use observe.{consent};
+  use moderation.{report};
+  record speaking-changed {
+    player: player-id,
+    speaking: bool,
+    /// Bit mask of the talk slots pressed.
+    /// @vn range=0..15
+    slots: u8,
+  }
+  record consent-changed {
+    player: player-id,
+    state: consent,
+  }
+  on-speaking-changed: func(ev: speaking-changed);
+  on-consent-changed: func(ev: consent-changed);
+  /// With the reporter's gateway receipt (P6), so owner backends can verify the reporter.
+  on-reported: func(r: report, receipt: receipt);
+}
+
+/// Client, always available: local rendering only; no PCM, no transmit control. Labels and tags are server-supplied
+/// text, rendered by the client core as text only (fix 10).
+@unstable(feature = vn-voice)
 interface client {
-  use vn:types/core@1.0.0.{entity-id};
+  use vn:types/core@0.2.0.{entity-id};
   use types.{effect, channel-kind};
-  variant source-kind { proximity(entity-id), channel(tuple<u16, option<string>>) }
-  record source { handle: u16, kind: list<source-kind> }
-  record channel-view { handle: u16, label: string, kind: channel-kind, can-speak: bool, can-listen: bool }
-  record slot-view { slot: u8, label: string, bound: bool, transmitting: bool }
+  record channel-source {
+    handle: u16,
+    /// @vn max-len=32
+    tag: option<string>,
+  }
+  variant source-kind { proximity(entity-id), channel(channel-source) }
+  record source {
+    handle: u16,
+    kind: list<source-kind>,
+  }
+  record channel-view {
+    handle: u16,
+    label: string,
+    kind: channel-kind,
+    can-speak: bool,
+    can-listen: bool,
+  }
+  record slot-view {
+    slot: u8,
+    label: string,
+    bound: bool,
+    transmitting: bool,
+    max-spurt-s: u32,
+  }
+  /// @vn max-results=255
   sources: func() -> list<source>;
+  /// @vn max-results=16
   channels: func() -> list<channel-view>;
+  /// @vn max-results=4
   slots: func() -> list<slot-view>;
-  set-volume: func(handle: u16, /** @vn range=0..2 */ gain: f32);
+  /// @vn param=gain range=0..2 finite
+  set-volume: func(handle: u16, gain: f32);
   set-effect: func(handle: u16, e: effect);
+  /// Local mute; also frees this listener's stream slot for this session (`VoiceBlock` scope 1, §D5; rev 2).
   set-local-mute: func(handle: u16, muted: bool);
   /// Gateway-side block for this session (§D7); the core persists its token.
   block: func(handle: u16, on: bool);
   /// 0..1 speech level after decode, or of the local microphone after the gate; never samples.
   level: func(handle: option<u16>) -> f32;
 }
+
+@unstable(feature = vn-voice)
 interface report {
   /// The reporter's voice role resolves `source` to the speaker; deduped per (reporter, speaker) per 60 s.
   /// @vn net-event dir=client->service rate=1/s burst=3 max-bytes=300
-  record voice-report { source: u16, /** @vn range=0..15 */ reason: u8, /** @vn max-len=256 */ note: string }
+  record voice-report {
+    /// A voice source handle (u8 on the wire).
+    /// @vn range=0..254
+    source: u16,
+    /// @vn range=0..15
+    reason: u8,
+    /// @vn max-len=256
+    note: string,
+  }
 }
 ```
 - **Capabilities** (ADR-0004 §h rows): `voice.proximity`; `voice.channels` (with the function-level grant
-  `voice.broadcast`); `voice.moderate` (audited; security event `voice.mute_applied`); `voice.observe` (speaking and
-  consent metadata, personal data). The client interface `vn:voice/client` sits in the "always" class, local only.
-- **Hooks** (§5.5 rows):
+  `voice.broadcast` on `create-broadcast`); `voice.long-spurt` (rev 2: `talk-limits.set-spurt-limit`, audited with resource,
+  subject, slot and value; proposed info event `voice.limit_changed`, catalogued in slice V5); `voice.moderate` (audited; security event `voice.mute_applied`);
+  `voice.observe` (speaking and consent metadata, personal data). The client interface `vn:voice/client` sits in the
+  "always" class, local only (no explicit capability = client baseline, ADR-0006 profile).
+- **Hooks** (§5.5 rows), registered through `voice-hooks` and delivered through `voice-dispatch` (rev 2, fix 9):
   - `voice.speakingChanged{player, speaking, slots}` on sim (the ped's authority executor) and subscribed services.
     Debounced: start after 100 ms of frames, stop after the spurt end and overhang; ≤4 transitions/s per player. Sent
     only if a resource holding `voice.observe` subscribed.
-  - `voice.consentChanged{player, state}`.
-  - `voice.reported{report}` to subscribed resources holding `voice.moderate`, with the gateway receipt (P6), so owner
-    backends can verify the reporter.
+  - `voice.consentChanged{player, state}` (needs `voice.observe`).
+  - `voice.reported{report}` on the **service side** to subscribed resources holding `voice.moderate`, with the
+    gateway receipt (P6), so owner backends can verify the reporter.
 - **Delivery classes** (§5.2): directory writes are at-least-once under one CallId (P3) and keep the last committed
   value; `voice.speakingChanged` is at-most-once; the report is a `client->service` event.
 - **Example, non-normative** (TS; Luau is the same with `vn.voice.*`):
@@ -505,8 +734,15 @@ interface report {
   - Frames are CBR-sized, carry a valid 20 ms TOC, and encode (speaker tag, seq, send µs) in the payload. The SFU never
     decodes, so it handles them like real frames.
   - Receiving bots log (source, speaker tag, seq, latency) against the mockworld oracle.
+  - **Talk model (rev 2, Q-0005; [INVENTED], synthetic, never quoted as measured behaviour):** a per-bot ON/OFF Markov
+    source with exponential durations, talk mean 2.3 s (capped by the slot's spurt limit), silence mean = talk mean ×
+    (1 − τ)/τ, plus the §D3 overhang. Profiles: `idle` τ = 7%, **`planning` τ = 15% (default)**, `busy` 30%,
+    `conversation` 40% with group coupling, `stress` 100% (VA13, VN4). Groups of {2: 20%, 3: 25%, 5: 35%, 8: 15%,
+    24: 5%}; inside a group a bot starts with reduced probability while another speaks (target double talk ≈6%);
+    70% of groups spatially clustered (proximity), 30% on a radio channel.
 - **Codec mode:** a few `vn-mock-client` instances run real libopus over netem for loss, FEC and PLC metrics, plus an
-  optional nightly ViSQOL score (VF10).
+  optional nightly ViSQOL score (VF10); with the `pure-rust` feature they also run the §D3 shadow decode and report
+  its differences.
 - Release clients contain no sink that writes audio to disk.
 
 ### D11 Failure modes
@@ -536,7 +772,8 @@ interface report {
 | VA10 | Hostile peer voice role: wrong listeners, foreign speakers, routes → 0 delivered; `route_mismatch` raised |
 | VA11 | Speaker and listeners spread over 3 gateways give the same outcome as one gateway |
 | VA12 | Gateway kill and resume |
-| VA13 | Top-N, preemption, spurt limit against an always-talking bot |
+| VA13 | Top-N, preemption, spurt limit against an always-talking bot; rev 2: the 8 s hold limit lets a waiting proximity source in; a local mute frees the slot within one `VoiceNeighbours` period; a slot override above `max_spurt_s_hard` or without `voice.long-spurt` is refused; roll-over loses ≤ `spurt_gap_ms` |
+| VA14 | (rev 2) `max_streams` × per-source cost > `down_cap_kbps` refuses start and reload; `enabled = false` gives the startup log line, the `vn doctor` finding and the client message |
 
 - **Latency and loss:**
   - VL1: netem RTT 20/60/100/200 ms, jitter 5/20 ms, loss 0/1/5/10%. Reports network-to-playout p50 and p95 plus the
@@ -546,22 +783,31 @@ interface report {
   - VN1: cluster of one with 2,000 bots, set A. Gateway CPU per client-second +≤25%; tick p99 unchanged.
   - VN2: 5,000 bots in one spot, unlayered, then layered (M4). Per-listener bytes ≤ cap; N respected; bus bytes vs
     §D6.
+  - **τ sweep (rev 2):** VN1 and VN2 run at τ ∈ {7, 15, 30, 40}% × the §D6 crowd rows (10 m and 40 m) and report
+    per-listener audible sources (mean, p99, share capped at N), listener bytes and gateway CPU, so §D6 becomes a
+    function of τ instead of one point (benchmark request to qa-engineer; no number in §D6 is a measurement).
+  - **Telemetry (rev 2, replaces set A when ≥3 worlds report):** opt-in, aggregate per gateway per minute, no player
+    labels, suppressed below a minimum population [INVENTED: 50]: talking/online ratio histogram, audible-source count
+    per listener (0..N), spurt duration histogram, share of time on channels. Whether this is personal data is for
+    security-engineer and the DPA owner (Q-033).
   - VN3: 10k bots on ≥3 gateways. Cross-gateway rate and latency vs the model.
   - VN4 (attacks): voice flood from 1,000 sybils; malformed frames; report spam; channel-operation spam from a hostile
     resource; broadcast amplification.
   - Chaos: gateway kill, a bus partition between two voice roles, a directory authority restart, REBIND during speech.
-- **Static checks:** the CI "no Opus in server binaries" check; `vn-capture` stripping test; FZ-28, FZ-29, FZ-30
-  running; `vn idl lint` on `vn:voice`.
+- **Static checks:** the CI "no Opus in server binaries" check (every Opus crate, pure Rust included); `vn-capture`
+  stripping test; FZ-31, FZ-32, FZ-33 running; `vn idl lint` on `vn:voice`.
+- **Decoder qualification (rev 2):** the §D3 eight-point gate as a CI job on the `pure-rust` feature (RFC 8251
+  vectors, differential run, FZ-33 hours, VL2 ViSQOL delta, CPU ratio, panic containment); report only until 2027-06.
 
 ### D13 Implementation slices (M5; owners per `01-agents.md`)
 | Slice | Content | Owner | Exit |
 |---|---|---|---|
 | V0 | `spec/net.md`: VOICE chunk, CONTROL `0x0300-0x0306`, bus `0x15xx`, vectors; contract deltas accepted; `vn:voice` WIT in `sdk/api` | network-architect, runtime-architect, chief-architect | accepted, lint green |
-| V1 | `vn-proto` voice codecs; `server/vn-voice` ingress, neighbours, single-gateway routing and delivery; gateway `VoiceNeighbours` and scheduler hook; `vn-bot` marker mode | server-engineer, qa-engineer | VA1-VA3, VA5, VA6, VA8, VA13; FZ-28 |
-| V2 | SessionRoute from `auth`; directory records; channels, talk slots, mutes, blocks; cross-gateway `VoiceForward` | server-engineer, scripting-engineer | VA7, VA9-VA12; FZ-29 |
-| V3 | `vn-client-core::voice` (codec, jitter buffer, normaliser, spatializer, `mock` and `os` backends, consent and indicator hooks); `vn-mock-client` codec mode | client-engineer | VL1, VL2; FZ-30 |
-| V4 | `vn:voice` host functions, capabilities, hooks, report flow; non-normative radio and phone example in Luau and TS on both sides; templates set `voice.enabled = true` | scripting-engineer | M2-style example tests green |
-| V5 | security events, `vn-capture` stripping, `vn doctor` voice checks, threat-model deltas, VN1-VN4, chaos, T4 review | security-engineer, qa-engineer, tooling-engineer | VN gates; no finding above Medium |
+| V1 | `vn-proto` voice codecs; `server/vn-voice` ingress, neighbours, single-gateway routing and delivery; gateway `VoiceNeighbours` and scheduler hook; `vn-bot` marker mode with the talk model | server-engineer, qa-engineer | VA1-VA3, VA5, VA6, VA8, VA13; FZ-31 |
+| V2 | SessionRoute from `auth`; directory records; channels, talk slots, spurt overrides, mutes, blocks and local mutes; cross-gateway `VoiceForward` | server-engineer, scripting-engineer | VA7, VA9-VA12, VA14; FZ-32 |
+| V3 | `vn-client-core::voice` (`VoiceDecoder` with `libopus` and the `pure-rust` shadow feature, jitter buffer, normaliser, spatializer, `mock` and `os` backends, consent and indicator hooks, local settings, roll-over); `vn-mock-client` codec mode | client-engineer | VL1, VL2; FZ-33 |
+| V4 | `vn:voice` host functions, capabilities, hooks, report flow; non-normative radio and phone example in Luau and TS on both sides; templates per Q-0004 §7 (`rp`, `events` on with the 3-mode range example; `racing` on with a team channel and a short range; minigame templates may stay off) | scripting-engineer | M2-style example tests green |
+| V5 | security events, `vn-capture` stripping, `vn doctor` voice checks (incl. "voice disabled"), threat-model deltas, VN1-VN4 with the τ sweep, chaos, T4 review | security-engineer, qa-engineer, tooling-engineer | VN gates; no finding above Medium |
 
 VA4 and the layered half of VN2 need the M4 placer. Before M4 they run with Instances, interiors and scripted Space
 changes.
@@ -578,16 +824,21 @@ changes.
   - Gateways carry voice CPU and bytes, and a gateway crash cuts voice with game.
   - Every speaker frame crosses up to (gateways − 1) bus links.
   - Per-listener floor control can briefly disagree between listeners.
-  - libopus is C code parsing remote input in the game process (TMR-10).
+  - libopus is C code parsing remote input in the game process (TMR-10) at least until the `pure-rust` gate passes
+    (not before 2027-06).
   - No E2EE, so the operator can technically record (TMR-9).
   - The 40 ms default costs ≈20 ms of latency against 20 ms packets.
   - The gateway must expose its uncapped neighbour sets to the voice role.
 - **Follow-ups:** `spec/net.md` voice sections; threat-model rows; ADR-0002 §D5/§D6/§D9 and ADR-0003 §D9 amendments on
-  acceptance; ADR-0005 capability bits once Q-031 is answered; DPA template and consent text.
+  acceptance; ADR-0005 capability bits once Q-031 is answered; DPA template and consent text. Rev 2: **positional
+  channel emitters** (a channel rendered at an entity, audible under MV and range, for stage and PA audio; LP R17) are
+  a **P1 item right after M5**, not a revisit trigger; until then a non-positional `broadcast` channel serves venues.
+  Also after M5: the `megaphone` effect (open enum) and core squelch tones if not in V3.
 - **Revisit if:** gateway CPU exceeds +25% (split voice roles onto their own nodes); VL1 misses its target (default to
-  20 ms); TMR-10 grows (pure-Rust decoder, Q-032); owners need positional channel emitters (a channel rendered at an
-  entity, audible under MV and range); owners need server-originated audio (pre-encoded Ogg Opus assets, no server
-  decoder); E2EE for phone channels (MLS, VF8); browser UI voice (Option C); crowd-bed mixing.
+  20 ms); TMR-10 grows (bring the `pure-rust` switch forward if its gate passes, or spike a sandboxed libopus); owners
+  need server-originated audio (pre-encoded Ogg Opus assets, no server decoder); E2EE for phone channels (MLS, VF8);
+  browser UI voice (Option C); crowd-bed mixing; telemetry shows τ or audible-source counts far from set A; more than
+  4 talk slots are needed (a new `voice` feature-bit version widens the mask).
 
 ## Contract deltas (chief-architect; contracts unchanged until accepted)
 1. **§3.1 `voice` row:**
@@ -604,8 +855,9 @@ changes.
    - §D7: the voice sub-budget.
    - §D8: Hello/Welcome feature bit `voice`.
    - §D9: "voice-scoped tokens through relays" becomes "voice rides the game session".
-4. **§5.11:** separate voice caps up (≤55 frames/s, ≤6 KB/s, frame ≤160 B, spurt ≤60 s) inside the 60 pps cap; down
-   cap 12 KB/s beside the 32 KB/s game cap.
+4. **§5.11:** separate voice caps up (≤55 frames/s, ≤6 KB/s, frame ≤160 B, spurt ≤60 s by default and ≤
+   `max_spurt_s_hard` with `voice.long-spurt`, then ≥300 ms silence) inside the 60 pps cap; down cap 12 KB/s beside
+   the 32 KB/s game cap, and `max_streams` consistent with it (§D5).
 5. **Registry:**
    - Client CONTROL `0x0300-0x031F` voice.
    - Bus range `0x15xx` voice plane: 0x1501 VoiceIngress, 0x1502 VoiceEgress, 0x1503 VoiceNeighbours, 0x1504
@@ -630,16 +882,37 @@ changes.
     - Speaking and report metadata are personal data.
     - The consent text discloses server-side relaying.
 11. **§5.12 and ADR-0004 §h:**
-    - Server capabilities `voice.proximity`, `voice.channels` (+ `voice.broadcast`), `voice.moderate` (audited),
-      `voice.observe`.
+    - Server capabilities `voice.proximity`, `voice.channels` (+ `voice.broadcast` on `create-broadcast`),
+      `voice.long-spurt` (audited, rev 2), `voice.moderate` (audited), `voice.observe`.
     - `vn:voice/client` always available.
     - Framework voice capture uses the core consent prompt; the `microphone` resource capability is unchanged.
 12. **§5.15:** voice amplification bounds (§D5 caps).
-13. **§5.19:** libopus joins the engine watch and the patch SLA.
-14. **§6 M5 row:** "voice ADR" becomes "voice per ADR-0011: VA1-VA13 (VA4 after M4), VL1, VN1-VN4, FZ-28..30".
-15. **World config `[voice]`:** `enabled` (framework default **false**; templates true; VF4 precedent), `packet_ms`,
-    `bitrate_kbps`, `fec_loss_perc`, `max_streams`, `default_range_m`, `max_range_m`, `max_audience`, `max_spurt_s`,
-    `channel_max_listeners`, `broadcast_max_listeners`, `down_cap_kbps`, `up_cap_kbps`.
+13. **§5.19:** libopus joins the engine watch and the patch SLA; the `pure-rust` decoder joins it when it ships.
+14. **§6 M5 row:** "voice ADR" becomes "voice per ADR-0011: VA1-VA14 (VA4 after M4), VL1, VN1-VN4 with the τ sweep,
+    FZ-31..33".
+15. **World config `[voice]`:** `enabled` (framework default **false**; templates per §D13 V4; VF4 precedent; when
+    false: a startup log line "voice disabled (set [voice] enabled = true)", a `vn doctor` info finding and the client
+    message, rev 2), `packet_ms`, `bitrate_kbps`, `fec_loss_perc`, `max_streams` (1-8, checked against
+    `down_cap_kbps`), `default_range_m` (**10**), `max_range_m`, `max_audience`, `max_spurt_s` (60),
+    `max_spurt_s_hard` (600, ≤3,600), `spurt_gap_ms` (300, 250-1,000), `max_hold_s` (8), `channel_max_listeners`,
+    `broadcast_max_listeners`, `down_cap_kbps` (kbit/s; 96 = 12 KB/s), `up_cap_kbps`. All [INVENTED].
 
 ## Revision history
 - rev 1 (2026-12-01): first draft (network-architect). Open questions Q-031 to Q-035 added to `04-open-questions.md`.
+- rev 2 (2026-12-02, network-architect, wave 7 N3; still **Proposed**):
+  - Defaults from `questions/0004-voice-defaults.md`: proximity range 10 m (§D5, §D6 crowd table recomputed);
+    `max_streams` checked against `down_cap_kbps` at load (§D5); local mute frees the stream slot (`VoiceBlock` scope
+    1); 8 s hold limit for proximity streams; per-slot spurt override up to `max_spurt_s_hard` through the new
+    `voice.long-spurt` function, silence gap 300 ms and client roll-over (§D3, §D4); hold/toggle, gamepad, "effects
+    off", raw/music mode; noise suppression default gated on the Q-034 measurement; diagnostics when voice is off;
+    template presets; positional channel emitters promoted to P1 after M5.
+  - Codec and usage from `questions/0005-voice-opus-and-usage.md`: `VoiceDecoder` trait, libopus the M5 default,
+    `opus-rs` behind the eight-point gate (no switch before 2027-06) in shadow mode meanwhile (§D3); VF9 corrected
+    (CVE-2026-63633 is FreeRDP; CVE-2013-0899 added; no GitHub advisories), VF10 extended, VF11 added; set A tagged
+    against measured data; `vn-bot` talk model and τ sweep; aggregate telemetry as the replacement for set A (§D6,
+    §D10, §D12).
+  - §D8 WIT reworked for the ten fixes of ADR-0006 revision 4.2 (train version and `vn-voice` gate, `///` tags and
+    `param=`, bounds, `finite`, paged `members` and record instead of tuple, `create-broadcast`, open `rolloff`/
+    `floor`, async reads, hook registrations with `voice-dispatch`, bounded client lists and text-only labels).
+  - Fuzz targets renumbered FZ-28..FZ-30 → **FZ-31..FZ-33** to match `spec/threat-model.md` (ADR-0007 holds 28..30);
+    FZ-33 gains the differential oracle. New conformance row VA14.

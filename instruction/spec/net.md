@@ -91,6 +91,11 @@ Shared value types:
 
 ## ConsensusLog entries (`server/vn-cell-manager/src/state.rs`; not a bus type, recorded here as a durable format)
 
+- ⟨wave 7, A5; rev 4.3 §9.2 item 7⟩ Snapshot format 5 appends the open sweep leases after the journal:
+  `seq_len(≤65,536) × (cell u32, lease_epoch u32)`; formats 1-4 restore with none. Commands 25 `SweepFenced{cell,
+  lease_epoch}` (a sweep read the fenced lease's batch: kept at the store until closed) and 26 `SweepClosed{cell,
+  lease_epoch}` (the store acknowledged `SweepClosed`). At start the cm sweeps every open lease again.
+
 - Snapshot format 3 (wave 5) appends the fenced-lease journal after `clock_mark`: `seq_len(P ≤ 4096)`, then per
   partition `lease_epoch u32, next_seq u64, seq_len(≤16,384) × (seq u64, bytes ≤2048)`. Formats 1 and 2 restore with
   an empty journal.
@@ -98,6 +103,18 @@ Shared value types:
   record bytes ≤2048}` (committed only at the partition's current lease epoch), 21 `FenceTrim{partition, lease_epoch,
   drop: seq_len ≤4096 × u64}`, 22 `FenceRestore{partitions, partition, record}`; response 8 `FenceSeq(u64)`.
   Caps `[INVENTED]`: 1 MiB per partition, 128 MiB in total.
+- Fenced-lease journal records (the `record` bytes of `FenceAppend`; `vn_services::fence::JournalRecord`, tag u8
+  first): 0 `Granted{key, epoch u64, holder, active_space, ttl_ms u64, cooldown_ms u64, at_world_ms u64, call}`, 1
+  `Released{key, epoch u64, at_world_ms u64}`, 2 `Moved{key, epoch u64, to}`, ⟨wave 7, W6code-12⟩ **3
+  `Expired{key, epoch u64, at_world_ms u64}`**: the lease at `epoch` passed its deadline unrenewed; journaled like a
+  release at the first operation that touches the key (or the authority's next `tick`), so a reload replays the
+  expiry and its cooldown and never brings an expired lease back. `at_world_ms` is tick-derived world time (never
+  the wall clock), so a cooldown survives an authority failover. An older reader has no tag 3: no world is deployed,
+  the journal is re-created with the world.
+- Compaction (`FenceTrim` from the authority's `compact`): drops every record of a key that is **released or
+  expired and whose cooldown is over** (both end states alike); a key that is live, moved or still cooling down keeps
+  its records. When an append is refused for capacity, the cell manager compacts that partition once and retries
+  the append under the same partition lease epoch (a full journal is not a lost partition).
 
 ## Authority transfer (`0x10xx`, `core/vn-bus/src/msg/authority.rs`) — ADR-0003 revision 4.2 clean break
 
@@ -163,11 +180,89 @@ bytes [computed]. `CellLeaseToken` = `cell u32 ‖ lease_epoch u32` (8 B). `Sig6
 | Commit digest domain | — | `vn-bus/offer-commit/v1\0` | new |
 | Checkpoint batch schema (ADR-0008 §D4) | 1 | 2 (N-A7) | dev stores are re-created (`vn world init`); no migration |
 | `CellLeaseGrant`, partition-map lease entries | — | `+ continuity_epoch u32` | part of the schema-2 break of those control types |
+| ⟨rev 4.3⟩ `CheckpointWriteResult` 0x1302 (N-A7) | schema 1, `WriteOutcome::Applied` without payload, max 300 B | **schema 2, no version-1 reader**: `Applied{skipped BoundedVec<EntityId, 4096>}` (varint count, then u64 ids), other outcomes unchanged, max 33,100 B | a v1 body is refused with `UnsupportedVersion` |
+| ⟨rev 4.3⟩ `SweepResult` 0x1010, `SweepAck` 0x1015 (N-A4, N-A6 "Results always end") | step-5 types, no `seq` | `+ seq u32` per (cell, lease_epoch) after the `cell` token, echoed by `SweepAck` | part of the schema-2 break (`SweepResult`) and the new type (`SweepAck`); no older reader |
 | VNP `protocol_id` (client ↔ edge) | — | unchanged | the client protocol is not affected |
+| ⟨rev 4.4⟩ Receipt (bus `vn_bus::msg::Receipt`, inside `ClientBatch` `Event` items and `ServiceCall`) | no `resource`, `event_type` ≤64 B, domain `vn-bus/receipt/v1\0` | **v2**: `+ resource ResourceId` after `player`, `event_type` ≤160 B, domain **`vn-bus/receipt/v2\0`** (layout below; R0-1) | v1 signatures never verify under v2; there is no v1 reader anywhere (bus, `vn-receipt`, Node) |
+| ⟨rev 4.4⟩ Receipt envelope (`runtime/vn-receipt`, owner backends, `vn:types/core.receipt`) | version byte 1, record ≤16 KiB | **version byte 2**, record ≤ **512 B** (`MAX_RECORD`), whole envelope ≤ **1,024 B** | a version-1 envelope is `P6.malformed`; Node vectors regenerated |
+| ⟨rev 4.4⟩ `ClientBatch` 0x1201 | schema 1 | **schema 2, no version-1 reader** (carries Receipt v2) | a v1 body is refused with `UnsupportedVersion` |
+| ⟨rev 4.4⟩ `ServiceCall` 0x1401 | schema 2 (`key`, `attempt`) | **schema 3, no version-2 or version-1 reader**: Receipt v2, `attested_record` ≤512 B, `+ idem Option<IdemKey ≤64 B>` (R0-2) | a v1/v2 body is refused with `UnsupportedVersion`; the wave-5 v1 reader (`service_call_v1`) is deleted |
+| ⟨rev 4.4⟩ `ServiceReply` 0x1402 | codes 1–15 | schema 1 unchanged; **codes 16 `DUPLICATE`, 17 `IDEM_UNAVAILABLE`** added (both final) | a reader maps an unknown code to `OTHER` (15), final |
+| ⟨rev 4.4⟩ Caller side (contracts B12, `check_caller`) | `side` asserted freely by script hosts | **side bound to the sender certificate's roles** (no layout change; R0-6) | a side no role gives → `bus.assignment_denied` rule `B12` |
+| ⟨rev 4.4⟩ Bus link ALPN | `vn-bus/1` in code (N-A9) | `vn-bus/2` confirmed as a clean break with no fallback (R0-10, G1) | as the first row |
 
 Retired encodings are never reused: tags 0 (bare signed Offer) and 1 (bare decision id) of `AuthorityLink`, tag 4
 (`HolderVia`) of `AuthorityAnswer`, `InboundLink::Decision`, the body field `to: CellId` of `ForwardedOwner`,
-`ArrivalCheckpointed`, `Ghost`, `GhostDrop`.
+`ArrivalCheckpointed`, `Ghost`, `GhostDrop`. ⟨rev 4.4⟩ Also: receipt domain `vn-bus/receipt/v1\0`, receipt envelope
+version byte 1, `ServiceCall` schemas 1–2.
+
+**⟨rev 4.4⟩ Receipt v2, `ServiceCall` v3 and B12 — normative layout** (network-architect, wave 7 N3; sources that win
+if they differ: contracts revision 4.4 B1/B12/P3/P6, ADR-0004 revision 4.3 item 1, ADR-0006 revision 4.3 "Receipt
+envelope v2", `handoff/wave6/fix-plan.md` R0-1/R0-2/R0-6). Owners: G4 (`msg/common.rs` `Receipt`, `msg/service.rs`,
+`check_caller`), G1 (ALPN, frame). Every number is [INVENTED] (Q-047) unless marked [computed].
+
+```
+Receipt v2 (bus; the same field order is the envelope's `receipt`)
+  world WorldId u64 ‖ gateway NodeId u32 ‖ session SessionId u64 ‖ player PlayerId u64 ‖
+  resource ResourceId (varint ‖ ≤64 B) ‖ event_type (varint ‖ ≤160 B, schema id <ns>:<name>/<interface>.<record>) ‖
+  audience (varint ‖ ≤128 B) ‖ payload_digest [32] ‖ attest_seq u64 ‖ tick u64 ‖ exp UnixMillis u64 ‖ sig [64]
+  max 505 B [computed: 28 + 65 + 162 + 130 + 32 + 24 + 64]
+  sig = Ed25519 by the gateway's receipt key over "vn-bus/receipt/v2\0" ‖ every field above except sig, in order
+
+Envelope v2 = version u8 (= 2) ‖ Receipt v2 ‖ record (varint ‖ ≤512 B)
+  max 1,020 B [computed: 1 + 505 + 2 + 512] ≤ 1,024 B cap (unit test on the worst case)
+
+ServiceCall 0x1401 schema 3 (append-only order; no older reader)
+  call_id CallId [16] ‖ target ResourceId ‖ service ≤64 B ‖ method ≤64 B ‖ ctx CallerContext ‖
+  receipt Option<Receipt v2> ‖ attested_record Option<bytes ≤512> ‖ fence Option<FencedLease> ‖
+  args bytes ≤1 MiB ‖ key Option<bytes ≤256> ‖ attempt u32 ‖ idem Option<IdemKey = string ≤64 B>
+  cap = 1 MiB + 2,048 [INVENTED; was 1 MiB + 16,384 + 2,048 + 264]
+```
+
+- **Receipt `resource`.** The gateway fills it with the resource under which its event registry found the event (the
+  registry key), never by parsing `event_type`; a registry entry outside its resource's package is dropped at load
+  and never minted for (R0-1 (b)). Bus body check (B4, `check_client_batch`, in addition to gateway/session/world):
+  an `Event` item's receipt has `resource` = the item's `resource`, else `ClientBatch.items.receipt` mismatch. The bus
+  does not parse schema ids; `resource` = package of `event_type` (`P6.resource`) is the verifier's check.
+  `ClientItem::Event.event` keeps its 64-byte cap (the event's name within the resource, not the schema id).
+- **`attested_record` ≤512 B** = `MAX_RECORD`: the record a receipt digests is the record the envelope carries, so the
+  bus and the envelope share one bound (the old 16 KiB slot is gone; `vn idl lint` refuses `attest` events whose
+  `max-bytes` exceeds 512).
+- **`idem`.** Present only for an owner key (`opts.idem` / `vn.durableKey`) that differs from the CallId; a sender MUST
+  omit it otherwise, and a body whose `idem` is empty or equals the CallId's canonical text form is refused at decode
+  (one spelling per key). Absent → CallId semantics (in-memory outcome ≥10 min, no durable claim; unknown retry
+  `BEHIND_WATERMARK`). Present → the services node claims `(calling resource = ctx.resource, target service, idem)`
+  last, immediately before the turn (P3 order); `ctx.resource` is `None` only for a gateway-relayed client call, which
+  never carries `idem` (refused at the body check: a client cannot choose an owner key). KV and lease hosts that do
+  not implement owner keys answer an owner `idem` with `invalid-arguments` (`INVALID_ARGUMENTS` 10).
+- **New `ServiceReply` codes.** 16 `DUPLICATE`: the owner key was claimed within its horizon (`svc.idem_replay`);
+  scripts see `call-error.duplicate` (`@vn open`, appended in the 0.2.0 train). 17 `IDEM_UNAVAILABLE`: the calling
+  resource is over its claim rate (answered at once) or its table is full (`svc.idem_full`, ≤1 per resource per
+  minute); scripts see `unavailable`. Both are **final** (`code::retryable` stays `NOT_HOLDER | STALE_LEASE |
+  OVERLOADED | FAULTED`). A claimed call answered "not run" (queue deadline, partition lost) sends its release to the
+  store before the answer; a partition lost before a queued CallId call started answers `NOT_HOLDER` (retry, same
+  attempt).
+- **B12 side table** (`check_caller`, after the TD5 resource check; denial `bus.assignment_denied` rule `B12`):
+
+  | Sender certificate roles | Sides it may assert in `CallerContext.side` |
+  |---|---|
+  | `cell-worker` | `Sim` |
+  | `services` (incl. a dedicated child running a service executor) | `Service` |
+  | both `cell-worker` and `services` (cluster of one, one process) | `Sim` or `Service` |
+  | `gateway` (edge domain) | `Client` only, with a receipt (unchanged) |
+  | `plugin-host`, core roles, other edge roles | none: every `ServiceCall` is refused |
+
+  Consequence: `PluginHost` leaves `ServiceCall.from` (it only receives; no plugin → service call path exists, and
+  one would need a ruled `Plugin` side first). `callers=self-sim|self-service` and P6's service-child rule read the
+  bound side, never the asserted one. Tests: R0-6 list in `fix-plan.md`.
+- **Not a bus type yet.** The services ↔ store owner-key claim/release travels on the supervisor's idem lane
+  (`server/vn-server/src/idem_lane.rs`, cluster of one). Catalogue types `IdemClaim`/`IdemRelease` (control plane,
+  services → store, group-committed) are due with the TD5 replacement before any multi-host script role (N-A9 row
+  "owner-key claim lane").
+- **Size and rate check** [computed]: at the ≤2/s attest cap per session (contracts §5.11) and 50k players, receipts
+  add ≤2 × 505 B × 50,000 ≈ 50 MB/s on gateway → cell/services links only if every player attests at the cap; the
+  expected rate (attested events are rare: purchases, transfers) is two orders lower. N2 measures (benchmark request,
+  not an assumption).
 
 ### N-A2 Bus frame header (57 bytes, ADR-0002 §D9, contracts B7)
 
@@ -261,9 +356,18 @@ schema version; "addr" = the N-A2 rule column.
 | 0x100D | `CellFenced` | 1 | none | `cell ‖ lease_epoch ‖ named` (unchanged; receivers apply N-A6 on receipt) | as before |
 | 0x100E | `RtjReturn` | 2 | none | `fenced CellLeaseToken ‖ reports [LiveReport]`; `LiveState` = `0 Active{epoch, proof, record, lineage}` \| `1 Offering{offer, record, proof, lineage}` \| `2 AcceptedCopy(OfferCopy)` \| `3 Passed{link CommittedLink, lineage}` \| `4 Arriving{offer SignedOffer, record}` | 8 MiB |
 | 0x100F | `AuthorityEscalate` | 2 | none | `offer SignedOffer ‖ side u8` (`0 Source`, `1 Target`) | 160 |
-| 0x1010 | `SweepResult` | 2 | none | `cell CellLeaseToken ‖ actions [SweepAction]`; every action carries `was ReportedState`; `Drop` gains `cancel bool`; new `Discard{entity, attempt}` | 8 MiB |
-| 0x1015 | `SweepAck` (new) | 1 | none | `cell CellLeaseToken ‖ nacks [LiveReport]` (cell-worker → cm, control, at-most-once) | 8 MiB |
+| 0x1010 | `SweepResult` | 2 | none | `cell CellLeaseToken ‖ seq u32 (rev 4.3, per (cell, lease_epoch); N1-5) ‖ actions [SweepAction]`; every action carries `was ReportedState`; `Drop` gains `cancel bool`; new `Discard{entity, attempt}` | 8 MiB |
+| 0x1015 | `SweepAck` (new) | 1 | none | `cell CellLeaseToken ‖ seq u32 (echo of the result's) ‖ nacks [LiveReport]` (cell-worker → cm, control, at-most-once) | 8 MiB |
+| 0x1016 | `AuthorityRelay` (new, wave 7 A4; id = next free) | 1 | none | `cell CellLeaseToken (receiver) ‖ entity ‖ epoch (k) ‖ attempt u32 ‖ verdict` : `0 Have` \| `1 Refused` \| `2 Commit{commit Sig64}` \| `3 Discard` (cm → cell-worker, control, at-most-once; the relay of N-A6; the Cell acts only if it still OFFERS (Have, Refused) or is ARRIVING on (Commit, Discard) exactly that attempt) | 96 |
 | 0x1011, 0x1012, `ArrivalCheckpointed`, `Ghost`, `GhostDrop` | — | 2 | required | body field `to` removed (the header carries the receiver) | — |
+
+Implementation status (wave 7, A4-authority): 0x1010 v2 with `seq`, 0x1015, 0x1016, 0x100F v2 with `side`, `LiveState`
+tags 3 (`Passed{link CommittedLink, lineage}`) and 4 (`Arriving{offer, record, lineage}` — the implementation also
+carries the arrival's lineage) and the `ReportedState`/`SweepAction` encodings are built. 0x100C is built as an interim
+v2 (max 512): `Moved{epoch, to, link SignedOffer, commit Option<Sig64>}` (the relay passes the Commit on), `Holder`
+/`HolderVia` unchanged; the H6-4 form above (proofs in every answer) is not built yet. The per-entity proof is
+`InboundLink` with a new tag 4 `Committed(CommittedLink)` (= `Proof::Offer` with `LinkSig::Commit`; tag 1 `Offer` =
+`LinkSig::Offer`); tag 2 `Decision` is still present until H6-3 lands.
 
 `ReportedState` = `kind u8 ‖ epoch u32 ‖ attempt u32` as the Cell reported it (kind: `0 Absent`, `1 Arriving`,
 `2 Active`, `3 Offering`). `OfferCopy` gains `commit Option<Sig64>` (set once the source signed it).
@@ -363,7 +467,7 @@ frames for another lease are counters.
   acknowledged its `Drop` or was fenced; `Drop{cancel}` and an `Activate` that ends an outstanding Offer make the Cell
   send `Cancelled`.
 - **Results always end (rev 4.3, N1-5).** `SweepResult` carries `seq u32` per (cell, lease_epoch) and `SweepAck`
-  echoes it (both types are introduced by brief step 5; N-A4 lists their bodies without the field yet). The cm
+  echoes it (both types are introduced by brief step 5; N-A1 and N-A4 list the field). The cm
   re-sends a result every `report_wait` until its ack; a Cell answers a repeated `seq` with the same ack and applies
   nothing twice (it keeps the last applied `seq`). A Cell without an ack after 4 × `report_wait` is fenced into the
   sweep like a silent reporter (`repl.sweep_stalled`, warning, no security event). Re-decisions are counted per
@@ -430,7 +534,20 @@ frames for another lease are counters.
 - ⟨rev 4.3⟩ **Write answer, schema 2** (`CheckpointWriteResult` 0x1302, clean break as N-A1; no version-1 reader):
   `WriteOutcome` tag 0 `Applied{skipped BoundedVec<EntityId, 4096>}` (varint count, then u64 ids; ≤ 32,771 B),
   tags 1 `Fenced{floor}`, 2 `Invalid{reason}`, 3 `Stale{stored}`, 4 `Unavailable` unchanged. The message `max`
-  grows from 300 B to 33,100 B [computed: 300 + 32,771 + margin]. N-A1's version table does not list it yet.
+  grows from 300 B to 33,100 B [computed: 300 + 32,771 + margin]. Listed in N-A1's version table.
+- ⟨wave 7, A5⟩ **As built.** `CheckpointWriteResult` 0x1302 v2 (tag 0 `Applied{skipped}`, new tag 5 `Recovering`,
+  max `4 + 8 + 1 + 5 + 4096 × 8 + 256` = 33,042 B); `CheckpointLatest` 0x1305 **v2 breaking** `{cell, lease_epoch u32,
+  fenced bool}` (max 16): the newest committed batch at a lease ≤ `lease_epoch`; with `fenced` the store first
+  applies one replicated `Fence{cell, lease}` command — the lease is pinned (the newest batch at ≤ it is kept when a
+  later lease's write replaces it) and writes under every later lease answer `Recovering` until
+  `CheckpointOpen` names a lease above it. New, cm → store, control, Rpc, max 16: **0x1307 `CheckpointOpen{cell,
+  lease_epoch}`**, **0x1308 `SweepClosed{cell, lease_epoch}`**, both answered by **0x1309 `CheckpointControlAck{cell,
+  lease_epoch}`** (store → cm, after the replicated command applied; the cm retries until acknowledged). Deviation
+  (recorded in A5's report): a lease above no fence is open from its grant (first grant, planned migration, intact
+  resume), so the cm sends `CheckpointOpen` only with a fenced Cell's sweep result; the gate exists exactly where
+  H6-12b needs it. Store state format 3 per Cell: `gate Option<u32>`, `pinned seq ≤16 × u32`, `kept seq ≤8 ×
+  (lease u32, writer, index u64, batch)` [INVENTED caps; a write that would keep a ninth batch answers `Recovering`,
+  fail closed]; formats 1-2 restore. Commands `Fence` 6, `Open` 7, `Close` 8; response `Recovering` 8.
 - ⟨rev 4.3⟩ **Planned migration (N-A10).** A drain is settled only when no entity is OFFERING or ARRIVING **and the
   final checkpoint skipped nothing**; a final batch with skips is written again after the sweep result; if
   `drain_settle_max` passes first the drain is released as `Released` (sweep path), never as `Migrated`.
@@ -502,6 +619,17 @@ re-read against the tree for this section; brief §9.10 gives the order):
 | a sweep closes with its decision; the store may drop fenced batches then; cold start reads latest batches only | N-A6 "Settled before closed", N-A7 | `unsettled` table, `settle_open`, `SweepClosed` on settling, kept batches per (cell, lease), two ConsensusLog commands, cold start reads kept batches |
 | `SweepResult` / `SweepAck` without `seq`; no re-send, no stall fence, no re-decision cap | N-A6 "Results always end" | with brief step 5 |
 | `MAX_RESOLVED = 65,536`, evicting the lowest entity id, then walking from the creator | N-A6 walk start | configurable cap (2^20 default), oldest-first eviction, miss → claim or decision stream, before the M1 exit |
+
+⟨rev 4.4⟩ Deltas against N-A1's revision 4.4 rows, from the code on 2026-12-02 (`core/vn-bus/src/msg/{common,service,
+session,mod}.rs` read by N3; G4 is changing these files now):
+
+| Delta (code today) | Required by | Action |
+|---|---|---|
+| `Receipt` v1: no `resource`, `event_type` ≤64 B, domain `vn-bus/receipt/v1\0` | N-A1 Receipt v2 | G4 (R0-1) |
+| `ServiceCall` schema 2 with a v1 reader; `attested_record` ≤16,384 B; no `idem`; `PluginHost` in `from` | N-A1 `ServiceCall` v3 | G4 (R0-1, R0-2, R0-6) |
+| `ClientBatch` schema 1; `check_client_batch` does not compare the receipt's `resource` with the item's | N-A1 `ClientBatch` v2 | G4 (R0-1) |
+| `check_caller` lets a script host assert `Sim` or `Service` whatever its roles | N-A1 B12 | G4 (R0-6) |
+| owner-key claim lane: services ↔ store over a supervisor lane (`idem_lane.rs`), not a catalogue type | N-A1 "Not a bus type yet" | network-architect specifies `IdemClaim`/`IdemRelease` with the TD5 replacement bus type, before any multi-host script role (at the latest the M3 exit) |
 
 ### N-A10 Continuity and committed links as implemented (A2, wave 5, 2026-12-01)
 
