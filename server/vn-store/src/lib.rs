@@ -54,7 +54,7 @@ pub use vn_storage as storage;
 
 pub use partition::{
     CheckpointAck, CheckpointError, PartitionImage, RestoreError, RestorePlan, RestoreReport,
-    Store, StoreConfig, StoreCut, StoreError, StoreOptions,
+    Store, StoreConfig, StoreCut, StoreError, StoreLeaderRouter, StoreOptions,
 };
 pub use service::{CertLinks, StoreService};
 pub use storage::DataLayout;

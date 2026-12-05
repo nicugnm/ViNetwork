@@ -2930,12 +2930,17 @@ dependencies = [
  "openraft",
  "postcard",
  "proptest",
+ "rcgen",
  "redb",
+ "rustls-pki-types",
  "serde",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "vn-bus",
+ "vn-types",
 ]
 
 [[package]]

@@ -38,6 +38,7 @@
     )
 )]
 
+pub mod bus_network;
 pub mod codec;
 pub mod engine;
 pub mod envelope;
@@ -51,6 +52,7 @@ pub mod raft_log;
 pub mod raft_sm;
 pub mod redb_engine;
 
+pub use bus_network::{BusRaftClient, BusRaftNetworkFactory, RaftBusDispatcher};
 pub use engine::{Durability, Engine, EngineReleaseGuard, Order, Rows, Table, WriteBatch, WriteOp};
 pub use envelope::{RecordKind, Scope, TagKey};
 pub use error::StorageError;

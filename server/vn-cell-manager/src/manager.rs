@@ -288,6 +288,101 @@ impl CellManager {
         Self::open_engines(log, sm, tag_key, signer, options, clock).await
     }
 
+    /// Opens the cell manager over given engines using the bus-backed OpenRaft v2 transport (M3 WP-2 / M4 HA).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_engines_on_bus(
+        log_engine: Arc<dyn Engine>,
+        sm_engine: Arc<dyn Engine>,
+        tag_key: TagKey,
+        signer: DecisionSigner,
+        options: CellManagerOptions,
+        clock: Arc<dyn Clock>,
+        bus: vn_bus::Bus,
+        bootstrap_single: bool,
+    ) -> Result<Self, CmError> {
+        let mut engines = EngineReleaseGuard::default();
+        engines.track(&log_engine);
+        engines.track(&sm_engine);
+        let (tx, map_rx) = watch::channel(Arc::new(PartitionMap::default()));
+        let sm = SmStore::open(
+            sm_engine,
+            CONSENSUS_GROUP,
+            tag_key.clone(),
+            ConsensusState::with_publisher(tx),
+            options.durable,
+        )?;
+        let writer = LogWriter::spawn(log_engine, GroupCommitConfig::default());
+        let log = LogStore::<CmConfig>::with_writer(writer, CONSENSUS_GROUP, tag_key);
+        let net = crate::storage::BusRaftNetworkFactory::new(
+            bus,
+            vn_bus::msg::RaftGroupKind::ConsensusLog,
+            0,
+        );
+        let raft = Raft::new(options.raft_node, raft_config()?, net, log, sm.clone())
+            .await
+            .map_err(raft_err)?;
+        if bootstrap_single {
+            if !raft.is_initialized().await.map_err(raft_err)? {
+                let mut members = BTreeMap::new();
+                members.insert(options.raft_node, BasicNode::new("cluster"));
+                raft.initialize(members).await.map_err(raft_err)?;
+            }
+            let wait = raft.wait(Some(Duration::from_secs(10)));
+            wait.current_leader(options.raft_node, "consensus leader")
+                .await
+                .map_err(raft_err)?;
+            let last = raft.metrics().borrow_watched().last_log_index;
+            wait.applied_index_at_least(last, "consensus replay")
+                .await
+                .map_err(raft_err)?;
+        }
+        let resume = sm.read(|s| match s.world() {
+            None => Duration::ZERO,
+            Some(_) if s.clock_mark() > Tick::ZERO => s.max_logged_tick().start_offset(),
+            Some(w) => s
+                .max_logged_tick()
+                .start_offset()
+                .max(clock.wall().saturating_since(w.t0)),
+        });
+        let timeline = ClusterClock::new(Timeline::new(clock.now(), resume));
+        let committed_mark = sm.read(ConsensusState::clock_mark);
+        timeline.observe_horizon(committed_mark);
+        let cm = Self {
+            raft,
+            sm,
+            sessions: Mutex::new(NodeSessions::new(clock.now())),
+            clock,
+            signer,
+            map_rx,
+            raft_node: options.raft_node,
+            clocks: Mutex::new(ClockBook::new()),
+            timeline,
+            live_fenced: Mutex::new(BTreeMap::new()),
+            engines,
+        };
+        if bootstrap_single && cm.sm.read(ConsensusState::world).is_none() {
+            let t0 = cm.clock.wall();
+            cm.propose(CmCommand::InitWorld {
+                world: options.world,
+                t0,
+                service_partitions: options.service_partitions,
+            })
+            .await?;
+            cm.timeline.rebase(cm.clock.now(), Duration::ZERO);
+        }
+        Ok(cm)
+    }
+
+    /// Underlying OpenRaft handle for registering with [`crate::storage::RaftBusDispatcher`].
+    pub fn raft_handle(&self) -> Raft<CmConfig, SmStore<CmConfig, ConsensusState>> {
+        self.raft.clone()
+    }
+
+    /// Current ConsensusLog Raft leader, if elected.
+    pub async fn current_leader(&self) -> Option<u64> {
+        self.raft.current_leader().await
+    }
+
     /// Opens the cell manager over given engines (tests, fault injection).
     pub async fn open_engines(
         log_engine: Arc<dyn Engine>,

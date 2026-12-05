@@ -346,9 +346,115 @@ impl Partition {
         Ok(Self { id, raft, sm })
     }
 
+    /// Opens partition `id` on `writer` using the bus-backed OpenRaft v2 transport (M3 WP-2).
+    ///
+    /// When `bootstrap_single` is `true`, initializes as a one-voter group if uninitialized and waits for leadership;
+    /// when `false` (a learner/follower joining an existing 3-voter group), leaves initialization to the leader.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_on_bus(
+        id: u16,
+        replica: u64,
+        writer: LogWriter,
+        sm_engine: Arc<dyn Engine>,
+        tag_key: TagKey,
+        config: Arc<Config>,
+        bus: vn_bus::Bus,
+        bootstrap_single: bool,
+    ) -> Result<Self, StoreError> {
+        let group = PARTITION_GROUP_BASE.saturating_add(u64::from(id));
+        let log = LogStore::<StoreConfig>::with_writer(writer, group, tag_key.clone());
+        let sm = SmStore::open(
+            sm_engine,
+            group,
+            tag_key,
+            CheckpointCore::new(),
+            DurablePolicy::default(),
+        )?;
+        let raft_id = replica;
+        if raft_id == 0 {
+            return Err(StoreError::Options("the replica id must be non-zero"));
+        }
+        let net = crate::storage::BusRaftNetworkFactory::new(
+            bus,
+            vn_bus::msg::RaftGroupKind::StorePartition,
+            u32::from(id),
+        );
+        let raft = Raft::new(raft_id, config, net, log, sm.clone())
+            .await
+            .map_err(raft_err)?;
+        if bootstrap_single {
+            if !raft.is_initialized().await.map_err(raft_err)? {
+                let mut members = BTreeMap::new();
+                members.insert(raft_id, BasicNode::new("cluster"));
+                raft.initialize(members).await.map_err(raft_err)?;
+            }
+            let wait = raft.wait(Some(Duration::from_secs(10)));
+            wait.current_leader(raft_id, "store partition leader")
+                .await
+                .map_err(raft_err)?;
+            let last = raft.metrics().borrow_watched().last_log_index;
+            wait.applied_index_at_least(last, "store partition replay")
+                .await
+                .map_err(raft_err)?;
+        }
+        Ok(Self { id, raft, sm })
+    }
+
     /// The partition id.
     pub fn id(&self) -> u16 {
         self.id
+    }
+
+    /// Underlying OpenRaft handle for registering with [`crate::storage::RaftBusDispatcher`].
+    pub fn raft_handle(&self) -> Raft<StoreConfig, SmStore<StoreConfig, CheckpointCore>> {
+        self.raft.clone()
+    }
+
+    /// Current known Raft leader id, if elected.
+    pub async fn current_leader(&self) -> Option<u64> {
+        self.raft.current_leader().await
+    }
+
+    /// Current Raft term.
+    pub fn current_term(&self) -> u64 {
+        self.raft.metrics().borrow_watched().current_term
+    }
+
+    /// Adds a non-voting learner replica to this partition (M3 WP-2).
+    pub async fn add_learner(&self, node_id: u64, blocking: bool) -> Result<(), StoreError> {
+        self.raft
+            .add_learner(node_id, BasicNode::new("cluster"), blocking)
+            .await
+            .map(|_| ())
+            .map_err(raft_err)
+    }
+
+    /// Changes the partition's voter set (e.g. `{n1, n2, n3}` across distinct failure domains).
+    pub async fn change_membership(&self, voters: BTreeSet<u64>) -> Result<(), StoreError> {
+        self.raft
+            .change_membership(voters, false)
+            .await
+            .map(|_| ())
+            .map_err(raft_err)
+    }
+
+    /// Triggers leadership transfer (used during planned host drain; M3 WP-2).
+    pub async fn trigger_transfer_leader(&self) -> Result<(), StoreError> {
+        self.raft.trigger().elect(true).await.map_err(raft_err)
+    }
+
+    /// Builds a [`vn_bus::msg::StoreRedirect`] hint pointing callers to the current leader.
+    pub async fn redirect_hint(&self) -> vn_bus::msg::StoreRedirect {
+        let leader = self
+            .current_leader()
+            .await
+            .and_then(|id| u32::try_from(id).ok())
+            .map(NodeId::new);
+        vn_bus::msg::StoreRedirect {
+            partition: self.id,
+            leader,
+            term: self.current_term(),
+        }
     }
 
     /// Proposes `cmd` and returns its applied response.
@@ -373,6 +479,45 @@ impl Partition {
     /// Stops the Raft group.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
         self.raft.shutdown().await.map_err(raft_err)
+    }
+}
+
+/// Thread-safe partition leader routing table updated by [`vn_bus::msg::StoreRedirect`] hints (M3 WP-2).
+#[derive(Debug, Default, Clone)]
+pub struct StoreLeaderRouter {
+    leaders: Arc<RwLock<BTreeMap<u16, (NodeId, u64)>>>,
+}
+
+impl StoreLeaderRouter {
+    /// Creates an empty router.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies a [`vn_bus::msg::StoreRedirect`] hint if its term is at least the cached term.
+    pub fn apply_redirect(&self, hint: &vn_bus::msg::StoreRedirect) {
+        let mut g = self.leaders.write().unwrap_or_else(PoisonError::into_inner);
+        match (hint.leader, g.get(&hint.partition).copied()) {
+            (Some(leader), Some((_, cur_term))) if hint.term >= cur_term => {
+                g.insert(hint.partition, (leader, hint.term));
+            }
+            (Some(leader), None) => {
+                g.insert(hint.partition, (leader, hint.term));
+            }
+            (None, Some((_, cur_term))) if hint.term >= cur_term => {
+                g.remove(&hint.partition);
+            }
+            _ => {}
+        }
+    }
+
+    /// Known leader node for `partition`, if any.
+    pub fn leader_for(&self, partition: u16) -> Option<NodeId> {
+        self.leaders
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&partition)
+            .map(|(n, _)| *n)
     }
 }
 
