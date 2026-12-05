@@ -1,8 +1,9 @@
 # ADR-0007: Network management API
 
-- Status: **Proposed** (revision 1.1, 2026-12-02). **Acceptance (2026-12-03): blocked only on the network-architect
-  review** listed below (§D1 exposure, §D11-§D13, contract deltas 14-15); security T4 done and applied (rev 1.1),
-  runtime-architect's deltas 16-17 ruled (`../handoff/wave5/RA-rulings.md`). Date: 2026-12-01. Author: chief-architect. Reviewers: security-engineer (T4 on
+- Status: **Proposed** (revision 1.1, 2026-12-02). **Reviews complete (2026-12-05):** security T4 done and applied
+  (rev 1.1), runtime-architect's deltas 16-17 ruled (`../handoff/wave5/RA-rulings.md`), and network-architect review
+  (§D1 exposure, §D11-§D13, slice D bus types, contract deltas 14-15) **cleared** (`../handoff/wave8/N4-tla-review.md`);
+  ready for chief-architect acceptance and contract deltas 1-11. Date: 2026-12-01. Author: chief-architect. Reviewers: security-engineer (T4 on
   §D1-§D8, §D11-§D14 against `spec/threat-model.md`), network-architect (§D1 exposure, §D11-§D13 relay and gateway
   coupling, bus types), runtime-architect (§D9 IDL, §D5 capability boundary), server-engineer (§D15-§D17 fit with
   `vn-mgmt`), tooling-engineer (§D12 `vn-list`, CLI), qa-engineer (§D16).
@@ -656,11 +657,11 @@ Effort [ASSUMED]: A ≈3, B ≈2, C ≈3, D ≈6, E ≈3, F ≈1 engineer-weeks,
   LF-joined lines' fields. (3) No trust on first use of the response key: K_r is bound into the login, enrollment,
   recovery and OIDC challenges, invites carry the fingerprint, rotations are old-key-signed statements; MT-3 and the
   §D16 harness gain the first-contact case. No implementation of the rev 1 encodings exists (slice D is M5).
-- Acceptance status (2026-12-03, chief-architect; no text change): the security-engineer T4 review
-  (`handoff/wave6/R2-security-review.md`: "acceptable with W6secu-16") is done and applied in revision 1.1, and
-  runtime-architect ruled deltas 16-17 (wave 5). **Not accepted yet:** the network-architect review this ADR names
-  (§D1 placement and exposure of `front-mgmt`, §D11-§D13 relay and gateway coupling, the bus types of slice D, deltas
-  14 `Welcome` build / attack-mode allow-map / `relay:web` SNI and 15 observer sessions) has not been made. One T2
-  documents pass by network-architect clears it; on a clean review chief-architect accepts without another round and
-  applies contract deltas 1-11. No [ASSUMED] game fact is involved. Gate unchanged: accepted, and slices A and B
-  passing, before any public M3 world.
+- Network-architect review (2026-12-05, `handoff/wave8/N4-tla-review.md`): **cleared** with three non-blocking
+  implementation clarifications (no text change required to §D1–§D17): (1) `mgmt.network.allow_prefixes` tagged `mgmt`
+  is enforced at the `web` relay's TCP/SNI admission gate with its own reserved stream budget (separate from ADR-0002
+  §D10's `auth`-signed UDP game-relay allow-map) so player floods cannot starve operator access; (2) slice B adds
+  `standing` to `SessionBindResult` (`0x1102`) and one control-plane broadcast (`FaultBudgetUpdate`) to gateways in
+  `spec/net.md`; (3) slice D bus type IDs and caps for `MgmtHttpRequest`/response/SSE will be assigned in `spec/net.md`
+  ahead of slice D. Deltas 14 (`Welcome` build, `relay:web` SNI, world descriptor, reputation) and 15 (`placement.spectate`
+  observer sessions) are cleared. Ready for chief-architect acceptance and contract deltas 1-11.

@@ -591,12 +591,14 @@ frames for another lease are counters.
 
 - Batch schema 2: `entities[]{EntityId, authority_epoch, position, proof Proof, lineage Lineage, components}`,
   `offer_copies[]{offer SignedOffer, record, proof Proof, lineage, commit Option<Sig64>}`, tombstones unchanged.
-- `CheckpointLatest{cell, lease_epoch}` returns the newest committed batch **at a lease ≤ `lease_epoch`** (the fenced
-  lease's own batch, or its predecessor's when the fenced lease wrote none); the store keeps a fenced
-  lease's last batch until `SweepClosed{cell, lease_epoch}` (cm → store, new). `CheckpointWrite` under lease L is
-  refused with `WriteOutcome::Recovering` until `CheckpointOpen{cell, lease_epoch: L}` (cm → store, new; sent with
-  that Cell's sweep result; as built a lease above no fence is open from its grant: first grant, planned migration,
-  intact resume — see "As built" below). Ids 0x1307 / 0x1308, answered by 0x1309 (N-A1).
+- `CheckpointLatest{cell, lease_epoch, fenced}` (0x1305 v2, cm → store only) returns the newest committed batch **at a
+  lease ≤ `lease_epoch`** (the fenced lease's own batch, or its predecessor's when the fenced lease wrote none). With
+  `fenced = true` (ADR-0003 rev 4.4, wave 8 A7), one replicated `Fence{cell, lease_epoch}` command raises `floor[cell]`
+  to `max(floor, lease_epoch + 1)` (refusing late writes at ≤ `lease_epoch` from a live fenced holder), pins that batch
+  until `SweepClosed{cell, lease_epoch}` (0x1308, cm → store), and gates writes under later leases with
+  `WriteOutcome::Recovering` until `CheckpointOpen{cell, lease_epoch}` (0x1307, cm → store; sent with that Cell's sweep
+  result; as built a lease above no fence is open from its grant: first grant, planned migration, intact resume — see
+  "As built" below). Ids 0x1307 / 0x1308 are answered by 0x1309 `CheckpointControlAck` (N-A1).
 - ⟨rev 4.3⟩ **Kept batches.** The store keeps fenced-lease batches per (cell, lease_epoch) until that lease's
   `SweepClosed`, which the cm sends only when every entity the batch names is settled (N-A6); a Cell fenced again
   before its first decision closed keeps both batches; a successor's writes never replace them.
@@ -627,11 +629,16 @@ frames for another lease are counters.
   `CheckpointOpen` names a lease above it. New, cm → store, control, Rpc, max 16: **0x1307 `CheckpointOpen{cell,
   lease_epoch}`**, **0x1308 `SweepClosed{cell, lease_epoch}`**, both answered by **0x1309 `CheckpointControlAck{cell,
   lease_epoch}`** (store → cm, after the replicated command applied; the cm retries until acknowledged). Deviation
-  (recorded in A5's report): a lease above no fence is open from its grant (first grant, planned migration, intact
-  resume), so the cm sends `CheckpointOpen` only with a fenced Cell's sweep result; the gate exists exactly where
-  H6-12b needs it. Store state format 3 per Cell: `gate Option<u32>`, `pinned seq ≤16 × u32`, `kept seq ≤8 ×
-  (lease u32, writer, index u64, batch)` [INVENTED caps; a write that would keep a ninth batch answers `Recovering`,
-  fail closed]; formats 1-2 restore. Commands `Fence` 6, `Open` 7, `Close` 8; response `Recovering` 8.
+  (recorded in A5's report; ratified ADR-0003 rev 4.4, wave 8 A7): a lease above no fence is open from its grant
+  (first grant, planned migration, intact resume), so the cm sends `CheckpointOpen` only with a fenced Cell's sweep
+  result; the gate exists exactly where H6-12b needs it. Rev 4.4 conditions (wave 8 A7): `Fence{L}` also raises
+  `floor[cell]` to `max(floor, L + 1)` (refusing late writes at ≤ L from a live fenced holder), `grant(Recover)`
+  checks that the store acknowledged `Fence{L}` and enforces the 6 s `REASSIGN_AFTER` floor after any live-holder
+  fence (migration escalation, silent sweep reporter, stalled sweep result), and cell workers drop a Cell immediately
+  when their map mirror shows the lease ended and self-fence on a mirror gap > 4 s (`SELF_FENCE_AFTER`). Store state
+  format 3 per Cell: `gate Option<u32>`, `pinned seq ≤16 × u32`, `kept seq ≤8 × (lease u32, writer, index u64, batch)`
+  [INVENTED caps; a write that would keep a ninth batch answers `Recovering`, fail closed]; formats 1-2 restore.
+  Commands `Fence` 6, `Open` 7, `Close` 8; response `Recovering` 8.
 - ⟨rev 4.3⟩ **Planned migration (N-A10).** A drain is settled only when no entity is OFFERING or ARRIVING **and the
   final checkpoint skipped nothing**; a final batch with skips is written again after the sweep result; if
   `drain_settle_max` passes first the drain is released as `Released` (sweep path), never as `Migrated`.
@@ -748,7 +755,8 @@ session,mod}.rs` read by N3; G4 is changing these files now):
   code also promoted an arrival on its source's `CellFenced` (`Cell::source_fenced`; it announced nothing and third
   parties fetched): **rejected in revision 4.3** (N-A5 "No promotion"), the stopgap leaves with brief step 5 and
   must not be in the M1 exit run. The edge (`vn-server/src/edge/stream.rs`) verifies the Commit over
-  `OfferHeader::commit_digest`; the gateway's local shim is unchanged otherwise (NOT yet `vn_repl::AuthorityView`).
+  `OfferHeader::commit_digest` and passes `vn_repl::AuthorityChanged` / `AuthorityRecord` directly to `vn-gateway`,
+  which now runs on `vn_repl::AuthorityView` (wave 8 A7.1: single A3/H6-2/H6-3/H6-5/H6-11/QA7 implementation).
 - **Planned migration and skipped records (rev 4.3):** a drain is `Migrated` only if its final checkpoint skipped
   nothing (N-A7); otherwise it is written again after the sweep result, or released as `Released` when
   `drain_settle_max` passes.
