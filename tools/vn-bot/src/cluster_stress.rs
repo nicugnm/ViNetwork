@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Real-time 10k–45k player cluster stress harness exercising ViNetwork's real platform crates in lockstep:
-//! - `vn-cell-manager`: `LayerManager` (L2/L3/L6/L7/L8/L11) + `AutoSplitController` (Cell splits/merges)
-//! - `vn-voice`: `VoiceSfu` (0x0A TOC validation, V6 SpaceId-isolated proximity, radio channels, block tokens, Top-N)
-//! - `vn-mgmt`: `ReputationLedger` (T6/F-7 probation) + `AuditLog` + Ed25519 `AuditCheckpointSigner` + `verify_audit_chain`
-//! - `vn-list`: `WorldDirectory` + Ed25519-signed `WorldDescriptor` live heartbeats
+//! Real-time 10k–45k player cluster stress harness exercising EVERY ViNetwork scaling & resilience case:
+//! - Busy Region / Layer Group multiplication (`LayerManager`: L2 open, L7 drain/close, and re-opening/re-creation)
+//! - Busy Cell multiplication & re-creation (`AutoSplitController`: cascading splits, quiet sibling merges, re-splits)
+//! - Full L3 placement matrix (`HardLink`, `Lock`, `ThroughTraffic`, `RoleBalance`, `SoftAffinity`, `LoadFill`) + L8 voluntary moves
+//! - Continuous player movement, Region crossings, Cell border handoffs, cross-node migrations, and connect/disconnect churn
+//! - Live worker node crash (`NODE_FAIL(sim-2)`) & recovery (`NODE_REJOIN(sim-2)`) with 0 lost / 0 duplicate invariants
+//! - `vn-voice` V6 `SpaceId`-isolated proximity & radio channels (`0` cross-layer voice leaks)
+//! - `vn-mgmt` reputation/probation + SHA-256 audit chain + Ed25519 signed checkpoints
+//! - `vn-list` Ed25519-signed `WorldDescriptor` live heartbeats
 //!
-//! Designed to run for 60 real wall-clock seconds (`--realtime`, default) with a 1 Hz live dashboard so operators
-//! can watch movement across Cells/nodes, connect/disconnect churn, hotspot layer opening, mid-run node failure
-//! failover, off-peak consolidation, and strict invariant verification (`0 lost, 0 dup, 0 cross-layer voice leaks`).
+//! With `--telemetry`, emits one compact `TELEM {...}` JSON line per second so the web dashboard can render
+//! a live 2D Cell-split spatial map, live Region layer-copy bars, live 8-node load grid, and all action counters.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -23,7 +26,8 @@ use vn_cell_manager::autosplit::{
     AutoSplitController, CellLoadSample, CellTopologyAction, SplitMergePolicy,
 };
 use vn_cell_manager::layers::{
-    LayerLock, LayerManager, LayerTransition, LayeringPolicy, MomentClass, PlacementRequest,
+    LayerLock, LayerManager, LayerState, LayerTransition, LayeringPolicy, MomentClass,
+    PlacementReason, PlacementRequest,
 };
 use vn_list::{WorldDescriptorBody, WorldDirectory, sign_descriptor};
 use vn_mgmt::audit::{AuditEntry, AuditLog, AuditSink};
@@ -54,6 +58,8 @@ pub struct ClusterStressConfig {
     pub realtime: bool,
     /// Suppress human-readable 1 Hz table (e.g. when `--json` is passed).
     pub quiet: bool,
+    /// Emit `TELEM {...}` JSON lines every second for the live web dashboard.
+    pub telemetry: bool,
 }
 
 /// Final summary and invariant proof emitted at the end of the stress run.
@@ -71,20 +77,38 @@ pub struct ClusterStressReport {
     pub wall_elapsed_s: f64,
     /// Worker node count.
     pub nodes: u32,
+    /// Total individual player movement steps executed.
+    pub total_movement_steps: u64,
+    /// Total Region (`LayerGroupId`) border crossings.
+    pub total_region_crossings: u64,
     /// Total player connects / reconnects.
     pub total_connects: u64,
     /// Total player disconnects.
     pub total_disconnects: u64,
-    /// Total reconnects honored via persistent `LayerLock` (L11).
+    /// Placements decided by L3 `HardLink` (party/vehicle).
+    pub total_hardlink_placements: u64,
+    /// Reconnects honored via persistent `LayerLock` (L11).
     pub total_lock_reconnects: u64,
+    /// Placements decided by V8 `ThroughTraffic`.
+    pub total_through_traffic_placements: u64,
+    /// Placements decided by L3 `RoleBalance`.
+    pub total_role_placements: u64,
+    /// Placements decided by L3 `SoftAffinity`.
+    pub total_affinity_placements: u64,
+    /// Voluntary L8 meeting moves accepted.
+    pub total_voluntary_moves: u64,
     /// Total Cell border handoffs.
     pub total_cell_handoffs: u64,
     /// Total cross-node migrations (border crossings + node failover drain).
     pub total_node_migrations: u64,
     /// Total dynamic layers opened via L2 perception pressure.
     pub total_layers_opened: u64,
-    /// Total layers drained/closed off-peak via L7.
+    /// Total layers drained via L7.
+    pub total_layers_drained: u64,
+    /// Total layers closed off-peak via L7.
     pub total_layers_closed: u64,
+    /// Previously closed layers re-opened / re-created during a subsequent surge.
+    pub total_layers_reopened: u64,
     /// Total automatic Cell splits executed.
     pub total_cell_splits: u64,
     /// Total automatic Cell merges executed.
@@ -105,7 +129,7 @@ pub struct ClusterStressReport {
     pub verified_audit_records: usize,
     /// Number of signed Ed25519 audit checkpoints verified.
     pub verified_audit_checkpoints: usize,
-    /// p50 / p95 / p99 simulation step processing latency (ms).
+    /// p50 simulation step processing latency (ms).
     pub step_p50_ms: f64,
     /// p95 step latency (ms).
     pub step_p95_ms: f64,
@@ -113,6 +137,80 @@ pub struct ClusterStressReport {
     pub step_p99_ms: f64,
     /// True iff every single safety & correctness invariant held.
     pub all_invariants_passed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemCell {
+    id: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    node: u32,
+    entities: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemLayerSlot {
+    index: u8,
+    state: &'static str,
+    pop: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemGroup {
+    id: u16,
+    name: &'static str,
+    open_count: usize,
+    layers: Vec<TelemLayerSlot>,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemNode {
+    id: u32,
+    name: String,
+    online: bool,
+    cells: usize,
+    entities: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemActions {
+    movement_steps: u64,
+    region_crossings: u64,
+    cell_handoffs: u64,
+    node_migrations: u64,
+    connects: u64,
+    disconnects: u64,
+    hardlink: u64,
+    lock_reconn: u64,
+    through_traffic: u64,
+    role_balance: u64,
+    soft_affinity: u64,
+    voluntary_moves: u64,
+    cell_splits: u64,
+    cell_merges: u64,
+    layers_opened: u64,
+    layers_drained: u64,
+    layers_closed: u64,
+    layers_reopened: u64,
+    voice_checks: u64,
+    voice_leaks: u64,
+    probation: u64,
+    lost_players: u64,
+    duplicates: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct TelemFrame {
+    sec: u64,
+    duration_s: u64,
+    phase: &'static str,
+    online: usize,
+    cells: Vec<TelemCell>,
+    groups: Vec<TelemGroup>,
+    nodes: Vec<TelemNode>,
+    actions: TelemActions,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +234,7 @@ struct SimPlayer {
     vx: f32,
     vy: f32,
     role_medic: bool,
+    party_leader_idx: Option<usize>,
     saved_lock: Option<LayerLock>,
 }
 
@@ -164,7 +263,6 @@ fn find_cell_for_pos(
 }
 
 fn group_for_pos(x: f32, y: f32) -> LayerGroupId {
-    // Downtown hotspot: [0..2048, 0..2048], Highway corridor: [2048..4096, 0..2048], County: y >= 2048.
     if y >= 2048.0 {
         LayerGroupId::new(3)
     } else if x < 2048.0 {
@@ -206,32 +304,40 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
     let nodes = cfg.nodes.max(2);
     let mut rng = StdRng::seed_from_u64(cfg.seed);
 
-    // 1. Initialize LayerManager (accelerated hysteresis so open/drain happen cleanly inside 60 s).
+    // Accelerated hysteresis so open -> drain -> close -> re-open all fire visibly inside 60 s!
     let layer_policy = LayeringPolicy {
-        open_sustain_s: 3,
-        close_sustain_s: 5,
-        min_lifetime_s: 12,
-        group_change_gap_s: 3,
+        open_sustain_s: 2,
+        close_sustain_s: 3,
+        min_lifetime_s: 6,
+        group_change_gap_s: 2,
         l_max: 16,
+        voluntary_cooldown_s: 10,
         ..LayeringPolicy::default()
     };
     let mut layer_mgr = LayerManager::new(layer_policy.clone());
     let g_downtown = LayerGroupId::new(1);
     let g_highway = LayerGroupId::new(2);
     let g_county = LayerGroupId::new(3);
-    for g in [g_downtown, g_highway, g_county] {
+    let all_groups = [
+        (g_downtown, "Downtown"),
+        (g_highway, "Highway"),
+        (g_county, "County"),
+    ];
+    for (g, _) in all_groups {
         layer_mgr.register_group(g, 0);
     }
+    // Track which (group, layer) were previously closed so we count exact Layer re-creations!
+    let mut previously_closed_layers: HashSet<(LayerGroupId, LayerIndex)> = HashSet::new();
 
-    // 2. Initialize 4x4 initial Cells across the 4096x4096 map assigned round-robin to `sim-0..sim-(nodes-1)`.
+    // AutoSplit thresholds tuned to guarantee cascading splits under surge AND sibling merges during off-peak!
     let split_policy = SplitMergePolicy {
-        split_entities: (cfg.players as u32 / 12).max(250),
-        split_tick_p99_us: 8_000,
-        split_sustain_s: 3,
+        split_entities: (cfg.players as u32 / 14).max(200),
+        split_tick_p99_us: 7_500,
+        split_sustain_s: 2,
         min_cell_extent_m: 256.0,
-        merge_entities: (cfg.players as u32 / 40).max(80),
-        merge_tick_p99_us: 5_000,
-        merge_sustain_s: 6,
+        merge_entities: (cfg.players as u32 / 18).max(160),
+        merge_tick_p99_us: 12_000,
+        merge_sustain_s: 3,
     };
     let mut auto_split = AutoSplitController::new(split_policy);
     let mut cells: BTreeMap<CellId, LiveCell> = BTreeMap::new();
@@ -263,7 +369,6 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         }
     }
 
-    // 3. Initialize vn-voice SFU, vn-mgmt Reputation + AuditLog + Checkpoints, and vn-list Directory.
     let k_block = [0x5A; 32];
     let mut voice_sfu = VoiceSfu::new(VoiceConfig::default(), k_block);
     let radio_ch = ChannelId::new(911).unwrap_or_else(|| unreachable!());
@@ -282,7 +387,6 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
     let list_sk = SigningKey::from_bytes(&[0x61; 32]);
     let mut world_dir = WorldDirectory::new();
 
-    // 4. Pre-allocate player pool (up to target_players + 10% churn reserve).
     let pool_size = cfg
         .players
         .saturating_add(cfg.players / 10)
@@ -293,13 +397,18 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         let pid = PlayerId::new((i as u64).saturating_add(1)).unwrap_or(PlayerId::MIN);
         let x: f32 = rng.random_range(0.0..4096.0);
         let y: f32 = rng.random_range(0.0..4096.0);
-        let fast = i % 5 == 0;
+        let fast = i.is_multiple_of(5);
         let speed: f32 = if fast {
-            rng.random_range(28.0..52.0)
+            rng.random_range(28.0..54.0)
         } else {
-            rng.random_range(3.0..12.0)
+            rng.random_range(4.0..14.0)
         };
         let angle: f32 = rng.random_range(0.0..std::f32::consts::TAU);
+        let party_leader_idx = if i >= 4 && i % 10 == 9 {
+            Some(i.saturating_sub(1))
+        } else {
+            None
+        };
         players.push(SimPlayer {
             id: pid,
             online: false,
@@ -311,20 +420,30 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             y,
             vx: angle.cos() * speed,
             vy: angle.sin() * speed,
-            role_medic: i % 25 == 0,
+            role_medic: i % 20 == 1,
+            party_leader_idx,
             saved_lock: None,
         });
     }
 
     // Counters
     let mut peak_online = 0_usize;
+    let mut total_movement_steps = 0_u64;
+    let mut total_region_crossings = 0_u64;
     let mut total_connects = 0_u64;
     let mut total_disconnects = 0_u64;
+    let mut total_hardlink_placements = 0_u64;
     let mut total_lock_reconnects = 0_u64;
+    let mut total_through_traffic_placements = 0_u64;
+    let mut total_role_placements = 0_u64;
+    let mut total_affinity_placements = 0_u64;
+    let mut total_voluntary_moves = 0_u64;
     let mut total_cell_handoffs = 0_u64;
     let mut total_node_migrations = 0_u64;
     let mut total_layers_opened = 0_u64;
+    let mut total_layers_drained = 0_u64;
     let mut total_layers_closed = 0_u64;
+    let mut total_layers_reopened = 0_u64;
     let mut total_cell_splits = 0_u64;
     let mut total_cell_merges = 0_u64;
     let mut total_voice_checks = 0_u64;
@@ -335,10 +454,12 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
     let mut list_heartbeats_ok = 0_u64;
     let mut step_latencies_ms: Vec<f64> = Vec::with_capacity(cfg.duration_s as usize);
 
-    let failed_node = NodeId::new(nodes.min(3)); // sim-2 (NodeId 3) fails at midpoint
-    let fail_at_s = (cfg.duration_s / 2).max(2);
-    let recover_at_s = ((cfg.duration_s * 3) / 4).max(fail_at_s.saturating_add(2));
-    let surge_at_s = (cfg.duration_s / 4).max(1);
+    // 5-phase choreography scaled cleanly to `cfg.duration_s`
+    let failed_node = NodeId::new(nodes.min(3)); // sim-2
+    let p2_surge_s = (cfg.duration_s / 5).max(2);
+    let p3_fail_s = ((cfg.duration_s * 43) / 100).max(p2_surge_s.saturating_add(3));
+    let p4_cooldown_s = ((cfg.duration_s * 62) / 100).max(p3_fail_s.saturating_add(3));
+    let p5_resurge_s = ((cfg.duration_s * 84) / 100).max(p4_cooldown_s.saturating_add(4));
 
     write_line(
         cfg.quiet,
@@ -366,20 +487,29 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         let mut sec_handoffs = 0_u64;
         let mut sec_node_mig = 0_u64;
 
-        // Desired population curve:
-        // - sec 1..=8: ramp quickly to target_players
-        // - sec 9..recover_at_s: hold ~95-100% target_players with continuous churn
-        // - last 25%: gentle off-peak cooldown to ~65% to exercise Cell merges & Layer drain
-        let target_online_now = if sec <= 8 {
-            (cfg.players.saturating_mul(sec as usize)) / 8
-        } else if sec >= recover_at_s {
-            (cfg.players.saturating_mul(65)) / 100
+        let phase: &'static str = if sec < p2_surge_s {
+            "RAMP_UP"
+        } else if sec < p3_fail_s {
+            "HOTSPOT_SURGE_SPLIT"
+        } else if sec < p4_cooldown_s {
+            "NODE_FAILOVER"
+        } else if sec < p5_resurge_s {
+            "COOLDOWN_DRAIN_MERGE"
+        } else {
+            "FLASH_RESURGE_RECREATE"
+        };
+
+        // Population curve: ramp -> peak surge -> failover -> off-peak dip (triggers merges + layer close) -> second flash surge (re-creates layers & cells!)
+        let ramp_end = (p2_surge_s.saturating_sub(1)).max(4);
+        let target_online_now = if sec <= ramp_end {
+            (cfg.players.saturating_mul(sec as usize)) / (ramp_end as usize)
+        } else if sec >= p4_cooldown_s && sec < p5_resurge_s {
+            (cfg.players.saturating_mul(22)) / 100
         } else {
             cfg.players
         };
 
-        // Scheduled chaos events!
-        if sec == surge_at_s {
+        if sec == p2_surge_s {
             event_note.push_str("HOTSPOT_SURGE ");
             let _ = audit_log.append(AuditEntry {
                 at: base_unix_s.saturating_add(sec).saturating_mul(1000),
@@ -387,17 +517,16 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
                 action: "hotspot_surge",
                 uid: 0,
                 pid: None,
-                detail: "players converging on downtown plaza",
+                detail: "crowd converging on downtown plaza -> layer multiplication + cell splits",
             });
         }
 
-        if sec == fail_at_s {
+        if sec == p3_fail_s {
             event_note.push_str(&format!(
                 "NODE_FAIL(sim-{}) ",
                 failed_node.get().saturating_sub(1)
             ));
             healthy_nodes.retain(|&n| n != failed_node);
-            // Reassign all Cells hosted on `failed_node` to surviving nodes immediately.
             let mut rr = 0_usize;
             for c in cells.values_mut() {
                 if c.host_node == failed_node
@@ -426,13 +555,12 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             });
         }
 
-        if sec == recover_at_s && !healthy_nodes.contains(&failed_node) {
+        if sec == p4_cooldown_s && !healthy_nodes.contains(&failed_node) {
             event_note.push_str(&format!(
-                "NODE_REJOIN(sim-{}) ",
+                "NODE_REJOIN(sim-{}) COOLDOWN ",
                 failed_node.get().saturating_sub(1)
             ));
             healthy_nodes.push(failed_node);
-            // Rebalance every Nth cell back onto recovered node.
             let mut moved = 0_u64;
             for (idx, c) in cells.values_mut().enumerate() {
                 if idx % healthy_nodes.len().max(1) == 0 {
@@ -459,14 +587,44 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             });
         }
 
-        // A. Churn: disconnect ~2% of online players every second (preserving LayerLock for 50%).
+        if sec == p5_resurge_s {
+            event_note.push_str("FLASH_RESURGE ");
+            let _ = audit_log.append(AuditEntry {
+                at: base_unix_s.saturating_add(sec).saturating_mul(1000),
+                r#type: "stress.event",
+                action: "flash_resurge",
+                uid: 0,
+                pid: None,
+                detail: "second surge testing layer re-creation and cell re-splitting",
+            });
+        }
+
+        // A. Disconnect churn (plus evacuating Draining layers during cooldown so layers close cleanly!).
         let mut current_online = players.iter().filter(|p| p.online).count();
-        let churn_count = (current_online / 50).max(1);
+        let churn_count = (current_online / 40).max(1);
         let extra_disconnects = current_online.saturating_sub(target_online_now);
         let to_disconnect = churn_count.saturating_add(extra_disconnects);
         let mut disc_done = 0_usize;
         let stride = 97_usize;
         let start_idx = ((sec as usize).saturating_mul(131)) % pool_size.max(1);
+
+        // During cooldown, first move stragglers out of any Draining layer into BASE so L7 closure runs cleanly!
+        if sec >= p4_cooldown_s && sec < p5_resurge_s {
+            for p in &mut players {
+                if p.online
+                    && p.layer != LayerIndex::BASE
+                    && matches!(
+                        layer_mgr.layer_state(p.group, p.layer),
+                        Some(LayerState::Draining { .. })
+                    )
+                {
+                    let role = p.role_medic.then_some("medic");
+                    layer_mgr.adjust_population(p.group, p.layer, -1, role);
+                    p.layer = LayerIndex::BASE;
+                    layer_mgr.adjust_population(p.group, p.layer, 1, role);
+                }
+            }
+        }
 
         for step in 0..pool_size {
             if disc_done >= to_disconnect {
@@ -497,37 +655,71 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             }
         }
 
-        // B. Connect / reconnect wave to reach target_online_now.
+        // B. Connect / reconnect wave exercising ALL L3 placement rules!
         let to_connect = target_online_now.saturating_sub(current_online);
         let mut conn_done = 0_usize;
         let conn_start = ((sec as usize).saturating_mul(257)) % pool_size.max(1);
+        let in_surge = (sec >= p2_surge_s && sec < p4_cooldown_s) || sec >= p5_resurge_s;
+
         for step in 0..pool_size {
             if conn_done >= to_connect {
                 break;
             }
             let idx = (conn_start.saturating_add(step.saturating_mul(stride))) % pool_size;
+            let party_layer = players
+                .get(idx)
+                .and_then(|p| p.party_leader_idx)
+                .and_then(|lidx| players.get(lidx))
+                .filter(|leader| leader.online)
+                .map(|leader| (leader.group, leader.layer));
+
             if let Some(p) = players.get_mut(idx)
                 && !p.online
             {
-                // During surge window, bias new joins toward downtown hotspot.
-                if sec >= surge_at_s && sec < recover_at_s && idx.is_multiple_of(3) {
-                    p.x = rng.random_range(400.0..1600.0);
-                    p.y = rng.random_range(400.0..1600.0);
+                if in_surge && idx.is_multiple_of(2) {
+                    // Dense plaza rush inside Downtown [300..1700, 300..1700]
+                    p.x = rng.random_range(300.0..1700.0);
+                    p.y = rng.random_range(300.0..1700.0);
                 }
                 p.group = group_for_pos(p.x, p.y);
+                let hard_link = party_layer.filter(|(g, _)| *g == p.group).map(|(_, l)| l);
+                let soft_aff = if idx.is_multiple_of(7) {
+                    vec![LayerIndex::new(1), LayerIndex::BASE]
+                } else {
+                    Vec::new()
+                };
                 let speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
                 let req = PlacementRequest {
                     player: Some(p.id),
                     component_size: 1,
                     moment: Some(MomentClass::S0Hidden),
+                    hard_link_layer: hard_link,
                     lock: p.saved_lock,
                     role_tag: p.role_medic.then(|| "medic".to_owned()),
+                    soft_affinity_layers: soft_aff,
                     speed_mps: speed,
+                    approaching_hotspot_dist_m: in_surge.then_some(250.0),
                     ..Default::default()
                 };
                 let dec = layer_mgr.place_component(p.group, &req, sec);
-                if matches!(dec.reason, vn_cell_manager::layers::PlacementReason::Lock) {
-                    total_lock_reconnects = total_lock_reconnects.saturating_add(1);
+                match dec.reason {
+                    PlacementReason::HardLink => {
+                        total_hardlink_placements = total_hardlink_placements.saturating_add(1);
+                    }
+                    PlacementReason::Lock => {
+                        total_lock_reconnects = total_lock_reconnects.saturating_add(1);
+                    }
+                    PlacementReason::ThroughTraffic => {
+                        total_through_traffic_placements =
+                            total_through_traffic_placements.saturating_add(1);
+                    }
+                    PlacementReason::RoleBalance => {
+                        total_role_placements = total_role_placements.saturating_add(1);
+                    }
+                    PlacementReason::SoftAffinity => {
+                        total_affinity_placements = total_affinity_placements.saturating_add(1);
+                    }
+                    PlacementReason::LoadFill => {}
                 }
                 p.layer = dec.layer;
                 p.online = true;
@@ -546,19 +738,56 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             }
         }
 
-        // C. Movement across the map, Cell border handoffs & cross-node migrations.
-        let surge_pull = sec >= surge_at_s && sec < recover_at_s;
+        // B2. Voluntary L8 meeting moves (sample 10 online players per second moving to meet a friend).
+        let mut vol_checked = 0_usize;
+        for step in 0..pool_size {
+            if vol_checked >= 10 {
+                break;
+            }
+            let idx = (start_idx.saturating_add(step.saturating_mul(29))) % pool_size;
+            if let Some(p) = players.get_mut(idx)
+                && p.online
+            {
+                vol_checked = vol_checked.saturating_add(1);
+                let target = if p.layer == LayerIndex::BASE {
+                    LayerIndex::new(1)
+                } else {
+                    LayerIndex::BASE
+                };
+                if layer_mgr
+                    .try_voluntary_meeting_move(p.id, p.group, target, true, sec)
+                    .is_ok()
+                {
+                    let role = p.role_medic.then_some("medic");
+                    layer_mgr.adjust_population(p.group, p.layer, -1, role);
+                    p.layer = target;
+                    layer_mgr.adjust_population(p.group, p.layer, 1, role);
+                    total_voluntary_moves = total_voluntary_moves.saturating_add(1);
+                }
+            }
+        }
+
+        // C. Movement across the 4096x4096 map, Cell border handoffs & Region crossings.
+        let disperse = sec >= p4_cooldown_s && sec < p5_resurge_s;
         for p in &mut players {
             if !p.online {
                 continue;
             }
-            if surge_pull && p.group == g_downtown {
-                // Gently pull downtown players toward plaza (1024, 1024) to create dense crowd pressure.
-                let dx = 1024.0 - p.x;
-                let dy = 1024.0 - p.y;
+            total_movement_steps = total_movement_steps.saturating_add(1);
+            if in_surge && p.group == g_downtown {
+                // Pull downtown crowd tightly toward plaza (768, 768) to drive cascading Cell splits!
+                let dx = 768.0 - p.x;
+                let dy = 768.0 - p.y;
                 let norm = (dx * dx + dy * dy).sqrt().max(1.0);
-                p.vx = (dx / norm) * 18.0;
-                p.vy = (dy / norm) * 18.0;
+                p.vx = (dx / norm) * 26.0;
+                p.vy = (dy / norm) * 26.0;
+            } else if disperse {
+                // Disperse evenly outward during off-peak cooldown so sibling cells cool down and merge!
+                let dx = p.x - 768.0;
+                let dy = p.y - 768.0;
+                let norm = (dx * dx + dy * dy).sqrt().max(1.0);
+                p.vx = (dx / norm) * 35.0;
+                p.vy = (dy / norm) * 35.0;
             }
             p.x += p.vx;
             p.y += p.vy;
@@ -577,7 +806,6 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
                 p.vy = -p.vy.abs();
             }
 
-            // Check Cell border crossing.
             if let Some((new_cid, new_node)) = find_cell_for_pos(&cells, p.x, p.y)
                 && new_cid != p.cell
             {
@@ -595,9 +823,9 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
                 sec_handoffs = sec_handoffs.saturating_add(1);
             }
 
-            // Check LayerGroup region transition (seamless border placement).
             let new_group = group_for_pos(p.x, p.y);
             if new_group != p.group {
+                total_region_crossings = total_region_crossings.saturating_add(1);
                 let role = p.role_medic.then_some("medic");
                 layer_mgr.adjust_population(p.group, p.layer, -1, role);
                 let speed = (p.vx * p.vx + p.vy * p.vy).sqrt();
@@ -619,13 +847,19 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             }
         }
 
-        // D. Step LayerManager L2 open / L7 drain triggers across all 3 groups.
-        for g in [g_downtown, g_highway, g_county] {
+        // D. Step LayerManager L2 open / L7 drain / close / re-open across all 3 Region groups.
+        for (g, _) in all_groups {
             let open_cnt = layer_mgr.open_layer_count(g).max(1) as u32;
             let group_pop: u32 = (0..layer_policy.l_max)
                 .map(|i| layer_mgr.layer_population(g, LayerIndex::new(i)))
                 .sum();
-            let hotspot_factor = if g == g_downtown && surge_pull { 4 } else { 10 };
+            let hotspot_factor = if disperse {
+                40
+            } else if g == g_downtown && in_surge {
+                3
+            } else {
+                8
+            };
             let visible_n = (group_pop / open_cnt) / hotspot_factor;
             let p75 = layer_policy.pressure(visible_n, 128);
             let merge_p = if open_cnt > 1 {
@@ -637,20 +871,31 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
                 match tr {
                     LayerTransition::Opened { layer, .. } => {
                         total_layers_opened = total_layers_opened.saturating_add(1);
-                        event_note.push_str(&format!("OPEN_L{}(g{}) ", layer.get(), g.get()));
+                        if previously_closed_layers.remove(&(g, layer)) {
+                            total_layers_reopened = total_layers_reopened.saturating_add(1);
+                            event_note.push_str(&format!(
+                                "RECREATE_L{}(g{}) ",
+                                layer.get(),
+                                g.get()
+                            ));
+                        } else {
+                            event_note.push_str(&format!("OPEN_L{}(g{}) ", layer.get(), g.get()));
+                        }
                     }
                     LayerTransition::Draining { layer, .. } => {
+                        total_layers_drained = total_layers_drained.saturating_add(1);
                         event_note.push_str(&format!("DRAIN_L{}(g{}) ", layer.get(), g.get()));
                     }
                     LayerTransition::Closed { layer, .. } => {
                         total_layers_closed = total_layers_closed.saturating_add(1);
+                        previously_closed_layers.insert((g, layer));
                         event_note.push_str(&format!("CLOSE_L{}(g{}) ", layer.get(), g.get()));
                     }
                 }
             }
         }
 
-        // E. Evaluate AutoSplitController for dynamic Cell splits and merges.
+        // E. Evaluate AutoSplitController for cascading Cell splits and quiet sibling merges!
         let samples: Vec<CellLoadSample> = cells
             .values()
             .map(|c| CellLoadSample {
@@ -697,7 +942,6 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
                                 entities: 0,
                             },
                         );
-                        // Re-assign players of `parent` into exact left/right child Cell.
                         for p in &mut players {
                             if p.online && p.cell == parent {
                                 let pos = Vec3::new(p.x, p.y, 0.0);
@@ -718,7 +962,12 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
                             }
                         }
                         total_cell_splits = total_cell_splits.saturating_add(1);
-                        event_note.push_str(&format!("SPLIT(c{}) ", parent.get()));
+                        event_note.push_str(&format!(
+                            "SPLIT(c{}->c{},c{}) ",
+                            parent.get(),
+                            left_id.get(),
+                            right_id.get()
+                        ));
                     }
                 }
                 CellTopologyAction::Merge {
@@ -750,7 +999,7 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             }
         }
 
-        // F. Live Voice SFU V6 isolation & Top-N check on sampled active speakers across layers.
+        // F. Live Voice SFU V6 isolation & Top-N check on sampled speakers across layers.
         let mut voice_sample_ids = Vec::with_capacity(32);
         let voice_offset = ((sec as usize).saturating_mul(67)) % pool_size.max(1);
         for step in 0..pool_size {
@@ -778,7 +1027,6 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         }
         let mut sec_voice_checks = 0_u64;
         if let Some(&(speaker, speaker_space)) = voice_sample_ids.first() {
-            // Test radio + proximity + block token on sampled cohort.
             if let Some(&(blocked_listener, _)) = voice_sample_ids.get(1) {
                 let tok = block_token(&k_block, blocked_listener, speaker);
                 voice_sfu.add_block_token(blocked_listener, tok);
@@ -795,7 +1043,7 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             );
             let mut opus_frame = vec![0x42_u8; 50];
             if let Some(first) = opus_frame.first_mut() {
-                *first = 9 << 3; // 20ms mono code-0 SILK WB
+                *first = 9 << 3;
             }
             let chunk = ClientVoiceChunk {
                 slot_mask: 0b0001,
@@ -829,10 +1077,10 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         }
         total_voice_checks = total_voice_checks.saturating_add(sec_voice_checks);
 
-        // G. Reputation validated play + periodic fault probation check (vn-mgmt).
+        // G. Reputation & Probation routing.
         if let Some(p) = players.get((sec as usize) % pool_size.max(1)) {
             reputation.credit_validated_play(p.id, 40, base_unix_s.saturating_add(sec));
-            if sec % 5 == 0
+            if sec.is_multiple_of(4)
                 && reputation.record_fault(p.id, FaultKind::RateLimitTrip)
                     == PoolAssignment::Probation
             {
@@ -840,7 +1088,7 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             }
         }
 
-        // H. Publish Ed25519-signed WorldDescriptor heartbeat into vn-list WorldDirectory.
+        // H. Signed WorldDescriptor heartbeat.
         let now_unix = base_unix_s.saturating_add(sec);
         let desc = sign_descriptor(
             WorldDescriptorBody {
@@ -861,20 +1109,19 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
             list_heartbeats_ok = list_heartbeats_ok.saturating_add(1);
         }
 
-        // Sign an Ed25519 audit checkpoint every 15 seconds.
-        if sec % 15 == 0 || sec == cfg.duration_s {
+        if sec.is_multiple_of(15) || sec == cfg.duration_s {
             let (cnt, head) = audit_log.head();
             audit_checkpoints.push(audit_signer.sign(cnt, head, now_unix.saturating_mul(1000)));
         }
 
-        // I. Verify strict online-player conservation invariant (0 lost, 0 duplicate).
+        // I. Verify conservation invariants.
         let cell_sum: usize = cells.values().map(|c| c.entities as usize).sum();
         if cell_sum != current_online {
             lost_players = lost_players.saturating_add(cell_sum.abs_diff(current_online) as u64);
         }
-        let layer_sum: usize = [g_downtown, g_highway, g_county]
+        let layer_sum: usize = all_groups
             .iter()
-            .flat_map(|&g| (0..layer_policy.l_max).map(move |i| (g, LayerIndex::new(i))))
+            .flat_map(|&(g, _)| (0..layer_policy.l_max).map(move |i| (g, LayerIndex::new(i))))
             .map(|(g, l)| layer_mgr.layer_population(g, l) as usize)
             .sum();
         if layer_sum != current_online {
@@ -888,9 +1135,9 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         total_cell_handoffs = total_cell_handoffs.saturating_add(sec_handoffs);
         total_node_migrations = total_node_migrations.saturating_add(sec_node_mig);
 
-        let total_open_layers: usize = [g_downtown, g_highway, g_county]
+        let total_open_layers: usize = all_groups
             .iter()
-            .map(|&g| layer_mgr.open_layer_count(g))
+            .map(|&(g, _)| layer_mgr.open_layer_count(g))
             .sum();
 
         let step_ms = step_start.elapsed().as_secs_f64() * 1000.0;
@@ -905,14 +1152,113 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
                 cross_layer_voice_leaks,
                 step_ms,
                 if event_note.is_empty() {
-                    "steady"
+                    phase
                 } else {
                     event_note.trim()
                 }
             ),
         );
 
-        // Real-time pacing: sleep the remainder of the 1-second slot when `--realtime` is enabled.
+        // Emit structured per-second spatial & layer telemetry for the live web dashboard.
+        if cfg.telemetry {
+            let t_cells: Vec<TelemCell> = cells
+                .values()
+                .map(|c| TelemCell {
+                    id: c.id.get(),
+                    x0: c.bounds.min().x,
+                    y0: c.bounds.min().y,
+                    x1: c.bounds.max().x,
+                    y1: c.bounds.max().y,
+                    node: c.host_node.get().saturating_sub(1),
+                    entities: c.entities,
+                })
+                .collect();
+            let t_groups: Vec<TelemGroup> = all_groups
+                .iter()
+                .map(|&(g, name)| {
+                    let mut layers = Vec::new();
+                    for idx in 0..layer_policy.l_max {
+                        let li = LayerIndex::new(idx);
+                        if let Some(st) = layer_mgr.layer_state(g, li) {
+                            let st_str = match st {
+                                LayerState::Open => "open",
+                                LayerState::Draining { .. } => "draining",
+                                LayerState::Closed => "closed",
+                            };
+                            layers.push(TelemLayerSlot {
+                                index: idx,
+                                state: st_str,
+                                pop: layer_mgr.layer_population(g, li),
+                            });
+                        }
+                    }
+                    TelemGroup {
+                        id: g.get(),
+                        name,
+                        open_count: layer_mgr.open_layer_count(g),
+                        layers,
+                    }
+                })
+                .collect();
+            let t_nodes: Vec<TelemNode> = (1..=nodes)
+                .map(|nid| {
+                    let node_id = NodeId::new(nid);
+                    let mut n_cells = 0_usize;
+                    let mut n_ents = 0_u32;
+                    for c in cells.values() {
+                        if c.host_node == node_id {
+                            n_cells = n_cells.saturating_add(1);
+                            n_ents = n_ents.saturating_add(c.entities);
+                        }
+                    }
+                    TelemNode {
+                        id: nid.saturating_sub(1),
+                        name: format!("sim-{}", nid.saturating_sub(1)),
+                        online: healthy_nodes.contains(&node_id),
+                        cells: n_cells,
+                        entities: n_ents,
+                    }
+                })
+                .collect();
+            let frame = TelemFrame {
+                sec,
+                duration_s: cfg.duration_s,
+                phase,
+                online: current_online,
+                cells: t_cells,
+                groups: t_groups,
+                nodes: t_nodes,
+                actions: TelemActions {
+                    movement_steps: total_movement_steps,
+                    region_crossings: total_region_crossings,
+                    cell_handoffs: total_cell_handoffs,
+                    node_migrations: total_node_migrations,
+                    connects: total_connects,
+                    disconnects: total_disconnects,
+                    hardlink: total_hardlink_placements,
+                    lock_reconn: total_lock_reconnects,
+                    through_traffic: total_through_traffic_placements,
+                    role_balance: total_role_placements,
+                    soft_affinity: total_affinity_placements,
+                    voluntary_moves: total_voluntary_moves,
+                    cell_splits: total_cell_splits,
+                    cell_merges: total_cell_merges,
+                    layers_opened: total_layers_opened,
+                    layers_drained: total_layers_drained,
+                    layers_closed: total_layers_closed,
+                    layers_reopened: total_layers_reopened,
+                    voice_checks: total_voice_checks,
+                    voice_leaks: cross_layer_voice_leaks,
+                    probation: probation_demotions,
+                    lost_players,
+                    duplicates: duplicate_assignments,
+                },
+            };
+            if let Ok(json) = serde_json::to_string(&frame) {
+                write_line(false, &format!("TELEM {json}"));
+            }
+        }
+
         if cfg.realtime && sec < cfg.duration_s {
             let target_elapsed = Duration::from_secs(sec);
             let actual_elapsed = wall_start.elapsed();
@@ -922,7 +1268,6 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         }
     }
 
-    // Final uniqueness check on all online PlayerIds.
     let mut seen_online = HashSet::with_capacity(peak_online);
     for p in &players {
         if p.online && !seen_online.insert(p.id) {
@@ -930,7 +1275,6 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         }
     }
 
-    // Verify full SHA-256 audit chain + all Ed25519 checkpoints!
     let jsonl = audit_lines.lock().map(|g| g.join("\n")).unwrap_or_default();
     let vk = audit_signer.verifying_key();
     let verified_audit_records =
@@ -955,13 +1299,22 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         duration_s: cfg.duration_s,
         wall_elapsed_s: wall_start.elapsed().as_secs_f64(),
         nodes,
+        total_movement_steps,
+        total_region_crossings,
         total_connects,
         total_disconnects,
+        total_hardlink_placements,
         total_lock_reconnects,
+        total_through_traffic_placements,
+        total_role_placements,
+        total_affinity_placements,
+        total_voluntary_moves,
         total_cell_handoffs,
         total_node_migrations,
         total_layers_opened,
+        total_layers_drained,
         total_layers_closed,
+        total_layers_reopened,
         total_cell_splits,
         total_cell_merges,
         total_voice_checks,
@@ -985,26 +1338,35 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
     write_line(
         cfg.quiet,
         &format!(
-            "RESULT: {} | peak={} online | connects={} (lock_reconn={}) disconnects={} | handoffs={} node_migrations={}",
+            "RESULT: {} | peak={} online | moves={} region_x={} | handoffs={} node_mig={} | conn={} (hl={} lock={} thru={} role={} aff={}) disc={} vol={}",
             if report.all_invariants_passed {
                 "ALL INVARIANTS PASSED"
             } else {
                 "FAILED"
             },
             report.peak_online,
-            report.total_connects,
-            report.total_lock_reconnects,
-            report.total_disconnects,
+            report.total_movement_steps,
+            report.total_region_crossings,
             report.total_cell_handoffs,
-            report.total_node_migrations
+            report.total_node_migrations,
+            report.total_connects,
+            report.total_hardlink_placements,
+            report.total_lock_reconnects,
+            report.total_through_traffic_placements,
+            report.total_role_placements,
+            report.total_affinity_placements,
+            report.total_disconnects,
+            report.total_voluntary_moves,
         ),
     );
     write_line(
         cfg.quiet,
         &format!(
-            "        layers(+{}/-{}) cells(split={} merge={}) | voice_checks={} leaks={} | audit={} rec / {} cp | list_hb={}/{} | step p50/p95/p99={:.2}/{:.2}/{:.2} ms",
+            "        layers(open={} drain={} close={} recreate={}) cells(split={} merge={}) | voice={} leaks={} | audit={}/{}cp | list_hb={}/{} | p50/p95/p99={:.2}/{:.2}/{:.2}ms",
             report.total_layers_opened,
+            report.total_layers_drained,
             report.total_layers_closed,
+            report.total_layers_reopened,
             report.total_cell_splits,
             report.total_cell_merges,
             report.total_voice_checks,
@@ -1027,24 +1389,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cluster_stress_10k_players_fast_pass_all_invariants() {
+    fn cluster_stress_exercises_splits_merges_layer_recreation_and_all_l3_rules() {
         let rep = run_cluster_stress(&ClusterStressConfig {
             players: 10_000,
-            duration_s: 20,
-            nodes: 6,
+            duration_s: 60,
+            nodes: 8,
             seed: 7,
             realtime: false,
             quiet: true,
+            telemetry: false,
         });
         assert!(rep.all_invariants_passed);
         assert_eq!(rep.lost_players, 0);
         assert_eq!(rep.duplicate_assignments, 0);
         assert_eq!(rep.cross_layer_voice_leaks, 0);
         assert_eq!(rep.peak_online, 10_000);
-        assert!(rep.total_cell_handoffs > 1_000);
-        assert!(rep.total_node_migrations > 100);
-        assert!(rep.total_connects >= 10_000);
-        assert!(rep.total_disconnects > 100);
-        assert_eq!(rep.list_heartbeats_ok, 20);
+        assert!(rep.total_movement_steps > 100_000, "{rep:?}");
+        assert!(rep.total_region_crossings >= 200, "{rep:?}");
+        assert!(rep.total_cell_handoffs > 10_000, "{rep:?}");
+        assert!(rep.total_node_migrations > 2_000, "{rep:?}");
+        assert!(rep.total_cell_splits >= 1, "expected cell splits: {rep:?}");
+        assert!(
+            rep.total_cell_merges >= 1,
+            "expected sibling cell merges during cooldown: {rep:?}"
+        );
+        assert!(
+            rep.total_layers_opened >= 2,
+            "expected dynamic layer opens: {rep:?}"
+        );
+        assert!(
+            rep.total_layers_closed >= 1,
+            "expected layer closure during cooldown: {rep:?}"
+        );
+        assert!(
+            rep.total_layers_reopened >= 1,
+            "expected layer re-creation during flash resurge: {rep:?}"
+        );
+        assert!(rep.total_hardlink_placements >= 1);
+        assert!(rep.total_lock_reconnects >= 1);
+        assert!(rep.total_through_traffic_placements >= 1);
+        assert!(rep.total_role_placements >= 1);
+        assert!(rep.total_voluntary_moves >= 1);
+        assert_eq!(rep.list_heartbeats_ok, 60);
     }
 }

@@ -139,6 +139,31 @@
       display: flex; justify-content: space-between; align-items: center; gap: 10px;
     }
     .hidden { display: none; }
+    .spatial-grid { display: grid; grid-template-columns: 420px 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 1050px) { .spatial-grid { grid-template-columns: 1fr; } }
+    #cellMap {
+      width: 100%; max-width: 420px; aspect-ratio: 1 / 1; height: auto;
+      background: #090d16; border: 1px solid var(--border); border-radius: 8px;
+    }
+    .group-row { margin-bottom: 12px; }
+    .group-title { font-size: 12px; font-weight: 700; margin-bottom: 6px; display: flex; justify-content: space-between; }
+    .layer-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .lpill {
+      padding: 4px 8px; border-radius: 6px; font-size: 11px; border: 1px solid var(--border);
+      background: var(--surface2); min-width: 78px;
+    }
+    .lpill.open { border-color: var(--script); background: rgba(52,211,153,0.12); color: var(--text); }
+    .lpill.draining { border-color: var(--warn); background: rgba(251,191,36,0.14); color: var(--warn); }
+    .lpill.closed { opacity: 0.45; text-decoration: line-through; }
+    .sim-nodes-row { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; margin-top: 10px; }
+    .sim-node {
+      background: var(--surface2); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; font-size: 11px;
+    }
+    .sim-node.failed { border-color: var(--danger); background: rgba(248,113,113,0.15); color: #fecaca; }
+    .actions-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 8px; margin-top: 12px; }
+    .act-card { background: var(--surface2); border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px; }
+    .act-k { font-size: 10px; color: var(--muted); text-transform: uppercase; }
+    .act-v { font-size: 16px; font-weight: 700; margin-top: 2px; }
   </style>
 </head>
 <body>
@@ -202,6 +227,27 @@
       <div class="chart-box"><div class="chart-head"><span>Cluster RAM (MB)</span><strong id="cMemVal">0 MB</strong></div><canvas id="cMem"></canvas></div>
       <div class="chart-box"><div class="chart-head"><span>Stress Online Players</span><strong id="cStressOnlineVal">0</strong></div><canvas id="cStressOnline"></canvas></div>
       <div class="chart-box"><div class="chart-head"><span>Cell Handoffs &amp; Node Migrations/s</span><strong id="cHandoffsVal">0</strong></div><canvas id="cHandoffs"></canvas></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Live 2D Spatial Cell Split/Merge Map &amp; Region Layer Multiplication</span>
+      <span id="phaseBadge" class="pill core">IDLE — click "Run 60s Cluster Stress" to watch live splits, merges &amp; layer re-creation</span>
+    </div>
+    <div class="spatial-grid">
+      <div>
+        <canvas id="cellMap" width="420" height="420"></canvas>
+        <div class="sub" style="margin-top:6px;">4096m × 4096m world · Downtown (top-left) · Highway (top-right) · County (bottom) · Cells heat-colored by entity density</div>
+      </div>
+      <div>
+        <div class="panel-title" style="font-size:11px;color:var(--muted);margin-bottom:8px;">Region Copies (Layers: OPEN / DRAINING / CLOSED &amp; Re-created)</div>
+        <div id="groupsPanel"><div class="sub">Start 60s Cluster Stress to watch Downtown / Highway / County multiply &amp; drain layers live.</div></div>
+        <div class="panel-title" style="font-size:11px;color:var(--muted);margin-top:12px;">Simulated Stress Worker Nodes (Failover at t≈26s, Rejoin at t≈37s)</div>
+        <div id="simNodesPanel" class="sim-nodes-row"></div>
+        <div class="panel-title" style="font-size:11px;color:var(--muted);margin-top:14px;">All Stress Cases &amp; Placement Matrix Counters</div>
+        <div id="actionsPanel" class="actions-grid"></div>
+      </div>
     </div>
   </div>
 
@@ -365,6 +411,9 @@
       drawSparkline("cStressOnline", stressOnline, "#34d399", "rgba(52,211,153,0.14)");
       drawSparkline("cHandoffs", handoffSeries, "#818cf8", "rgba(129,140,248,0.16)");
 
+      // Render live 2D Cell split/merge map, Region Layer copies, Simulated Nodes & Action Matrix
+      renderTelemetry(st.telemetry);
+
       // Top table
       const filter = document.getElementById("topFilter").value;
       const filtered = topRows.filter((r) => filter === "all" || r.kind === filter);
@@ -387,6 +436,106 @@
           <span class="ev-time">${fmtTime(e.at_ms)}</span>
           <span class="ev-tag ${e.kind}">${e.kind.toUpperCase()}</span>
           <span><strong>${e.name}</strong> — ${e.detail}</span>
+        </div>`).join("");
+    }
+
+    function renderTelemetry(telem) {
+      const badge = document.getElementById("phaseBadge");
+      if (!telem) return;
+      badge.textContent = `t=${telem.sec}s/${telem.duration_s}s · PHASE: ${telem.phase} · ${telem.cells.length} active cells`;
+
+      // 1. Draw 4096x4096 2D Cell map canvas
+      const canvas = document.getElementById("cellMap");
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = "#090d16";
+      ctx.fillRect(0, 0, W, H);
+
+      const maxEnt = Math.max(1, ...telem.cells.map((c) => c.entities));
+      for (const c of telem.cells) {
+        const x = (c.x0 / 4096) * W;
+        const y = (c.y0 / 4096) * H;
+        const w = ((c.x1 - c.x0) / 4096) * W;
+        const h = ((c.y1 - c.y0) / 4096) * H;
+        const heat = Math.min(1, c.entities / maxEnt);
+        const r = Math.round(30 + heat * 215);
+        const g = Math.round(140 - heat * 85);
+        const b = Math.round(210 - heat * 150);
+        ctx.fillStyle = `rgba(${r},${g},${b},${0.16 + heat * 0.55})`;
+        ctx.fillRect(x + 1, y + 1, Math.max(2, w - 2), Math.max(2, h - 2));
+        ctx.strokeStyle = heat > 0.75 ? "#fbbf24" : "#334466";
+        ctx.lineWidth = heat > 0.75 ? 1.5 : 1;
+        ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+        if (w >= 46 && h >= 32) {
+          ctx.fillStyle = "#e6edf7";
+          ctx.font = "bold 10px monospace";
+          ctx.fillText(`c${c.id} s${c.node}`, x + 4, y + 13);
+          ctx.fillStyle = "#9fb3cc";
+          ctx.font = "10px monospace";
+          ctx.fillText(`${c.entities}`, x + 4, y + 25);
+        }
+      }
+      // Draw Region borders (Downtown / Highway / County)
+      ctx.strokeStyle = "rgba(34,211,238,0.55)";
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2);
+      ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H / 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 2. Region Layer Multiplication bars
+      document.getElementById("groupsPanel").innerHTML = telem.groups.map((g) => `
+        <div class="group-row">
+          <div class="group-title">
+            <span>${g.name} (Group #${g.id})</span>
+            <span class="sub">${g.open_count} open / ${g.layers.length} tracked</span>
+          </div>
+          <div class="layer-pills">
+            ${g.layers.map((l) => `
+              <div class="lpill ${l.state}">
+                <strong>L${l.index}</strong> · ${l.state}<br/>
+                <span class="sub">${l.pop.toLocaleString()} pl</span>
+              </div>`).join("")}
+          </div>
+        </div>`).join("");
+
+      // 3. Simulated 8 worker nodes (shows live crash failover!)
+      document.getElementById("simNodesPanel").innerHTML = telem.nodes.map((n) => `
+        <div class="sim-node ${n.online ? "" : "failed"}">
+          <strong>${n.name}</strong> · ${n.online ? "ONLINE" : "FAILED"}<br/>
+          <span class="sub">${n.cells} cells · ${n.entities.toLocaleString()} pl</span>
+        </div>`).join("");
+
+      // 4. All action counters
+      const a = telem.actions;
+      const cards = [
+        ["Move Steps", a.movement_steps],
+        ["Region Crossings", a.region_crossings],
+        ["Cell Handoffs", a.cell_handoffs],
+        ["Node Migrations", a.node_migrations],
+        ["Cell Splits", a.cell_splits],
+        ["Cell Merges", a.cell_merges],
+        ["Layers Opened", a.layers_opened],
+        ["Layers Drained", a.layers_drained],
+        ["Layers Closed", a.layers_closed],
+        ["Layers Re-created", a.layers_reopened],
+        ["HardLink (Party)", a.hardlink],
+        ["LayerLock Reconn", a.lock_reconn],
+        ["Through-Traffic", a.through_traffic],
+        ["Role Balance", a.role_balance],
+        ["Soft Affinity", a.soft_affinity],
+        ["Voluntary Moves", a.voluntary_moves],
+        ["Voice Checks", a.voice_checks],
+        ["Voice Leaks (0!)", a.voice_leaks],
+        ["Lost / Dup (0!)", `${a.lost_players} / ${a.duplicates}`],
+        ["Probation Demotes", a.probation],
+      ];
+      document.getElementById("actionsPanel").innerHTML = cards.map(([k, v]) => `
+        <div class="act-card">
+          <div class="act-k">${k}</div>
+          <div class="act-v">${typeof v === "number" ? v.toLocaleString() : v}</div>
         </div>`).join("");
     }
 

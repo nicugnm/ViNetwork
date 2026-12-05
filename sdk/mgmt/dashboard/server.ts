@@ -369,6 +369,7 @@ export function startDashboardServer(opts: {
   let stressRunning = false;
   let stressTarget = 0;
   let stressSummary = "";
+  let stressTelemetry: unknown = null;
   const stressHistory: StressSample[] = [];
   let botProc: ChildProcess | null = null;
   let botRunning = false;
@@ -403,6 +404,7 @@ export function startDashboardServer(opts: {
         summary: stressSummary,
         history: stressHistory.slice(-120),
         latest: stressHistory.length > 0 ? stressHistory[stressHistory.length - 1] : null,
+        telemetry: stressTelemetry,
       },
       bots: {
         running: botRunning,
@@ -556,6 +558,7 @@ export function startDashboardServer(opts: {
     }
     stressHistory.length = 0;
     stressSummary = "";
+    stressTelemetry = null;
     stressRunning = true;
     stressTarget = players;
     pushEvent({
@@ -575,6 +578,7 @@ export function startDashboardServer(opts: {
         `${durationS}s`,
         "--nodes",
         String(nodes),
+        "--telemetry",
       ],
       { cwd: repoRoot },
     );
@@ -585,6 +589,15 @@ export function startDashboardServer(opts: {
       const lines = carry.split("\n");
       carry = lines.pop() ?? "";
       for (const line of lines) {
+        if (line.startsWith("TELEM ")) {
+          try {
+            stressTelemetry = JSON.parse(line.slice(6));
+            broadcast("snapshot", buildSnapshot());
+          } catch {
+            // ignore malformed frame
+          }
+          continue;
+        }
         const parsed = parseStressLine(line);
         if (parsed) {
           stressHistory.push(parsed);

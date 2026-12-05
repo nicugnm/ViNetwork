@@ -219,6 +219,9 @@ struct ClusterStressArgs {
     /// Disable real-time 1 Hz pacing (run as fast as CPU allows).
     #[arg(long)]
     no_realtime: bool,
+    /// Emit per-second `TELEM {...}` JSON frames for the live web dashboard visualizer.
+    #[arg(long)]
+    telemetry: bool,
     /// Emit final JSON summary instead of the 1 Hz live table.
     #[arg(long)]
     json: bool,
@@ -670,6 +673,7 @@ fn cmd_cluster_stress(a: &ClusterStressArgs) -> Result<(), (u8, String)> {
         seed: a.seed,
         realtime: !a.no_realtime,
         quiet: a.json,
+        telemetry: a.telemetry,
     });
     if a.json {
         let s = serde_json::to_string_pretty(&report)
