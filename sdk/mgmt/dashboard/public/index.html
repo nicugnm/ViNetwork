@@ -199,6 +199,7 @@
     <div class="charts-row">
       <div class="chart-box"><div class="chart-head"><span>Live Server Sessions</span><strong id="cSessVal">0</strong></div><canvas id="cSess"></canvas></div>
       <div class="chart-box"><div class="chart-head"><span>Cluster CPU (%)</span><strong id="cCpuVal">0%</strong></div><canvas id="cCpu"></canvas></div>
+      <div class="chart-box"><div class="chart-head"><span>Cluster RAM (MB)</span><strong id="cMemVal">0 MB</strong></div><canvas id="cMem"></canvas></div>
       <div class="chart-box"><div class="chart-head"><span>Stress Online Players</span><strong id="cStressOnlineVal">0</strong></div><canvas id="cStressOnline"></canvas></div>
       <div class="chart-box"><div class="chart-head"><span>Cell Handoffs &amp; Node Migrations/s</span><strong id="cHandoffsVal">0</strong></div><canvas id="cHandoffs"></canvas></div>
     </div>
@@ -350,14 +351,17 @@
       // Charts
       const sessSeries = snap.history.map((h) => h.sessions);
       const cpuSeries = snap.history.map((h) => h.cpu_total_pct);
+      const memSeries = snap.history.map((h) => h.mem_total_mb);
       const stressOnline = st.history.map((x) => x.online);
       const handoffSeries = st.history.map((x) => x.handoffs + x.node_migrations);
       document.getElementById("cSessVal").textContent = sessSeries.length ? String(sessSeries[sessSeries.length - 1]) : "0";
       document.getElementById("cCpuVal").textContent = cpuSeries.length ? `${cpuSeries[cpuSeries.length - 1]}%` : "0%";
+      document.getElementById("cMemVal").textContent = memSeries.length ? `${memSeries[memSeries.length - 1]} MB` : "0 MB";
       document.getElementById("cStressOnlineVal").textContent = stressOnline.length ? stressOnline[stressOnline.length - 1].toLocaleString() : "0";
       document.getElementById("cHandoffsVal").textContent = handoffSeries.length ? handoffSeries[handoffSeries.length - 1].toLocaleString() : "0";
       drawSparkline("cSess", sessSeries, "#22d3ee", "rgba(34,211,238,0.14)");
       drawSparkline("cCpu", cpuSeries, "#60a5fa", "rgba(96,165,250,0.14)");
+      drawSparkline("cMem", memSeries, "#fbbf24", "rgba(251,191,36,0.14)");
       drawSparkline("cStressOnline", stressOnline, "#34d399", "rgba(52,211,153,0.14)");
       drawSparkline("cHandoffs", handoffSeries, "#818cf8", "rgba(129,140,248,0.16)");
 

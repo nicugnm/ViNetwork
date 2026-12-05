@@ -5,9 +5,18 @@ import {
   diffChildren,
   parseStressLine,
   renderPrometheus,
+  sampleOsProcesses,
   startDashboardServer,
   type ChildStatus,
 } from "../server.ts";
+
+test("sampleOsProcesses reads real OS RSS memory and CPU for current process", async () => {
+  const map = await sampleOsProcesses([process.pid]);
+  const self = map.get(process.pid);
+  assert.ok(self, "expected current PID in ps output");
+  assert.ok(self.mem_bytes > 0, `expected RSS > 0, got ${self.mem_bytes}`);
+  assert.ok(self.cpu_permille >= 0);
+});
 
 test("diffChildren detects node creation, readiness transition, restart, and removal", () => {
   let id = 1;

@@ -9,7 +9,7 @@
 // Usage:
 //   node sdk/mgmt/dashboard/server.ts --data-dir ./tmp-live-world --port 8787
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createConnection } from "node:net";
@@ -47,6 +47,50 @@ export interface TopRow {
   mem_bytes: number;
   tick_p50_us?: number | null;
   tick_p99_us?: number | null;
+  entities?: number | null;
+  sessions?: number | null;
+}
+
+export interface ProcSample {
+  cpu_permille: number;
+  mem_bytes: number;
+}
+
+/** Samples real OS CPU (per-mille of one core) and RSS memory (bytes) for PIDs via POSIX `ps` (macOS & Linux). */
+export function sampleOsProcesses(pids: number[]): Promise<Map<number, ProcSample>> {
+  return new Promise((resolvePromise) => {
+    const valid = pids.filter((p) => Number.isInteger(p) && p > 0);
+    if (valid.length === 0) {
+      resolvePromise(new Map());
+      return;
+    }
+    execFile(
+      "ps",
+      ["-o", "pid=,pcpu=,rss=", "-p", valid.join(",")],
+      { timeout: 1000 },
+      (err, stdout) => {
+        const out = new Map<number, ProcSample>();
+        if (err || !stdout) {
+          resolvePromise(out);
+          return;
+        }
+        for (const rawLine of stdout.split("\n")) {
+          const parts = rawLine.trim().split(/\s+/);
+          if (parts.length < 3) continue;
+          const pid = Number(parts[0]);
+          const pcpu = Number(parts[1]);
+          const rssKb = Number(parts[2]);
+          if (Number.isFinite(pid) && Number.isFinite(pcpu) && Number.isFinite(rssKb)) {
+            out.set(pid, {
+              cpu_permille: Math.max(0, Math.round(pcpu * 10)),
+              mem_bytes: Math.max(0, Math.round(rssKb * 1024)),
+            });
+          }
+        }
+        resolvePromise(out);
+      },
+    );
+  });
 }
 
 export interface TopReport {
@@ -381,12 +425,44 @@ export function startDashboardServer(opts: {
     const now = Date.now();
     try {
       const s = await mgmtRpc<StatusReport>(socketPath, "status");
-      const [t, sess, ls, parts] = await Promise.all([
+      const pids = s.children.map((c) => c.pid).filter((p): p is number => typeof p === "number" && p > 0);
+      const [tRaw, sess, ls, parts, osProcs] = await Promise.all([
         mgmtRpc<TopReport>(socketPath, "top", { limit: 200 }).catch(() => null),
         mgmtRpc<unknown[]>(socketPath, "sessions", { limit: 200 }).catch(() => []),
         mgmtRpc<unknown>(socketPath, "leases", {}).catch(() => null),
         mgmtRpc<unknown>(socketPath, "partitions", {}).catch(() => null),
+        sampleOsProcesses(pids),
       ]);
+
+      // Build unified top rows merging real OS CPU/RSS per child PID with any `vn admin top` rows.
+      const mergedRows: TopRow[] = [];
+      const seenChild = new Set<string>();
+      if (tRaw && Array.isArray(tRaw.rows)) {
+        for (const r of tRaw.rows) {
+          const child = s.children.find((c) => c.name === r.name);
+          const proc = child?.pid ? osProcs.get(child.pid) : undefined;
+          if (child) seenChild.add(child.name);
+          mergedRows.push({
+            ...r,
+            cpu_permille: r.cpu_permille > 0 ? r.cpu_permille : (proc?.cpu_permille ?? 0),
+            mem_bytes: r.mem_bytes > 0 ? r.mem_bytes : (proc?.mem_bytes ?? 0),
+          });
+        }
+      }
+      for (const c of s.children) {
+        if (seenChild.has(c.name)) continue;
+        const proc = c.pid ? osProcs.get(c.pid) : undefined;
+        mergedRows.push({
+          kind: "child",
+          name: c.name,
+          cpu_permille: proc?.cpu_permille ?? 0,
+          mem_bytes: proc?.mem_bytes ?? 0,
+          tick_p50_us: null,
+          tick_p99_us: null,
+          sessions: c.name === "edge" ? s.sessions : null,
+        });
+      }
+      const t: TopReport = { rows: mergedRows };
 
       if (!connected) {
         connected = true;
@@ -420,12 +496,11 @@ export function startDashboardServer(opts: {
 
       let cpuTotalPermille = 0;
       let memTotalBytes = 0;
-      if (t) {
-        for (const r of t.rows) {
-          if (r.kind === "child") {
-            cpuTotalPermille += r.cpu_permille;
-            memTotalBytes += r.mem_bytes;
-          }
+      for (const c of s.children) {
+        const proc = c.pid ? osProcs.get(c.pid) : undefined;
+        if (proc) {
+          cpuTotalPermille += proc.cpu_permille;
+          memTotalBytes += proc.mem_bytes;
         }
       }
 
@@ -647,6 +722,15 @@ export function startDashboardServer(opts: {
       const nodes = Math.min(32, Math.max(2, Number(body.nodes ?? 8)));
       try {
         startStress(players, duration, nodes);
+        // Also kick a real encrypted UDP/AEAD bot wave against the live vn-server if connected so real
+        // child processes (`edge`, `sim-0..sim-7`) show live sessions + CPU simultaneously!
+        if (connected && !botRunning) {
+          try {
+            startLiveBots(40, Math.min(duration, 30), "mixed");
+          } catch {
+            // Non-fatal if dev token key isn't present.
+          }
+        }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: true }));
       } catch (e) {
