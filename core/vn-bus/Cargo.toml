@@ -19,11 +19,13 @@ default = []
 vn-types = { workspace = true }
 # The A3 authority messages, the Offer, the Cell stream frames, checkpoint batches and sweep results have one
 # definition, in vn-repl (pure logic, no I/O); the bus carries them unchanged (wave-2 reconciliation).
-vn-repl = { workspace = true }
+vn-repl = { workspace = true, features = ["ed25519"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+socket2 = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros", "io-util", "net"] }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

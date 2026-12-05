@@ -53,6 +53,7 @@ pub mod authority;
 pub mod bus;
 mod clock;
 pub mod enroll;
+pub mod host_enroll;
 pub mod identity;
 pub mod log;
 pub mod node_key;
@@ -65,6 +66,11 @@ pub use authority::{IntermediateCa, IssuedCertificate, PkiError, RootCa, Serial}
 pub use bus::{CaPeerVerifier, IssuedCredentials, SharedDenyList};
 pub use clock::TimeRangeError;
 pub use enroll::{EnrollError, EnrollmentGrant, EnrollmentToken};
+pub use host_enroll::{
+    ENROLL_ALPN, EnrolledHost, HostEnrollBook, HostEnrollError, HostEnrollWireRequest,
+    HostEnrollWireResponse, HostGrant, HostGrantBook, HostTokenReceipt, JoinBundle,
+    REMOTE_GRANTABLE_ROLES, cert_spki_sha256, derive_host_id, host_key_fingerprint,
+};
 pub use identity::{CertKind, IdentityError, NodeIdentity};
 pub use node_key::NodeKey;
 pub use revocation::{DenyList, DenyListSnapshot, RevocationReason};

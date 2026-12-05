@@ -421,6 +421,11 @@ impl Bus {
         self.inner.deny_nodes(nodes);
     }
 
+    /// True if this bus's own [`NodeId`] has been placed on its deny list (ADR-0014 §D5 self-exit check).
+    pub fn is_self_denied(&self) -> bool {
+        self.inner.deny.contains(self.inner.local.node())
+    }
+
     /// One at-least-once call (contracts §5.2): the same request (and so the same CallId in its body) is re-sent on
     /// the current link to `peer` after an attempt timeout, a link failure or a `Busy`/`NoHandler` answer, until
     /// `deadline`. Receivers dedupe on the CallId (P3).
@@ -519,6 +524,9 @@ impl BusInner {
             return;
         }
         let set: HashSet<NodeId> = added.into_iter().collect();
+        for node in &set {
+            self.keys.remove(*node);
+        }
         let victims: Vec<Link> = lock(&self.links)
             .values()
             .filter(|l| set.contains(&l.peer().node()))

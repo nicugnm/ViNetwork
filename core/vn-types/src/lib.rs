@@ -55,9 +55,9 @@ pub use geom::{NonFiniteError, Vec3};
 pub use id::{
     AuthSpaceId, CellId, ClientSlot, ENTITY_ID_BLOCK_ACCEPT_GRACE, ENTITY_ID_BLOCK_BITS,
     ENTITY_ID_BLOCK_COUNT, ENTITY_ID_BLOCK_ISSUE_WINDOW, ENTITY_ID_BLOCK_SIZE, EntityId,
-    EntityIdAllocator, EntityIdBlock, EntityIdBlockIndex, ID53_LIMIT, ID53_MAX, IdAllocError,
-    IdError, InteriorId, LayerGroupId, LayerIndex, NodeId, PlayerId, RegionId, SessionId, SpaceId,
-    SpaceKind, SpaceRef, WireEntityId, WorldId,
+    EntityIdAllocator, EntityIdBlock, EntityIdBlockIndex, HOST_ID_DOMAIN, HostId, ID53_LIMIT,
+    ID53_MAX, IdAllocError, IdError, InteriorId, LayerGroupId, LayerIndex, NodeId, PlayerId,
+    RegionId, SessionId, SpaceId, SpaceKind, SpaceRef, WireEntityId, WorldId,
 };
 pub use resource::{BundleDigest, InvalidResourceName, ResourceId, ResourceRef, ResourceVersion};
 pub use role::{Role, RoleSet, RoleSetError, TrustDomain, UnknownRole};

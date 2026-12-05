@@ -92,6 +92,59 @@ bus_message!(HeartbeatAck v2(heartbeat_ack_v1) {
     clause: "contracts §5.4; ADR-0002 §D9 row 8",
 });
 
+wire_struct! {
+    /// Four-timestamp cluster-time probe (ADR-0012 §D6): used for startup burst qualification and periodic remote-host
+    /// offset tracking without bloating the 1 s heartbeat loop.
+    pub struct TimeProbe {
+        /// Monotonic probe sequence chosen by the sender.
+        pub seq: u64,
+        /// Sender's raw monotonic clock at transmit (µs; t1).
+        pub t1_mono_us: u64,
+    }
+}
+bus_message!(TimeProbe {
+    ty: 0x2017,
+    max: 24,
+    plane: Control,
+    kind: request(TimeProbeAck),
+    from: NON_RELAY,
+    to: CELL_MANAGER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "ADR-0012 §D6 four-timestamp exchange; B11 relays have no control-plane RPCs",
+});
+
+wire_struct! {
+    /// Reference answer to [`TimeProbe`] (ADR-0012 §D6).
+    pub struct TimeProbeAck {
+        /// Echoed probe sequence.
+        pub seq: u64,
+        /// Echoed sender transmit timestamp (µs; t1).
+        pub t1_mono_us: u64,
+        /// Reference world time at probe receipt (µs; t2).
+        pub t2_world_us: i64,
+        /// Reference world time at answer transmit (µs; t3).
+        pub t3_world_us: i64,
+        /// Committed clock horizon: no process ticks at or beyond it (`Tick::MAX` if unknown).
+        pub horizon: Tick,
+    }
+}
+bus_message!(TimeProbeAck {
+    ty: 0x2018,
+    max: 48,
+    plane: Control,
+    kind: response,
+    from: CELL_MANAGER,
+    to: NON_RELAY,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: Rpc,
+    clause: "ADR-0012 §D6 four-timestamp exchange",
+});
+
 wire_enum_u8! {
     /// How a cell lease is granted (ADR-0003 §D3, §D7, §D13).
     pub enum GrantMode {

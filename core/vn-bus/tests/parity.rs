@@ -275,13 +275,15 @@ async fn scenario(mode: Mode) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn in_process_and_uds_behave_identically() {
+async fn in_process_uds_and_tcp_behave_identically() {
     let in_proc = scenario(Mode::InProc).await;
     let uds = scenario(Mode::Uds).await;
+    let tcp = scenario(Mode::Tcp).await;
     for line in &in_proc {
         println!("{line}");
     }
     assert_eq!(in_proc, uds);
+    assert_eq!(in_proc, tcp);
     assert!(in_proc.len() >= 12);
     // Spot-check the expectations themselves, not only their equality.
     assert!(in_proc[3].contains("bus.role_denied"), "{}", in_proc[3]);

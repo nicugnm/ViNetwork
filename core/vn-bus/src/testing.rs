@@ -1131,7 +1131,199 @@ pub fn sample_messages() -> Vec<BusMessage> {
             chain: bvec(vec![bytes(400, 0x30), bytes(380, 0x30)]),
         }
         .into(),
+        TimeProbe {
+            seq: 11,
+            t1_mono_us: 1_000_000,
+        }
+        .into(),
+        TimeProbeAck {
+            seq: 11,
+            t1_mono_us: 1_000_000,
+            t2_world_us: 2_000_000,
+            t3_world_us: 2_000_020,
+            horizon: Tick::new(9_000),
+        }
+        .into(),
+        HostRegister {
+            host: sample_host_id(),
+            advertise: text("127.0.0.1:7443"),
+            failure_domain: text("az-1"),
+            roles: vn_types::RoleSet::of(&[vn_types::Role::CellWorker, vn_types::Role::Gateway]),
+            config_digest: [0x11; 32],
+            lock_digest: [0x22; 32],
+            boot_nonce: 99,
+        }
+        .into(),
+        HostRegisterAck {
+            accepted: true,
+            reason: text(""),
+            membership_version: 3,
+            assignment_version: 2,
+            denylist_version: 1,
+        }
+        .into(),
+        HostAllocNode {
+            host: sample_host_id(),
+            roles: vn_types::RoleSet::single(vn_types::Role::CellWorker),
+            pubkey: [0x33; 32],
+            dedicated_target: text(""),
+        }
+        .into(),
+        HostAllocNodeAck {
+            node: NodeId::new(40),
+            membership_version: 4,
+        }
+        .into(),
+        HostIssueCert {
+            host: sample_host_id(),
+            node: NodeId::new(40),
+            roles: vn_types::RoleSet::single(vn_types::Role::CellWorker),
+            csr_der: bytes(200, 0x30),
+        }
+        .into(),
+        HostIssueCertAck {
+            cert_der: bytes(400, 0x30),
+            not_after_ms: UnixMillis::new(1_800_086_400_000),
+        }
+        .into(),
+        HostChildExited {
+            host: sample_host_id(),
+            node: NodeId::new(40),
+            reason: text("signal 9"),
+        }
+        .into(),
+        MembershipPush {
+            version: 4,
+            artefact: crate::membership::SignedArtefact {
+                signer: NodeId::new(1),
+                body: vec![0xaa; 32],
+                signature: [0xbb; 64],
+            },
+        }
+        .into(),
+        AssignmentPush {
+            version: 3,
+            artefact: crate::membership::SignedArtefact {
+                signer: NodeId::new(1),
+                body: vec![0xcc; 32],
+                signature: [0xdd; 64],
+            },
+        }
+        .into(),
+        SignedDenyListPush {
+            version: 2,
+            artefact: crate::membership::SignedArtefact {
+                signer: NodeId::new(1),
+                body: vec![0xee; 16],
+                signature: [0xff; 64],
+            },
+        }
+        .into(),
+        RaftAppendEntries {
+            group_kind: RaftGroupKind::StorePartition,
+            group_id: 0,
+            payload: bytes(128, 0x10),
+        }
+        .into(),
+        RaftAppendReply {
+            group_kind: RaftGroupKind::StorePartition,
+            group_id: 0,
+            payload: bytes(32, 0x11),
+        }
+        .into(),
+        RaftVote {
+            group_kind: RaftGroupKind::ConsensusLog,
+            group_id: 0,
+            payload: bytes(64, 0x12),
+        }
+        .into(),
+        RaftVoteReply {
+            group_kind: RaftGroupKind::ConsensusLog,
+            group_id: 0,
+            payload: bytes(32, 0x13),
+        }
+        .into(),
+        RaftSnapshotChunk {
+            group_kind: RaftGroupKind::StorePartition,
+            group_id: 1,
+            snapshot_id: text("snap-0001"),
+            meta_payload: bytes(64, 0x14),
+            offset: 0,
+            total_bytes: 256,
+            done: true,
+            chunk_sha256: [0x44; 32],
+            data: bytes(256, 0x15),
+        }
+        .into(),
+        RaftSnapshotAck {
+            group_kind: RaftGroupKind::StorePartition,
+            group_id: 1,
+            next_offset: 256,
+            accepted: true,
+            response_payload: bytes(32, 0x16),
+        }
+        .into(),
+        StoreRedirect {
+            partition: 0,
+            leader: Some(NodeId::new(2)),
+            term: 5,
+        }
+        .into(),
+        FrontAuthRequest {
+            call: sample_call_id(1),
+            op: 1,
+            payload: bytes(64, 0x20),
+        }
+        .into(),
+        FrontAuthResponse {
+            call: sample_call_id(1),
+            status: 200,
+            payload: bytes(64, 0x21),
+        }
+        .into(),
+        HookCallRequest {
+            call: sample_call_id(2),
+            target: text("resource:core-auth"),
+            hook: text("on_connect"),
+            payload: bytes(64, 0x22),
+        }
+        .into(),
+        HookCallResponse {
+            call: sample_call_id(2),
+            status: 0,
+            payload: bytes(32, 0x23),
+        }
+        .into(),
+        IdemClaimRequest {
+            resource: resource("shop"),
+            key: text("order:123"),
+            request_hash: [0x55; 32],
+            ttl_ms: 60_000,
+        }
+        .into(),
+        IdemClaimResponse {
+            outcome: IdemOutcome::Claimed,
+            cached_reply: bytes(0, 0),
+        }
+        .into(),
+        IdemReleaseRequest {
+            resource: resource("shop"),
+            key: text("order:123"),
+            succeeded: true,
+            reply: bytes(32, 0x24),
+        }
+        .into(),
+        IdemReleaseResponse { recorded: true }.into(),
     ]
+}
+
+#[allow(clippy::expect_used)]
+fn sample_host_id() -> vn_types::HostId {
+    vn_types::HostId::from_digest_prefix(&[0x5a; 32]).expect("non-zero host id")
+}
+
+fn sample_call_id(tag: u8) -> CallId {
+    CallId::from_parts(1_800_000_000_000, [tag; 10])
 }
 
 #[allow(clippy::expect_used)]

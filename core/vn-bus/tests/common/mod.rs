@@ -10,11 +10,11 @@ use rcgen::{
     Issuer, KeyPair, KeyUsagePurpose, PKCS_ED25519, SanType,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::net::UnixStream;
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 use vn_bus::testing::{RecordingSink, StaticViews};
 use vn_bus::{
     AuthzViews, Bus, BusConfig, BusTls, ExpectedPeer, Inbound, Inbox, Link, NodeCredentials,
-    PeerIdentity, TlsSide, inproc, uds,
+    PeerIdentity, TlsSide, inproc, tcp, uds,
 };
 use vn_types::{NodeId, Role, RoleSet, WorldId};
 
@@ -142,9 +142,10 @@ impl Node {
 pub enum Mode {
     InProc,
     Uds,
+    Tcp,
 }
 
-pub const MODES: [Mode; 2] = [Mode::InProc, Mode::Uds];
+pub const MODES: [Mode; 3] = [Mode::InProc, Mode::Uds, Mode::Tcp];
 
 /// Links `a` and `b` over the chosen transport; returns (a's link to b, b's link to a).
 pub async fn link(mode: Mode, a: &Node, b: &Node) -> (Link, Link) {
@@ -161,6 +162,31 @@ pub async fn link(mode: Mode, a: &Node, b: &Node) -> (Link, Link) {
                     ExpectedPeer::node(b.node())
                 ),
                 uds::connect(
+                    &b.bus,
+                    &b.tls,
+                    sb,
+                    TlsSide::Server,
+                    ExpectedPeer::node(a.node())
+                ),
+            );
+            (la.unwrap(), lb.unwrap())
+        }
+        Mode::Tcp => {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client_res, server_res) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let sa = client_res.unwrap();
+            let (sb, _) = server_res.unwrap();
+            let (la, lb) = tokio::join!(
+                tcp::connect(
+                    &a.bus,
+                    &a.tls,
+                    sa,
+                    TlsSide::Client,
+                    ExpectedPeer::node(b.node())
+                ),
+                tcp::connect(
                     &b.bus,
                     &b.tls,
                     sb,

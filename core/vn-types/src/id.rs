@@ -721,10 +721,191 @@ impl EntityIdAllocator {
     }
 }
 
+/// Domain tag for deriving a [`HostId`] (ADR-0014 §D1): `SHA-256("vn-host/1" || WorldId LE || host_pubkey)[..16]`.
+pub const HOST_ID_DOMAIN: &[u8] = b"vn-host/1";
+
+/// Identity of one supervisor tree of one world (`[u8; 16]`, never all-zero; ADR-0014 §D1).
+///
+/// Derived from the host's Ed25519 key and the world id; never configured or overridden.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HostId([u8; 16]);
+
+impl HostId {
+    /// Validates `bytes`: all-zero is refused.
+    pub const fn new(bytes: [u8; 16]) -> Result<Self, IdError> {
+        let [
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+        ] = bytes;
+        if (b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7 | b8 | b9 | b10 | b11 | b12 | b13 | b14 | b15)
+            == 0
+        {
+            return Err(IdError::Zero { kind: "HostId" });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Takes the first 16 bytes of a 32-byte SHA-256 digest (ADR-0014 §D1).
+    pub const fn from_digest_prefix(digest: &[u8; 32]) -> Result<Self, IdError> {
+        let [
+            d0,
+            d1,
+            d2,
+            d3,
+            d4,
+            d5,
+            d6,
+            d7,
+            d8,
+            d9,
+            d10,
+            d11,
+            d12,
+            d13,
+            d14,
+            d15,
+            ..,
+        ] = *digest;
+        Self::new([
+            d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15,
+        ])
+    }
+
+    /// The raw 16 bytes.
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl fmt::Display for HostId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for HostId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HostId({self})")
+    }
+}
+
+impl core::str::FromStr for HostId {
+    type Err = IdError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let b = s.as_bytes();
+        if b.len() != 32 {
+            return Err(IdError::Inconsistent {
+                kind: "HostId",
+                reason: "must be 32 hex characters",
+            });
+        }
+        let hex_val = |c: u8| -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c.wrapping_sub(b'0')),
+                b'a'..=b'f' => Some(c.wrapping_sub(b'a').wrapping_add(10)),
+                b'A'..=b'F' => Some(c.wrapping_sub(b'A').wrapping_add(10)),
+                _ => None,
+            }
+        };
+        let mut out = [0u8; 16];
+        for (i, dst) in out.iter_mut().enumerate() {
+            let hi = b
+                .get(i.saturating_mul(2))
+                .copied()
+                .and_then(hex_val)
+                .ok_or(IdError::Inconsistent {
+                    kind: "HostId",
+                    reason: "invalid hex digit",
+                })?;
+            let lo = b
+                .get(i.saturating_mul(2).saturating_add(1))
+                .copied()
+                .and_then(hex_val)
+                .ok_or(IdError::Inconsistent {
+                    kind: "HostId",
+                    reason: "invalid hex digit",
+                })?;
+            *dst = (hi << 4) | lo;
+        }
+        Self::new(out)
+    }
+}
+
+impl Encode for HostId {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.0.encode(w)
+    }
+}
+
+impl<'de> Decode<'de> for HostId {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        let arr = <[u8; 16]>::decode(r)?;
+        Self::new(arr).map_err(DecodeError::InvalidId)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for HostId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for HostId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        s.parse().map_err(serde::de::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::codec::{decode_exact, encode_to_vec};
+
+    #[test]
+    fn host_id_validation_hex_and_codec() {
+        assert_eq!(HostId::new([0; 16]), Err(IdError::Zero { kind: "HostId" }));
+        let raw = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let h = HostId::new(raw).unwrap();
+        assert_eq!(h.to_string(), "0123456789abcdeffedcba9876543210");
+        assert_eq!(h.to_string().parse::<HostId>(), Ok(h));
+        assert!(
+            "00000000000000000000000000000000"
+                .parse::<HostId>()
+                .is_err()
+        );
+        assert!("0123".parse::<HostId>().is_err());
+        assert!(
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+                .parse::<HostId>()
+                .is_err()
+        );
+        let enc = encode_to_vec(&h, 16).unwrap();
+        assert_eq!(decode_exact::<HostId>(&enc), Ok(h));
+        assert!(decode_exact::<HostId>(&[0u8; 16]).is_err());
+    }
 
     #[test]
     fn id53_bounds() {

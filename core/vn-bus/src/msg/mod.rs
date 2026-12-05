@@ -15,28 +15,34 @@
 //! | `0x20xx` | cell-manager control plane | [`control`] |
 //! | `0x21xx` | `auth` sessions and receipt keys | [`session`] |
 //! | `0x22xx` | `ca` certificate renewal | [`control`] |
+//! | `0x23xx` | multi-host fabric registration, NodeId/cert issuance, signed snapshots | [`cluster`] |
+//! | `0x24xx` | bus-backed Raft replication (`store` and `cell-manager`) and redirects | [`raft`] |
+//! | `0x25xx` | cross-host `front ↔ auth`, `auth ↔ hooks`, and `services ↔ store` lanes | [`lanes`] |
 //!
 //! NEEDS: `vn-proto` owns the type-id registry (vn-types docs); it should reserve `0x1000..=0x2FFF` for the bus.
-//!
-//! Not in this catalogue yet: KV requests (`TODO(M2)`, P9), relay link frames and passthrough streams (`TODO(M3)`,
-//! ADR-0002 §D2.2; they are not bus messages but relay-link frames), voice (deferred ADR).
 
 #[macro_use]
 mod macros;
 
 pub mod authority;
+pub mod cluster;
 pub mod common;
 pub mod control;
 pub mod entity;
+pub mod lanes;
+pub mod raft;
 pub mod service;
 pub mod session;
 pub mod store;
 pub mod system;
 
 pub use authority::*;
+pub use cluster::*;
 pub use common::*;
 pub use control::*;
 pub use entity::*;
+pub use lanes::*;
+pub use raft::*;
 pub use service::*;
 pub use session::*;
 pub use store::*;
@@ -44,8 +50,7 @@ pub use system::*;
 
 use vn_types::codec::{decode_versioned, encode_versioned};
 use vn_types::{
-    CellId, CellLeaseToken, DecodeError, EncodeError, MessageType, SchemaVersion, TrustDomain,
-    Versioned,
+    CellId, CellLeaseToken, DecodeError, EncodeError, MessageType, Role, SchemaVersion, Versioned,
 };
 
 use crate::authz::{AuthzViews, Denial, Routed, Rule};
@@ -171,15 +176,25 @@ catalogue! {
     // link
     BusPing, BusPong, BusError,
     // cell-manager control plane
-    NodeHeartbeat, HeartbeatAck, CellLeaseGrant, CellLeaseRevoke, CellLeaseRelease, PartitionLeaseGrant,
-    PartitionMapDelta, LayerTableDelta, PlaceDecision, FenceCheck, FenceCheckResult, FencedLeaseRecord,
-    EntityIdBlockRequest, EntityIdBlockGrant, EntityIdBlockNotice, CertDenyList,
+    NodeHeartbeat, HeartbeatAck, TimeProbe, TimeProbeAck, CellLeaseGrant, CellLeaseRevoke,
+    CellLeaseRelease, PartitionLeaseGrant, PartitionMapDelta, LayerTableDelta, PlaceDecision,
+    FenceCheck, FenceCheckResult, FencedLeaseRecord, EntityIdBlockRequest, EntityIdBlockGrant,
+    EntityIdBlockNotice, CertDenyList,
     // P4 lease authority (wave 5)
     LeaseMutate, LeaseAnswer, LeaseLookup, LeaseLookupResult, LeaseHolderCheck, LeaseHolderCheckResult,
     // auth
     SessionBind, SessionBindResult, Evict, SessionRecord, ReceiptKeySet, ReceiptKeyAnnounce,
     // ca
     CertRenewRequest, CertIssued,
+    // multi-host fabric (M3, ADR-0014)
+    HostRegister, HostRegisterAck, HostAllocNode, HostAllocNodeAck, HostIssueCert, HostIssueCertAck,
+    HostChildExited, MembershipPush, AssignmentPush, SignedDenyListPush,
+    // bus-backed Raft replication (M3 WP-2)
+    RaftAppendEntries, RaftAppendReply, RaftVote, RaftVoteReply, RaftSnapshotChunk, RaftSnapshotAck,
+    StoreRedirect,
+    // cross-host lanes (M3 WP-4)
+    FrontAuthRequest, FrontAuthResponse, HookCallRequest, HookCallResponse, IdemClaimRequest,
+    IdemClaimResponse, IdemReleaseRequest, IdemReleaseResponse,
 }
 
 /// The static rule of a message type, if it is in the catalogue.
@@ -390,6 +405,41 @@ impl BusMessage {
                     })
                 }
             }
+            BusMessage::MembershipPush(m) => {
+                if m.artefact.signer == ctx.sender.node() {
+                    Ok(())
+                } else {
+                    Err(mismatch("MembershipPush.artefact.signer"))
+                }
+            }
+            BusMessage::AssignmentPush(m) => {
+                if m.artefact.signer == ctx.sender.node() {
+                    Ok(())
+                } else {
+                    Err(mismatch("AssignmentPush.artefact.signer"))
+                }
+            }
+            BusMessage::SignedDenyListPush(m) => {
+                if m.artefact.signer == ctx.sender.node() {
+                    Ok(())
+                } else {
+                    Err(mismatch("SignedDenyListPush.artefact.signer"))
+                }
+            }
+            BusMessage::IdemClaimRequest(IdemClaimRequest { resource, .. })
+            | BusMessage::IdemReleaseRequest(IdemReleaseRequest { resource, .. }) => {
+                if ctx
+                    .views
+                    .assignment
+                    .hosts_resource(ctx.sender.node(), resource)
+                {
+                    Ok(())
+                } else {
+                    Err(Denial::Assignment {
+                        what: "idempotency key of a resource not hosted by the sender",
+                    })
+                }
+            }
             _ => Ok(()),
         }
     }
@@ -401,6 +451,9 @@ impl BusMessage {
             BusMessage::LayerTableDelta(m) => Some(m.version),
             BusMessage::CertDenyList(m) => Some(m.version),
             BusMessage::ReceiptKeySet(m) => Some(m.version),
+            BusMessage::MembershipPush(m) => Some(m.version),
+            BusMessage::AssignmentPush(m) => Some(m.version),
+            BusMessage::SignedDenyListPush(m) => Some(m.version),
             _ => None,
         }
     }
@@ -440,7 +493,8 @@ fn check_caller(
 ) -> Result<(), Denial> {
     let sender = ctx.sender;
     let node = sender.node();
-    if sender.domain() == TrustDomain::Edge {
+    // ADR-0014 §D2: never authorize by `domain == edge` alone; only `Role::Gateway` relays client calls.
+    if sender.has_role(Role::Gateway) {
         // A client-originated call relayed by the session's bound gateway (P6: gateways attach a receipt).
         if caller.resource.is_some() {
             return Err(Denial::Assignment {

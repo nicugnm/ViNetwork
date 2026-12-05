@@ -84,11 +84,13 @@ pub enum Role {
     Store,
     /// `vn-mgmt`: management API and metrics (core).
     Mgmt,
+    /// `host`: per-host agent holding `secrets/host/` and the cluster listener (edge, ADR-0014 §D2).
+    Host,
 }
 
 impl Role {
     /// Every role, in declaration order.
-    pub const ALL: [Role; 14] = [
+    pub const ALL: [Role; 15] = [
         Role::Relay,
         Role::Gateway,
         Role::Front,
@@ -103,6 +105,7 @@ impl Role {
         Role::Auth,
         Role::Store,
         Role::Mgmt,
+        Role::Host,
     ];
 
     /// The role's trust domain (contracts §3.1). Classification is by role, never by signer (TD2).
@@ -113,7 +116,8 @@ impl Role {
             | Role::Front
             | Role::Egress
             | Role::Assets
-            | Role::Voice => TrustDomain::Edge,
+            | Role::Voice
+            | Role::Host => TrustDomain::Edge,
             Role::CellWorker | Role::Services | Role::PluginHost => TrustDomain::Script,
             Role::CellManager | Role::Ca | Role::Auth | Role::Store | Role::Mgmt => {
                 TrustDomain::Core
@@ -138,6 +142,7 @@ impl Role {
             Role::Auth => "auth",
             Role::Store => "store",
             Role::Mgmt => "mgmt",
+            Role::Host => "host",
         }
     }
 
@@ -157,6 +162,7 @@ impl Role {
             Role::Auth => 11,
             Role::Store => 12,
             Role::Mgmt => 13,
+            Role::Host => 14,
         }
     }
 
@@ -176,6 +182,7 @@ impl Role {
             11 => Some(Role::Auth),
             12 => Some(Role::Store),
             13 => Some(Role::Mgmt),
+            14 => Some(Role::Host),
             _ => None,
         }
     }
@@ -247,7 +254,7 @@ pub struct RoleSet(u16);
 impl RoleSet {
     /// The empty set.
     pub const EMPTY: RoleSet = RoleSet(0);
-    const VALID_MASK: u16 = (1 << 14) - 1;
+    const VALID_MASK: u16 = (1 << 15) - 1;
 
     /// A set of the given roles.
     pub const fn of(roles: &[Role]) -> Self {
@@ -282,6 +289,10 @@ impl RoleSet {
     /// True if any role of `self` is in `other`.
     pub const fn intersects(self, other: RoleSet) -> bool {
         self.0 & other.0 != 0
+    }
+    /// True if every role in `self` is also in `other`.
+    pub const fn is_subset_of(self, other: RoleSet) -> bool {
+        (self.0 & !other.0) == 0
     }
     /// The roles, in declaration order.
     pub fn iter(self) -> impl Iterator<Item = Role> {
@@ -344,6 +355,7 @@ mod tests {
             (Role::Auth, Core),
             (Role::Store, Core),
             (Role::Mgmt, Core),
+            (Role::Host, Edge),
         ];
         for (role, domain) in expect {
             assert_eq!(role.domain(), domain, "{role}");
@@ -360,7 +372,7 @@ mod tests {
             "zone".parse::<Role>().is_err(),
             "retired name (contracts §4.4)"
         );
-        assert!(decode_exact::<Role>(&[14]).is_err());
+        assert!(decode_exact::<Role>(&[15]).is_err());
     }
 
     #[test]

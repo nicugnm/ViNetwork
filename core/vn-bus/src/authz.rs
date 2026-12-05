@@ -132,6 +132,7 @@ pub const NON_RELAY: RoleSet = RoleSet::of(&[
     Role::Egress,
     Role::Assets,
     Role::Voice,
+    Role::Host,
     Role::CellWorker,
     Role::Services,
     Role::PluginHost,
@@ -150,6 +151,14 @@ pub const CELL_WORKER: RoleSet = RoleSet::single(Role::CellWorker);
 pub const CELL_MANAGER: RoleSet = RoleSet::single(Role::CellManager);
 /// `gateway` only.
 pub const GATEWAY: RoleSet = RoleSet::single(Role::Gateway);
+/// `front` only.
+pub const FRONT: RoleSet = RoleSet::single(Role::Front);
+/// `egress` only.
+pub const EGRESS: RoleSet = RoleSet::single(Role::Egress);
+/// `host` agent only (ADR-0014 §D2).
+pub const HOST: RoleSet = RoleSet::single(Role::Host);
+/// `plugin-host` only.
+pub const PLUGIN_HOST: RoleSet = RoleSet::single(Role::PluginHost);
 /// `auth` only.
 pub const AUTH: RoleSet = RoleSet::single(Role::Auth);
 /// `ca` only.
@@ -158,6 +167,12 @@ pub const CA: RoleSet = RoleSet::single(Role::Ca);
 pub const STORE: RoleSet = RoleSet::single(Role::Store);
 /// `services` only.
 pub const SERVICES: RoleSet = RoleSet::single(Role::Services);
+/// Roles that participate in Raft replication groups (`store` partitions and `cell-manager` ConsensusLog).
+pub const RAFT_PEERS: RoleSet = RoleSet::of(&[Role::Store, Role::CellManager]);
+/// Roles that execute connection hooks (`services` and `plugin-host`; M3 WP-4/WP-5).
+pub const HOOK_HOSTS: RoleSet = RoleSet::of(&[Role::Services, Role::PluginHost]);
+/// Roles that claim/release store-backed idempotency keys (`services` and `plugin-host`).
+pub const SERVICES_OR_PLUGIN: RoleSet = RoleSet::of(&[Role::Services, Role::PluginHost]);
 
 // ---------------------------------------------------------------------------------------------------------------
 // Views: the surfaces other crates implement (cell-manager map mirror, auth session table, assignment)

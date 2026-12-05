@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use rcgen::{CertificateSigningRequestParams, PKCS_ED25519};
 use rustls_pki_types::CertificateSigningRequestDer;
-use vn_types::{NodeId, RoleSet, TrustDomain, UnixMillis, WorldId};
+use vn_types::{HostId, NodeId, Role, RoleSet, TrustDomain, UnixMillis, WorldId};
 
 use crate::authority::{
     DEFAULT_BACKDATE, IntermediateCa, IssuedCertificate, MAX_CSR_DER, MAX_LEAF_LIFETIME, PkiError,
@@ -28,6 +28,10 @@ use crate::authority::{
 };
 use crate::enroll::{
     EnrollError, EnrollmentGrant, EnrollmentToken, MAX_OUTSTANDING_TOKENS, TokenBook,
+};
+use crate::host_enroll::{
+    HostEnrollBook, HostEnrollError, HostEnrollWireRequest, HostGrant, HostGrantBook,
+    HostTokenReceipt, JoinBundle, cert_spki_sha256, derive_host_id,
 };
 use crate::identity::{CertKind, NodeIdentity};
 use crate::log::{IssuanceLog, LogError, LogEvent, LogSink};
@@ -101,6 +105,9 @@ pub enum CaError {
     /// The issuance log to continue does not verify from its genesis record (fail closed, W3code-9).
     #[error("issuance log chain: {0}")]
     Chain(#[from] crate::log::ChainError),
+    /// Multi-host enrollment or per-host grant violation (ADR-0014 §D2–§D3).
+    #[error(transparent)]
+    HostEnroll(#[from] HostEnrollError),
 }
 
 /// An enrollment request (arrives on the `ca` child's bus link or the supervisor's spawn path).
@@ -131,6 +138,8 @@ pub struct Ca {
     trust: TrustBundle,
     policy: CaPolicy,
     tokens: TokenBook,
+    host_tokens: HostEnrollBook,
+    host_grants: HostGrantBook,
     deny: DenyList,
     live: HashMap<NodeId, LiveNode>,
     log: IssuanceLog,
@@ -140,7 +149,9 @@ fn role_names(roles: RoleSet) -> Vec<String> {
     roles.iter().map(|r| r.as_str().to_owned()).collect()
 }
 
-fn parse_csr(der: &[u8]) -> Result<CertificateSigningRequestParams, CaError> {
+fn parse_csr_with_pubkey(
+    der: &[u8],
+) -> Result<(CertificateSigningRequestParams, [u8; 32]), CaError> {
     use x509_parser::prelude::FromDer;
     if der.len() > MAX_CSR_DER {
         return Err(CaError::Csr("too large"));
@@ -152,17 +163,23 @@ fn parse_csr(der: &[u8]) -> Result<CertificateSigningRequestParams, CaError> {
     }
     let (_, parsed) = x509_parser::certification_request::X509CertificationRequest::from_der(der)
         .map_err(|_| CaError::Csr("malformed public key"))?;
-    if !crate::verify::is_strong_ed25519_key(
-        parsed
-            .certification_request_info
-            .subject_pki
-            .subject_public_key
-            .data
-            .as_ref(),
-    ) {
+    let raw_pk = parsed
+        .certification_request_info
+        .subject_pki
+        .subject_public_key
+        .data
+        .as_ref();
+    if !crate::verify::is_strong_ed25519_key(raw_pk) {
         return Err(CaError::Csr("weak Ed25519 key"));
     }
-    Ok(csr)
+    let pubkey: [u8; 32] = raw_pk
+        .try_into()
+        .map_err(|_| CaError::Csr("Ed25519 key must be 32 bytes"))?;
+    Ok((csr, pubkey))
+}
+
+fn parse_csr(der: &[u8]) -> Result<CertificateSigningRequestParams, CaError> {
+    parse_csr_with_pubkey(der).map(|(csr, _)| csr)
 }
 
 impl Ca {
@@ -270,6 +287,8 @@ impl Ca {
             trust,
             policy,
             tokens: TokenBook::new(world, policy.max_tokens),
+            host_tokens: HostEnrollBook::new(world),
+            host_grants: HostGrantBook::new(),
             deny: DenyList::new(world),
             live: HashMap::new(),
             log: IssuanceLog::new(world, sink),
@@ -598,8 +617,225 @@ impl Ca {
     /// Drops expired tokens and deny entries past their horizon.
     pub fn prune(&mut self, now: UnixMillis) {
         self.tokens.prune(now);
+        self.host_tokens.prune(now);
         self.deny.prune(now);
         self.live.retain(|_, l| l.horizon >= now);
+    }
+
+    /// SHA-256 fingerprint of the world root CA's `SubjectPublicKeyInfo` (pinned inside join bundles).
+    pub fn root_spki_sha256(&self) -> Result<[u8; 32], CaError> {
+        Ok(cert_spki_sha256(self.intermediate.root_der())?)
+    }
+
+    /// True while at least one unexpired, unconsumed host enrollment token exists (ADR-0014 §D3 window).
+    pub fn has_host_enrollment_window(&self, now: UnixMillis) -> bool {
+        self.host_tokens.has_open_window(now)
+    }
+
+    /// Registers the CA host's own agent with an **empty** grant so it can never mint child certs (ADR-0014 §D2).
+    pub fn register_ca_host(
+        &mut self,
+        host_id: HostId,
+        agent_node: NodeId,
+        host_pubkey: [u8; 32],
+        now: UnixMillis,
+    ) -> Result<(), CaError> {
+        self.host_grants
+            .register_ca_host(host_id, agent_node, host_pubkey, now)?;
+        Ok(())
+    }
+
+    /// Issues an out-of-band [`JoinBundle`] for a remote host (`vn cluster enroll`; ADR-0014 §D3).
+    pub fn issue_host_join_bundle(
+        &mut self,
+        grant: HostGrant,
+        ttl: Duration,
+        now: UnixMillis,
+    ) -> Result<(JoinBundle, HostTokenReceipt), CaError> {
+        if self.deny.is_denied(grant.agent_node) {
+            return Err(CaError::Denied(grant.agent_node));
+        }
+        if self.live.contains_key(&grant.agent_node) {
+            return Err(CaError::NodeInUse(grant.agent_node));
+        }
+        let spki = self.root_spki_sha256()?;
+        let (bundle, rcpt) = self.host_tokens.issue(spki, grant, ttl, now)?;
+        self.log.append(
+            now,
+            LogEvent::TokenIssued {
+                token_id: crate::secrets::hex_lower(rcpt.token_id.get(..8).unwrap_or(&[])),
+                node: grant.agent_node.get(),
+                roles: role_names(grant.roles),
+                domain: "host-grant".to_owned(),
+                kind: CertKind::Node.as_str().to_owned(),
+                expires: rcpt.expires.get(),
+            },
+        )?;
+        Ok((bundle, rcpt))
+    }
+
+    /// Redeems a [`HostEnrollWireRequest`], verifying CSR + Ed25519 strength + MAC + optional `--host-key` pin,
+    /// records the host's role grant `R_h`, and issues a ≤24 h `Role::Host` node certificate (ADR-0014 §D3).
+    pub fn enroll_host(
+        &mut self,
+        req: &HostEnrollWireRequest,
+        now: UnixMillis,
+    ) -> Result<(HostId, IssuedCertificate), CaError> {
+        let (csr, host_pubkey) = match parse_csr_with_pubkey(req.csr_der.as_slice()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.refuse(now, "host_enroll", "bad csr", None, None);
+                return Err(e);
+            }
+        };
+        let grant = match self.host_tokens.redeem(req, &host_pubkey, now) {
+            Ok(g) => g,
+            Err(e) => {
+                self.refuse(now, "host_enroll", "token or mac refused", None, None);
+                return Err(e.into());
+            }
+        };
+        let host_id = derive_host_id(self.world, &host_pubkey)?;
+        if self.deny.is_denied(grant.agent_node) {
+            self.refuse(
+                now,
+                "host_enroll",
+                "agent node deny-listed",
+                None,
+                Some(grant.agent_node),
+            );
+            return Err(CaError::Denied(grant.agent_node));
+        }
+        if self.live.contains_key(&grant.agent_node) {
+            self.refuse(
+                now,
+                "host_enroll",
+                "agent node in use",
+                None,
+                Some(grant.agent_node),
+            );
+            return Err(CaError::NodeInUse(grant.agent_node));
+        }
+        self.host_grants.register_enrolled(
+            host_id,
+            grant.agent_node,
+            host_pubkey,
+            grant.roles,
+            now,
+        )?;
+        let identity = NodeIdentity::with_declared_domain(
+            self.world,
+            grant.agent_node,
+            RoleSet::single(Role::Host),
+            TrustDomain::Edge,
+            CertKind::Node,
+        )
+        .map_err(|e| CaError::Token(EnrollError::InvalidGrant(e)))?;
+        let cert = self.intermediate.issue_leaf(
+            &identity,
+            &csr.public_key,
+            now,
+            self.lifetime_for(CertKind::Node),
+            self.policy.backdate,
+        )?;
+        self.record_issue(&cert, false, now)?;
+        Ok((host_id, cert))
+    }
+
+    /// Issues a child certificate requested by a host agent (`HostIssueCert`, ADR-0014 §D2).
+    ///
+    /// Verifies that `requester_agent` is the authenticated agent of `host_id`, that `roles ⊆ R_h`, and enforces
+    /// per-host issuance rate limits (≤8/s burst 64) and live-child cap (≤512).
+    pub fn issue_host_child(
+        &mut self,
+        requester_agent: NodeId,
+        host_id: HostId,
+        child_node: NodeId,
+        roles: RoleSet,
+        csr_der: &[u8],
+        now: UnixMillis,
+    ) -> Result<IssuedCertificate, CaError> {
+        if self.deny.is_denied(requester_agent) {
+            return Err(CaError::Denied(requester_agent));
+        }
+        if self.deny.is_denied(child_node) {
+            return Err(CaError::Denied(child_node));
+        }
+        if self.live.contains_key(&child_node) {
+            return Err(CaError::NodeInUse(child_node));
+        }
+        if self.host_grants.host_for_agent(requester_agent) != Some(host_id) {
+            self.refuse(
+                now,
+                "host_issue_child",
+                "agent does not own host",
+                None,
+                Some(requester_agent),
+            );
+            return Err(HostEnrollError::UnknownHost(host_id).into());
+        }
+        let csr = parse_csr(csr_der)?;
+        let domain = match self
+            .host_grants
+            .authorize_child_issue(host_id, child_node, roles, now)
+        {
+            Ok(d) => d,
+            Err(e) => {
+                let kind = match &e {
+                    HostEnrollError::RateLimited(_) | HostEnrollError::LiveNodeLimit(_) => {
+                        "node.issue_rate"
+                    }
+                    _ => "node.enroll",
+                };
+                tracing::warn!(
+                    target: SECURITY_TARGET,
+                    r#type = kind,
+                    action = "reject",
+                    host = %host_id,
+                    child = child_node.get(),
+                    error = %e,
+                    "host child certificate issuance refused"
+                );
+                self.refuse(
+                    now,
+                    "host_issue_child",
+                    "host grant or rate limit refused",
+                    None,
+                    Some(child_node),
+                );
+                return Err(e.into());
+            }
+        };
+        let identity = NodeIdentity::with_declared_domain(
+            self.world,
+            child_node,
+            roles,
+            domain,
+            CertKind::Child,
+        )
+        .map_err(|e| CaError::Token(EnrollError::InvalidGrant(e)))?;
+        let cert = self.intermediate.issue_leaf(
+            &identity,
+            &csr.public_key,
+            now,
+            self.lifetime_for(CertKind::Child),
+            self.policy.backdate,
+        )?;
+        self.record_issue(&cert, false, now)?;
+        Ok(cert)
+    }
+
+    /// Permanently revokes `host_id` and deny-lists its agent and every live child NodeId (ADR-0014 §D3).
+    pub fn revoke_host(
+        &mut self,
+        host_id: HostId,
+        now: UnixMillis,
+    ) -> Result<Vec<NodeId>, CaError> {
+        let nodes = self.host_grants.revoke_host(host_id)?;
+        for &n in &nodes {
+            let _ = self.revoke(n, RevocationReason::Operator, now);
+        }
+        Ok(nodes)
     }
 
     /// Verifies a peer certificate against this CA's trust bundle and deny-list (convenience for in-process use).
@@ -610,5 +846,88 @@ impl Ca {
         policy: &PeerPolicy,
     ) -> Result<crate::verify::VerifiedPeer, VerifyError> {
         verify_peer(&self.trust, &self.deny, leaf_der, now, policy)
+    }
+}
+
+#[cfg(test)]
+mod host_enroll_tests {
+    use super::*;
+    use crate::authority::{DEFAULT_INTERMEDIATE_LIFETIME, DEFAULT_ROOT_LIFETIME, RootCa};
+    use crate::log::NullSink;
+    use crate::node_key::NodeKey;
+
+    const WORLD: WorldId = WorldId::new(0x1122_3344_5566_7788);
+    const NOW: UnixMillis = UnixMillis::new(1_764_400_000_000);
+
+    #[test]
+    fn ca_host_enrollment_child_issuance_and_revocation() {
+        let root = RootCa::generate(WORLD, NOW, DEFAULT_ROOT_LIFETIME).unwrap();
+        let inter = root
+            .issue_intermediate(NOW, DEFAULT_INTERMEDIATE_LIFETIME)
+            .unwrap();
+        let mut ca = Ca::new(inter, CaPolicy::default(), Box::new(NullSink)).unwrap();
+
+        let grant = HostGrant {
+            agent_node: NodeId::new(10),
+            roles: RoleSet::of(&[Role::CellWorker, Role::Gateway]),
+            host_key_sha256: None,
+        };
+        let (bundle, _) = ca
+            .issue_host_join_bundle(grant, Duration::from_secs(300), NOW)
+            .unwrap();
+        assert!(ca.has_host_enrollment_window(NOW));
+
+        let host_key = NodeKey::generate().unwrap();
+        let req = bundle
+            .build_request(
+                host_key.csr_der().unwrap(),
+                grant.roles,
+                "az-a".to_owned(),
+                "10.0.0.5:7443".to_owned(),
+            )
+            .unwrap();
+        let (host_id, host_cert) = ca.enroll_host(&req, NOW).unwrap();
+        assert_eq!(host_cert.identity.node(), NodeId::new(10));
+        assert_eq!(host_cert.identity.roles(), RoleSet::single(Role::Host));
+        assert!(!ca.has_host_enrollment_window(NOW));
+
+        // Issue granted child certificate.
+        let child_key = NodeKey::generate().unwrap();
+        let child_cert = ca
+            .issue_host_child(
+                NodeId::new(10),
+                host_id,
+                NodeId::new(50),
+                RoleSet::single(Role::CellWorker),
+                &child_key.csr_der().unwrap(),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(child_cert.identity.node(), NodeId::new(50));
+        assert_eq!(
+            child_cert.identity.roles(),
+            RoleSet::single(Role::CellWorker)
+        );
+
+        // Ungranted role refused.
+        let bad_key = NodeKey::generate().unwrap();
+        assert!(matches!(
+            ca.issue_host_child(
+                NodeId::new(10),
+                host_id,
+                NodeId::new(51),
+                RoleSet::single(Role::Store),
+                &bad_key.csr_der().unwrap(),
+                NOW,
+            ),
+            Err(CaError::HostEnroll(HostEnrollError::GrantExceeded(_)))
+        ));
+
+        // Revoking the host deny-lists both agent (10) and live child (50).
+        let denied = ca.revoke_host(host_id, NOW).unwrap();
+        assert!(denied.contains(&NodeId::new(10)));
+        assert!(denied.contains(&NodeId::new(50)));
+        assert!(ca.deny_list().is_denied(NodeId::new(10)));
+        assert!(ca.deny_list().is_denied(NodeId::new(50)));
     }
 }
