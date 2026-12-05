@@ -63,6 +63,9 @@ pub struct CellWorker {
     events: Vec<SecurityEvent>,
     last_heartbeat: Option<Tick>,
     last_ack: Option<Tick>,
+    /// ADR-0003 §D3 rev 4.4: first tick an unrecovered partition-map delta gap was seen (`None` while synced); a
+    /// mirror gap older than [`SELF_FENCE_AFTER`] (4 s) counts as no heartbeat answer and self-fences every Cell.
+    map_gap_since: Option<Tick>,
     faults: u64,
 }
 
@@ -100,8 +103,20 @@ impl CellWorker {
             events: Vec::new(),
             last_heartbeat: None,
             last_ack: None,
+            map_gap_since: None,
             faults: 0,
         }
+    }
+
+    /// Records an unapplied partition-map delta gap (ADR-0003 §D3 rev 4.4: a gap open > 4 s counts as no heartbeat
+    /// answer and triggers self-fencing).
+    pub fn note_map_gap(&mut self, now: Tick) {
+        self.map_gap_since.get_or_insert(now);
+    }
+
+    /// Clears any open partition-map delta gap once a delta applies cleanly.
+    pub fn note_map_synced(&mut self) {
+        self.map_gap_since = None;
     }
 
     /// Installs the sim hook (M2 script host; tests).
@@ -382,10 +397,43 @@ impl CellWorker {
             } => {
                 self.view.set_lease(cell, lease);
                 self.view.set_continuity(cell, continuity);
+                // ADR-0003 §D3 rev 4.4 ("A fence of a live holder"): if the map mirror shows our lease ended
+                // (removed, re-granted to another holder, or superseded by a newer lease epoch), drop the Cell
+                // immediately even if `CellLeaseRevoke` and `CellFenced` were lost.
+                let ended = self.cells.get(&cell).is_some_and(|c| {
+                    let tok = c.token();
+                    match lease {
+                        None => true,
+                        Some(l) => l.holder != self.node || l.lease_epoch > tok.lease_epoch,
+                    }
+                });
+                if ended && let Some(c) = self.cells.remove(&cell) {
+                    tracing::warn!(
+                        node = %self.node,
+                        cell = %cell,
+                        lease = %c.token().lease_epoch,
+                        entities = c.entities().len(),
+                        "map mirror shows lease ended: Cell dropped (ADR-0003 rev 4.4)"
+                    );
+                }
                 None
             }
             Message::HeartbeatAck { node } if node == self.node => {
-                self.last_ack = Some(now);
+                // ADR-0003 §D3 rev 4.4: a map-mirror gap older than 4 s counts as no heartbeat answer.
+                let gap_expired = self
+                    .map_gap_since
+                    .is_some_and(|g| now.checked_since(g).is_some_and(|d| d > SELF_FENCE_AFTER));
+                if !gap_expired {
+                    self.last_ack = Some(now);
+                }
+                None
+            }
+            Message::MapMirrorGap { open } => {
+                if open {
+                    self.note_map_gap(now);
+                } else {
+                    self.note_map_synced();
+                }
                 None
             }
             Message::IdBlock(b) => {
@@ -537,12 +585,19 @@ impl CellWorker {
     pub fn tick(&mut self, now: Tick) -> Vec<Envelope> {
         let mut out = std::mem::take(&mut self.pending);
         let last_ack = *self.last_ack.get_or_insert(now);
-        if now
+        let ack_expired = now
             .checked_since(last_ack)
-            .is_some_and(|d| d > SELF_FENCE_AFTER)
-            && !self.cells.is_empty()
-        {
-            tracing::warn!(node = %self.node, "no heartbeat acknowledgement for 4 s; self-fencing every Cell");
+            .is_some_and(|d| d > SELF_FENCE_AFTER);
+        let mirror_gap_expired = self
+            .map_gap_since
+            .is_some_and(|g| now.checked_since(g).is_some_and(|d| d > SELF_FENCE_AFTER));
+        if (ack_expired || mirror_gap_expired) && !self.cells.is_empty() {
+            tracing::warn!(
+                node = %self.node,
+                ack_expired,
+                mirror_gap_expired,
+                "no heartbeat acknowledgement or mirror sync for 4 s; self-fencing every Cell"
+            );
             self.cells.clear();
         }
         if self.last_heartbeat.is_none_or(|t| {

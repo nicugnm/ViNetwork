@@ -219,10 +219,11 @@ bus_message!(CheckpointRecovered v2 breaking {
 
 wire_struct! {
     /// The cell manager reads a Cell's newest committed batch **at or below** `lease_epoch` (C4 `CellFenced.named`,
-    /// the A4 sweep's batch evidence, rev 4.3 §9.2 settling). Unlike `CheckpointRecover` it does not raise the fence
-    /// floor. With `fenced` (the sweep's read of a fenced lease, ADR-0003 rev 4.2 §2.3) the store first records the
-    /// lease as fenced, in one replicated command: that batch is **kept** until `SweepClosed{cell, lease_epoch}` (a
-    /// successor's writes never replace it), and writes under any later lease are refused `Recovering` until
+    /// the A4 sweep's batch evidence, rev 4.3 §9.2 settling). With `fenced == false` it does not raise the fence
+    /// floor. With `fenced == true` (the sweep's read of a fenced lease, ADR-0003 rev 4.2 §2.3 & rev 4.4) the store
+    /// first records the lease as fenced in one replicated command: `floor[cell]` is raised to `max(floor, lease_epoch
+    /// + 1)` (refusing late writes at `<= lease_epoch` from a live fenced holder), the batch is **kept** until
+    /// `SweepClosed{cell, lease_epoch}`, and writes under any later lease are refused `Recovering` until
     /// `CheckpointOpen` (H6-12b).
     pub struct CheckpointLatest {
         /// The Cell.

@@ -991,3 +991,136 @@ fn n1_5_nack_cap_warns() {
         "with the M3 switch the nacking Cell is fenced into a sweep"
     );
 }
+
+/// Rev 4.3 §9.2 item 7 (`n1_2_cm_restart_with_open_decision`): a sweep decides an entity `e` (leaving an open
+/// unsettled entry and an unclosed fenced lease whose batch is kept in the store). Before the winner checkpoints `e`,
+/// the cell manager restarts (wiping all in-memory `unsettled` / `runs`), and then the winner ALSO crashes before
+/// checkpointing. Re-sweeping the Raft-durable `unclosed` leases recovers `e` from the kept batch: 0 duplicates,
+/// 0 losses.
+#[test]
+fn n1_2_cm_restart_with_open_decision() {
+    let mut sim = sim(41);
+    let (e, a, b) = steer_across(&mut sim);
+    let a_node = arrival_without_commit(&mut sim, e, a, b);
+
+    // Block checkpoints from B so the sweep's decision stays open (unsettled) and A's fenced lease stays unclosed.
+    sim.fault = Some(Box::new(move |env: &Envelope, _| {
+        if commit_path(env, e, a, b) {
+            return Fault::Drop;
+        }
+        if matches!(env.body, Message::CheckpointWrite(_)) && env.from == Endpoint::Cell(b) {
+            return Fault::Drop;
+        }
+        Fault::Deliver
+    }));
+    let sweeps = sim.cm.stats.sweeps;
+    sim.crash(a_node);
+    assert!(
+        run_checked(&mut sim, e, 600, |s| {
+            s.cm.stats.sweeps > sweeps && !s.cm.unsettled.is_empty()
+        }),
+        "sweep never produced an open unsettled decision"
+    );
+    assert!(
+        !sim.cm.unclosed.is_empty(),
+        "fenced lease must stay unclosed while unsettled"
+    );
+
+    // Cell manager restarts while the decision is still open (in-memory unsettled wiped; unclosed survives).
+    sim.restart_cm();
+    // Now crash the winner (who never checkpointed e) before the restarted CM finishes settling!
+    let winner_node = sim
+        .holders(e)
+        .into_iter()
+        .map(|(n, _, _)| n)
+        .next()
+        .unwrap_or_else(|| sim.cm.leases()[&b].0);
+    sim.fault = None;
+    sim.crash(winner_node);
+    let _ = sim.restart_worker();
+
+    assert!(
+        run_checked(&mut sim, e, 1500, |s| active(s, e).len() == 1),
+        "entity lost after cm restart + winner crash: {:?}",
+        sim.holders(e)
+    );
+    sim.check_no_loss();
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// Rev 4.3 §9.2 item 7 / ColdKeeps (`n1_2_world_crash_with_open_decision`): a sweep decides `e` (unsettled, kept
+/// batch in the store, `unclosed` non-empty). Before the winner checkpoints `e`, the **entire world** crashes
+/// (`crash_all` + `cold_start`). The cold-start sweep reads kept batches of `unclosed` leases (`ColdKeeps`) and
+/// restores `e` with 0 duplicates and 0 losses.
+#[test]
+fn n1_2_world_crash_with_open_decision() {
+    let mut sim = sim(42);
+    let (e, a, b) = steer_across(&mut sim);
+    let a_node = arrival_without_commit(&mut sim, e, a, b);
+
+    // Block B's checkpoints so B does not persist e before the whole-world crash.
+    sim.fault = Some(Box::new(move |env: &Envelope, _| {
+        if commit_path(env, e, a, b) {
+            return Fault::Drop;
+        }
+        if matches!(env.body, Message::CheckpointWrite(_)) && env.from == Endpoint::Cell(b) {
+            return Fault::Drop;
+        }
+        Fault::Deliver
+    }));
+    let sweeps = sim.cm.stats.sweeps;
+    sim.crash(a_node);
+    assert!(
+        run_checked(&mut sim, e, 600, |s| {
+            s.cm.stats.sweeps > sweeps && !s.cm.unsettled.is_empty()
+        }),
+        "sweep never produced an open unsettled decision"
+    );
+    assert!(!sim.cm.unclosed.is_empty());
+
+    // Whole-world power cut before the winner checkpoints!
+    sim.fault = None;
+    sim.crash_all();
+    sim.cold_start(2);
+
+    assert!(
+        run_checked(&mut sim, e, 1500, |s| active(s, e).len() == 1),
+        "entity lost across whole-world crash with open decision: {:?}",
+        sim.holders(e)
+    );
+    sim.check_no_loss();
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}
+
+/// Rev 4.3 N1-3 (`n1_3_chain_lost_commit_two_crashes`): A hands off `e` to B with `Commit` dropped (B is ARRIVING
+/// on A's Offer), A crashes, sweep decides while B is still ARRIVING, and a second worker crash hits B's worker
+/// before settling. Throughout both crashes `active(e).len() <= 1`, and once recovered `e` is ACTIVE at exactly
+/// one Cell with 0 duplicates and 0 losses.
+#[test]
+fn n1_3_chain_lost_commit_two_crashes() {
+    let mut sim = sim(43);
+    let (e, a, b) = steer_across(&mut sim);
+    let a_node = arrival_without_commit(&mut sim, e, a, b);
+    let b_node = sim.cm.leases()[&b].0;
+
+    // First crash: A crashes while B is ARRIVING with Commit lost.
+    sim.crash(a_node);
+    let sweeps = sim.cm.stats.sweeps;
+    assert!(
+        run_checked(&mut sim, e, 600, |s| s.cm.stats.sweeps > sweeps),
+        "first sweep never ran"
+    );
+    // Second crash: crash B's worker right after the first sweep decides (before settling)!
+    sim.fault = None;
+    sim.crash(b_node);
+    let _ = sim.restart_worker();
+    let _ = sim.restart_worker();
+
+    assert!(
+        run_checked(&mut sim, e, 1800, |s| active(s, e).len() == 1),
+        "entity lost after lost-commit chain + two crashes: {:?}",
+        sim.holders(e)
+    );
+    sim.check_no_loss();
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}

@@ -789,3 +789,173 @@ fn h6_8_honest_retry_is_not_equivocation() {
     assert!(sim.cm.stats.equivocations.is_empty(), "no proof");
     assert_eq!(token(&sim, a).lease_epoch, ta.lease_epoch, "nobody fenced");
 }
+
+/// TLA+ `b1_offer_link_design` trace replay (H6-2): target B receives a bare `Offer` from A (never committed because
+/// `Accept`/`Commit` is dropped). If a Byzantine B announces `AuthorityChanged` using a bare (uncommitted) link or
+/// forged Commit signature, the gateway's `AuthorityView` refuses it (raising `repl.bad_link`), never switches
+/// away from A, and 0 duplicate authority occurs.
+#[test]
+fn b1_bare_offer_link_refused_by_third_parties() {
+    let mut sim = sim(None, 21);
+    let (e, a, b) = steer_across(&mut sim);
+    // Drop Accept/Commit so A's Offer to B never commits, while capturing the bare SignedOffer.
+    let captured: Rc<RefCell<Option<vn_repl::SignedOffer>>> = Rc::new(RefCell::new(None));
+    let cap2 = Rc::clone(&captured);
+    sim.fault = Some(Box::new(move |env: &Envelope, _| match &env.body {
+        Message::Offer(o) if o.offer.header.entity == e && env.to == Endpoint::Cell(b) => {
+            *cap2.borrow_mut() = Some(o.offer);
+            Fault::Deliver
+        }
+        Message::Accept { entity, .. }
+        | Message::Commit { entity, .. }
+        | Message::Have { entity, .. }
+            if *entity == e =>
+        {
+            Fault::Drop
+        }
+        _ => Fault::Deliver,
+    }));
+    assert!(
+        run_checked(&mut sim, e, 600, |_| captured.borrow().is_some()),
+        "never saw Offer A -> B"
+    );
+    let bare = captured.borrow().unwrap();
+    let forged_commit = vn_repl::CommittedLink {
+        header: bare.header,
+        signer: bare.signer,
+        commit: bare.signature, // bare Offer signature, NOT a Commit over OFFER_COMMIT_DOMAIN!
+    };
+    let before = sim
+        .gateway
+        .view
+        .verified(e)
+        .copied()
+        .expect("gateway verified A");
+    assert_eq!(before.holder.cell, a);
+    assert_eq!(before.epoch, bare.header.epoch);
+    let tb = token(&sim, b);
+    let pos = sim
+        .clients
+        .iter()
+        .find(|c| c.entity == e)
+        .expect("entity client")
+        .pos;
+    // Refresh the gateway's liveness timestamp at the current tick so the test reaches H6-2 Commit verification
+    // (not the > 2 s stale-entry gap shortcut).
+    sim.gateway.view.observe(
+        e,
+        before.holder,
+        Some(before.epoch),
+        pos,
+        0.0,
+        sim.now,
+        sim.now,
+    );
+    let change = vn_repl::AuthorityChanged {
+        entity: e,
+        epoch: vn_types::AuthorityEpoch::new(bare.header.epoch.get() + 1),
+        holder: tb,
+        previous: Some(a),
+        position: pos,
+        tick: sim.now,
+        link: vn_repl::AuthorityLink::Committed(forged_commit),
+    };
+    let out = sim
+        .gateway
+        .view
+        .on_authority_changed(sim.store.view(), tb, &change, sim.now);
+    assert_eq!(
+        out.outcome,
+        vn_repl::Outcome::Gap,
+        "bare Offer signature must be rejected as a Commit link: {:?}",
+        out
+    );
+    assert!(
+        out.event
+            .is_some_and(|ev| ev.kind == vn_repl::ReplEventKind::PairViolation),
+        "must raise PairViolation: {:?}",
+        out.event
+    );
+    assert_eq!(
+        sim.gateway.view.verified(e).map(|v| v.holder.cell),
+        None,
+        "entity enters gap/unknown (never switches to B)"
+    );
+    assert!(
+        !active(&sim, e).contains(&b),
+        "B must never hold ACTIVE authority without Commit: {:?}",
+        sim.holders(e)
+    );
+    sim.fault = None;
+    assert!(
+        run_checked(&mut sim, e, 900, |s| active(s, e).len() == 1),
+        "entity never settled after clearing fault: {:?}",
+        sim.holders(e)
+    );
+}
+
+/// TLA+ `b2_offer_link_dup_design` trace replay (H6-2): target B refuses A's first Offer (attempt 1, keeping the bare
+/// SignedOffer), and A succeeds on retry (attempt 2, committed to B). If B replays attempt 1's bare Offer as a
+/// fake Commit link, third parties reject it (`InvalidLink`) and accept only the real committed transfer: 0 duplicate
+/// authority.
+#[test]
+fn b2_refused_bare_offer_cannot_duplicate_committed_transfer() {
+    let mut sim = sim(None, 23);
+    let (e, a, b) = steer_across(&mut sim);
+    let ta = token(&sim, a);
+    let refused_offer: Rc<RefCell<Option<vn_repl::SignedOffer>>> = Rc::new(RefCell::new(None));
+    let ro2 = Rc::clone(&refused_offer);
+    let refused_once = Rc::new(RefCell::new(false));
+    let r2 = Rc::clone(&refused_once);
+    sim.fault = Some(Box::new(move |env: &Envelope, _| match &env.body {
+        Message::Offer(o) if o.offer.header.entity == e && ro2.borrow().is_none() => {
+            *ro2.borrow_mut() = Some(o.offer);
+            Fault::Deliver
+        }
+        Message::Accept {
+            entity,
+            epoch,
+            attempt,
+            ..
+        } if *entity == e && env.from == Endpoint::Cell(b) && !*r2.borrow() => {
+            *r2.borrow_mut() = true;
+            let k = vn_types::AuthorityEpoch::new(epoch.get().saturating_sub(1));
+            Fault::Replace(vec![(
+                0,
+                Envelope {
+                    body: Message::Refused {
+                        entity: *entity,
+                        epoch: k,
+                        attempt: *attempt,
+                        to: ta,
+                    },
+                    ..env.clone()
+                },
+            )])
+        }
+        _ => Fault::Deliver,
+    }));
+    // Wait until the honest retry commits and B becomes ACTIVE.
+    assert!(
+        run_checked(&mut sim, e, 1200, |s| active(s, e) == vec![b]),
+        "retry never committed: {:?}",
+        sim.holders(e)
+    );
+    let stale_bare = refused_offer.borrow().expect("captured refused attempt 1");
+    let forged = vn_repl::CommittedLink {
+        header: stale_bare.header,
+        signer: stale_bare.signer,
+        commit: stale_bare.signature,
+    };
+    // Verify the refused attempt's bare Offer signature never passes `AuthorityContext::verify_commit`.
+    assert!(
+        !vn_repl::AuthorityContext::verify_commit(sim.store.view(), &forged),
+        "bare Offer signature cannot pass Commit verification"
+    );
+    assert_eq!(
+        active(&sim, e),
+        vec![b],
+        "exactly one ACTIVE holder (0 duplicate authority)"
+    );
+    assert!(sim.violations.is_empty(), "{:?}", sim.violations);
+}

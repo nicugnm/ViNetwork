@@ -266,6 +266,11 @@ impl FakeStore {
         }
     }
 
+    /// The cluster view backing the fake store (keys, leases, continuity).
+    pub fn view(&self) -> &ClusterView {
+        &self.view
+    }
+
     /// The last committed batch of a Cell.
     pub fn last(&self, cell: CellId) -> Option<&CheckpointBatch> {
         self.cells.get(&cell).and_then(|c| c.last.as_ref())
@@ -440,6 +445,8 @@ struct PendingSweep {
     fenced: BTreeSet<CellId>,
     /// The fenced lease of each fenced Cell.
     leases: BTreeMap<CellId, LeaseEpoch>,
+    /// Earlier unclosed fenced leases re-swept after a CM restart or whole-world crash (rev 4.3 §9.2 item 7 / ColdKeeps).
+    extra_leases: Vec<(CellId, LeaseEpoch)>,
     started: Tick,
     awaiting: BTreeMap<CellId, BTreeSet<NodeId>>,
     reports: Vec<LiveReport>,
@@ -1226,6 +1233,81 @@ impl Sim {
         self.cm.sweeps.push(PendingSweep {
             fenced: cells,
             leases,
+            extra_leases: Vec::new(),
+            started: self.now,
+            awaiting,
+            reports: Vec::new(),
+        });
+    }
+
+    /// Simulates a cell-manager crash and restart (ADR-0003 rev 4.3 §9.2 item 7): drops all in-memory CM state
+    /// (`sweeps`, `runs`, `outstanding`, `unsettled`) while keeping the Raft-durable lease table and `unclosed`
+    /// fenced leases, then immediately starts a recovery sweep over every unclosed lease (and its kept store batch).
+    pub fn restart_cm(&mut self) {
+        self.cm.sweeps.clear();
+        self.cm.runs.clear();
+        self.cm.outstanding.clear();
+        self.cm.unsettled = vn_repl::Unsettled::new();
+        let unclosed: Vec<(CellId, LeaseEpoch)> = self.cm.unclosed.iter().copied().collect();
+        if unclosed.is_empty() {
+            return;
+        }
+        let alive: Vec<NodeId> = self
+            .workers
+            .keys()
+            .copied()
+            .filter(|n| !self.cm.dead.contains(n))
+            .collect();
+        let mut fenced = BTreeSet::new();
+        let mut leases = BTreeMap::new();
+        let mut extra_leases = Vec::new();
+        let mut awaiting = BTreeMap::new();
+        for (c, e) in unclosed {
+            fenced.insert(c);
+            match leases.get(&c).copied() {
+                None => {
+                    leases.insert(c, e);
+                }
+                Some(prev) if e > prev => {
+                    extra_leases.push((c, prev));
+                    leases.insert(c, e);
+                }
+                Some(_) => {
+                    extra_leases.push((c, e));
+                }
+            }
+            let named: Vec<EntityId> = self
+                .store
+                .latest_at(c, e)
+                .map(|b| {
+                    let mut v: Vec<EntityId> = b.entities.iter().map(|x| x.record.id).collect();
+                    v.extend(b.offer_copies.iter().map(|x| x.record.id));
+                    v.extend(b.tombstones.iter().map(|t| t.entity));
+                    v.sort_unstable();
+                    v.dedup();
+                    v
+                })
+                .unwrap_or_default();
+            for n in &alive {
+                self.bus.push_back(Envelope {
+                    from: Endpoint::CellManager,
+                    to: Endpoint::Worker(*n),
+                    lease: None,
+                    body: Message::CellFenced {
+                        cell: c,
+                        lease_epoch: e,
+                        named: named.clone(),
+                    },
+                });
+            }
+            awaiting
+                .entry(c)
+                .or_insert_with(|| alive.iter().copied().collect());
+        }
+        self.cm.sweeps.push(PendingSweep {
+            fenced,
+            leases,
+            extra_leases,
             started: self.now,
             awaiting,
             reports: Vec::new(),
@@ -1256,10 +1338,18 @@ impl Sim {
                 .iter()
                 .filter_map(|(c, e)| self.store.latest_at(*c, *e).cloned().map(|b| ((*c, *e), b)))
                 .collect();
+            for (c, e) in &s.extra_leases {
+                if read.iter().any(|(k, _)| *k == (*c, *e)) {
+                    continue;
+                }
+                if let Some(b) = self.store.latest_at(*c, *e).cloned() {
+                    read.push(((*c, *e), b));
+                }
+            }
             let extra = self.cm.unsettled.due(&s.fenced);
             let due: BTreeSet<EntityId> = extra.keys().copied().collect();
             for k in self.cm.unsettled.kept_leases_of(&due) {
-                if s.leases.get(&k.0) == Some(&k.1) {
+                if read.iter().any(|(x, _)| *x == k) {
                     continue;
                 }
                 if let Some(b) = self.store.latest_at(k.0, k.1).cloned() {
@@ -2056,11 +2146,17 @@ impl Sim {
     }
 
     /// Whole-world restart after a power cut (contracts C6 cold start): every old node is gone, `workers` new nodes
-    /// start, and every Cell is fenced in **one** sweep over the committed batches (no live evidence).
+    /// start, in-memory CM state is lost (keeping only Raft-durable leases and `unclosed` fenced leases), and every
+    /// Cell is fenced in **one** sweep over the committed batches — including every kept batch of `unclosed` leases
+    /// (`ColdKeeps`, ADR-0003 rev 4.3 §9.2 item 7).
     pub fn cold_start(&mut self, workers: u32) {
         let old: Vec<NodeId> = self.cm.last_hb.keys().copied().collect();
         self.workers.clear();
         self.bus.clear();
+        self.cm.sweeps.clear();
+        self.cm.runs.clear();
+        self.cm.outstanding.clear();
+        self.cm.unsettled = vn_repl::Unsettled::new();
         for n in old {
             self.cm.dead.insert(n);
         }
@@ -2068,8 +2164,16 @@ impl Sim {
             self.add_worker();
         }
         self.step();
+        let kept_unclosed: Vec<(CellId, LeaseEpoch)> = self.cm.unclosed.iter().copied().collect();
         let all: BTreeSet<CellId> = self.cm.leases.keys().copied().collect();
         self.fence(all);
+        if let Some(sweep) = self.cm.sweeps.last_mut() {
+            for (c, e) in kept_unclosed {
+                if sweep.leases.get(&c) != Some(&e) {
+                    sweep.extra_leases.push((c, e));
+                }
+            }
+        }
     }
 
     /// Starts a new worker node (a restarted child gets a new NodeId, B11) and returns it.
@@ -2217,6 +2321,7 @@ pub fn kind(m: &Message) -> &'static str {
         Message::ArrivalCheckpointed { .. } => "ArrivalCheckpointed",
         Message::Heartbeat { .. } => "Heartbeat",
         Message::HeartbeatAck { .. } => "HeartbeatAck",
+        Message::MapMirrorGap { .. } => "MapMirrorGap",
         Message::Fetch(_) => "Fetch",
         Message::Escalate { .. } => "Escalate",
         Message::SweepAck { .. } => "SweepAck",

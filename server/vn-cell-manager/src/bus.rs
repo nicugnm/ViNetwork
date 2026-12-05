@@ -623,6 +623,9 @@ struct State {
     unsettled: vn_repl::Unsettled,
     /// Fenced leases whose `SweepClosed` the store has not acknowledged yet (rev 4.3 §9.2 item 4).
     unclosed: BTreeSet<(CellId, LeaseEpoch)>,
+    /// ADR-0003 rev 4.4 (CA-rulings wave 8): fenced leases whose `CheckpointLatest { fenced: true }` (`Fence`
+    /// command) the store has acknowledged; `grant(Recover)` checks this before granting a replacement.
+    store_fenced: BTreeSet<(CellId, LeaseEpoch)>,
     /// Leases to open at the store (`CheckpointOpen`, rev 4.2 §2.3), retried until acknowledged.
     to_open: BTreeSet<(CellId, LeaseEpoch)>,
     /// Closes in flight (not sent twice).
@@ -1243,7 +1246,7 @@ impl CmBus {
                 continue;
             }
             tracing::warn!(cell = %cell, holder = holder.get(), lease = %lease_epoch, "migration still not completed after the revoke was sent again: fencing the drained lease and recovering the Cell");
-            match self.cm.release_cell(token).await {
+            match self.cm.fence_live_cell(token).await {
                 Ok(()) => {
                     bump(&self.stats.migrations_fenced);
                     {
@@ -2085,7 +2088,15 @@ impl CmBus {
             )
         };
         let read = match self.latest_batches(&fenced, &kept).await {
-            Ok(b) => b,
+            Ok(b) => {
+                // ADR-0003 rev 4.4: the store acknowledged `CheckpointLatest { fenced: true }` for every lease in
+                // `fenced` (its gate and floor >= L + 1 are committed).
+                let mut st = self.st();
+                for (c, e) in &fenced {
+                    st.store_fenced.insert((*c, *e));
+                }
+                b
+            }
             Err((cell, e)) => {
                 // Fail closed: the Cells stay fenced (still in `sweeping`, so neither re-fenced nor re-granted) and
                 // the sweep is retried from `periodic` until the store answers.
@@ -2267,17 +2278,17 @@ impl CmBus {
         }
         let me = Arc::clone(&self);
         tokio::spawn(async move {
-            // The silent node's leases go through the log first (a fence the store and the map see).
+            // The silent node's leases go through the log first (a live-holder fence: 6 s re-grant floor).
             for (c, e) in &added {
                 if let Err(err) = me
                     .cm
-                    .release_cell(CellLeaseToken {
+                    .fence_live_cell(CellLeaseToken {
                         cell: *c,
                         lease_epoch: *e,
                     })
                     .await
                 {
-                    tracing::warn!(cell = %c, error = %err, "silent reporter's Cell not released; it is swept as fenced anyway");
+                    tracing::warn!(cell = %c, error = %err, "silent reporter's Cell not fenced; it is swept as fenced anyway");
                 }
             }
             me.begin_sweep_with(fenced, Some(s)).await;
@@ -2949,7 +2960,7 @@ impl CmBus {
     /// completed, W6code-2): the lease is released in the log, the holder is told `CellLeaseRevoke{Fenced}`, and the
     /// Cell is swept and recovered elsewhere.
     async fn fence_cell(self: &Arc<Self>, token: CellLeaseToken, holder: Option<NodeId>) {
-        match self.cm.release_cell(token).await {
+        match self.cm.fence_live_cell(token).await {
             Ok(()) => {
                 if let Some(link) = holder.and_then(|h| self.bus.link_to(h)) {
                     let revoke = CellLeaseRevoke {
@@ -3360,6 +3371,19 @@ impl CmBus {
         node: NodeId,
         mode: GrantMode,
     ) -> Result<CellLeaseToken, CmError> {
+        // ADR-0003 rev 4.4 (CA-rulings wave 8): a fenced Cell is re-granted (Recover) only after the store has
+        // acknowledged `Fence` (`CheckpointLatest { fenced: true }`) for its fenced lease.
+        if mode == GrantMode::Recover
+            && self.store().is_some()
+            && let Some(prev) = self.cm.read(|s| {
+                s.cell(cell)
+                    .filter(|l| matches!(l.state, LeaseState::Expired | LeaseState::Released))
+                    .map(|l| l.lease_epoch)
+            })
+            && !self.st().store_fenced.contains(&(cell, prev))
+        {
+            return Err(CmError::Refused(crate::state::Refusal::Invalid));
+        }
         let token = if mode == GrantMode::Migrate {
             self.cm.grant_cell_migrated(cell, node).await?
         } else {
@@ -3372,6 +3396,8 @@ impl CmBus {
             match mode {
                 GrantMode::Recover => {
                     st.to_recover.remove(&cell);
+                    st.store_fenced
+                        .retain(|(c, e)| *c != cell || *e >= token.lease_epoch);
                 }
                 GrantMode::Migrate => {
                     st.to_migrate.remove(&cell);
@@ -4847,6 +4873,88 @@ mod tests {
                 0,
                 "a stale holder is no security event"
             );
+        }
+
+        /// ADR-0003 rev 4.4 (CA-rulings wave 8):
+        /// (1) `grant(Recover)` refuses to re-grant a fenced Cell before the store acknowledged `Fence`
+        ///     (`CheckpointLatest { fenced: true }`), and succeeds once it is acknowledged;
+        /// (2) `fence_live_cell` enforces the ≥ 6 s (`REASSIGN_AFTER`) floor from the commit instant before
+        ///     re-granting to another holder.
+        #[tokio::test]
+        async fn rev44_live_holder_fence_enforces_store_fence_ack_and_6s_regrant_floor() {
+            let clock = Arc::new(crate::session::ManualClock::new(vn_types::UnixMillis::new(
+                1_700_000_000_000,
+            )));
+            let cm = Arc::new(
+                CellManager::open_engines(
+                    Arc::new(MemEngine::new()),
+                    Arc::new(MemEngine::new()),
+                    TagKey::insecure_test_key(),
+                    DecisionSigner::from_secret(&[9; 32], WORLD),
+                    CellManagerOptions {
+                        service_partitions: 4,
+                        ..CellManagerOptions::new(WORLD)
+                    },
+                    clock.clone(),
+                )
+                .await
+                .unwrap(),
+            );
+            let me = cm
+                .enroll_node(RoleSet::single(Role::CellManager))
+                .await
+                .unwrap();
+            let node = cm
+                .enroll_node(RoleSet::single(Role::CellWorker))
+                .await
+                .unwrap();
+            let other = cm
+                .enroll_node(RoleSet::single(Role::CellWorker))
+                .await
+                .unwrap();
+            cm.define_cell(def(A)).await.unwrap();
+            cm.heartbeat(node, 1).unwrap();
+            cm.heartbeat(other, 1).unwrap();
+            let bus = Bus::new(
+                vn_bus::PeerIdentity::for_roles(WORLD, me, RoleSet::single(Role::CellManager))
+                    .unwrap(),
+                vn_bus::BusConfig::default(),
+                vn_bus::AuthzViews::deny_all(),
+                Arc::new(RecordingSink::new()),
+            );
+            let cmb = CmBus::new(cm, bus, CmBusConfig::default());
+            let token = cmb.grant(A, node, GrantMode::Fresh).await.unwrap();
+            cmb.set_store(NodeId::new(99));
+
+            // Fence live holder of Cell A via `fence_live_cell`.
+            cmb.cm.fence_live_cell(token).await.unwrap();
+
+            // (1) Without a store Fence ack, grant(Recover) is refused.
+            assert!(
+                matches!(
+                    cmb.grant(A, other, GrantMode::Recover).await,
+                    Err(CmError::Refused(crate::state::Refusal::Invalid))
+                ),
+                "grant(Recover) must fail before the store acknowledges Fence"
+            );
+
+            // (2) Once the store Fence ack is recorded, the 6 s live-holder floor still blocks immediate re-grant.
+            cmb.st().store_fenced.insert((A, token.lease_epoch));
+            assert!(
+                matches!(
+                    cmb.grant(A, other, GrantMode::Recover).await,
+                    Err(CmError::NotYetReassignable { wait }) if wait > Duration::from_secs(4)
+                ),
+                "grant(Recover) must wait ≥ 6 s after a live-holder fence commits"
+            );
+
+            // Advance the cell manager's clock past REASSIGN_AFTER (6 s): grant now succeeds with raised continuity.
+            clock.advance(crate::session::REASSIGN_AFTER);
+            cmb.cm.heartbeat(other, 2).unwrap();
+            let next = cmb.grant(A, other, GrantMode::Recover).await.unwrap();
+            assert_eq!(next.lease_epoch.get(), token.lease_epoch.get() + 1);
+            let lease = cmb.cm.read(|s| s.cell(A).copied()).unwrap();
+            assert_eq!(lease.continuity_epoch, next.lease_epoch);
         }
     }
 

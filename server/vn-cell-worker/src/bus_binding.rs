@@ -606,6 +606,7 @@ impl WorkerBinding {
             }
             BusMessage::PartitionMapDelta(d) if from_cm => match self.mirror.apply(&d) {
                 Ok(changes) => {
+                    ready.push(cm(Message::MapMirrorGap { open: false }));
                     self.bus.lease_view_changed();
                     for c in changes {
                         match c {
@@ -633,6 +634,7 @@ impl WorkerBinding {
                     }
                 }
                 Err(gap) => {
+                    ready.push(cm(Message::MapMirrorGap { open: true }));
                     tracing::debug!(node = %self.node, %gap, "partition-map delta not applied")
                 }
             },

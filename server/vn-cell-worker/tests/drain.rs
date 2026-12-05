@@ -152,3 +152,103 @@ fn a_draining_cell_neither_loses_a_spawn_nor_resurrects_a_despawn() {
         "the client's entity survived the migration"
     );
 }
+
+/// ADR-0003 §D3 rev 4.4: even if both `LeaseRevoke` and `CellFenced` are dropped, the live holder drops its Cell
+/// as soon as its partition-map mirror reports the lease ended (either `None` or granted to another holder / newer
+/// lease epoch).
+#[test]
+fn rev44_worker_drops_cell_on_map_mirror_lease_end_without_revoke_or_fenced() {
+    let mut s1 = sim();
+    for _ in 0..30 {
+        s1.step();
+    }
+    let (a, node, _) = home(&s1);
+    assert!(s1.workers[&node].cell(a).is_some());
+    // Deliver ONLY the map mirror's LeaseInfo showing `lease: None` (no LeaseRevoke, no CellFenced).
+    s1.inject(Envelope {
+        from: Endpoint::CellManager,
+        to: Endpoint::Worker(node),
+        lease: None,
+        body: Message::LeaseInfo {
+            cell: a,
+            lease: None,
+            continuity: Some(vn_types::LeaseEpoch::new(2)),
+        },
+    });
+    s1.step();
+    assert!(
+        s1.workers[&node].cell(a).is_none(),
+        "holder must drop Cell when map mirror shows lease ended"
+    );
+
+    // Second check: mirror reports another holder at a newer lease epoch.
+    let mut s2 = sim();
+    for _ in 0..30 {
+        s2.step();
+    }
+    let (a2, node2, _) = home(&s2);
+    let other = *s2.workers.keys().find(|&&n| n != node2).unwrap();
+    let next_epoch = vn_types::LeaseEpoch::new(
+        s2.workers[&node2]
+            .cell(a2)
+            .unwrap()
+            .token()
+            .lease_epoch
+            .get()
+            + 1,
+    );
+    s2.inject(Envelope {
+        from: Endpoint::CellManager,
+        to: Endpoint::Worker(node2),
+        lease: None,
+        body: Message::LeaseInfo {
+            cell: a2,
+            lease: Some(vn_spatial::CellLease {
+                holder: other,
+                lease_epoch: next_epoch,
+            }),
+            continuity: Some(next_epoch),
+        },
+    });
+    s2.step();
+    assert!(
+        s2.workers[&node2].cell(a2).is_none(),
+        "holder must drop Cell when map mirror shows another holder"
+    );
+}
+
+/// ADR-0003 §D3 rev 4.4: a partition-map mirror gap older than 4 s (120 ticks) counts as no heartbeat answer and
+/// self-fences every hosted Cell even while `HeartbeatAck` keeps arriving.
+#[test]
+fn rev44_worker_self_fences_when_map_mirror_gap_exceeds_4s_despite_heartbeat_acks() {
+    let mut sim = sim();
+    for _ in 0..30 {
+        sim.step();
+    }
+    let (a, node, _) = home(&sim);
+    assert!(sim.workers[&node].cell(a).is_some());
+
+    // Open a map mirror gap on `node`.
+    sim.inject(Envelope {
+        from: Endpoint::CellManager,
+        to: Endpoint::Worker(node),
+        lease: None,
+        body: Message::MapMirrorGap { open: true },
+    });
+    // Step 110 ticks (~3.67 s): HeartbeatAcks still keep arriving, gap <= 4 s, Cell stays alive.
+    for _ in 0..110 {
+        sim.step();
+    }
+    assert!(
+        sim.workers[&node].cell(a).is_some(),
+        "Cell stays alive while mirror gap <= 4 s"
+    );
+    // Step 20 more ticks (past 4 s = 120 ticks): HeartbeatAcks no longer save it; worker self-fences all Cells.
+    for _ in 0..20 {
+        sim.step();
+    }
+    assert!(
+        sim.workers[&node].cell(a).is_none(),
+        "worker must self-fence when mirror gap exceeds 4 s despite heartbeat acks"
+    );
+}

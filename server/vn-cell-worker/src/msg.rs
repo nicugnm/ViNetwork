@@ -392,6 +392,12 @@ pub enum Message {
         /// The node.
         node: NodeId,
     },
+    /// Partition-map mirror sync state (ADR-0003 §D3 rev 4.4: a mirror gap older than 4 s counts as no heartbeat
+    /// answer and self-fences every Cell).
+    MapMirrorGap {
+        /// True when a delta had a version gap; false once a delta applies cleanly.
+        open: bool,
+    },
     /// Answer to a fetch.
     Record(AuthorityRecord),
     /// An EntityId block granted to a node (broadcast, so receivers can check unseen spawns).

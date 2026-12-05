@@ -527,6 +527,10 @@ impl CheckpointCore {
                 }
                 slot.pinned.insert(*lease_epoch);
                 slot.gate = Some(slot.gate.map_or(*lease_epoch, |g| g.max(*lease_epoch)));
+                // ADR-0003 rev 4.4 (CA-rulings wave 8): `Fence{L}` also refuses later writes at `<= L`
+                // (floor >= L + 1), because a fenced holder may still be alive and the store's lease view can lag.
+                let floor = LeaseEpoch::new(lease_epoch.get().saturating_add(1));
+                slot.floor = Some(slot.floor.map_or(floor, |f| f.max(floor)));
                 StoreResponse::Ok
             }
             StoreCommand::Open { cell, lease_epoch } => {
@@ -725,5 +729,102 @@ impl StateMachineCore<StoreConfig> for CheckpointCore {
             StoreCommand::RestoreCell { batch, .. } => batch.as_ref().map_or(16, |b| b.len()),
             _ => 16,
         }
+    }
+}
+
+#[cfg(test)]
+mod rev44_tests {
+    use super::*;
+    use vn_types::{AuthSpaceId, BoundedVec, Tick};
+
+    fn empty_batch(
+        cell: CellId,
+        lease_epoch: LeaseEpoch,
+        tick: Tick,
+        writer: NodeId,
+    ) -> CheckpointBatch {
+        CheckpointBatch {
+            cell,
+            auth_space: AuthSpaceId::new(1),
+            lease_epoch,
+            tick,
+            writer,
+            entities: BoundedVec::empty(),
+            offer_copies: BoundedVec::empty(),
+            tombstones: BoundedVec::empty(),
+        }
+    }
+
+    /// ADR-0003 rev 4.4 (CA-rulings wave 8): `Fence{L}` raises the store floor to `>= L + 1` so later writes at
+    /// `<= L` are refused as `Fenced`, even if the store's bus lease view lags behind a fenced live holder.
+    #[test]
+    fn fence_raises_store_floor_and_refuses_writes_at_or_below_fenced_lease() {
+        let mut core = CheckpointCore::default();
+        let cell = CellId::new(7);
+        let l3 = LeaseEpoch::new(3);
+        let l4 = LeaseEpoch::new(4);
+
+        assert_eq!(
+            core.apply_command(
+                1,
+                &StoreCommand::Fence {
+                    cell,
+                    lease_epoch: l3
+                }
+            ),
+            StoreResponse::Ok
+        );
+        assert_eq!(core.cells.get(&cell).and_then(|s| s.floor), Some(l4));
+
+        // A write at the fenced lease L = 3 is immediately refused as Fenced (floor = 4).
+        let stale = empty_batch(cell, l3, Tick::new(10), NodeId::new(1));
+        let bytes = BoundedBytes::new(encode_batch(&stale).unwrap()).unwrap();
+        assert_eq!(
+            core.apply_command(
+                2,
+                &StoreCommand::Write {
+                    writer: NodeId::new(1),
+                    prev: None,
+                    batch: bytes,
+                }
+            ),
+            StoreResponse::Fenced { floor: l4 }
+        );
+
+        // A write at the successor lease L = 4 is gated (Recovering) until Open{4}, never Fenced, and succeeds once Open.
+        let next = empty_batch(cell, l4, Tick::new(20), NodeId::new(2));
+        let next_bytes = BoundedBytes::new(encode_batch(&next).unwrap()).unwrap();
+        assert_eq!(
+            core.apply_command(
+                3,
+                &StoreCommand::Write {
+                    writer: NodeId::new(2),
+                    prev: None,
+                    batch: next_bytes.clone(),
+                }
+            ),
+            StoreResponse::Recovering
+        );
+        assert_eq!(
+            core.apply_command(
+                4,
+                &StoreCommand::Open {
+                    cell,
+                    lease_epoch: l4
+                }
+            ),
+            StoreResponse::Ok
+        );
+        assert!(matches!(
+            core.apply_command(
+                5,
+                &StoreCommand::Write {
+                    writer: NodeId::new(2),
+                    prev: None,
+                    batch: next_bytes,
+                }
+            ),
+            StoreResponse::Ack { .. }
+        ));
     }
 }

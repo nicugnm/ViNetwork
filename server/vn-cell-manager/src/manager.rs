@@ -255,6 +255,10 @@ pub struct CellManager {
     /// supervisor's hand-back adopted at open ([`CellManagerOptions::handback`]); clamped below the committed mark
     /// (ADR-0012 D5). Never the wall clock.
     timeline: ClusterClock,
+    /// ADR-0003 §D3 rev 4.4 ("A fence of a live holder"): Cells whose lease ended as a forced fence of a live
+    /// holder (`fence_live_cell`): `(fenced_lease_epoch, committed_at)`. Re-grant waits ≥ `REASSIGN_AFTER` (6 s)
+    /// after the end commits.
+    live_fenced: Mutex<BTreeMap<CellId, (LeaseEpoch, Instant)>>,
     /// Waits for our engine handles to close at shutdown.
     engines: EngineReleaseGuard,
 }
@@ -385,6 +389,7 @@ impl CellManager {
             sessions: Mutex::new(NodeSessions::new(clock.now())),
             clocks: Mutex::new(ClockBook::new()),
             timeline,
+            live_fenced: Mutex::new(BTreeMap::new()),
             clock,
             signer,
             map_rx,
@@ -965,13 +970,37 @@ impl CellManager {
         if lease.state.is_held() {
             return Err(CmError::Refused(Refusal::LeaseHeld));
         }
-        // A released lease needs no wait; an expired one waits until its holder certainly fenced itself.
+        // An expired lease waits until its holder certainly fenced itself; a live-holder forced fence
+        // (ADR-0003 §D3 rev 4.4) waits ≥ 6 s (REASSIGN_AFTER) after the end committed.
         if lease.state == LeaseState::Expired
             && let Some(wait) = self.reassign_wait(lease.holder, node)
         {
             return Err(CmError::NotYetReassignable { wait });
         }
-        self.grant_unchecked(cell, node, lease.lease_epoch).await
+        if lease.state == LeaseState::Released
+            && let Some(wait) = self.live_fence_wait(cell, lease.lease_epoch)
+        {
+            return Err(CmError::NotYetReassignable { wait });
+        }
+        let granted = self.grant_unchecked(cell, node, lease.lease_epoch).await?;
+        self.live_fenced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cell);
+        Ok(granted)
+    }
+
+    fn live_fence_wait(&self, cell: CellId, lease_epoch: LeaseEpoch) -> Option<Duration> {
+        let map = self
+            .live_fenced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let &(fenced_epoch, committed_at) = map.get(&cell)?;
+        if fenced_epoch != lease_epoch {
+            return None;
+        }
+        let elapsed = self.clock.now().saturating_duration_since(committed_at);
+        REASSIGN_AFTER.checked_sub(elapsed).filter(|w| !w.is_zero())
     }
 
     /// Grants a `Migrated` Cell (released by a settled planned drain) to `node` at the next lease epoch, **keeping its
@@ -1079,7 +1108,7 @@ impl CellManager {
         .map(|_| ())
     }
 
-    /// The holder released `token`.
+    /// The holder released `token` voluntarily (having already stopped the Cell locally).
     pub async fn release_cell(&self, token: CellLeaseToken) -> Result<(), CmError> {
         self.propose(CmCommand::ReleaseCell {
             cell: token.cell,
@@ -1088,6 +1117,19 @@ impl CellManager {
         })
         .await
         .map(|_| ())
+    }
+
+    /// ADR-0003 §D3 rev 4.4 ("A fence of a live holder"): ends a live, heart-beating holder's lease as a fence
+    /// (unfinished planned drain, silent sweep reporter, stalled sweep result) and enforces the ≥ 6 s re-grant floor
+    /// (`REASSIGN_AFTER`) from the commit instant so the holder drops the Cell on its map mirror or self-fences
+    /// before any successor starts.
+    pub async fn fence_live_cell(&self, token: CellLeaseToken) -> Result<(), CmError> {
+        self.release_cell(token).await?;
+        self.live_fenced
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(token.cell, (token.lease_epoch, self.clock.now()));
+        Ok(())
     }
 
     /// The holder released `token` after a **settled** planned drain: state `Migrated`, so the next
