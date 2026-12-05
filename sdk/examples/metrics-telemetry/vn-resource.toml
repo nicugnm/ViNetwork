@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Non-normative example (D11): resource-side telemetry plugin in Luau.
+# Emits structured join/leave/heartbeat telemetry snapshots for the live metrics dashboard.
+
+[resource]
+name = "example-metrics-telemetry"
+version = "0.1.0"
+api = "0.2"
+publisher = "example"
+schema = "schema.wit"
+
+[sides.sim]
+entry = "src/sim/main.luau"
+
+[config.emit_interval_ms]
+type = "int"
+default = 2000
+min = 500
+max = 60000
+description = "How often each worker emits a telemetry heartbeat record (milliseconds)"

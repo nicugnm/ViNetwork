@@ -52,6 +52,7 @@ const EXAMPLES: &[(&str, &str, bool)] = &[
     ("economy-safely", "example-economy-safely", true),
     ("freeroam-luau", "example-freeroam-luau", false),
     ("freeroam-ts", "example-freeroam-ts", true),
+    ("metrics-telemetry", "example-metrics-telemetry", false),
 ];
 const BUNDLE_PAYLOAD: &str = "application/vnd.vinetwork.resource-bundle.v1+json";
 const ATTESTATION_PAYLOAD: &str = "application/vnd.vinetwork.verify-attestation.v1+json";
@@ -632,6 +633,11 @@ fn template_mixed_round_trip() {
 #[test]
 fn example_freeroam_luau_round_trip() {
     example_round_trip("freeroam-luau", "example-freeroam-luau", false);
+}
+
+#[test]
+fn example_metrics_telemetry_round_trip() {
+    example_round_trip("metrics-telemetry", "example-metrics-telemetry", false);
 }
 
 #[test]

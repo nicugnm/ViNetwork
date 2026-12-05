@@ -30,6 +30,7 @@ use tokio::sync::watch;
 
 use crate::audit::{AuditEntry, AuditLog};
 use crate::backend::{BackendError, MgmtBackend};
+use crate::metrics::{MetricsTracker, render_prometheus};
 use crate::proto::{Command, parse_request, request_line};
 use crate::rbac::{PoPRequest, RbacError, RbacStore};
 
@@ -70,6 +71,7 @@ pub struct MgmtHttpState<B: MgmtBackend> {
     backend: Arc<B>,
     events: Mutex<VecDeque<MgmtEvent>>,
     next_event_id: Mutex<u64>,
+    metrics_tracker: Mutex<MetricsTracker>,
 }
 
 impl<B: MgmtBackend> MgmtHttpState<B> {
@@ -81,6 +83,7 @@ impl<B: MgmtBackend> MgmtHttpState<B> {
             backend,
             events: Mutex::new(VecDeque::new()),
             next_event_id: Mutex::new(1),
+            metrics_tracker: Mutex::new(MetricsTracker::new()),
         }
     }
 
@@ -331,6 +334,55 @@ async fn handle_request<B: MgmtBackend>(
 
     if method == Method::GET && path == "/mgmt/v1/health" {
         return json_ok(&serde_json::json!({ "ok": true }));
+    }
+
+    if method == Method::GET && path == "/mgmt/v1/metrics" {
+        let auth =
+            state.with_rbac(|rbac| verify_headers(&headers, "GET", &path, "status", b"", rbac));
+        if let Err(e) = auth {
+            return map_rbac_error(&e);
+        }
+        let status = match state.backend.status().await {
+            Ok(s) => s,
+            Err(e) => {
+                return problem_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "Status unavailable",
+                    &e.to_string(),
+                );
+            }
+        };
+        let top = state.backend.top(100).await.ok();
+        let leases = state.backend.leases(None).await.ok();
+        let partitions = state.backend.partitions().await.ok();
+        let snap = {
+            let mut tracker = state
+                .metrics_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.observe(
+                unix_now_ms(),
+                &status,
+                top,
+                leases.as_ref(),
+                partitions.as_ref(),
+            )
+        };
+        for ev in &snap.lifecycle_events {
+            if let Ok(json) = serde_json::to_string(ev) {
+                state.publish_event("node.lifecycle", json);
+            }
+        }
+        let prom = render_prometheus(&snap);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )
+            .body(Full::new(Bytes::from(prom)))
+            .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
     }
 
     if method == Method::GET && path == "/mgmt/v1/stream" {

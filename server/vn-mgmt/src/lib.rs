@@ -43,6 +43,7 @@ pub mod backend;
 #[cfg(unix)]
 pub mod client;
 pub mod http_api;
+pub mod metrics;
 pub mod peer;
 pub mod proto;
 pub mod rbac;
@@ -58,6 +59,7 @@ pub use backend::{BackendError, MgmtBackend};
 #[cfg(unix)]
 pub use client::{ClientError, MgmtClient};
 pub use http_api::{MgmtEvent, MgmtHttpServer, MgmtHttpState, ProblemDetails};
+pub use metrics::{ClusterMetricsSnapshot, MetricsTracker, NodeLifecycleEvent, render_prometheus};
 pub use peer::{ChildPids, NoChildren, PeerCredentials, PeerPolicy, Refusal};
 pub use proto::{Command, ErrorCode, Request, Response};
 pub use rbac::{

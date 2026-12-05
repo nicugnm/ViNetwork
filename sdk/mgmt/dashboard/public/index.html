@@ -1,0 +1,411 @@
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ViNetwork Live Cluster &amp; Metrics Visualizer</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface2: #182133;
+      --border: #243049;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --core: #60a5fa;
+      --edge: #22d3ee;
+      --script: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --accent: #818cf8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, monospace;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding: 18px 22px 48px;
+    }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 14px; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 18px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .dot {
+      width: 11px; height: 11px; border-radius: 50%; background: var(--danger);
+      box-shadow: 0 0 10px var(--danger);
+    }
+    .dot.live { background: var(--script); box-shadow: 0 0 12px var(--script); }
+    h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+    .sub { font-size: 12px; color: var(--muted); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    select, input, button {
+      background: var(--surface2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 6px 10px; font-size: 12px; font-family: inherit;
+    }
+    button { cursor: pointer; font-weight: 600; transition: 0.15s border-color, 0.15s background; }
+    button:hover { border-color: var(--accent); background: #202c44; }
+    button.primary { background: #263560; border-color: var(--accent); }
+    button.danger { background: #3b1d24; border-color: var(--danger); color: #fecaca; }
+
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 12px; margin-bottom: 18px;
+    }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.6px; }
+    .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .grid-2 {
+      display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; margin-bottom: 16px;
+    }
+    @media (max-width: 1050px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 16px;
+    }
+    .panel-head {
+      display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;
+      gap: 8px; flex-wrap: wrap;
+    }
+    .panel-title { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.6px; }
+    .legend { display: flex; gap: 10px; font-size: 11px; color: var(--muted); }
+    .pill {
+      display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 10px;
+      font-weight: 700; text-transform: uppercase;
+    }
+    .pill.core { background: rgba(96,165,250,0.16); color: var(--core); }
+    .pill.edge { background: rgba(34,211,238,0.16); color: var(--edge); }
+    .pill.script { background: rgba(52,211,153,0.16); color: var(--script); }
+    .pill.new { background: rgba(251,191,36,0.2); color: var(--warn); margin-left: 6px; }
+
+    .nodes-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 10px;
+    }
+    .node-card {
+      background: var(--surface2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; position: relative; transition: border-color 0.2s;
+    }
+    .node-card.domain-core { border-left: 3px solid var(--core); }
+    .node-card.domain-edge { border-left: 3px solid var(--edge); }
+    .node-card.domain-script { border-left: 3px solid var(--script); }
+    .node-card.fresh { box-shadow: 0 0 12px rgba(251,191,36,0.28); border-color: var(--warn); }
+    .node-top { display: flex; justify-content: space-between; align-items: center; }
+    .node-name { font-weight: 700; font-size: 13px; }
+    .node-state { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: rgba(52,211,153,0.15); color: var(--script); }
+    .node-state.other { background: rgba(251,191,36,0.2); color: var(--warn); }
+    .node-meta { font-size: 11px; color: var(--muted); margin-top: 5px; }
+    .bar-wrap { height: 5px; background: #0c1220; border-radius: 99px; overflow: hidden; margin-top: 7px; }
+    .bar-fill { height: 100%; background: var(--accent); transition: width 0.3s; }
+
+    .charts-row {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px;
+    }
+    .chart-box {
+      background: var(--surface2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    }
+    .chart-head { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+    .chart-head strong { color: var(--text); font-size: 13px; }
+    canvas { width: 100%; height: 76px; display: block; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; font-weight: 600; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+
+    .events-list { max-height: 360px; overflow-y: auto; font-size: 12px; }
+    .ev-row {
+      display: grid; grid-template-columns: 74px 126px 1fr; gap: 8px; padding: 6px 4px;
+      border-bottom: 1px solid rgba(36,48,73,0.5); align-items: baseline;
+    }
+    .ev-time { color: var(--muted); font-size: 11px; }
+    .ev-tag { font-weight: 700; font-size: 11px; }
+    .ev-tag.node_created { color: var(--script); }
+    .ev-tag.node_restarted { color: var(--warn); }
+    .ev-tag.node_removed, .ev-tag.server_disconnected { color: var(--danger); }
+    .ev-tag.stress_event { color: var(--accent); }
+    .ev-tag.bots_wave { color: var(--edge); }
+    .ev-tag.server_connected, .ev-tag.node_state_changed { color: var(--core); }
+    .banner {
+      background: rgba(96,165,250,0.1); border: 1px solid rgba(96,165,250,0.3);
+      border-radius: 8px; padding: 10px 14px; font-size: 12px; margin-bottom: 14px;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div id="connDot" class="dot"></div>
+      <div>
+        <h1>ViNetwork Live Cluster &amp; Metrics Visualizer</h1>
+        <div id="connSub" class="sub">Connecting to dashboard stream...</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button id="btnBots" class="primary" title="Launch real encrypted UDP/AEAD vn-bot wave against running vn-server">
+        ▶ Launch 40 Real UDP Bots (20s)
+      </button>
+      <select id="stressPlayers">
+        <option value="10000">10,000 players</option>
+        <option value="25000" selected>25,000 players</option>
+        <option value="45000">45,000 players</option>
+      </select>
+      <button id="btnStress" class="primary">▶ Run 60s Cluster Stress</button>
+      <button id="btnStressStop" class="danger hidden">■ Stop Stress</button>
+      <a href="/metrics" target="_blank" style="color:var(--edge);font-size:12px;text-decoration:none;">/metrics</a>
+    </div>
+  </header>
+
+  <div id="waitBanner" class="banner hidden">
+    <span id="waitText">Waiting for vn-server management socket...</span>
+    <span style="color:var(--muted)">Start server: <code>VN_LOG=info ./target/debug/vn-server run --profile dev --data-dir ./tmp-live-world --children</code></span>
+  </div>
+
+  <section class="kpis">
+    <div class="kpi"><div class="kpi-label">Running Nodes</div><div id="kNodes" class="kpi-val">0 / 0</div><div id="kDomains" class="kpi-sub">core 0 · edge 0 · script 0</div></div>
+    <div class="kpi"><div class="kpi-label">Live Sessions</div><div id="kSessions" class="kpi-val">0</div><div id="kCap" class="kpi-sub">capacity —</div></div>
+    <div class="kpi"><div class="kpi-label">World Tick</div><div id="kTick" class="kpi-val">0</div><div id="kTickHz" class="kpi-sub">0.0 Hz · uptime 0s</div></div>
+    <div class="kpi"><div class="kpi-label">Cluster CPU / RAM</div><div id="kCpu" class="kpi-val">0.0%</div><div id="kMem" class="kpi-sub">0.0 MB resident</div></div>
+    <div class="kpi"><div class="kpi-label">Cell Leases / Svcs</div><div id="kLeases" class="kpi-val">0</div><div id="kParts" class="kpi-sub">0 keyed services</div></div>
+    <div class="kpi"><div class="kpi-label">10k–45k Stress Online</div><div id="kStress" class="kpi-val">—</div><div id="kStressSub" class="kpi-sub">voice leaks: 0 · idle</div></div>
+  </section>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Live Running Nodes &amp; Creation Topology</span>
+      <div class="legend">
+        <span><span class="pill core">core</span> ca · cm · store · auth · mgmt</span>
+        <span><span class="pill edge">edge</span> relay · gateway</span>
+        <span><span class="pill script">script</span> services · sim-* workers</span>
+      </div>
+    </div>
+    <div id="nodesGrid" class="nodes-grid"></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span class="panel-title">Live Time-Series Telemetry (60s Rolling Window)</span>
+      <span id="stressBanner" class="sub"></span>
+    </div>
+    <div class="charts-row">
+      <div class="chart-box"><div class="chart-head"><span>Live Server Sessions</span><strong id="cSessVal">0</strong></div><canvas id="cSess"></canvas></div>
+      <div class="chart-box"><div class="chart-head"><span>Cluster CPU (%)</span><strong id="cCpuVal">0%</strong></div><canvas id="cCpu"></canvas></div>
+      <div class="chart-box"><div class="chart-head"><span>Stress Online Players</span><strong id="cStressOnlineVal">0</strong></div><canvas id="cStressOnline"></canvas></div>
+      <div class="chart-box"><div class="chart-head"><span>Cell Handoffs &amp; Node Migrations/s</span><strong id="cHandoffsVal">0</strong></div><canvas id="cHandoffs"></canvas></div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Live Resources, Cells &amp; Children (`vn admin top`)</span>
+        <select id="topFilter">
+          <option value="all">All kinds</option>
+          <option value="child">Children</option>
+          <option value="cell">Cells</option>
+          <option value="resource">Resources</option>
+        </select>
+      </div>
+      <table>
+        <thead><tr><th>Kind</th><th>Name</th><th>CPU</th><th>Memory</th><th>Tick p50 / p99</th></tr></thead>
+        <tbody id="topBody"><tr><td colspan="5" style="color:var(--muted)">No top rows yet</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <span class="panel-title">Live Node Creation &amp; Cluster Lifecycle Events</span>
+        <span id="evCount" class="sub">0 events</span>
+      </div>
+      <div id="eventsList" class="events-list"></div>
+    </div>
+  </div>
+
+  <script>
+    const fmtTime = (ms) => new Date(ms).toTimeString().slice(0, 8);
+    const fmtMem = (bytes) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+
+    function drawSparkline(canvasId, series, color, fillColor) {
+      const c = document.getElementById(canvasId);
+      if (!c) return;
+      const dpr = window.devicePixelRatio || 1;
+      const w = c.clientWidth || 260;
+      const h = c.clientHeight || 76;
+      if (c.width !== w * dpr || c.height !== h * dpr) {
+        c.width = w * dpr; c.height = h * dpr;
+      }
+      const ctx = c.getContext("2d");
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+      if (!series.length) return;
+      const max = Math.max(1, ...series);
+      ctx.beginPath();
+      series.forEach((v, i) => {
+        const x = series.length === 1 ? w : (i / (series.length - 1)) * w;
+        const y = h - 4 - (v / max) * (h - 10);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.lineTo(w, h);
+      ctx.lineTo(0, h);
+      ctx.closePath();
+      ctx.fillStyle = fillColor;
+      ctx.fill();
+    }
+
+    let lastSnap = null;
+
+    function render(snap) {
+      lastSnap = snap;
+      const dot = document.getElementById("connDot");
+      const sub = document.getElementById("connSub");
+      const waitBanner = document.getElementById("waitBanner");
+      if (snap.connected && snap.status) {
+        dot.classList.add("live");
+        sub.textContent = `Connected · world ${snap.status.world} · ${snap.status.profile} (${snap.status.mode}) · ${snap.socket_path}`;
+        waitBanner.classList.add("hidden");
+      } else {
+        dot.classList.remove("live");
+        sub.textContent = `Waiting for vn-server · ${snap.socket_path}`;
+        waitBanner.classList.remove("hidden");
+        document.getElementById("waitText").textContent =
+          `Waiting for vn-server on ${snap.socket_path} (${snap.last_error || "socket not ready"})`;
+      }
+
+      const s = snap.status;
+      const topRows = snap.top?.rows || [];
+      const topByName = new Map(topRows.map((r) => [r.name, r]));
+
+      if (s) {
+        const ready = s.children.filter((c) => c.state === "ready").length;
+        const byDom = { core: 0, edge: 0, script: 0 };
+        for (const c of s.children) byDom[c.domain] = (byDom[c.domain] || 0) + 1;
+        document.getElementById("kNodes").textContent = `${ready} / ${s.children.length}`;
+        document.getElementById("kDomains").textContent = `core ${byDom.core} · edge ${byDom.edge} · script ${byDom.script}`;
+        document.getElementById("kSessions").textContent = s.sessions.toLocaleString();
+        document.getElementById("kCap").textContent = `capacity ${s.capacity.toLocaleString()} · wait ${s.waitlist}`;
+        document.getElementById("kTick").textContent = s.tick.toLocaleString();
+        const latestH = snap.history[snap.history.length - 1];
+        document.getElementById("kTickHz").textContent = `${latestH ? latestH.tick_hz : 0} Hz · uptime ${s.uptime_s}s`;
+        document.getElementById("kCpu").textContent = `${latestH ? latestH.cpu_total_pct : 0}%`;
+        document.getElementById("kMem").textContent = `${latestH ? latestH.mem_total_mb : 0} MB resident`;
+        const leaseCount = snap.leases?.cells ? snap.leases.cells.length : 0;
+        const svcCount = snap.partitions?.services ? snap.partitions.services.length : 0;
+        document.getElementById("kLeases").textContent = String(leaseCount);
+        document.getElementById("kParts").textContent = `${svcCount} keyed services`;
+
+        const now = snap.at_ms;
+        const nodesHtml = s.children.map((c) => {
+          const row = topByName.get(c.name);
+          const cpuPct = row ? (row.cpu_permille / 10).toFixed(1) : "0.0";
+          const memTxt = row ? fmtMem(row.mem_bytes) : "—";
+          const born = snap.child_born_at?.[c.name] || 0;
+          const isFresh = now - born < 8000;
+          const barW = Math.min(100, row ? row.cpu_permille / 10 : 0);
+          return `
+            <div class="node-card domain-${c.domain} ${isFresh ? "fresh" : ""}">
+              <div class="node-top">
+                <span class="node-name">${c.name}${isFresh ? '<span class="pill new">NEW</span>' : ""}</span>
+                <span class="node-state ${c.state === "ready" ? "" : "other"}">${c.state}</span>
+              </div>
+              <div class="node-meta">
+                <span class="pill ${c.domain}">${c.domain}</span>
+                ${c.roles.join(", ")} · pid ${c.pid ?? "—"} · restarts ${c.restarts}
+              </div>
+              <div class="node-meta">CPU ${cpuPct}% · RAM ${memTxt}</div>
+              <div class="bar-wrap"><div class="bar-fill" style="width:${barW}%"></div></div>
+            </div>`;
+        }).join("");
+        document.getElementById("nodesGrid").innerHTML = nodesHtml || '<div class="sub">No child nodes reported.</div>';
+      } else {
+        document.getElementById("nodesGrid").innerHTML = '<div class="sub">Waiting for vn-server nodes to spawn...</div>';
+      }
+
+      // Stress widgets & buttons
+      const st = snap.stress;
+      document.getElementById("btnStressStop").classList.toggle("hidden", !st.running);
+      document.getElementById("btnStress").disabled = st.running;
+      document.getElementById("btnBots").disabled = snap.bots.running || !snap.connected;
+      document.getElementById("btnBots").textContent = snap.bots.running
+        ? "⏳ Real UDP Bots Running..."
+        : "▶ Launch 40 Real UDP Bots (20s)";
+      if (st.latest) {
+        document.getElementById("kStress").textContent = st.latest.online.toLocaleString();
+        document.getElementById("kStressSub").textContent =
+          `layers ${st.latest.layers} · cells ${st.latest.cells} · leaks ${st.latest.voice_leaks} · ${st.latest.step_ms}ms`;
+      }
+      document.getElementById("stressBanner").textContent = st.summary || (st.running ? `Stress running (${st.target_players.toLocaleString()} target)...` : "");
+
+      // Charts
+      const sessSeries = snap.history.map((h) => h.sessions);
+      const cpuSeries = snap.history.map((h) => h.cpu_total_pct);
+      const stressOnline = st.history.map((x) => x.online);
+      const handoffSeries = st.history.map((x) => x.handoffs + x.node_migrations);
+      document.getElementById("cSessVal").textContent = sessSeries.length ? String(sessSeries[sessSeries.length - 1]) : "0";
+      document.getElementById("cCpuVal").textContent = cpuSeries.length ? `${cpuSeries[cpuSeries.length - 1]}%` : "0%";
+      document.getElementById("cStressOnlineVal").textContent = stressOnline.length ? stressOnline[stressOnline.length - 1].toLocaleString() : "0";
+      document.getElementById("cHandoffsVal").textContent = handoffSeries.length ? handoffSeries[handoffSeries.length - 1].toLocaleString() : "0";
+      drawSparkline("cSess", sessSeries, "#22d3ee", "rgba(34,211,238,0.14)");
+      drawSparkline("cCpu", cpuSeries, "#60a5fa", "rgba(96,165,250,0.14)");
+      drawSparkline("cStressOnline", stressOnline, "#34d399", "rgba(52,211,153,0.14)");
+      drawSparkline("cHandoffs", handoffSeries, "#818cf8", "rgba(129,140,248,0.16)");
+
+      // Top table
+      const filter = document.getElementById("topFilter").value;
+      const filtered = topRows.filter((r) => filter === "all" || r.kind === filter);
+      document.getElementById("topBody").innerHTML = filtered.length
+        ? filtered.map((r) => `
+            <tr>
+              <td><span class="pill ${r.kind === "child" ? "core" : r.kind === "cell" ? "edge" : "script"}">${r.kind}</span></td>
+              <td>${r.name}</td>
+              <td>${(r.cpu_permille / 10).toFixed(1)}%</td>
+              <td>${fmtMem(r.mem_bytes)}</td>
+              <td>${r.tick_p50_us ?? "—"} / ${r.tick_p99_us ?? "—"} µs</td>
+            </tr>`).join("")
+        : '<tr><td colspan="5" style="color:var(--muted)">No matching rows</td></tr>';
+
+      // Events feed (newest first)
+      const evs = [...(snap.events || [])].reverse();
+      document.getElementById("evCount").textContent = `${evs.length} events`;
+      document.getElementById("eventsList").innerHTML = evs.map((e) => `
+        <div class="ev-row">
+          <span class="ev-time">${fmtTime(e.at_ms)}</span>
+          <span class="ev-tag ${e.kind}">${e.kind.toUpperCase()}</span>
+          <span><strong>${e.name}</strong> — ${e.detail}</span>
+        </div>`).join("");
+    }
+
+    document.getElementById("topFilter").addEventListener("change", () => lastSnap && render(lastSnap));
+    document.getElementById("btnStress").addEventListener("click", async () => {
+      const players = Number(document.getElementById("stressPlayers").value);
+      await fetch("/api/stress/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ players, duration: 60, nodes: 8 }),
+      });
+    });
+    document.getElementById("btnStressStop").addEventListener("click", () => fetch("/api/stress/stop", { method: "POST" }));
+    document.getElementById("btnBots").addEventListener("click", () =>
+      fetch("/api/bots/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bots: 40, duration: 20, scenario: "mixed" }),
+      })
+    );
+
+    const es = new EventSource("/api/stream");
+    es.addEventListener("snapshot", (ev) => render(JSON.parse(ev.data)));
+  </script>
+</body>
+</html>

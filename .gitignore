@@ -69,4 +69,5 @@ Testing/
 
 # Rust build output (builds must use CARGO_TARGET_DIR on the Linux disk)
 /target/
+/tmp-live-world/
 **/*.rs.bk

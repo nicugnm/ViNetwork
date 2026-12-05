@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Non-normative example (D11): telemetry plugin schema.
+/// Lightweight resource-side telemetry counters emitted by cell workers.
+package example:metrics-telemetry@0.1.0;
+
+/// State records and components for the telemetry example.
+interface types {
+  use vn:types/core@0.2.0.{time-ms};
+
+  /// Per-ped session marker so joins/leaves survive cell handoffs cleanly.
+  /// @vn component replicate=none persist=false max-bytes=32 space-change=keep
+  record session-marker {
+    joined-at: time-ms,
+  }
+}
