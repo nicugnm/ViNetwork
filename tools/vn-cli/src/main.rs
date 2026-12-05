@@ -534,6 +534,14 @@ enum AdminCmd {
         #[arg(long)]
         wait: bool,
     },
+    /// Verify an exported JSONL audit log and optional Ed25519-signed checkpoints (ADR-0007 §D7).
+    VerifyAudit {
+        /// Path to the JSONL audit log file.
+        log: PathBuf,
+        /// Optional path to a JSON file containing one `AuditCheckpoint` or an array of checkpoints.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+    },
     /// Other management commands (resources, placement, deny, config, store, kv, privacy).
     #[command(external_subcommand)]
     Other(Vec<OsString>),
@@ -665,6 +673,52 @@ fn run_admin(path: &std::path::Path, a: &AdminArgs) -> Result<(), Failure> {
             admin::check_limit(*limit).map_err(admin_fail)?;
         }
         AdminCmd::Status | AdminCmd::Leases { .. } | AdminCmd::Partitions => {}
+        AdminCmd::VerifyAudit { log, checkpoint } => {
+            let jsonl = std::fs::read_to_string(log).map_err(|e| {
+                Failure::Error(format!(
+                    "vn admin verify-audit: cannot read {}: {e}",
+                    log.display()
+                ))
+            })?;
+            let checkpoints: Vec<vn_mgmt::AuditCheckpoint> = match checkpoint {
+                Some(cp_path) => {
+                    let raw = std::fs::read_to_string(cp_path).map_err(|e| {
+                        Failure::Error(format!(
+                            "vn admin verify-audit: cannot read {}: {e}",
+                            cp_path.display()
+                        ))
+                    })?;
+                    if raw.trim_start().starts_with('[') {
+                        serde_json::from_str(&raw).map_err(|e| {
+                            Failure::Error(format!(
+                                "vn admin verify-audit: invalid checkpoint array: {e}"
+                            ))
+                        })?
+                    } else {
+                        vec![serde_json::from_str(&raw).map_err(|e| {
+                            Failure::Error(format!(
+                                "vn admin verify-audit: invalid checkpoint JSON: {e}"
+                            ))
+                        })?]
+                    }
+                }
+                None => Vec::new(),
+            };
+            let count = vn_mgmt::verify_audit_chain(&jsonl, &checkpoints, None, None)
+                .map_err(|e| Failure::Error(format!("vn admin verify-audit: {e}")))?;
+            if a.json {
+                outln!(
+                    "{}",
+                    serde_json::json!({ "ok": true, "records": count, "checkpoints": checkpoints.len() })
+                );
+            } else {
+                outln!(
+                    "audit chain OK: {count} record(s), {} checkpoint(s) verified",
+                    checkpoints.len()
+                );
+            }
+            return Ok(());
+        }
         AdminCmd::Reload { resource } => {
             if let Some(r) = resource
                 && vn_types::ResourceId::new(r).is_err()
@@ -851,7 +905,7 @@ fn run_admin(path: &std::path::Path, a: &AdminArgs) -> Result<(), Failure> {
             }
             Ok(())
         }
-        AdminCmd::Other(_) => Ok(()),
+        AdminCmd::VerifyAudit { .. } | AdminCmd::Other(_) => Ok(()),
     }
 }
 

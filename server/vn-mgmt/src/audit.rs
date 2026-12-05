@@ -167,6 +167,11 @@ impl AuditLog {
     pub fn tail(&self) -> impl Iterator<Item = &AuditRecord> {
         self.tail.iter()
     }
+
+    /// Current chain head `(next_seq, head_hash)`. When `next_seq == 0`, `head_hash` is all zeros.
+    pub const fn head(&self) -> (u64, [u8; 32]) {
+        (self.next_seq, self.last)
+    }
 }
 
 /// Recomputes the chain over records (oldest first, starting at seq 0). Returns the count or the first bad index.
