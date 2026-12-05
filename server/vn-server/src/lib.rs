@@ -31,6 +31,7 @@
 
 pub mod assets;
 pub mod backup;
+pub mod bus_lanes;
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub mod child;

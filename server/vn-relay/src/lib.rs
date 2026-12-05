@@ -42,6 +42,7 @@
 )]
 #![warn(missing_docs)]
 
+pub mod attack;
 pub mod bucket;
 pub mod classify;
 pub mod control;
@@ -53,6 +54,7 @@ pub mod select;
 pub mod sketch;
 pub mod snapshot;
 pub mod ticket;
+pub mod web_pool;
 
 pub use flow::ListenerSlot;
 pub use link::{LinkKey, RelayId};

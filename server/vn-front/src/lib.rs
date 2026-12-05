@@ -63,6 +63,7 @@
 
 pub mod api;
 pub mod limits;
+pub mod proxy;
 pub mod rate;
 pub mod server;
 pub mod tls;
