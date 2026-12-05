@@ -23,7 +23,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::Rng;
 use serde::Serialize;
 use vn_client_core::DatagramIo;
-use vn_gateway::authority::{AuthorityRecord, Ed25519Verifier, record_signing_input};
+use vn_gateway::authority::{
+    AuthorityRecord, AuthorityRecordBody, DecisionId, Ed25519Verifier, Signature64,
+};
 use vn_gateway::batch::ItemKind;
 use vn_gateway::events::EventRegistry;
 use vn_gateway::mirror::{CellDeltaIn, EntityFlags, SpawnIn, UpdateIn};
@@ -179,7 +181,7 @@ impl StandInCell {
             } else {
                 spawns.push(SpawnIn {
                     entity: *e,
-                    epoch: AuthorityEpoch::new(1),
+                    epoch: AuthorityEpoch::ZERO,
                     archetype: ped_archetype(3),
                     position,
                     velocity,
@@ -218,7 +220,7 @@ impl StandInCell {
                     self.by_entity.insert(e, session);
                     spawns.push(SpawnIn {
                         entity: e,
-                        epoch: AuthorityEpoch::new(1),
+                        epoch: AuthorityEpoch::ZERO,
                         archetype: ped_archetype(1),
                         position: p.position,
                         velocity: p.velocity,
@@ -496,15 +498,20 @@ impl GatewayHost {
             }
             Effect::AuthorityFetch(req) => {
                 self.stats.fetches = self.stats.fetches.saturating_add(1);
-                let mut rec = AuthorityRecord {
+                let body = AuthorityRecordBody {
                     entity: req.entity,
-                    epoch: AuthorityEpoch::new(1),
-                    holder: CELL,
-                    holder_lease_epoch: LeaseEpoch::new(1),
-                    decision: None,
-                    sig: [0; 64],
+                    epoch: AuthorityEpoch::ZERO,
+                    holder: CellLeaseToken {
+                        cell: CELL,
+                        lease_epoch: LeaseEpoch::new(1),
+                    },
+                    decision: DecisionId::new(0),
+                    request: req.request,
                 };
-                rec.sig = self.cm.sign(&record_signing_input(&rec)).to_bytes();
+                let rec = AuthorityRecord {
+                    signature: Signature64(self.cm.sign(&body.digest().0).to_bytes()),
+                    body,
+                };
                 self.edge.gateway_mut().on_authority_record(&rec, now);
             }
             Effect::ToCell(batch) => {

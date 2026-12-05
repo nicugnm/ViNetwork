@@ -309,6 +309,7 @@ pub const RESOLVE_DIGEST_DOMAIN: &[u8] = b"vinetwork/a4/resolve/v1\0";
 pub const AUTHORITY_RECORD_DIGEST_DOMAIN: &[u8] = b"vinetwork/a3/authority-record/v1\0";
 
 const V1: SchemaVersion = SchemaVersion::new(1);
+const V2: SchemaVersion = SchemaVersion::new(2);
 /// `vn_repl::stream::MAX_FRAME_BYTES` (4 MiB): one Cell delta.
 const DELTA_MAX: usize = 4 << 20;
 /// `vn_repl::wire` Keyframe cap (8 MiB): a whole Cell's keyframe.
@@ -367,9 +368,9 @@ pub const REPLICATION_SCHEMAS: [SchemaEntry; 12] = [
     },
     SchemaEntry {
         ty: ids::AUTHORITY_FETCH,
-        version: V1,
+        version: V2,
         name: "repl.AuthorityFetch",
-        max_len: 64,
+        max_len: 256,
         codec: "vn_repl::authority::AuthorityFetch",
         framing: Framing::Bus,
         digest: None,

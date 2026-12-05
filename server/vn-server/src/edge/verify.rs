@@ -12,17 +12,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use vn_gateway::authority::{
-    AuthorityChanged, AuthorityRecord, AuthorityVerifier, DecisionId, OfferLink, ResolveClaim,
-};
-use vn_types::{AuthorityEpoch, EntityId, EntityIdBlock, NodeId, Tick};
+use vn_gateway::authority::{AuthorityVerifier, CommittedLink, Digest32, Signature64};
+use vn_types::{EntityId, EntityIdBlock, NodeId, Tick};
 
 /// Verified signatures waiting for the gateway, and the granted id blocks. Bounded.
 #[derive(Debug, Default)]
 pub struct Accepted {
-    offers: HashSet<(EntityId, u32, [u8; 64])>,
-    resolves: HashSet<[u8; 64]>,
-    records: HashSet<[u8; 64]>,
+    commits: HashSet<(EntityId, u32, [u8; 64])>,
+    cm_sigs: HashSet<(Digest32, [u8; 64])>,
     blocks: VecDeque<EntityIdBlock>,
 }
 
@@ -32,22 +29,17 @@ pub const MAX_ID_BLOCKS: usize = 65_536;
 const MAX_PENDING: usize = 65_536;
 
 impl Accepted {
-    /// A verified Offer link for `(entity, epoch)`.
-    pub fn offer(&mut self, entity: EntityId, epoch: AuthorityEpoch, sig: [u8; 64]) {
-        if self.offers.len() < MAX_PENDING {
-            self.offers.insert((entity, epoch.get(), sig));
+    /// A verified Commit link (H6-2).
+    pub fn commit(&mut self, link: &CommittedLink) {
+        if self.commits.len() < MAX_PENDING {
+            self.commits
+                .insert((link.header.entity, link.header.epoch.get(), link.commit.0));
         }
     }
-    /// A verified Resolve.
-    pub fn resolve(&mut self, sig: [u8; 64]) {
-        if self.resolves.len() < MAX_PENDING {
-            self.resolves.insert(sig);
-        }
-    }
-    /// A verified AuthorityRecord.
-    pub fn record(&mut self, sig: [u8; 64]) {
-        if self.records.len() < MAX_PENDING {
-            self.records.insert(sig);
+    /// A verified cell-manager signature (`Resolve` or `AuthorityRecord`).
+    pub fn cm(&mut self, digest: Digest32, sig: Signature64) {
+        if self.cm_sigs.len() < MAX_PENDING {
+            self.cm_sigs.insert((digest, sig.0));
         }
     }
     /// A granted EntityId block.
@@ -62,9 +54,8 @@ impl Accepted {
     }
     /// Drops verified signatures the gateway did not consume (after each frame).
     pub fn clear_pending(&mut self) {
-        self.offers.clear();
-        self.resolves.clear();
-        self.records.clear();
+        self.commits.clear();
+        self.cm_sigs.clear();
     }
     /// Id blocks known.
     pub fn blocks(&self) -> usize {
@@ -92,21 +83,14 @@ impl BusVerifier {
 }
 
 impl AuthorityVerifier for BusVerifier {
-    fn offer_link_valid(&self, change: &AuthorityChanged, link: &OfferLink) -> bool {
+    fn verify_commit(&self, link: &CommittedLink) -> bool {
         self.with(|a| {
-            a.offers
-                .contains(&(change.entity, change.epoch.get(), link.sig))
+            a.commits
+                .contains(&(link.header.entity, link.header.epoch.get(), link.commit.0))
         })
     }
-    fn decision_valid(&self, _decision: DecisionId) -> bool {
-        // The signed decision stream is TODO(M2) (no Space changes or teleports in M1).
-        false
-    }
-    fn resolve_valid(&self, resolve: &ResolveClaim) -> bool {
-        self.with(|a| a.resolves.contains(&resolve.sig))
-    }
-    fn record_valid(&self, record: &AuthorityRecord) -> bool {
-        self.with(|a| a.records.contains(&record.sig))
+    fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool {
+        self.with(|a| a.cm_sigs.contains(&(*digest, signature.0)))
     }
     fn fresh_id_valid(&self, entity: EntityId, sender_node: NodeId, tick: Tick) -> bool {
         self.with(|a| {
@@ -120,35 +104,45 @@ impl AuthorityVerifier for BusVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vn_types::{CellId, EntityIdBlockIndex, Vec3};
+    use vn_gateway::authority::{DecisionId, OfferHeader};
+    use vn_types::{AuthorityEpoch, CellId, CellLeaseToken, EntityIdBlockIndex, LeaseEpoch};
 
     #[test]
     fn accepts_only_what_the_edge_verified() {
         let acc: SharedAccepted = Arc::default();
         let v = BusVerifier::new(acc.clone());
         let e = EntityId::new(5).unwrap();
-        let change = AuthorityChanged {
+        let header = OfferHeader {
             entity: e,
-            epoch: AuthorityEpoch::new(2),
-            holder: CellId::new(2),
-            previous: CellId::new(1),
-            position: Vec3::ZERO,
-            tick: Tick::new(1),
-            link: vn_gateway::authority::AuthorityLink::Decision(DecisionId(1)),
-        };
-        let link = OfferLink {
-            source_lease_epoch: vn_types::LeaseEpoch::new(1),
+            epoch: AuthorityEpoch::new(1),
+            source: CellLeaseToken {
+                cell: CellId::new(1),
+                lease_epoch: LeaseEpoch::new(1),
+            },
+            target: CellLeaseToken {
+                cell: CellId::new(2),
+                lease_epoch: LeaseEpoch::new(1),
+            },
             decision: None,
-            sig: [7; 64],
+            attempt: 1,
         };
-        assert!(!v.offer_link_valid(&change, &link));
-        acc.lock()
-            .unwrap()
-            .offer(e, AuthorityEpoch::new(2), [7; 64]);
-        assert!(v.offer_link_valid(&change, &link));
+        let link = CommittedLink {
+            header,
+            signer: NodeId::new(1),
+            commit: Signature64([7; 64]),
+        };
+        assert!(!v.verify_commit(&link));
+        acc.lock().unwrap().commit(&link);
+        assert!(v.verify_commit(&link));
+        let d = Digest32([9; 32]);
+        let s = Signature64([8; 64]);
+        assert!(!v.verify_cm(&d, &s));
+        acc.lock().unwrap().cm(d, s);
+        assert!(v.verify_cm(&d, &s));
         acc.lock().unwrap().clear_pending();
-        assert!(!v.offer_link_valid(&change, &link));
-        assert!(!v.decision_valid(DecisionId(1)));
+        assert!(!v.verify_commit(&link));
+        assert!(!v.verify_cm(&d, &s));
+        assert!(!v.decision_binds(DecisionId::new(1), &header));
 
         let node = NodeId::new(3);
         assert!(!v.fresh_id_valid(e, node, Tick::new(1)));

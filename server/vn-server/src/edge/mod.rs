@@ -47,7 +47,7 @@ use vn_bus::msg::{
     BindOutcome, CellSubscribe, CellUnsubscribe, ClientBatch, ClientItem, MapChange, SessionBind,
 };
 use vn_bus::{Bus, BusMessage, Inbound, MapMirror, SendMeta};
-use vn_gateway::authority::{AuthorityRecord as GwRecord, DecisionId as GwDecision, FetchRequest};
+use vn_gateway::authority::FetchRequest;
 use vn_gateway::batch::{ClientBatch as GwBatch, ItemKind};
 use vn_gateway::events::EventRegistry;
 use vn_gateway::partition::{CellInfo, PartitionUpdate};
@@ -58,7 +58,7 @@ use vn_gateway::{
 use vn_net::crypto::Key;
 use vn_net::{RouteConfig, Server, ServerConfig};
 use vn_repl::KinematicQuant;
-use vn_repl::authority::{AuthorityFetch, AuthorityRecord, FetchId};
+use vn_repl::authority::AuthorityRecord;
 use vn_types::{
     BoundedBytes, BoundedString, BoundedVec, CellId, NodeId, PlayerId, SessionId, SpaceId, Tick,
     WorldId,
@@ -247,10 +247,17 @@ fn net_action(kind: vn_net::SecurityKind) -> &'static str {
     }
 }
 
-/// The clause of a `net` security event, where one is cited (threat model §6 input-rate row: contracts §5.11); the
-/// bridge records `unspecified` for the others (`rule` is required for the `net` family).
-fn net_rule(kind: vn_net::SecurityKind) -> Option<&'static str> {
-    matches!(kind, vn_net::SecurityKind::CapExceeded).then_some("§5.11")
+/// The normative rule of each `net` security event (W8secu-5: no `"unspecified"` placeholder).
+fn net_rule(kind: vn_net::SecurityKind) -> &'static str {
+    use vn_net::SecurityKind as K;
+    match kind {
+        K::HandshakeReject => "T8",
+        K::RebindReject => "T9",
+        K::RebindSupersede => "T9.supersede",
+        K::PathPromoteFail => "T9.echo",
+        K::CapExceeded => "§5.11",
+        K::DecodeError => "ADR-0002 §D5",
+    }
 }
 
 /// Traces a vn-net transport security event on the security target with its catalogue type (threat model §9 rev
@@ -315,7 +322,7 @@ fn tune_socket(_s: &std::net::UdpSocket) {}
 
 enum Done {
     Bind(SessionId, BindResult),
-    Fetch(FetchRequest, Option<AuthorityRecord>),
+    Fetch(Box<FetchRequest>, Option<Box<AuthorityRecord>>),
 }
 
 /// How long one horizon probe waits for the cell manager's answer `[INVENTED]` (the store's value).
@@ -351,7 +358,6 @@ pub struct EdgeNode {
     next_housekeeping: Instant,
     resynced: HashMap<CellId, Instant>,
     done_tx: mpsc::Sender<Done>,
-    fetch_id: u64,
     counters: Arc<EdgeCounters>,
     gateway_quant: KinematicQuant,
     /// The [`crate::scripts::EdgeScripts`] generation applied to the gateway.
@@ -536,6 +542,7 @@ pub async fn run(
     let mut leases = LeaseHistory::new();
     for (cell, c) in mirror.cells() {
         leases.note(cell, c.lease_epoch, c.holder, c.continuity_epoch);
+        gw.set_cell_continuity(cell, c.continuity_epoch);
     }
     let accepted_keys = spec.token_keys.clone();
     let (auth0, cm0) = (spec.auth, spec.cm);
@@ -559,7 +566,6 @@ pub async fn run(
         next_housekeeping: t0,
         resynced: HashMap::new(),
         done_tx,
-        fetch_id: 0,
         counters,
         gateway_quant,
         scripts_generation: 0,
@@ -1179,18 +1185,12 @@ impl EdgeNode {
             bump(&self.counters.unroutable);
             return;
         };
-        self.fetch_id = self.fetch_id.wrapping_add(1);
-        let f = AuthorityFetch {
-            entity: req.entity,
-            anchor: req.anchor,
-            request: FetchId(self.fetch_id),
-            claim: None,
-        };
+        let f = req.into_bus();
         let tx = self.done_tx.clone();
         let meta = SendMeta::at(self.tick());
         tokio::spawn(async move {
-            let r = link.request(&f, meta, RPC_TIMEOUT).await.ok();
-            let _ = tx.send(Done::Fetch(req, r)).await;
+            let r = link.request(&f, meta, RPC_TIMEOUT).await.ok().map(Box::new);
+            let _ = tx.send(Done::Fetch(Box::new(req), r)).await;
         });
     }
 
@@ -1216,16 +1216,8 @@ impl EdgeNode {
                 self.accepted
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .record(rec.signature.0);
-                let g = GwRecord {
-                    entity: rec.body.entity,
-                    epoch: rec.body.epoch,
-                    holder: rec.body.holder.cell,
-                    holder_lease_epoch: rec.body.holder.lease_epoch,
-                    decision: Some(GwDecision(rec.body.decision.get())),
-                    sig: rec.signature.0,
-                };
-                self.edge.gateway_mut().on_authority_record(&g, now);
+                    .cm(rec.body.digest(), rec.signature);
+                self.edge.gateway_mut().on_authority_record(&rec, now);
                 self.accepted
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1370,6 +1362,9 @@ impl EdgeNode {
                 } => {
                     self.leases
                         .note(cell, lease_epoch, holder, continuity_epoch);
+                    self.edge
+                        .gateway_mut()
+                        .set_cell_continuity(cell, continuity_epoch);
                     let (lo, hi) = (bounds.min(), bounds.max());
                     if let Some(b) = Aabb2::new(lo.x, lo.y, hi.x, hi.y) {
                         upsert.push(CellInfo {
@@ -1706,7 +1701,16 @@ mod security_trace_tests {
             assert_eq!(r["subject"]["session"], 40 + i as u64, "{r}");
             assert_eq!(r["src"]["addr"], "192.0.2.7:4000", "{r}");
             assert_eq!(r["action"], net_action(*k), "{r}");
-            assert!(r["rule"].is_string(), "the net family carries a rule: {r}");
+            assert_eq!(
+                r["rule"].as_str(),
+                Some(net_rule(*k)),
+                "every net event carries its specific rule (W8secu-5): {r}"
+            );
+            assert_ne!(
+                r["rule"].as_str(),
+                Some("unspecified"),
+                "W8secu-5: rule must not be unspecified: {r}"
+            );
         }
         assert_eq!(
             recs.iter()

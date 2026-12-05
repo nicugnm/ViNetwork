@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::authority::tests::{World, record, signed_change, token, world};
+use crate::authority::tests::{World, record_for, signed_change, token, world};
 use crate::authority::{AuthorityLink, Ed25519Verifier};
 use crate::encode::{OwnerRecord, encode_owner_chunk, kinematics};
 use crate::events::{EventSchema, encode_event};
@@ -96,6 +96,7 @@ fn verifier(w: &World) -> Ed25519Verifier {
     Ed25519Verifier {
         cm_key: w.verifier.cm_key,
         cell_keys: w.verifier.cell_keys.clone(),
+        node_keys: w.verifier.node_keys.clone(),
         ..Ed25519Verifier::default()
     }
 }
@@ -218,13 +219,15 @@ impl H {
         assert_eq!(self.gw.player_entity(sid(session)), Some(eid(e)));
         self.gw.tick(now);
         let fx = self.gw.drain_effects();
-        assert!(
-            fx.iter()
-                .any(|x| matches!(x, Effect::AuthorityFetch(f) if f.entity == eid(e))),
-            "unseen player entity is fetched: {fx:?}"
-        );
+        let req = fx
+            .iter()
+            .find_map(|x| match x {
+                Effect::AuthorityFetch(f) if f.entity == eid(e) => Some(f.request),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("unseen player entity is fetched: {fx:?}"));
         self.gw
-            .on_authority_record(&record(&self.w, eid(e), 1, cell), now);
+            .on_authority_record(&record_for(&self.w, req, eid(e), 1, cell), now);
         assert_eq!(
             self.gw.authority().holder(eid(e)).unwrap().holder,
             CellId::new(cell)
@@ -489,13 +492,16 @@ fn inputs_wait_for_an_authority_gap_then_route_or_expire() {
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     assert!(H::batches(&fx).is_empty());
-    assert!(
-        fx.iter()
-            .any(|e| matches!(e, Effect::AuthorityFetch(f) if f.entity == eid(100)))
-    );
+    let req = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::AuthorityFetch(f) if f.entity == eid(100) => Some(f.request),
+            _ => None,
+        })
+        .expect("fetch emitted for gap");
     // The cell manager answers: holder 14, epoch 5. The buffered event routes there.
     h.gw.on_authority_record(
-        &record(&h.w, eid(100), 5, 14),
+        &record_for(&h.w, req, eid(100), 5, 14),
         t + Duration::from_millis(100),
     );
     h.gw.tick(t + Duration::from_millis(100));
@@ -538,8 +544,8 @@ fn forged_plus_one_raises_an_event_and_captures_nothing() {
     h.bind(1, 1, t);
     h.place(1, 100, 1, Vec3::new(250.0, 100.0, 0.0), t);
     let mut c = signed_change(&h.w, eid(100), 2, 5, 5, Vec3::new(260.0, 100.0, 0.0), 2);
-    c.previous = CellId::new(1); // correct previous, but signed by the claimant itself
-    assert!(matches!(c.link, AuthorityLink::Offer(_)));
+    c.previous = Some(CellId::new(1)); // correct previous, but signed by the claimant itself
+    assert!(matches!(c.link, AuthorityLink::Committed(_)));
     let mut d = h.spawn_in(5, 999, Vec3::ZERO, None, 2);
     d.spawns.clear();
     d.authority.push(c);
@@ -549,8 +555,15 @@ fn forged_plus_one_raises_an_event_and_captures_nothing() {
     let fx = h.gw.drain_effects();
     assert!(H::batches(&fx).is_empty(), "nothing routed to the claimant");
     assert!(h.security_types().contains(&"repl.pair_violation"));
+    let req = fx
+        .iter()
+        .find_map(|e| match e {
+            Effect::AuthorityFetch(f) if f.entity == eid(100) => Some(f.request),
+            _ => None,
+        })
+        .expect("fetch emitted after violation");
     // The cell manager confirms the true holder; the waiting event goes there.
-    h.gw.on_authority_record(&record(&h.w, eid(100), 1, 1), t);
+    h.gw.on_authority_record(&record_for(&h.w, req, eid(100), 1, 1), t);
     h.gw.tick(t);
     let fx = h.gw.drain_effects();
     assert_eq!(H::batches(&fx)[0].cell, CellId::new(1));
@@ -1554,7 +1567,11 @@ fn owner_records_buffered_in_a_gap_collapse_to_the_newest_one_per_entity() {
     }
     h.gw.on_message(cid(1), ChannelId::Events, &ev(1, b"keep"), now);
     assert!(h.gw.stats().owner_superseded >= 28, "{:?}", h.gw.stats());
-    h.gw.on_authority_record(&record(&h.w, eid(100), 5, 14), now);
+    let req =
+        h.gw.authority()
+            .pending_request(eid(100))
+            .expect("pending fetch for entity 100");
+    h.gw.on_authority_record(&record_for(&h.w, req, eid(100), 5, 14), now);
     h.gw.tick(now);
     let fx = h.gw.drain_effects();
     let items: Vec<&ItemKind> = H::batches(&fx)

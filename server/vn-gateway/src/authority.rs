@@ -1,259 +1,198 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The gateway's verified authority view: where to route each entity's inputs (contracts rev 3 §3.4 A2, A3 as
-//! revised in r4.1; ADR-0002 rev 4 §D9 receiver table and gap rule; ADR-0003 rev 4 §D7).
+//! The gateway's verified authority view, backed by the shared [`vn_repl::AuthorityView`] (A7-authority; contracts
+//! rev 4.5 §3.4 A2/A3; ADR-0002 rev 4.3 §D9 receiver table and gap rule; ADR-0003 rev 4.4 §D7).
 //!
-//! A gateway is a **third party** in A3. It accepts `AuthorityChanged{entity, epoch, holder, previous, link}` without
-//! a fetch only if the sender's `(cell, lease_epoch)` is current, `holder` = sender, `epoch` = last_known + 1,
-//! `previous` = the last known holder, **and both** (i) the claimed position is inside the sender's lease bounds
-//! dilated by H and reachable from the last verified position (≤ v_max × elapsed × 1.1 + H), **and** (ii) the
-//! decision link verifies: the previous holder's signed Offer digest naming the sender, or — for discontinuous
-//! moves, where (i) checks bounds only — a cell-manager decision id from its signed decision stream. A carried
-//! `Resolve` is accepted per its own rule. Everything else is a **gap**: the view keeps the last verified record,
-//! treats the entity as unknown and fetches a signed `AuthorityRecord` from the cell manager, accepted only as the
-//! answer to its own fetch with the holder's lease epoch current. "Highest epoch wins" is never a rule.
-//!
-//! Security events only for invalid links, failed Resolves and claims a record refutes; gaps and fetches never
-//! raise one (A3).
-//!
-//! Local shim: the message types mirror `vn-bus::msg::authority` (in progress on 2026-11-29) field for field, and
-//! [`Ed25519Verifier`] mirrors its signing inputs, so the edge child can map one onto the other. NEEDS: `vn-repl`
-//! (FZ-7 owner) to export the receiver-side A3 view so gateways and Cells share one implementation.
-//!
-//! Gateway-specific choices (`[INVENTED]`, for network-architect to confirm):
-//! - gaps are fetched **eagerly only for routing-relevant entities** (session player entities, entities owned by a
-//!   session here); other entities stay unknown until they become relevant, so a newly subscribed Cell's keyframe
-//!   costs no fetch storm. Display mirroring is bounded separately (`mirror`).
-//! - a sender lease newer than the map is treated as a gap instead of waiting ≤1 s for the map delta.
+//! All A3, H6-2 (`CommittedLink`), H6-3 (`decision_binds`), H6-5 (`AuthorityFetch.claim`), H6-11 (dead source
+//! leases), continuity (`serves`) and QA7 Resolve-restatement rules live in one place: [`vn_repl::AuthorityView`].
+//! This module adds only the gateway-specific layer on top of it:
+//! - **eager-fetch interest filtering** (`[INVENTED]`): gaps are fetched eagerly only for routing-relevant entities
+//!   (session player entities and entities owned by a session here), so a newly subscribed Cell's keyframe costs no
+//!   fetch storm;
+//! - **wall-clock / monotonic liveness tracking** (`gap_timeout` = 2 s, W3code-4 `heard_from` per Cell lease) and
+//!   token-bucket fetch pacing (`fetch_rate`, `fetch_retry` doubling to 8 s);
+//! - **position fallback** for entities verified by a cm `AuthorityRecord` (which carries no position) until the
+//!   holder's next kinematic update arrives.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use ed25519_dalek::{Signature, VerifyingKey};
-use sha2::{Digest, Sha256};
+use ed25519_dalek::VerifyingKey;
+pub use vn_repl::authority::{
+    AuthorityChanged, AuthorityClaim, AuthorityFetch, AuthorityLink, AuthorityRecord,
+    AuthorityRecordBody, CommittedLink, DecisionId, Digest32, FetchId, OfferHeader, OfferSigner,
+    Outcome, ReplEventKind, Resolve, ResolveBody, Signature64, SignedOffer,
+};
+use vn_repl::{AuthorityContext, AuthorityView as ReplView, ViewConfig};
 use vn_types::{
-    AuthorityEpoch, CellId, CellLeaseToken, EntityId, EntityIdBlock, EpochRelation, LeaseEpoch,
-    NodeId, Tick, Vec3,
+    AuthorityEpoch, CellId, CellLeaseToken, EntityId, EntityIdBlock, LeaseEpoch, NodeId, Tick,
+    TickSpan, Vec3,
 };
 
 use crate::bucket::{Rate, TokenBucket};
 use crate::partition::{LeaseCheck, PartitionView};
-use crate::types::dist_xy;
 
-/// A cell-manager decision id (signed decision stream: PlaceDecision, teleport epochs, Resolves).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct DecisionId(pub u64);
-
-/// The previous holder's signed Offer as a decision link.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OfferLink {
-    /// The source's lease epoch when it offered.
-    pub source_lease_epoch: LeaseEpoch,
-    /// The decision the Offer executed, if any.
-    pub decision: Option<DecisionId>,
-    /// The source's Ed25519 signature over the Offer digest.
-    pub sig: [u8; 64],
-}
-
-/// A cell-manager `Resolve` carried with the winner's next `AuthorityChanged`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResolveClaim {
-    /// Entity.
-    pub entity: EntityId,
-    /// Resolved epoch (max verified + 2).
-    pub epoch: AuthorityEpoch,
-    /// Winning Cell.
-    pub winner: CellId,
-    /// Its lease epoch.
-    pub winner_lease_epoch: LeaseEpoch,
-    /// Decision id (unseen before).
-    pub decision: DecisionId,
-    /// Cell-manager signature.
-    pub sig: [u8; 64],
-}
-
-/// The decision link of an `AuthorityChanged`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthorityLink {
-    /// Previous holder's signed Offer naming the sender.
-    Offer(OfferLink),
-    /// A cell-manager decision id (discontinuous moves).
-    Decision(DecisionId),
-    /// A cell-manager Resolve naming the sender.
-    Resolve(ResolveClaim),
-}
-
-/// `AuthorityChanged{entity, epoch, holder, previous, link}` (with the claimed position and tick).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AuthorityChanged {
-    /// Entity.
-    pub entity: EntityId,
-    /// New epoch.
-    pub epoch: AuthorityEpoch,
-    /// New holder (must be the sender).
-    pub holder: CellId,
-    /// Previous holder.
-    pub previous: CellId,
-    /// Claimed position.
-    pub position: Vec3,
-    /// Tick of the change.
-    pub tick: Tick,
-    /// Decision link.
-    pub link: AuthorityLink,
-}
-
-/// A signed `AuthorityRecord`, the cell manager's answer to a fetch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuthorityRecord {
-    /// Entity.
-    pub entity: EntityId,
-    /// Epoch.
-    pub epoch: AuthorityEpoch,
-    /// Holder.
-    pub holder: CellId,
-    /// Holder lease epoch (must be current here).
-    pub holder_lease_epoch: LeaseEpoch,
-    /// Decision id, if any.
-    pub decision: Option<DecisionId>,
-    /// Cell-manager signature.
-    pub sig: [u8; 64],
-}
-
-/// `AuthorityFetch{e, anchor}`.
+/// An `AuthorityFetch` the gateway wants the edge to send to the cell manager (carries the exact `FetchId` from
+/// [`vn_repl::AuthorityView`] and the H6-5 [`AuthorityClaim`], when a claim caused the gap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchRequest {
     /// Entity.
     pub entity: EntityId,
+    /// Receiver-chosen request id (matched by `AuthorityRecordBody.request`).
+    pub request: FetchId,
     /// The last verified `(epoch, holder)`, if any.
     pub anchor: Option<(AuthorityEpoch, CellId)>,
+    /// H6-5: the claim that caused the gap, so the cell manager can refute a stale holder during its walk.
+    pub claim: Option<AuthorityClaim>,
 }
 
-/// Signature and decision-stream checks, injected so the edge child can back them with `vn-bus`/`vn-ca` keys.
+impl FetchRequest {
+    /// Converts into the wire `AuthorityFetch` message.
+    pub const fn into_bus(self) -> AuthorityFetch {
+        AuthorityFetch {
+            entity: self.entity,
+            anchor: self.anchor,
+            request: self.request,
+            claim: self.claim,
+        }
+    }
+}
+
+impl From<AuthorityFetch> for FetchRequest {
+    fn from(f: AuthorityFetch) -> Self {
+        Self {
+            entity: f.entity,
+            request: f.request,
+            anchor: f.anchor,
+            claim: f.claim,
+        }
+    }
+}
+
+/// Signature, decision-binding and id-block checks, injected so the edge child backs them with `vn-bus` certificate
+/// keys and the cell manager's key under `vn-repl`'s single signing scheme.
 pub trait AuthorityVerifier {
-    /// The previous holder's signature over the Offer digest (entity, k = epoch − 1, previous + its lease epoch,
-    /// holder, decision).
-    fn offer_link_valid(&self, change: &AuthorityChanged, link: &OfferLink) -> bool;
-    /// The decision id is in the cell manager's signed decision stream.
-    fn decision_valid(&self, decision: DecisionId) -> bool;
-    /// The Resolve's cell-manager signature.
-    fn resolve_valid(&self, resolve: &ResolveClaim) -> bool;
-    /// The AuthorityRecord's cell-manager signature.
-    fn record_valid(&self, record: &AuthorityRecord) -> bool;
-    /// A Spawn of an unseen entity: the id comes from a block granted to `sender_node` and `tick` is inside that
-    /// block's issue window + 2 s (A3 unseen-id rule).
+    /// H6-2: verifies a source's Commit signature over [`OfferHeader::commit_digest`] and checks that `link.signer`
+    /// held `link.header.source` at that lease epoch.
+    fn verify_commit(&self, link: &CommittedLink) -> bool;
+    /// H6-3: true only if the cm decision record `decision` binds `header` (`entity`, `epoch`, `source`, `target`).
+    fn decision_binds(&self, decision: DecisionId, header: &OfferHeader) -> bool {
+        let _ = (decision, header);
+        false
+    }
+    /// Verifies a cell-manager signature over `digest` (`ResolveBody::digest` or `AuthorityRecordBody::digest`).
+    fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool;
+    /// A Spawn of an unseen entity: the id comes from a block granted to `sender_node` within its issue window + 2 s.
     fn fresh_id_valid(&self, entity: EntityId, sender_node: NodeId, tick: Tick) -> bool;
-}
-
-/// The Offer digest (mirror of `vn_bus::msg::common::offer_digest`).
-pub fn offer_digest(
-    entity: EntityId,
-    offered_epoch: AuthorityEpoch,
-    source: CellLeaseToken,
-    target: CellId,
-    decision: Option<DecisionId>,
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"vn-bus/offer-digest/v1\0");
-    h.update(entity.get().to_le_bytes());
-    h.update(offered_epoch.get().to_le_bytes());
-    h.update(source.cell.get().to_le_bytes());
-    h.update(source.lease_epoch.get().to_le_bytes());
-    h.update(target.get().to_le_bytes());
-    match decision {
-        None => h.update([0u8]),
-        Some(d) => {
-            h.update([1u8]);
-            h.update(d.0.to_le_bytes());
-        }
+    /// Optional `continuity_epoch` override for `cell` (from the edge's `LeaseHistory` / `PartitionMapDelta`).
+    fn continuity(&self, _cell: CellId) -> Option<LeaseEpoch> {
+        None
     }
-    h.finalize().into()
 }
 
-/// Signing input of a Resolve (mirror of `vn-bus` `ResolveBody::signing_input`).
-pub fn resolve_signing_input(r: &ResolveClaim) -> Vec<u8> {
-    let mut v = b"vn-bus/resolve/v1\0".to_vec();
-    v.extend_from_slice(&r.entity.get().to_le_bytes());
-    v.extend_from_slice(&r.epoch.get().to_le_bytes());
-    v.extend_from_slice(&r.winner.get().to_le_bytes());
-    v.extend_from_slice(&r.winner_lease_epoch.get().to_le_bytes());
-    v.extend_from_slice(&r.decision.0.to_le_bytes());
-    v
-}
-
-/// Signing input of an AuthorityRecord (mirror of `vn-bus` `AuthorityRecordBody::signing_input`).
-pub fn record_signing_input(r: &AuthorityRecord) -> Vec<u8> {
-    let mut v = b"vn-bus/authority-record/v1\0".to_vec();
-    v.extend_from_slice(&r.entity.get().to_le_bytes());
-    v.extend_from_slice(&r.epoch.get().to_le_bytes());
-    v.extend_from_slice(&r.holder.get().to_le_bytes());
-    v.extend_from_slice(&r.holder_lease_epoch.get().to_le_bytes());
-    match r.decision {
-        None => v.push(0),
-        Some(d) => {
-            v.push(1);
-            v.extend_from_slice(&d.0.to_le_bytes());
-        }
-    }
-    v
-}
-
-/// Ed25519-backed verifier: the cell-manager key, the key of each Cell's current holder (from the signed
-/// membership), the decision ids seen on the signed decision stream and the granted id blocks.
+/// Ed25519-backed verifier using `vn-repl`'s single signing scheme: the cell-manager key, the key of each Cell's
+/// holder (or node), bound cm decisions and granted id blocks.
 #[derive(Debug, Default)]
 pub struct Ed25519Verifier {
     /// Cell-manager key.
     pub cm_key: Option<VerifyingKey>,
-    /// Holder key per Cell.
+    /// Holder key per Cell (for tests where one key stands for a Cell's holder).
     pub cell_keys: HashMap<CellId, VerifyingKey>,
-    /// Decision ids from the signed decision stream.
-    pub decisions: HashSet<DecisionId>,
+    /// Key per NodeId (takes precedence over `cell_keys` when present).
+    pub node_keys: HashMap<NodeId, VerifyingKey>,
+    /// Bound H6-3 decisions: `(decision, entity, epoch, source, target_cell)`.
+    pub bound_decisions: HashSet<(DecisionId, EntityId, AuthorityEpoch, CellLeaseToken, CellId)>,
     /// Granted EntityId blocks.
     pub id_blocks: Vec<EntityIdBlock>,
 }
 
 impl AuthorityVerifier for Ed25519Verifier {
-    fn offer_link_valid(&self, change: &AuthorityChanged, link: &OfferLink) -> bool {
-        let Some(key) = self.cell_keys.get(&change.previous) else {
+    fn verify_commit(&self, link: &CommittedLink) -> bool {
+        let key = self
+            .node_keys
+            .get(&link.signer)
+            .or_else(|| self.cell_keys.get(&link.header.source.cell));
+        let Some(key) = key else {
             return false;
         };
-        let Some(k) = change.epoch.get().checked_sub(1) else {
-            return false;
-        };
-        let digest = offer_digest(
-            change.entity,
-            AuthorityEpoch::new(k),
-            CellLeaseToken {
-                cell: change.previous,
-                lease_epoch: link.source_lease_epoch,
-            },
-            change.holder,
-            link.decision,
-        );
-        key.verify_strict(&digest, &Signature::from_bytes(&link.sig))
-            .is_ok()
+        vn_repl::authority::ed25519::verify(
+            &key.to_bytes(),
+            &link.header.commit_digest(),
+            &link.commit,
+        )
     }
 
-    fn decision_valid(&self, decision: DecisionId) -> bool {
-        self.decisions.contains(&decision)
+    fn decision_binds(&self, decision: DecisionId, header: &OfferHeader) -> bool {
+        self.bound_decisions.contains(&(
+            decision,
+            header.entity,
+            header.epoch,
+            header.source,
+            header.target.cell,
+        ))
     }
 
-    fn resolve_valid(&self, r: &ResolveClaim) -> bool {
-        self.cm_key.is_some_and(|k| {
-            k.verify_strict(&resolve_signing_input(r), &Signature::from_bytes(&r.sig))
-                .is_ok()
-        })
-    }
-
-    fn record_valid(&self, r: &AuthorityRecord) -> bool {
-        self.cm_key.is_some_and(|k| {
-            k.verify_strict(&record_signing_input(r), &Signature::from_bytes(&r.sig))
-                .is_ok()
-        })
+    fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool {
+        self.cm_key
+            .is_some_and(|k| vn_repl::authority::ed25519::verify(&k.to_bytes(), digest, signature))
     }
 
     fn fresh_id_valid(&self, entity: EntityId, sender_node: NodeId, tick: Tick) -> bool {
         self.id_blocks
             .iter()
             .any(|b| b.admits_unseen(entity, sender_node, tick))
+    }
+}
+
+/// Adapter implementing [`vn_repl::AuthorityContext`] over the gateway's [`PartitionView`] and [`AuthorityVerifier`].
+struct GwCtx<'a> {
+    partition: &'a PartitionView,
+    verifier: &'a dyn AuthorityVerifier,
+    sender_node: Option<(CellId, NodeId)>,
+}
+
+impl AuthorityContext for GwCtx<'_> {
+    fn current_lease(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.partition.get(cell).map(|c| c.lease_epoch)
+    }
+
+    fn lease_holder(&self, cell: CellId) -> Option<NodeId> {
+        self.partition
+            .get(cell)
+            .map(|c| c.holder)
+            .or_else(|| self.sender_node.filter(|(c, _)| *c == cell).map(|(_, n)| n))
+    }
+
+    fn in_bounds(&self, cell: CellId, pos: Vec3, margin: f32) -> bool {
+        self.partition
+            .get(cell)
+            .is_some_and(|c| c.bounds.dilate(margin).contains(pos))
+    }
+
+    fn verify_offer(&self, _offer: &SignedOffer) -> bool {
+        // Gateways are third parties (A3 / H6-2): bare Offers never verify links.
+        false
+    }
+
+    fn decision_binds(&self, decision: DecisionId, header: &OfferHeader) -> bool {
+        self.verifier.decision_binds(decision, header)
+    }
+
+    fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool {
+        self.verifier.verify_cm(digest, signature)
+    }
+
+    fn verify_commit(&self, link: &CommittedLink) -> bool {
+        self.verifier.verify_commit(link)
+    }
+
+    fn id_block_admits(&self, entity: EntityId, node: NodeId, now: Tick) -> bool {
+        self.verifier.fresh_id_valid(entity, node, now)
+    }
+
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.verifier
+            .continuity(cell)
+            .or_else(|| self.partition.continuity(cell))
     }
 }
 
@@ -264,36 +203,12 @@ pub struct Verified {
     pub epoch: AuthorityEpoch,
     /// Holder Cell.
     pub holder: CellId,
-    /// The holder's lease epoch when it was verified (an Offer from it must be signed under this lease: T4code-4).
+    /// The holder's lease epoch when verified.
     pub holder_lease: LeaseEpoch,
     /// Last verified position.
     pub position: Vec3,
     /// Tick of that position.
     pub tick: Tick,
-}
-
-/// Records older than the pending claim treated as stale (refetched without an event) before such a record counts as
-/// refuting the claim `[INVENTED]`: a fetch can race an honest handoff (the cell manager walked the chain before the
-/// source saw the Accept), so the first stale answer is retried; a Byzantine claimant is still refuted after that
-/// (the same rule as `vn_repl::AuthorityView::on_record`, T4code-9).
-pub const STALE_RECORD_RETRIES: u8 = 1;
-
-#[derive(Debug, Clone)]
-struct Entry {
-    last: Option<Verified>,
-    verified: bool,
-    interested: bool,
-    claim: Option<(CellId, AuthorityEpoch)>,
-    /// Position and tick of the newest unverified claim (used as the starting point once a record confirms it).
-    claim_pos: Option<(Vec3, Tick)>,
-    fetch_sent: Option<Instant>,
-    fetch_backoff: Duration,
-    last_update: Instant,
-    /// Records older than the claim answered since it (refetched, no event).
-    stale_records: u8,
-    /// The pending claim came with an invalid link or Resolve (already a security event): a record is accepted at
-    /// once, never treated as a raced handoff.
-    claim_violated: bool,
 }
 
 /// Outcome of an `AuthorityChanged` or Spawn.
@@ -342,7 +257,7 @@ pub struct AuthorityConfig {
     pub fetch_rate: Rate,
     /// First fetch retry interval (doubles to 8 s).
     pub fetch_retry: Duration,
-    /// Decision ids remembered for the "unseen" Resolve check.
+    /// Decision ids remembered for Resolve replay protection.
     pub decision_memory: usize,
 }
 
@@ -361,48 +276,92 @@ impl Default for AuthorityConfig {
     }
 }
 
-/// The verified authority view.
+/// The gateway's verified authority view: a thin interest/liveness wrapper over [`vn_repl::AuthorityView`].
 #[derive(Debug)]
 pub struct AuthorityView {
     cfg: AuthorityConfig,
-    entries: HashMap<EntityId, Entry>,
-    seen_decisions: HashSet<DecisionId>,
-    seen_order: VecDeque<DecisionId>,
+    inner: ReplView,
+    interested: HashSet<EntityId>,
+    /// Last known position & tick per entity (fallback when an `AuthorityRecord` verifies without a position).
+    positions: HashMap<EntityId, (Vec3, Tick)>,
+    /// Claimed position & tick of the newest gap (used if a record confirms that claimant).
+    claim_pos: HashMap<EntityId, (CellId, Vec3, Tick)>,
+    /// Last monotonic time an entity's verified holder updated it.
+    last_update: HashMap<EntityId, Instant>,
+    /// Monotonic fetch send time and exponential retry backoff per entity.
+    fetch_sent: HashMap<EntityId, (Instant, Duration)>,
+    /// Latest tick observed on incoming Cell frames (used when driving `inner`).
+    last_tick: Tick,
     fetch_bucket: TokenBucket,
     fetches: Vec<FetchRequest>,
-    /// When each Cell (under which lease) last delivered an accepted stream frame. A Cell's delta leaves out
-    /// unchanged entities, so for an idle entity "an update" (the gap rule's "> 2 s without an update", ADR-0002
-    /// §D9) is any frame of its verified holder under the verified lease (W3code-4).
+    /// When each Cell (under which lease) last delivered an accepted stream frame (W3code-4).
     cells_heard: HashMap<CellId, (LeaseEpoch, Instant)>,
 }
 
 impl AuthorityView {
     /// An empty view.
     pub fn new(cfg: AuthorityConfig) -> Self {
+        let stale_ticks = u64::try_from(cfg.gap_timeout.as_millis())
+            .unwrap_or(2000)
+            .saturating_mul(30)
+            / 1000;
+        let retry_ticks = u64::try_from(cfg.fetch_retry.as_millis())
+            .unwrap_or(1000)
+            .saturating_mul(30)
+            / 1000;
+        let repl_cfg = ViewConfig {
+            v_max: cfg.v_max,
+            reach_factor: cfg.reach_factor,
+            h_min: cfg.h_min,
+            h_lead_s: cfg.h_per_speed,
+            stale_after: TickSpan::from_ticks(stale_ticks.max(1)),
+            fetch_retry: TickSpan::from_ticks(retry_ticks.max(1)),
+            // Rate limiting is enforced by `fetch_bucket` (monotonic time) in this wrapper; give `inner` ample
+            // headroom so `interested` entities are never dropped by a second independent counter.
+            fetch_budget_per_s: u32::MAX / 2,
+            max_entities: 1 << 17,
+            max_decisions: cfg.decision_memory,
+        };
         Self {
             fetch_bucket: TokenBucket::full(cfg.fetch_rate),
+            inner: ReplView::new(repl_cfg),
+            interested: HashSet::new(),
+            positions: HashMap::new(),
+            claim_pos: HashMap::new(),
+            last_update: HashMap::new(),
+            fetch_sent: HashMap::new(),
+            last_tick: Tick::ZERO,
             cells_heard: HashMap::new(),
             cfg,
-            entries: HashMap::new(),
-            seen_decisions: HashSet::new(),
-            seen_order: VecDeque::new(),
             fetches: Vec::new(),
         }
     }
 
-    /// The verified holder of `entity` (None while unknown).
+    /// The verified holder of `entity` (`None` while unknown).
     pub fn holder(&self, entity: EntityId) -> Option<Verified> {
-        self.entries
-            .get(&entity)
-            .filter(|e| e.verified)
-            .and_then(|e| e.last)
+        let r = self.inner.verified(entity)?;
+        let (position, tick) = r
+            .position
+            .map(|p| (p, r.position_tick))
+            .or_else(|| self.positions.get(&entity).copied())
+            .unwrap_or((Vec3::ZERO, r.position_tick));
+        Some(Verified {
+            epoch: r.epoch,
+            holder: r.holder.cell,
+            holder_lease: r.holder.lease_epoch,
+            position,
+            tick,
+        })
     }
 
     /// True if a fetch for `entity` is outstanding.
     pub fn fetch_pending(&self, entity: EntityId) -> bool {
-        self.entries
-            .get(&entity)
-            .is_some_and(|e| e.fetch_sent.is_some())
+        self.inner.fetch_pending(entity)
+    }
+
+    /// The outstanding fetch request id for `entity`, if any.
+    pub fn pending_request(&self, entity: EntityId) -> Option<FetchId> {
+        self.inner.pending_request(entity)
     }
 
     /// Fetches to send to the cell manager.
@@ -412,240 +371,119 @@ impl AuthorityView {
 
     /// Number of tracked entities.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.len()
     }
 
     /// True if no entity is tracked.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.inner.is_empty()
     }
 
-    fn entry(&mut self, entity: EntityId, now: Instant) -> &mut Entry {
-        self.entries.entry(entity).or_insert(Entry {
-            last: None,
-            verified: false,
-            interested: false,
-            claim: None,
-            claim_pos: None,
-            fetch_sent: None,
-            fetch_backoff: self.cfg.fetch_retry,
-            last_update: now,
-            stale_records: 0,
-            claim_violated: false,
-        })
+    fn note_tick(&mut self, tick: Tick) {
+        if tick > self.last_tick {
+            self.last_tick = tick;
+        }
+    }
+
+    /// Emits `fetch` if `entity` is routing-relevant and the rate bucket admits it; otherwise clears `inner`'s
+    /// pending-fetch marker so `set_interested` or `sweep` will fetch it as soon as it matters.
+    fn queue_or_defer(&mut self, fetch: Option<AuthorityFetch>, now: Instant) {
+        let Some(f) = fetch else {
+            return;
+        };
+        if !self.interested.contains(&f.entity)
+            || !self.fetch_bucket.try_take(self.cfg.fetch_rate, 1.0, now)
+        {
+            self.inner.clear_pending_fetch(f.entity);
+            return;
+        }
+        let retry = self.cfg.fetch_retry;
+        self.fetch_sent
+            .entry(f.entity)
+            .and_modify(|(sent, _)| *sent = now)
+            .or_insert((now, retry));
+        self.fetches.push(FetchRequest::from(f));
     }
 
     fn try_fetch(&mut self, entity: EntityId, now: Instant) {
-        let rate = self.cfg.fetch_rate;
-        let Some(e) = self.entries.get(&entity) else {
+        if !self.interested.contains(&entity) || !self.inner.is_unknown(entity) {
+            return;
+        }
+        if self.inner.fetch_pending(entity) {
+            return;
+        }
+        if !self.fetch_bucket.try_take(self.cfg.fetch_rate, 1.0, now) {
+            return;
+        }
+        let Some(f) = self.inner.request_fetch(entity, self.last_tick) else {
             return;
         };
-        if e.verified || !e.interested || e.fetch_sent.is_some() {
-            return;
-        }
-        if !self.fetch_bucket.try_take(rate, 1.0, now) {
-            return; // retried by sweep
-        }
-        let anchor = e.last.map(|l| (l.epoch, l.holder));
-        if let Some(e) = self.entries.get_mut(&entity) {
-            e.fetch_sent = Some(now);
-        }
-        self.fetches.push(FetchRequest { entity, anchor });
-    }
-
-    fn gap(&mut self, entity: EntityId, claim: Option<(CellId, AuthorityEpoch)>, now: Instant) {
-        self.gap_at(entity, claim, None, now);
-    }
-
-    fn gap_at(
-        &mut self,
-        entity: EntityId,
-        claim: Option<(CellId, AuthorityEpoch)>,
-        pos: Option<(Vec3, Tick)>,
-        now: Instant,
-    ) {
-        let e = self.entry(entity, now);
-        e.verified = false;
-        if claim.is_some() {
-            e.claim = claim;
-            e.claim_violated = false;
-        }
-        if pos.is_some() {
-            e.claim_pos = pos;
-        }
-        self.try_fetch(entity, now);
+        let retry = self.cfg.fetch_retry;
+        self.fetch_sent
+            .entry(entity)
+            .and_modify(|(sent, _)| *sent = now)
+            .or_insert((now, retry));
+        self.fetches.push(FetchRequest::from(f));
     }
 
     /// Marks `entity` routing-relevant (or not). A relevant unknown entity is fetched at once.
     pub fn set_interested(&mut self, entity: EntityId, interested: bool, now: Instant) {
-        let e = self.entry(entity, now);
-        e.interested = interested;
         if interested {
+            self.interested.insert(entity);
             self.try_fetch(entity, now);
-        }
-    }
-
-    fn remember_decision(&mut self, d: DecisionId) {
-        if self.seen_decisions.insert(d) {
-            self.seen_order.push_back(d);
-            while self.seen_order.len() > self.cfg.decision_memory {
-                if let Some(old) = self.seen_order.pop_front() {
-                    self.seen_decisions.remove(&old);
-                }
-            }
-        }
-    }
-
-    fn hysteresis(&self, speed: f32) -> f32 {
-        let s = if speed.is_finite() {
-            speed.max(0.0)
         } else {
-            0.0
-        };
-        self.cfg.h_min.max(self.cfg.h_per_speed * s)
+            self.interested.remove(&entity);
+        }
     }
 
-    /// Handles an `AuthorityChanged` sent by `sender`. `speed` is the mirror's server-derived speed of the entity
-    /// (for H).
+    /// Handles an `AuthorityChanged` sent by `sender`, delegating all A3 / H6-2 / H6-3 / H6-5 / H6-11 / QA7 rules
+    /// to [`vn_repl::AuthorityView::on_authority_changed`].
     pub fn on_change(
         &mut self,
         sender: CellLeaseToken,
         msg: &AuthorityChanged,
-        speed: f32,
+        _speed: f32,
         partition: &PartitionView,
         verifier: &dyn AuthorityVerifier,
         now: Instant,
     ) -> ChangeOutcome {
-        let claim = Some((msg.holder, msg.epoch));
-        let claim_pos = Some((msg.position, msg.tick));
-        if msg.holder != sender.cell {
-            self.gap(msg.entity, None, now);
-            return ChangeOutcome::Violation("A3.holder_is_sender");
-        }
-        match partition.lease(sender.cell, sender.lease_epoch) {
-            LeaseCheck::Current => {}
-            // A fenced sender: dropped (B7), not a gap.
-            LeaseCheck::Stale => return ChangeOutcome::Ignored,
-            LeaseCheck::Newer | LeaseCheck::Unknown => {
-                self.gap_at(msg.entity, claim, claim_pos, now);
-                return ChangeOutcome::Gap;
+        self.note_tick(msg.tick);
+        let ctx = GwCtx {
+            partition,
+            verifier,
+            sender_node: None,
+        };
+        let verdict = self.inner.on_authority_changed(&ctx, sender, msg, msg.tick);
+        match verdict.outcome {
+            Outcome::Accepted => {
+                self.positions.insert(msg.entity, (msg.position, msg.tick));
+                self.claim_pos.remove(&msg.entity);
+                self.last_update.insert(msg.entity, now);
+                self.fetch_sent.remove(&msg.entity);
+                ChangeOutcome::Accepted
             }
-        }
-        let last = self.entries.get(&msg.entity).and_then(|e| e.last);
-        // Resolve carried with the winner's AuthorityChanged.
-        if let AuthorityLink::Resolve(r) = msg.link {
-            let genuine = r.entity == msg.entity
-                && r.winner == sender.cell
-                && r.winner_lease_epoch == sender.lease_epoch
-                && r.epoch == msg.epoch
-                && !self.seen_decisions.contains(&r.decision)
-                && verifier.resolve_valid(&r);
-            // QA5 P2 (wave 7), the rule of `vn_repl::AuthorityView`: a genuine Resolve at or below the verified epoch
-            // is a restatement (the fetch's record raced the announcement) or stale, never a failed Resolve. It is
-            // still accepted only above the last known epoch.
-            if genuine && let Some(l) = last.filter(|l| r.epoch <= l.epoch) {
-                self.remember_decision(r.decision);
-                if r.epoch == l.epoch && l.holder != sender.cell {
-                    self.gap(msg.entity, claim, now);
-                    return ChangeOutcome::Gap;
+            Outcome::Unchanged | Outcome::Ignored => {
+                if let Some(ev) = verdict.event {
+                    return ChangeOutcome::Violation(ev.rule);
                 }
-                return ChangeOutcome::Ignored;
+                ChangeOutcome::Ignored
             }
-            if !genuine {
-                self.gap(msg.entity, claim, now);
-                self.mark_violated(msg.entity);
-                return ChangeOutcome::Violation("A3.resolve");
+            Outcome::Gap | Outcome::WaitForMap => {
+                self.claim_pos
+                    .insert(msg.entity, (msg.holder.cell, msg.position, msg.tick));
+                self.queue_or_defer(verdict.fetch, now);
+                if let Some(ev) = verdict.event {
+                    ChangeOutcome::Violation(ev.rule)
+                } else {
+                    ChangeOutcome::Gap
+                }
             }
-            self.remember_decision(r.decision);
-            self.accept(msg, sender.lease_epoch, now);
-            return ChangeOutcome::Accepted;
-        }
-        let Some(last) = last else {
-            // Unseen entity: a gap (fetched when it matters).
-            self.gap_at(msg.entity, claim, claim_pos, now);
-            return ChangeOutcome::Gap;
-        };
-        match msg.epoch.relation_to(last.epoch) {
-            EpochRelation::Older | EpochRelation::Duplicate => return ChangeOutcome::Ignored,
-            EpochRelation::Ahead { .. } => {
-                self.gap_at(msg.entity, claim, claim_pos, now);
-                return ChangeOutcome::Gap;
-            }
-            EpochRelation::Successor => {}
-        }
-        if msg.previous != last.holder {
-            self.gap_at(msg.entity, claim, claim_pos, now);
-            return ChangeOutcome::Gap;
-        }
-        let h = self.hysteresis(speed);
-        let in_bounds = partition
-            .get(sender.cell)
-            .is_some_and(|c| c.bounds.dilate(h).contains(msg.position));
-        if let AuthorityLink::Offer(l) = msg.link
-            && l.source_lease_epoch != last.holder_lease
-        {
-            // T4code-4: the Offer must be signed under the lease of the holder we verified. Another lease epoch of
-            // the same Cell is a re-grant we have not seen (not an attack, just unknown to us): a gap.
-            self.gap_at(msg.entity, claim, claim_pos, now);
-            return ChangeOutcome::Gap;
-        }
-        let (link_ok, continuous) = match msg.link {
-            AuthorityLink::Offer(l) => (verifier.offer_link_valid(msg, &l), true),
-            AuthorityLink::Decision(d) => (verifier.decision_valid(d), false),
-            AuthorityLink::Resolve(_) => (false, true),
-        };
-        if !link_ok {
-            self.gap(msg.entity, claim, now);
-            self.mark_violated(msg.entity);
-            return ChangeOutcome::Violation("A3.link");
-        }
-        let reachable = if continuous {
-            let ticks = msg.tick.checked_since(last.tick).map_or(0, |s| s.get());
-            #[allow(clippy::cast_precision_loss)]
-            let elapsed = ticks as f32 / 30.0;
-            dist_xy(last.position, msg.position)
-                <= self.cfg.v_max * elapsed * self.cfg.reach_factor + h
-        } else {
-            true // discontinuous moves: bounds only
-        };
-        if !(in_bounds && reachable) {
-            self.gap_at(msg.entity, claim, claim_pos, now);
-            return ChangeOutcome::Gap;
-        }
-        self.accept(msg, sender.lease_epoch, now);
-        ChangeOutcome::Accepted
-    }
-
-    fn mark_violated(&mut self, entity: EntityId) {
-        if let Some(e) = self.entries.get_mut(&entity) {
-            e.claim_violated = true;
         }
     }
 
-    fn accept(&mut self, msg: &AuthorityChanged, holder_lease: LeaseEpoch, now: Instant) {
-        let retry = self.cfg.fetch_retry;
-        let e = self.entry(msg.entity, now);
-        e.last = Some(Verified {
-            epoch: msg.epoch,
-            holder: msg.holder,
-            holder_lease,
-            position: msg.position,
-            tick: msg.tick,
-        });
-        e.verified = true;
-        e.claim = None;
-        e.claim_pos = None;
-        e.fetch_sent = None;
-        e.fetch_backoff = retry;
-        e.last_update = now;
-        e.stale_records = 0;
-        e.claim_violated = false;
-    }
-
-    /// A Spawn (or keyframe entry) from `sender` for `entity` at `epoch`. Known entities follow the
-    /// `AuthorityChanged` rules elsewhere; an unseen entity is accepted only as a fresh id (A3 unseen rule: id from a
-    /// block granted to the sender's node within its window + 2 s, position inside the sender's bounds), else it is
-    /// a gap.
+    /// A Spawn (or keyframe entry) from `sender` for `entity` at `epoch`, delegated to
+    /// [`vn_repl::AuthorityView::on_ghost`] (fresh unseen id accepted; older/seen-elsewhere entities enter gap
+    /// without raising an event).
     #[allow(clippy::too_many_arguments)]
     pub fn on_spawn(
         &mut self,
@@ -659,53 +497,33 @@ impl AuthorityView {
         verifier: &dyn AuthorityVerifier,
         now: Instant,
     ) -> ChangeOutcome {
-        if partition.lease(sender.cell, sender.lease_epoch) == LeaseCheck::Stale {
-            return ChangeOutcome::Ignored;
-        }
-        if let Some(e) = self.entries.get(&entity)
-            && let Some(last) = e.last
-        {
-            return if e.verified && last.holder == sender.cell && last.epoch == epoch {
-                ChangeOutcome::Ignored
-            } else {
-                self.gap_at(
-                    entity,
-                    Some((sender.cell, epoch)),
-                    Some((position, tick)),
-                    now,
-                );
+        self.note_tick(tick);
+        let ctx = GwCtx {
+            partition,
+            verifier,
+            sender_node: Some((sender.cell, sender_node)),
+        };
+        let verdict = self
+            .inner
+            .on_ghost(&ctx, sender, entity, epoch, position, 0.0, tick, tick);
+        match verdict.outcome {
+            Outcome::Accepted => {
+                self.positions.insert(entity, (position, tick));
+                self.claim_pos.remove(&entity);
+                self.last_update.insert(entity, now);
+                self.fetch_sent.remove(&entity);
+                ChangeOutcome::Accepted
+            }
+            Outcome::Unchanged | Outcome::Ignored => ChangeOutcome::Ignored,
+            Outcome::Gap | Outcome::WaitForMap => {
+                self.claim_pos.insert(entity, (sender.cell, position, tick));
+                self.queue_or_defer(verdict.fetch, now);
                 ChangeOutcome::Gap
-            };
+            }
         }
-        let in_bounds = partition
-            .get(sender.cell)
-            .is_some_and(|c| c.bounds.contains(position));
-        if partition.lease(sender.cell, sender.lease_epoch) == LeaseCheck::Current
-            && in_bounds
-            && verifier.fresh_id_valid(entity, sender_node, tick)
-        {
-            let msg = AuthorityChanged {
-                entity,
-                epoch,
-                holder: sender.cell,
-                previous: sender.cell,
-                position,
-                tick,
-                link: AuthorityLink::Decision(DecisionId(0)),
-            };
-            self.accept(&msg, sender.lease_epoch, now);
-            return ChangeOutcome::Accepted;
-        }
-        self.gap_at(
-            entity,
-            Some((sender.cell, epoch)),
-            Some((position, tick)),
-            now,
-        );
-        ChangeOutcome::Gap
     }
 
-    /// The cell manager's answer to our fetch.
+    /// The cell manager's `AuthorityRecord` answering our fetch, delegated to [`vn_repl::AuthorityView::on_record`].
     pub fn on_record(
         &mut self,
         rec: &AuthorityRecord,
@@ -713,76 +531,71 @@ impl AuthorityView {
         verifier: &dyn AuthorityVerifier,
         now: Instant,
     ) -> RecordOutcome {
-        let Some(e) = self.entries.get(&rec.entity) else {
-            return RecordOutcome::Refused("A3.record_unsolicited");
+        let entity = rec.body.entity;
+        let claimant = self.claim_pos.get(&entity).map(|(c, _, _)| *c);
+        let ctx = GwCtx {
+            partition,
+            verifier,
+            sender_node: None,
         };
-        if e.fetch_sent.is_none() {
-            return RecordOutcome::Refused("A3.record_unsolicited");
-        }
-        if !verifier.record_valid(rec) {
-            return RecordOutcome::Refused("A3.record_signature");
-        }
-        if partition.lease(rec.holder, rec.holder_lease_epoch) != LeaseCheck::Current {
-            // Clear the pending fetch so sweep retries once the map catches up.
-            if let Some(e) = self.entries.get_mut(&rec.entity) {
-                e.fetch_sent = None;
+        let verdict = self.inner.on_record(&ctx, rec, self.last_tick);
+        match verdict.outcome {
+            Outcome::Accepted => {
+                let confirmed = claimant == Some(rec.body.holder.cell);
+                let prev = self.positions.get(&entity).copied();
+                let (mut pos, tick) = match (confirmed, self.claim_pos.get(&entity).copied(), prev)
+                {
+                    (true, Some((_, p, t)), _) => (p, t),
+                    (_, _, Some((p, t))) => (p, t),
+                    (_, Some((_, p, t)), None) => (p, t),
+                    _ => (Vec3::ZERO, self.last_tick),
+                };
+                if let Some(c) = partition.get(rec.body.holder.cell)
+                    && !c.bounds.contains(pos)
+                {
+                    pos = Vec3::new(
+                        (c.bounds.min_x + c.bounds.max_x) / 2.0,
+                        (c.bounds.min_y + c.bounds.max_y) / 2.0,
+                        pos.z,
+                    );
+                }
+                self.positions.insert(entity, (pos, tick));
+                self.claim_pos.remove(&entity);
+                self.last_update.insert(entity, now);
+                self.fetch_sent.remove(&entity);
+                if verdict.event.is_some() {
+                    RecordOutcome::AcceptedRefuting {
+                        claimant: claimant.unwrap_or(rec.body.holder.cell),
+                    }
+                } else {
+                    RecordOutcome::Accepted
+                }
             }
-            return RecordOutcome::Refused("A3.record_stale_lease");
-        }
-        let claim = e.claim;
-        // T4code-9: a record older than the claim may have raced an honest handoff (the chain walk reached the source
-        // before its Accept): stale, so refetch without an event, a bounded number of times.
-        if let Some((claimant, epoch)) = claim
-            && claimant != rec.holder
-            && epoch > rec.epoch
-            && !e.claim_violated
-            && e.stale_records < STALE_RECORD_RETRIES
-        {
-            if let Some(e) = self.entries.get_mut(&rec.entity) {
-                e.fetch_sent = None;
-                e.stale_records = e.stale_records.saturating_add(1);
+            Outcome::Gap => {
+                self.fetch_sent.remove(&entity);
+                if verdict.fetch.is_some() {
+                    self.queue_or_defer(verdict.fetch, now);
+                    RecordOutcome::Stale
+                } else {
+                    RecordOutcome::Refused("A3.record_stale_lease")
+                }
             }
-            self.try_fetch(rec.entity, now);
-            return RecordOutcome::Stale;
-        }
-        let confirmed_claim = claim.is_some_and(|(c, _)| c == rec.holder);
-        let (position, tick) = match (confirmed_claim, e.claim_pos, e.last) {
-            (true, Some(p), _) => p,
-            (_, _, Some(l)) => (l.position, l.tick),
-            (_, Some(p), None) => p,
-            _ => (Vec3::ZERO, Tick::new(0)),
-        };
-        let position = partition.get(rec.holder).map_or(position, |c| {
-            if c.bounds.contains(position) {
-                position
-            } else {
-                Vec3::new(
-                    (c.bounds.min_x + c.bounds.max_x) / 2.0,
-                    (c.bounds.min_y + c.bounds.max_y) / 2.0,
-                    position.z,
-                )
+            Outcome::WaitForMap => {
+                self.inner.clear_pending_fetch(entity);
+                self.fetch_sent.remove(&entity);
+                RecordOutcome::Refused("A3.record_stale_lease")
             }
-        });
-        let msg = AuthorityChanged {
-            entity: rec.entity,
-            epoch: rec.epoch,
-            holder: rec.holder,
-            previous: rec.holder,
-            position,
-            tick,
-            link: AuthorityLink::Decision(DecisionId(0)),
-        };
-        self.accept(&msg, rec.holder_lease_epoch, now);
-        match claim {
-            Some((claimant, epoch)) if claimant != rec.holder && epoch >= rec.epoch => {
-                RecordOutcome::AcceptedRefuting { claimant }
+            Outcome::Ignored | Outcome::Unchanged => {
+                if let Some(ev) = verdict.event {
+                    RecordOutcome::Refused(ev.rule)
+                } else {
+                    RecordOutcome::Refused("A3.record_unsolicited")
+                }
             }
-            _ => RecordOutcome::Accepted,
         }
     }
 
-    /// A kinematic update from `sender_cell`: accepted (refreshes position and liveness) only from the verified
-    /// holder.
+    /// A kinematic update from `sender_cell`: refreshes position and liveness only from the verified holder.
     pub fn note_update(
         &mut self,
         entity: EntityId,
@@ -791,81 +604,92 @@ impl AuthorityView {
         tick: Tick,
         now: Instant,
     ) -> bool {
-        let Some(e) = self.entries.get_mut(&entity) else {
+        self.note_tick(tick);
+        let Some(cur) = self.inner.verified(entity).copied() else {
             return false;
         };
-        match (e.verified, e.last.as_mut()) {
-            (true, Some(last)) if last.holder == sender_cell => {
-                last.position = position;
-                last.tick = tick;
-                e.last_update = now;
-                true
-            }
-            _ => false,
+        if cur.holder.cell != sender_cell {
+            return false;
+        }
+        let v = self
+            .inner
+            .observe(entity, cur.holder, None, position, cur.speed, tick, tick);
+        if matches!(v.outcome, Outcome::Accepted | Outcome::Unchanged) {
+            self.positions.insert(entity, (position, tick));
+            self.last_update.insert(entity, now);
+            true
+        } else {
+            false
         }
     }
 
-    /// `cell` delivered an accepted stream frame under `lease` now (its lease is current in the partition map): every
-    /// entity it holds under that lease and did not report as changed is unchanged, so not a gap (W3code-4).
+    /// Records that a verified stream frame arrived from `(cell, lease)` (W3code-4: keeps idle entities alive).
     pub fn heard_from(&mut self, cell: CellId, lease: LeaseEpoch, now: Instant) {
         self.cells_heard.insert(cell, (lease, now));
+        self.inner.heard_from(
+            CellLeaseToken {
+                cell,
+                lease_epoch: lease,
+            },
+            self.last_tick,
+        );
     }
 
-    /// The newest sign of life of `e`: its own last update, or a frame of its verified holder under the verified
-    /// lease.
-    fn last_heard(cells: &HashMap<CellId, (LeaseEpoch, Instant)>, e: &Entry) -> Instant {
-        e.last
-            .and_then(|l| {
-                cells
-                    .get(&l.holder)
-                    .filter(|(lease, _)| *lease == l.holder_lease)
-                    .map(|(_, t)| *t)
-            })
-            .map_or(e.last_update, |t| t.max(e.last_update))
-    }
-
-    /// Forgets an entity (despawned by its verified holder).
+    /// Drops tracking of a despawned entity.
     pub fn forget(&mut self, entity: EntityId) {
-        self.entries.remove(&entity);
+        self.inner.forget(entity);
+        self.interested.remove(&entity);
+        self.positions.remove(&entity);
+        self.claim_pos.remove(&entity);
+        self.last_update.remove(&entity);
+        self.fetch_sent.remove(&entity);
     }
 
-    /// Gap timeouts, fetch retries with backoff, and pruning of irrelevant unknown entries.
+    /// Checks for "> 2 s without an update" gaps on routing-relevant entities and retries unanswered fetches
+    /// (exponential backoff capped at 8 s). Call at 30 Hz.
     pub fn sweep(&mut self, now: Instant) {
         let gap_timeout = self.cfg.gap_timeout;
-        let mut refetch = Vec::new();
-        let cells = &self.cells_heard;
-        self.entries.retain(|id, e| {
-            if e.interested
-                && e.verified
-                && now.saturating_duration_since(Self::last_heard(cells, e)) > gap_timeout
-            {
-                e.verified = false;
-                refetch.push(*id);
+        let max_backoff = Duration::from_secs(8);
+        let interested: Vec<EntityId> = self.interested.iter().copied().collect();
+        for entity in interested {
+            if let Some(cur) = self.inner.verified(entity).copied() {
+                let entity_at = self.last_update.get(&entity).copied().unwrap_or(now);
+                let cell_at = self
+                    .cells_heard
+                    .get(&cur.holder.cell)
+                    .filter(|(l, _)| *l == cur.holder.lease_epoch)
+                    .map(|(_, t)| *t);
+                let heard = cell_at.map_or(entity_at, |c| c.max(entity_at));
+                if now.saturating_duration_since(heard) > gap_timeout {
+                    self.inner.mark_gap(entity);
+                    self.fetch_sent.remove(&entity);
+                }
             }
-            if let Some(sent) = e.fetch_sent
-                && now.saturating_duration_since(sent) >= e.fetch_backoff
-            {
-                e.fetch_sent = None;
-                e.fetch_backoff = e
-                    .fetch_backoff
-                    .saturating_mul(2)
-                    .min(Duration::from_secs(8));
-                refetch.push(*id);
+            if self.inner.is_unknown(entity) {
+                let due = match self.fetch_sent.get(&entity).copied() {
+                    None => true,
+                    Some((sent, backoff)) => {
+                        if now.saturating_duration_since(sent) >= backoff {
+                            let next = backoff.saturating_mul(2).min(max_backoff);
+                            self.fetch_sent.insert(entity, (sent, next));
+                            self.inner.clear_pending_fetch(entity);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if due {
+                    self.try_fetch(entity, now);
+                }
             }
-            if !e.verified && e.fetch_sent.is_none() && e.interested {
-                refetch.push(*id);
-            }
-            // Irrelevant entries not updated for 30 s are dropped.
-            e.interested || now.saturating_duration_since(e.last_update) < Duration::from_secs(30)
-        });
-        refetch.sort_unstable();
-        refetch.dedup();
-        for id in refetch {
-            self.try_fetch(id, now);
         }
-        // Cells silent for 30 s are forgotten (bounded by the partition's Cells in any case).
-        self.cells_heard
-            .retain(|_, (_, t)| now.saturating_duration_since(*t) < Duration::from_secs(30));
+    }
+
+    /// Compatibility helper: marks `partition.lease(cell, lease)` check.
+    #[allow(dead_code)]
+    fn _lease_check(partition: &PartitionView, sender: CellLeaseToken) -> LeaseCheck {
+        partition.lease(sender.cell, sender.lease_epoch)
     }
 }
 
@@ -873,506 +697,281 @@ impl AuthorityView {
 pub(crate) mod tests {
     use super::*;
     use crate::partition::tests::grid;
-    use ed25519_dalek::{Signer, SigningKey};
+    use ed25519_dalek::SigningKey;
+    use vn_repl::authority::ed25519::Ed25519Signer;
 
-    /// Keys for cells 1..=16 and a cell manager.
     pub(crate) struct World {
-        pub(crate) cm: SigningKey,
-        pub(crate) cells: HashMap<CellId, SigningKey>,
-        pub(crate) verifier: Ed25519Verifier,
+        pub partition: PartitionView,
+        pub cm_key: SigningKey,
+        pub cell_keys: HashMap<CellId, SigningKey>,
+        pub verifier: Ed25519Verifier,
     }
 
     pub(crate) fn world() -> World {
-        let cm = SigningKey::from_bytes(&[200u8; 32]);
-        let mut cells = HashMap::new();
-        let mut verifier = Ed25519Verifier {
-            cm_key: Some(cm.verifying_key()),
-            ..Ed25519Verifier::default()
-        };
+        let partition = grid(4, 256.0);
+        let cm_key = SigningKey::from_bytes(&[7u8; 32]);
+        let mut cell_keys = HashMap::new();
+        let mut pub_cells = HashMap::new();
+        let mut pub_nodes = HashMap::new();
         for i in 1..=16u32 {
             let k = SigningKey::from_bytes(&[u8::try_from(i).unwrap(); 32]);
-            verifier.cell_keys.insert(CellId::new(i), k.verifying_key());
-            cells.insert(CellId::new(i), k);
+            let cell = CellId::new(i);
+            let node = NodeId::new(i);
+            pub_cells.insert(cell, k.verifying_key());
+            pub_nodes.insert(node, k.verifying_key());
+            cell_keys.insert(cell, k);
         }
+        let verifier = Ed25519Verifier {
+            cm_key: Some(cm_key.verifying_key()),
+            cell_keys: pub_cells,
+            node_keys: pub_nodes,
+            bound_decisions: HashSet::new(),
+            id_blocks: Vec::new(),
+        };
         World {
-            cm,
-            cells,
+            partition,
+            cm_key,
+            cell_keys,
             verifier,
         }
     }
 
     pub(crate) fn token(cell: u32) -> CellLeaseToken {
+        token_at(cell, 1)
+    }
+
+    pub(crate) fn token_at(cell: u32, lease: u32) -> CellLeaseToken {
         CellLeaseToken {
             cell: CellId::new(cell),
-            lease_epoch: LeaseEpoch::new(1),
+            lease_epoch: LeaseEpoch::new(lease),
         }
     }
 
     pub(crate) fn signed_change(
         w: &World,
-        e: EntityId,
+        entity: EntityId,
         epoch: u32,
-        from: u32,
-        to: u32,
-        pos: Vec3,
+        prev: u32,
+        holder: u32,
+        position: Vec3,
         tick: u64,
     ) -> AuthorityChanged {
-        let digest = offer_digest(
-            e,
-            AuthorityEpoch::new(epoch - 1),
-            token(from),
-            CellId::new(to),
-            None,
-        );
-        let sig = w.cells[&CellId::new(from)].sign(&digest).to_bytes();
-        AuthorityChanged {
-            entity: e,
-            epoch: AuthorityEpoch::new(epoch),
-            holder: CellId::new(to),
-            previous: CellId::new(from),
-            position: pos,
-            tick: Tick::new(tick),
-            link: AuthorityLink::Offer(OfferLink {
-                source_lease_epoch: LeaseEpoch::new(1),
-                decision: None,
-                sig,
-            }),
-        }
-    }
-
-    pub(crate) fn record(w: &World, e: EntityId, epoch: u32, holder: u32) -> AuthorityRecord {
-        let mut r = AuthorityRecord {
-            entity: e,
-            epoch: AuthorityEpoch::new(epoch),
-            holder: CellId::new(holder),
-            holder_lease_epoch: LeaseEpoch::new(1),
+        let prev_cell = CellId::new(prev);
+        let holder_tok = token(holder);
+        let source_tok = token(prev);
+        let signer =
+            Ed25519Signer::from_secret(NodeId::new(prev), w.cell_keys[&prev_cell].to_bytes());
+        let header = OfferHeader {
+            entity,
+            epoch: AuthorityEpoch::new(epoch.saturating_sub(1)),
+            source: source_tok,
+            target: holder_tok,
             decision: None,
-            sig: [0; 64],
+            attempt: 1,
         };
-        r.sig = w.cm.sign(&record_signing_input(&r)).to_bytes();
-        r
+        let committed = header.commit(&signer);
+        AuthorityChanged {
+            entity,
+            epoch: AuthorityEpoch::new(epoch),
+            holder: holder_tok,
+            previous: Some(prev_cell),
+            position,
+            tick: Tick::new(tick),
+            link: AuthorityLink::Committed(committed),
+        }
     }
 
-    fn eid(i: u64) -> EntityId {
-        EntityId::new(i).unwrap()
-    }
-
-    /// Cells are 256 m squares on a 4 × 4 grid; cell id = i·4 + j + 1 for column i, row j.
-    fn seeded(
-        view: &mut AuthorityView,
+    pub(crate) fn record_for(
         w: &World,
-        e: EntityId,
-        cell: u32,
-        pos: Vec3,
-        now: Instant,
-    ) {
-        let p = grid(4, 256.0);
-        view.set_interested(e, true, now);
-        let f = view.take_fetches();
-        assert_eq!(f.len(), 1);
-        assert_eq!(
-            view.on_record(&record(w, e, 1, cell), &p, &w.verifier, now),
-            RecordOutcome::Accepted
-        );
-        assert!(view.note_update(e, CellId::new(cell), pos, Tick::new(0), now));
+        request: FetchId,
+        entity: EntityId,
+        epoch: u32,
+        holder: u32,
+    ) -> AuthorityRecord {
+        let body = AuthorityRecordBody {
+            entity,
+            epoch: AuthorityEpoch::new(epoch),
+            holder: token(holder),
+            decision: DecisionId::new(0),
+            request,
+        };
+        let signer = Ed25519Signer::from_secret(NodeId::new(0), w.cm_key.to_bytes());
+        let signature = signer.sign(&body.digest());
+        AuthorityRecord { body, signature }
+    }
+
+    fn signed_resolve(
+        w: &World,
+        entity: EntityId,
+        epoch: u32,
+        winner: CellLeaseToken,
+        decision: u64,
+    ) -> Resolve {
+        let body = ResolveBody {
+            entity,
+            epoch: AuthorityEpoch::new(epoch),
+            winner,
+            decision: DecisionId::new(decision),
+        };
+        let signer = Ed25519Signer::from_secret(NodeId::new(0), w.cm_key.to_bytes());
+        let signature = signer.sign(&body.digest());
+        Resolve { body, signature }
+    }
+
+    fn eid(n: u64) -> EntityId {
+        EntityId::new(n).unwrap()
     }
 
     #[test]
-    fn plus_one_with_valid_link_bounds_and_reachability() {
+    fn valid_committed_plus_one_handoff_is_accepted_and_forged_link_rejected() {
         let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(1);
-        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
-        // Cell 1 (x 0..256) → cell 5 (x 256..512), 2 ticks later, 10 m east.
-        let c = signed_change(&w, e, 2, 1, 5, Vec3::new(260.0, 100.0, 0.0), 2);
-        assert_eq!(
-            v.on_change(token(5), &c, 5.0, &p, &w.verifier, t),
-            ChangeOutcome::Accepted
-        );
-        assert_eq!(v.holder(e).unwrap().holder, CellId::new(5));
-        // Replayed: duplicate, ignored.
-        assert_eq!(
-            v.on_change(token(5), &c, 5.0, &p, &w.verifier, t),
-            ChangeOutcome::Ignored
-        );
-    }
-
-    #[test]
-    fn plus_one_with_correct_previous_but_no_valid_link_captures_nothing() {
-        // M1 exit: a "+1 with correct previous" claim without a link captures nothing.
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(2);
-        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
-        // Byzantine cell 5 signs its own "Offer" (not the previous holder's key).
-        let mut c = signed_change(&w, e, 2, 5, 5, Vec3::new(260.0, 100.0, 0.0), 2);
-        c.previous = CellId::new(1);
-        assert_eq!(
-            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Violation("A3.link")
-        );
-        assert!(v.holder(e).is_none(), "unknown, not captured");
-        assert_eq!(v.take_fetches().len(), 1, "gap fetched");
-        // The cell manager answers with the true holder; the claim is refuted (a claim with an invalid link is
-        // never mistaken for a raced handoff: the record is accepted at once).
-        assert_eq!(
-            v.on_record(&record(&w, e, 1, 1), &p, &w.verifier, t),
-            RecordOutcome::AcceptedRefuting {
-                claimant: CellId::new(5)
-            }
-        );
-        assert_eq!(v.holder(e).unwrap().holder, CellId::new(1));
-    }
-
-    /// T4code-4: an Offer link signed under another lease epoch of the previous holder's Cell than the one we
-    /// verified is not continuous: a gap (fetched), never accepted on the +1 path.
-    #[test]
-    fn an_offer_under_another_source_lease_is_a_gap() {
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(9);
-        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
-        assert_eq!(v.holder(e).unwrap().holder_lease, LeaseEpoch::new(1));
-        let mut c = signed_change(&w, e, 2, 1, 5, Vec3::new(260.0, 100.0, 0.0), 2);
-        if let AuthorityLink::Offer(l) = &mut c.link {
-            l.source_lease_epoch = LeaseEpoch::new(2);
-        }
-        assert_eq!(
-            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Gap
-        );
-        assert!(v.holder(e).is_none(), "not captured");
-    }
-
-    /// T4code-9 at the gateway: a fetch that races an honest handoff answers with the source at *k*; that is not a
-    /// refutation of the target's claim at *k* + 1. The refetch's answer (the target) is accepted without an event.
-    #[test]
-    fn a_record_racing_an_honest_handoff_raises_nothing() {
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
+        let t0 = Instant::now();
+        let mut view = AuthorityView::new(AuthorityConfig::default());
         let e = eid(10);
-        v.set_interested(e, true, t);
-        let _ = v.take_fetches();
-        // The target's claim at epoch 2 arrives before we know the entity: a gap.
-        let c = signed_change(&w, e, 2, 1, 5, Vec3::new(260.0, 100.0, 0.0), 2);
+        // Seed e at Cell 1 via gap + AuthorityRecord.
+        view.set_interested(e, true, t0);
+        let init = signed_change(&w, e, 1, 1, 1, Vec3::new(250.0, 100.0, 0.0), 1);
         assert_eq!(
-            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
+            view.on_change(token(1), &init, 0.0, &w.partition, &w.verifier, t0),
             ChangeOutcome::Gap
         );
-        // The raced record names the source at epoch 1.
+        let reqs = view.take_fetches();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].claim.is_some(), "H6-5: fetch carries the claim");
+        let rec = record_for(&w, reqs[0].request, e, 1, 1);
         assert_eq!(
-            v.on_record(&record(&w, e, 1, 1), &p, &w.verifier, t),
-            RecordOutcome::Stale
-        );
-        assert_eq!(v.take_fetches().len(), 1, "refetched");
-        // After the Accept the cm answers with the target at epoch 2: accepted, no refutation.
-        assert_eq!(
-            v.on_record(&record(&w, e, 2, 5), &p, &w.verifier, t),
+            view.on_record(&rec, &w.partition, &w.verifier, t0),
             RecordOutcome::Accepted
         );
-        assert_eq!(v.holder(e).unwrap().holder, CellId::new(5));
-    }
+        assert_eq!(view.holder(e).map(|h| h.holder), Some(CellId::new(1)));
+        // Cell 1 delivers a kinematic update so reachability has a verified anchor position.
+        assert!(view.note_update(
+            e,
+            CellId::new(1),
+            Vec3::new(250.0, 100.0, 0.0),
+            Tick::new(1),
+            t0
+        ));
 
-    #[test]
-    fn bounds_and_reachability_failures_are_gaps_without_events() {
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(3);
-        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
-        // Position outside cell 5's dilated bounds.
-        let c = signed_change(&w, e, 2, 1, 5, Vec3::new(900.0, 100.0, 0.0), 2);
+        // Valid +1 committed handoff from Cell 1 -> Cell 5 (adjacent at x = 256).
+        let ok = signed_change(&w, e, 2, 1, 5, Vec3::new(260.0, 100.0, 0.0), 2);
         assert_eq!(
-            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Gap
-        );
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        seeded(&mut v, &w, e, 1, Vec3::new(10.0, 10.0, 0.0), t);
-        // Inside cell 5 but 300 m away after 1 tick (needs ≤ 250 × 1/30 × 1.1 + 32 ≈ 41 m).
-        let c = signed_change(&w, e, 2, 1, 5, Vec3::new(310.0, 10.0, 0.0), 1);
-        assert_eq!(
-            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Gap
-        );
-        // Wrong previous: gap.
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
-        let c = signed_change(&w, e, 2, 2, 5, Vec3::new(260.0, 100.0, 0.0), 2);
-        assert_eq!(
-            v.on_change(token(5), &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Gap
-        );
-    }
-
-    #[test]
-    fn three_transfers_outside_the_subscription_route_correctly_on_return() {
-        // M1 exit: an entity with ≥3 transfers outside a gateway's subscription routes correctly on return
-        // without a security event.
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(4);
-        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
-        // Unseen: 1 → 5 (k2) → 9 (k3) → 13 (k4); seen: 13 → 14 (k5).
-        let c = signed_change(&w, e, 5, 13, 14, Vec3::new(800.0, 300.0, 0.0), 300);
-        assert_eq!(
-            v.on_change(token(14), &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Gap
-        );
-        let f = v.take_fetches();
-        assert_eq!(
-            f,
-            vec![FetchRequest {
-                entity: e,
-                anchor: Some((AuthorityEpoch::new(1), CellId::new(1)))
-            }]
-        );
-        assert_eq!(
-            v.on_record(&record(&w, e, 5, 14), &p, &w.verifier, t),
-            RecordOutcome::Accepted
-        );
-        assert_eq!(v.holder(e).unwrap().holder, CellId::new(14));
-        // The next ordinary transfer is +1 again.
-        let c = signed_change(&w, e, 6, 14, 15, Vec3::new(780.0, 520.0, 0.0), 400);
-        assert_eq!(
-            v.on_change(token(15), &c, 0.0, &p, &w.verifier, t),
+            view.on_change(token(5), &ok, 0.0, &w.partition, &w.verifier, t0),
             ChangeOutcome::Accepted
         );
-    }
+        assert_eq!(view.holder(e).map(|h| h.holder), Some(CellId::new(5)));
 
-    #[test]
-    fn records_only_answer_our_own_fetch_and_need_valid_signatures() {
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(5);
-        assert_eq!(
-            v.on_record(&record(&w, e, 9, 3), &p, &w.verifier, t),
-            RecordOutcome::Refused("A3.record_unsolicited")
-        );
-        v.set_interested(e, true, t);
-        let mut forged = record(&w, e, 9, 3);
-        forged.holder = CellId::new(4);
-        assert_eq!(
-            v.on_record(&forged, &p, &w.verifier, t),
-            RecordOutcome::Refused("A3.record_signature")
-        );
-        let mut stale = record(&w, e, 9, 3);
-        stale.holder_lease_epoch = LeaseEpoch::new(0);
-        stale.sig = w.cm.sign(&record_signing_input(&stale)).to_bytes();
-        assert_eq!(
-            v.on_record(&stale, &p, &w.verifier, t),
-            RecordOutcome::Refused("A3.record_stale_lease")
+        // Forged +1 from Cell 6 claiming previous = 5 with Cell 6's own signature (not Cell 5's).
+        let mut forged = signed_change(&w, e, 3, 6, 6, Vec3::new(260.0, 260.0, 0.0), 3);
+        forged.previous = Some(CellId::new(5));
+        assert!(matches!(
+            view.on_change(token(6), &forged, 0.0, &w.partition, &w.verifier, t0),
+            ChangeOutcome::Violation(_)
+        ));
+        assert!(
+            view.holder(e).is_none(),
+            "forged claim never captures entity"
         );
     }
 
-    /// QA5 P2 at the gateway: the fetch's record (epoch 4, Cell 2) arrives before Cell 2's announcement carrying its
-    /// Resolve at 4. The genuine restatement is ignored without a violation; a stale genuine Resolve too; the same
-    /// epoch for another holder is a gap; a replayed decision is still a violation.
+    /// QA7 + A7.1 regression on gateway: an applied Resolve restated by its winner's continuity after a planned
+    /// migration is `Ignored` (no `repl.resolve_fail` violation!), and a Resolve under an earlier continuous lease
+    /// serves a migrated lease.
     #[test]
-    fn a_resolve_restating_the_fetched_record_is_no_violation() {
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(8);
-        v.set_interested(e, true, t);
-        assert_eq!(v.take_fetches().len(), 1);
-        assert_eq!(
-            v.on_record(&record(&w, e, 4, 2), &p, &w.verifier, t),
-            RecordOutcome::Accepted
-        );
-        let resolve = |epoch: u32, winner: u32, decision: u64| {
-            let mut r = ResolveClaim {
-                entity: e,
-                epoch: AuthorityEpoch::new(epoch),
-                winner: CellId::new(winner),
-                winner_lease_epoch: LeaseEpoch::new(1),
-                decision: DecisionId(decision),
-                sig: [0; 64],
-            };
-            r.sig = w.cm.sign(&resolve_signing_input(&r)).to_bytes();
-            AuthorityChanged {
-                entity: e,
-                epoch: r.epoch,
-                holder: CellId::new(winner),
-                previous: CellId::new(1),
-                position: Vec3::new(100.0, 300.0, 0.0),
-                tick: Tick::new(10),
-                link: AuthorityLink::Resolve(r),
-            }
-        };
-        assert_eq!(
-            v.on_change(token(2), &resolve(4, 2, 90), 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Ignored
-        );
-        assert_eq!(v.holder(e).unwrap().epoch, AuthorityEpoch::new(4));
-        assert_eq!(
-            v.on_change(token(2), &resolve(3, 2, 91), 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Ignored
-        );
-        assert_eq!(
-            v.on_change(token(3), &resolve(4, 3, 92), 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Gap
-        );
-        assert_eq!(
-            v.on_change(token(2), &resolve(4, 2, 90), 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Violation("A3.resolve")
-        );
-    }
+    fn qa7_resolve_restated_after_planned_migration_is_no_violation() {
+        let mut w = world();
+        let t0 = Instant::now();
+        let mut view = AuthorityView::new(AuthorityConfig::default());
+        let e = eid(77);
+        // Apply a valid Resolve for Cell 4 at lease 2, epoch 2, decision 9.
+        let mut info4 = *w.partition.get(CellId::new(4)).unwrap();
+        info4.lease_epoch = LeaseEpoch::new(2);
+        w.partition.apply(&crate::partition::PartitionUpdate {
+            version: 2,
+            upsert: vec![info4],
+            remove: vec![],
+        });
+        w.partition
+            .set_continuity(CellId::new(4), LeaseEpoch::new(2));
 
-    #[test]
-    fn resolve_rules() {
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(6);
-        seeded(&mut v, &w, e, 1, Vec3::new(100.0, 100.0, 0.0), t);
-        let mut r = ResolveClaim {
+        let res = signed_resolve(&w, e, 2, token_at(4, 2), 9);
+        let ch = AuthorityChanged {
             entity: e,
-            epoch: AuthorityEpoch::new(4),
-            winner: CellId::new(2),
-            winner_lease_epoch: LeaseEpoch::new(1),
-            decision: DecisionId(77),
-            sig: [0; 64],
-        };
-        r.sig = w.cm.sign(&resolve_signing_input(&r)).to_bytes();
-        let msg = AuthorityChanged {
-            entity: e,
-            epoch: AuthorityEpoch::new(4),
-            holder: CellId::new(2),
-            previous: CellId::new(1),
-            position: Vec3::new(100.0, 300.0, 0.0),
+            epoch: AuthorityEpoch::new(2),
+            holder: token_at(4, 2),
+            previous: None,
+            position: Vec3::new(100.0, 800.0, 0.0),
             tick: Tick::new(10),
-            link: AuthorityLink::Resolve(r),
+            link: AuthorityLink::Resolve(res),
         };
-        // From a sender other than the winner: violation.
-        let mut wrong = msg;
-        wrong.holder = CellId::new(3);
         assert_eq!(
-            v.on_change(token(3), &wrong, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Violation("A3.resolve")
-        );
-        assert_eq!(
-            v.on_change(token(2), &msg, 0.0, &p, &w.verifier, t),
+            view.on_change(token_at(4, 2), &ch, 0.0, &w.partition, &w.verifier, t0),
             ChangeOutcome::Accepted
         );
-        assert_eq!(v.holder(e).unwrap().epoch, AuthorityEpoch::new(4));
-        // The same decision id again (even with a higher epoch): refused as seen.
-        let mut again = r;
-        again.epoch = AuthorityEpoch::new(6);
-        again.sig = w.cm.sign(&resolve_signing_input(&again)).to_bytes();
-        let msg2 = AuthorityChanged {
-            epoch: again.epoch,
-            link: AuthorityLink::Resolve(again),
-            ..msg
+
+        // Planned migration moves Cell 4 from lease 2 -> lease 3 keeping continuity = 2.
+        info4.lease_epoch = LeaseEpoch::new(3);
+        w.partition.apply(&crate::partition::PartitionUpdate {
+            version: 3,
+            upsert: vec![info4],
+            remove: vec![],
+        });
+        w.partition
+            .set_continuity(CellId::new(4), LeaseEpoch::new(2));
+
+        // Cell 4 (lease 3) restates the same Resolve (decision 9, winner (4, 2)): must NOT raise Violation!
+        let restated = AuthorityChanged {
+            holder: token_at(4, 3),
+            tick: Tick::new(15),
+            ..ch
         };
         assert_eq!(
-            v.on_change(token(2), &msg2, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Violation("A3.resolve")
+            view.on_change(
+                token_at(4, 3),
+                &restated,
+                0.0,
+                &w.partition,
+                &w.verifier,
+                t0
+            ),
+            ChangeOutcome::Ignored,
+            "QA7 regression: restated Resolve after planned migration must not raise Violation"
         );
     }
 
     #[test]
-    fn gap_timeout_and_fetch_retry_with_backoff() {
+    fn idle_entity_stays_verified_while_holder_delivers_frames_and_gaps_after_2s_silence() {
         let w = world();
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(7);
-        seeded(&mut v, &w, e, 1, Vec3::new(1.0, 1.0, 0.0), t);
-        v.sweep(t + Duration::from_millis(2100));
-        assert!(v.holder(e).is_none(), "no update for > 2 s: unknown");
-        assert_eq!(v.take_fetches().len(), 1);
-        v.sweep(t + Duration::from_millis(2500));
-        assert!(v.take_fetches().is_empty(), "coalesced");
-        v.sweep(t + Duration::from_millis(3200));
-        assert_eq!(v.take_fetches().len(), 1, "retried after 1 s");
-        v.sweep(t + Duration::from_millis(4300));
-        assert!(v.take_fetches().is_empty(), "backoff doubled to 2 s");
-    }
-
-    #[test]
-    fn an_idle_entity_of_a_streaming_holder_is_no_gap_but_a_silent_or_relet_holder_is() {
-        // W3code-4: a Cell's delta omits unchanged entities, so an idle entity's "update" is its holder's frame.
-        let w = world();
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let (idle, other) = (eid(70), eid(71));
-        seeded(&mut v, &w, idle, 1, Vec3::new(1.0, 1.0, 0.0), t);
-        seeded(&mut v, &w, other, 2, Vec3::new(300.0, 1.0, 0.0), t);
-        // Cell 1 streams (empty frames) under the verified lease for 10 s; Cell 2 is silent.
-        let mut now = t;
-        for _ in 0..100 {
-            now += Duration::from_millis(100);
-            v.heard_from(CellId::new(1), LeaseEpoch::new(1), now);
-            v.sweep(now);
-        }
-        assert!(
-            v.holder(idle).is_some(),
-            "an idle entity of a live holder is not a gap"
-        );
-        assert!(
-            v.holder(other).is_none(),
-            "an entity of a silent holder is a gap"
-        );
-        let fetched: Vec<EntityId> = v.take_fetches().iter().map(|f| f.entity).collect();
-        assert!(
-            fetched.contains(&other) && !fetched.contains(&idle),
-            "{fetched:?}"
-        );
-        // The same Cell under another lease (re-let after a crash) does not vouch for the old holder's entities.
-        for _ in 0..30 {
-            now += Duration::from_millis(100);
-            v.heard_from(CellId::new(1), LeaseEpoch::new(2), now);
-            v.sweep(now);
-        }
-        assert!(
-            v.holder(idle).is_none(),
-            "a re-let Cell's frames are no update"
-        );
-    }
-
-    #[test]
-    fn stale_or_unknown_senders() {
-        let w = world();
-        let p = grid(4, 256.0);
-        let t = Instant::now();
-        let mut v = AuthorityView::new(AuthorityConfig::default());
-        let e = eid(8);
-        seeded(&mut v, &w, e, 1, Vec3::new(250.0, 100.0, 0.0), t);
-        let c = signed_change(&w, e, 2, 1, 5, Vec3::new(260.0, 100.0, 0.0), 2);
-        let stale = CellLeaseToken {
-            cell: CellId::new(5),
-            lease_epoch: LeaseEpoch::new(0),
-        };
+        let t0 = Instant::now();
+        let mut view = AuthorityView::new(AuthorityConfig::default());
+        let e = eid(55);
+        view.set_interested(e, true, t0);
+        let init = signed_change(&w, e, 1, 1, 1, Vec3::new(10.0, 10.0, 0.0), 1);
+        let _ = view.on_change(token(1), &init, 0.0, &w.partition, &w.verifier, t0);
+        let req = view.take_fetches().pop().unwrap();
         assert_eq!(
-            v.on_change(stale, &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Ignored
+            view.on_record(
+                &record_for(&w, req.request, e, 1, 1),
+                &w.partition,
+                &w.verifier,
+                t0
+            ),
+            RecordOutcome::Accepted
         );
-        let newer = CellLeaseToken {
-            cell: CellId::new(5),
-            lease_epoch: LeaseEpoch::new(2),
-        };
-        assert_eq!(
-            v.on_change(newer, &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Gap
+        // Cell 1 keeps delivering frames every 1 s (W3code-4): idle entity stays verified past 2 s.
+        view.heard_from(
+            CellId::new(1),
+            LeaseEpoch::new(1),
+            t0 + Duration::from_secs(1),
         );
-        // Holder ≠ sender.
-        assert_eq!(
-            v.on_change(token(6), &c, 0.0, &p, &w.verifier, t),
-            ChangeOutcome::Violation("A3.holder_is_sender")
+        view.sweep(t0 + Duration::from_millis(2500));
+        assert!(
+            view.holder(e).is_some(),
+            "heard_from keeps idle entity alive"
         );
+        // Silence > 2 s from Cell 1: entity gaps and triggers a fetch.
+        view.sweep(t0 + Duration::from_secs(4));
+        assert!(view.holder(e).is_none());
+        assert_eq!(view.take_fetches().len(), 1);
     }
 }

@@ -1569,7 +1569,7 @@ impl Gateway {
                 now,
             );
             if let ChangeOutcome::Violation(rule) = outcome {
-                let ty = if rule == "A3.resolve" {
+                let ty = if rule.starts_with("A3.resolve") {
                     "repl.resolve_fail"
                 } else {
                     "repl.pair_violation"
@@ -1663,6 +1663,8 @@ impl Gateway {
 
     /// The cell manager's `AuthorityRecord` answering our fetch.
     pub fn on_authority_record(&mut self, rec: &AuthorityRecord, now: Instant) {
+        let entity = rec.body.entity;
+        let holder = rec.body.holder.cell;
         match self
             .authority
             .on_record(rec, &self.partition, self.verifier.as_ref(), now)
@@ -1676,7 +1678,7 @@ impl Gateway {
                         SecurityAction::Reject,
                         "A3.refuted",
                     )
-                    .entity(rec.entity)
+                    .entity(entity)
                     .detail(&format!("claimant cell {}", claimant.get())),
                     now,
                 );
@@ -1684,14 +1686,19 @@ impl Gateway {
             RecordOutcome::Refused(_) | RecordOutcome::Stale => {}
         }
         // Start reachability from the freshest mirrored state if the holder is the reporting Cell.
-        if let Some(m) = self.mirror.get(rec.entity)
-            && m.cell == rec.holder
+        if let Some(m) = self.mirror.get(entity)
+            && m.cell == holder
         {
             let _ = self
                 .authority
-                .note_update(rec.entity, m.cell, m.position, m.tick, now);
+                .note_update(entity, m.cell, m.position, m.tick, now);
         }
         self.flush_pending(now);
+    }
+
+    /// Records `continuity_epoch` for `cell` (from `PartitionMapDelta` / `CellLeaseGrant`, ADR-0003 §D3 rev 4.2).
+    pub fn set_cell_continuity(&mut self, cell: CellId, continuity_epoch: LeaseEpoch) {
+        self.partition.set_continuity(cell, continuity_epoch);
     }
 
     /// A session-control message from the Cell `sender` (ADR-0003 §D8 ladder; bus `0x1203..=0x1206`). The gateway is

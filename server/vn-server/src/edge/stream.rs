@@ -21,10 +21,6 @@ use std::collections::{HashMap, VecDeque};
 
 use vn_bus::PeerKeys;
 use vn_cell_worker::meta::EntityMeta;
-use vn_gateway::authority::{
-    AuthorityChanged as GwChanged, AuthorityLink as GwLink, DecisionId as GwDecision, OfferLink,
-    ResolveClaim,
-};
 use vn_gateway::mirror::{CellDeltaIn, EntityFlags, SpawnIn, UpdateIn};
 use vn_repl::authority::{AuthorityChanged, AuthorityLink, CommittedLink, Resolve};
 use vn_repl::stream::MirrorError;
@@ -242,66 +238,48 @@ impl StreamDecoder {
         self.quant.dequantize(q)
     }
 
-    /// Verifies and converts one authority change; `None` (counted) if its link does not verify.
+    /// Verifies and passes one authority change straight through (A7.1: `vn-gateway` uses `vn_repl::AuthorityChanged`
+    /// directly, with zero translation); `None` (counted) if its link does not verify.
     fn change(
         &mut self,
         ch: &AuthorityChanged,
         keys: &LinkKeys<'_>,
         accepted: &mut Accepted,
-    ) -> Option<GwChanged> {
-        if let AuthorityLink::Committed(o) = &ch.link {
-            match keys.offer_check(o, ch) {
+    ) -> Option<AuthorityChanged> {
+        match &ch.link {
+            AuthorityLink::Committed(o) => match keys.offer_check(o, ch) {
+                OfferCheck::Valid => {
+                    accepted.commit(o);
+                    Some(*ch)
+                }
                 OfferCheck::UnknownLease => {
                     // Not verifiable here (the source lease predates what this edge saw): dropped silently, so the
                     // gateway sees a gap and fetches the signed record.
                     self.stats.unknown_leases = self.stats.unknown_leases.saturating_add(1);
-                    return None;
+                    None
                 }
                 OfferCheck::StaleTarget => {
                     // W6code-20: a real Commit, but for an earlier holder of this Cell (another continuity): a gap.
                     self.stats.stale_targets = self.stats.stale_targets.saturating_add(1);
-                    return None;
+                    None
                 }
-                OfferCheck::Valid | OfferCheck::Invalid => {}
-            }
-        }
-        let link = match &ch.link {
-            AuthorityLink::Committed(o) if keys.offer_check(o, ch) == OfferCheck::Valid => {
-                // The gateway shim's Offer link carries the verified Commit signature (one signing scheme).
-                accepted.offer(ch.entity, ch.epoch, o.commit.0);
-                GwLink::Offer(OfferLink {
-                    source_lease_epoch: o.header.source.lease_epoch,
-                    decision: o.header.decision.map(|d| GwDecision(d.get())),
-                    sig: o.commit.0,
-                })
-            }
+                OfferCheck::Invalid => {
+                    self.stats.bad_links = self.stats.bad_links.saturating_add(1);
+                    tracing::warn!(target: "security", r#type = "repl.pair_violation", action = "drop", entity = ch.entity.get(), "authority link failed verification at the edge");
+                    None
+                }
+            },
             AuthorityLink::Resolve(r) if keys.resolve_ok(r, ch.entity, ch.holder) => {
-                accepted.resolve(r.signature.0);
-                GwLink::Resolve(ResolveClaim {
-                    entity: r.body.entity,
-                    epoch: r.body.epoch,
-                    winner: r.body.winner.cell,
-                    winner_lease_epoch: r.body.winner.lease_epoch,
-                    decision: GwDecision(r.body.decision.get()),
-                    sig: r.signature.0,
-                })
+                accepted.cm(r.body.digest(), r.signature);
+                Some(*ch)
             }
             // Decision links need the signed decision stream (TODO(M2), none in M1); a failing link is dropped.
             _ => {
                 self.stats.bad_links = self.stats.bad_links.saturating_add(1);
                 tracing::warn!(target: "security", r#type = "repl.pair_violation", action = "drop", entity = ch.entity.get(), "authority link failed verification at the edge");
-                return None;
+                None
             }
-        };
-        Some(GwChanged {
-            entity: ch.entity,
-            epoch: ch.epoch,
-            holder: ch.holder.cell,
-            previous: ch.previous.unwrap_or(ch.holder.cell),
-            position: ch.position,
-            tick: ch.tick,
-            link,
-        })
+        }
     }
 
     fn mirror_for(&mut self, cell: CellId, lease: LeaseEpoch) -> &mut StreamMirror {

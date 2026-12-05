@@ -1081,6 +1081,60 @@ impl AuthorityView {
         self.entries.get(&entity).is_some_and(|e| e.unknown)
     }
 
+    /// True if a fetch for `entity` is currently outstanding.
+    pub fn fetch_pending(&self, entity: EntityId) -> bool {
+        self.entries.get(&entity).is_some_and(|e| e.fetch.is_some())
+    }
+
+    /// The outstanding fetch request id for `entity`, if any.
+    pub fn pending_request(&self, entity: EntityId) -> Option<FetchId> {
+        self.entries
+            .get(&entity)
+            .and_then(|e| e.fetch)
+            .map(|f| f.request)
+    }
+
+    /// Clears the pending-fetch marker of `entity` (used by gateways that defer fetching uninterested entities until
+    /// they become routing-relevant).
+    pub fn clear_pending_fetch(&mut self, entity: EntityId) {
+        if let Some(e) = self.entries.get_mut(&entity) {
+            e.fetch = None;
+        }
+    }
+
+    /// Requests a fetch for an unknown `entity` now (subject to `fetch_retry` and the per-second budget), carrying
+    /// its last verified anchor and pending H6-5 claim.
+    pub fn request_fetch(&mut self, entity: EntityId, now: Tick) -> Option<AuthorityFetch> {
+        if !self.unknown.contains(&entity) {
+            return None;
+        }
+        self.maybe_fetch(entity, now)
+    }
+
+    /// Marks `entity` unknown (for example after > 2 s without hearing from its verified holder), preserving its last
+    /// verified record as the fetch anchor. Does not emit a fetch immediately; callers pull one via
+    /// [`Self::request_fetch`] or [`Self::due_fetches`].
+    pub fn mark_gap(&mut self, entity: EntityId) {
+        if let Some(e) = self.entries.get_mut(&entity) {
+            e.unknown = true;
+            e.fetch = None;
+            self.unknown.insert(entity);
+        }
+    }
+
+    /// Refreshes liveness (`updated = now`) for every verified entity currently held by `sender` (W3code-4: a Cell's
+    /// delta omits unchanged entities, so any frame from the current holder keeps its idle entities alive).
+    pub fn heard_from(&mut self, sender: CellLeaseToken, now: Tick) {
+        for e in self.entries.values_mut() {
+            if !e.unknown
+                && let Some(l) = e.last.as_mut()
+                && l.holder == sender
+            {
+                l.updated = now;
+            }
+        }
+    }
+
     /// Number of tracked entities.
     pub fn len(&self) -> usize {
         self.entries.len()

@@ -15,7 +15,7 @@ vn-types = { workspace = true }
 # kinematic records, deltas against acked baselines (vn-repl)
 vn-net = { workspace = true, default-features = false }
 vn-proto = { workspace = true }
-vn-repl = { workspace = true }
+vn-repl = { workspace = true, features = ["ed25519"] }
 # The provisional script wire (`ResourceList`, `ScriptEvent`) and the declared event validators (P1).
 vn-runtime-core = { workspace = true }
 thiserror = { workspace = true }

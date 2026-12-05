@@ -57,6 +57,9 @@ pub struct PartitionUpdate {
 pub struct PartitionView {
     version: u64,
     cells: HashMap<CellId, CellInfo>,
+    /// Continuity epoch per Cell (ADR-0003 §D3 rev 4.2): defaults to the Cell's `lease_epoch` unless a planned
+    /// migration preserves an earlier continuity.
+    continuity: HashMap<CellId, LeaseEpoch>,
 }
 
 impl PartitionView {
@@ -70,6 +73,22 @@ impl PartitionView {
         self.version
     }
 
+    /// Records the `continuity_epoch` of `cell` (from `PartitionMapDelta` / `CellLeaseGrant`).
+    pub fn set_continuity(&mut self, cell: CellId, continuity_epoch: LeaseEpoch) {
+        self.continuity.insert(cell, continuity_epoch);
+    }
+
+    /// The `continuity_epoch` of `cell`, if known (clamped to its current `lease_epoch`).
+    pub fn continuity(&self, cell: CellId) -> Option<LeaseEpoch> {
+        let cur = self.cells.get(&cell).map(|c| c.lease_epoch);
+        match (self.continuity.get(&cell).copied(), cur) {
+            (Some(c), Some(l)) => Some(c.min(l)),
+            (Some(c), None) => Some(c),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        }
+    }
+
     /// Applies a delta; refuses versions that do not increase (the bus already checks the cell-manager role and
     /// monotonic versions, ADR-0002 §D9 row 8; this is the receiver's own guard).
     pub fn apply(&mut self, u: &PartitionUpdate) -> bool {
@@ -78,6 +97,7 @@ impl PartitionView {
         }
         for c in &u.remove {
             self.cells.remove(c);
+            self.continuity.remove(c);
         }
         for c in &u.upsert {
             self.cells.insert(c.cell, *c);
