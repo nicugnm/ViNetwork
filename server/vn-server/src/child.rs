@@ -360,7 +360,9 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
 /// A plugin worker (`plugin-N`, ADR-0001 I5): its plugins' directories and canaries, Landlock with them and the
 /// system library directories, seccomp (the script allow-list with executable mappings for `dlopen`), the self-test
 /// (also the other plugins' canaries), `Ready`, then the worker loop on the IPC socket until the plugin host goes
-/// away. The supervisor's `Stop` (or a closed control channel) ends it.
+/// away. After its last load the worker seals itself (ADR-0013: a second filter, no executable memory from then on;
+/// `vn_plugin_host::seal`) unless its plugins declare `exec_memory`. The supervisor's `Stop` (or a closed control
+/// channel) ends it.
 fn plugin_worker(
     a: &ChildArgs,
     spec: &ChildSpec,
@@ -387,6 +389,10 @@ fn plugin_worker(
     }
     let kind = ChildKind::PluginWorker;
     let (extra, foreign) = crate::plugins::worker_sandbox(&a.world_dir, &spec.plugins, &ids);
+    // ADR-0013 §D2: what the seal reads later, before the sandbox closes it: `/proc/self/maps` (open descriptor) and
+    // the executable's path before Landlock, the persona before seccomp refuses `personality`.
+    #[cfg(target_os = "linux")]
+    vn_plugin_host::seal::prepare();
     barriers.0 |= sandbox::landlock_with(kind, &a.world_dir, &extra).0;
     barriers.0 |= sandbox::seccomp(kind).0;
     let mgmt_sock = vn_mgmt::server::default_socket_path(&a.world_dir);
@@ -1229,7 +1235,11 @@ async fn run_plugins(
         assignment: assign.clone(),
     };
     let (b, _seed) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
-    let hub = open_resources(ctx);
+    // ADR-0013 §D4: this child reads no resource file (no Landlock rule on `resources/`); the supervisor pushes the
+    // resources' names and `plugin:` grants right after `Start` and after every reload it accepted.
+    let pushed = Arc::new(crate::plugins::PushedGrants::default());
+    first_grant_table(rx, &mut backlog, &pushed).await?;
+    let grants = crate::plugins::Grantor::Pushed(pushed.clone());
     let root = crate::roles::parse_hex32(&ctx.spec.attestation_root)
         .ok_or_else(|| anyhow::anyhow!("plugins: no attestation root in the spec"))?;
     let groups = ctx
@@ -1249,7 +1259,7 @@ async fn run_plugins(
         world_dir: ctx.world_dir.clone(),
         section: ctx.spec.plugins.clone(),
         attestation_root: root,
-        hub: hub.clone(),
+        grants: grants.clone(),
         spawner: spawner.clone(),
         authority: Some(crate::fence::bus_client(
             b.bus.clone(),
@@ -1259,7 +1269,7 @@ async fn run_plugins(
     tokio::spawn(crate::plugins::follow_script_nodes(
         b.bus.clone(),
         assign,
-        hub,
+        grants,
         stop.clone(),
     ));
     let stats = Arc::new(crate::plugins::PluginsStats::default());
@@ -1277,17 +1287,25 @@ async fn run_plugins(
     // W6code-25: ready only once `serve` loaded the API and started the host (its workers' spawns are answered by
     // the control loop meanwhile); a `serve` that ends ends this child, so a supervisor never counts a plugins
     // child that serves nothing as ready.
-    let lp = control_loop(ctx, Some(&b), rx, backlog, |m| {
-        match m {
-            Msg::PluginSpawned { req, pid } => spawner.answer(req, Ok(pid)),
-            Msg::Failed { req, message, .. } => {
-                spawner.answer(req, Err(String::from_utf8_lossy(&message).into_owned()));
+    let lp = async {
+        while let Some((m, fds)) = next(rx, &mut backlog).await {
+            match common(Some(&b), m, fds) {
+                None => return,
+                Some(None) => {}
+                Some(Some((Msg::PluginGrants { generation, len }, fds))) => {
+                    apply_grant_table(&pushed, generation, len, fds);
+                }
+                Some(Some((Msg::PluginSpawned { req, pid }, _))) => {
+                    spawner.answer(req, Ok(pid));
+                }
+                Some(Some((Msg::Failed { req, message, .. }, _))) => {
+                    spawner.answer(req, Err(String::from_utf8_lossy(&message).into_owned()));
+                }
+                Some(Some((Msg::PluginExited { pid }, _))) => spawner.exited(pid),
+                Some(Some(_)) => {}
             }
-            Msg::PluginExited { pid } => spawner.exited(pid),
-            _ => {}
         }
-        None
-    });
+    };
     tokio::pin!(lp);
     let mut poll = tokio::time::interval(Duration::from_millis(20));
     let mut ready = false;
@@ -1316,6 +1334,73 @@ async fn run_plugins(
     match tokio::time::timeout(Duration::from_secs(5), serve).await {
         Ok(_) => {}
         Err(_) => tracing::warn!("plugins node did not stop in 5 s"),
+    }
+    Ok(())
+}
+
+/// Applies a pushed grant table ([`Msg::PluginGrants`], one sealed memfd attached); a malformed one is logged and
+/// ignored (the previous table stays: no grant is added by a table that does not decode).
+#[cfg(target_os = "linux")]
+fn apply_grant_table(
+    pushed: &crate::plugins::PushedGrants,
+    generation: u64,
+    len: u32,
+    fds: Vec<OwnedFd>,
+) -> bool {
+    let Some(fd) = fds.into_iter().next() else {
+        tracing::error!(generation, "plugins: grant table without its descriptor; ignored");
+        return false;
+    };
+    match crate::plugins::read_grant_table(fd, len) {
+        Ok(t) if t.generation != generation => {
+            tracing::error!(generation, table = t.generation, "plugins: grant table generation mismatch; ignored");
+            false
+        }
+        Ok(t) => {
+            let resources = t.resources.len();
+            let applied = pushed.apply(t);
+            tracing::info!(generation, resources, applied, "plugins: grant table received");
+            applied
+        }
+        Err(e) => {
+            tracing::error!(generation, error = %e, "plugins: grant table refused; the previous one stays");
+            false
+        }
+    }
+}
+
+/// Waits for the first grant table (the supervisor sends it right after `Start`, so it is usually in the backlog);
+/// other messages stay queued in order. No table within 30 s fails the child (fail closed: no grants, no calls).
+#[cfg(target_os = "linux")]
+async fn first_grant_table(
+    rx: &mut CtlRx,
+    backlog: &mut Backlog,
+    pushed: &crate::plugins::PushedGrants,
+) -> anyhow::Result<()> {
+    let mut keep: Backlog = Vec::new();
+    let mut found = false;
+    for (m, fds) in std::mem::take(backlog) {
+        match m {
+            Msg::PluginGrants { generation, len } if !found => {
+                found = apply_grant_table(pushed, generation, len, fds);
+            }
+            other => keep.push((other, fds)),
+        }
+    }
+    *backlog = keep;
+    let deadline = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(deadline);
+    while !found {
+        tokio::select! {
+            m = rx.recv() => match m {
+                Some((Msg::PluginGrants { generation, len }, fds)) => {
+                    found = apply_grant_table(pushed, generation, len, fds);
+                }
+                Some((Msg::Stop, _)) | None => anyhow::bail!("plugins: stopped before the grant table arrived"),
+                Some(other) => backlog.push(other),
+            },
+            _ = &mut deadline => anyhow::bail!("plugins: no grant table from the supervisor within 30 s"),
+        }
     }
     Ok(())
 }

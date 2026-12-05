@@ -61,8 +61,22 @@ pub struct Forward {
     pub target: CellId,
     /// The signed Offer (the `Moved{e, k+1, Y, sig}` evidence of the cm chain walk, ADR-0003 §D7).
     pub offer: SignedOffer,
+    /// The source's Commit of that Offer (H6-2): `Moved` answers carry the full committed link (rev 4.2 §2.2), so the
+    /// entry keeps it for as long as it forwards, independently of the outgoing entry's retention.
+    pub commit: Option<vn_repl::Signature64>,
     /// Expiry.
     pub until: Tick,
+}
+
+impl Forward {
+    /// The committed link this entry forwards by, once the source signed the Commit.
+    pub fn link(&self) -> Option<vn_repl::CommittedLink> {
+        self.commit.map(|commit| vn_repl::CommittedLink {
+            header: self.offer.header,
+            signer: self.offer.signer,
+            commit,
+        })
+    }
 }
 
 /// One Cell's RTJ.
@@ -116,6 +130,7 @@ impl Rtj {
                         epoch: next,
                         target: o.offer.header.target.cell,
                         offer: o.offer,
+                        commit: o.commit,
                         until: now.saturating_add(forwarding_ttl),
                     },
                 );
@@ -147,6 +162,9 @@ impl Rtj {
     pub fn committed(&mut self, e: EntityId, commit: vn_repl::Signature64) {
         if let Some(o) = self.out.get_mut(&e) {
             o.commit = Some(commit);
+            if let Some(f) = self.fwd.get_mut(&e).filter(|f| f.offer == o.offer) {
+                f.commit = Some(commit);
+            }
         }
     }
     /// The Commit of the outgoing Offer of `e` for `attempt`, if the source signed it.

@@ -318,6 +318,11 @@ fn load(
             .map_err(|e| (Status::VERSION, format!("dependency: {e}")))?;
         dep_images.push(img);
     }
+    // The pre-seal scan accepts executable mappings of exactly these verified, write-sealed images (W8secu-1).
+    crate::seal::record_image(lib.fd());
+    for d in &dep_images {
+        crate::seal::record_image(d.fd());
+    }
     let cookie: &'static SlotCookie = Box::leak(Box::new(SlotCookie { slot }));
     let host: &'static VnHostV1 = Box::leak(Box::new(VnHostV1 {
         struct_size: u32::try_from(core::mem::size_of::<VnHostV1>()).unwrap_or(0),
@@ -338,6 +343,8 @@ enum Work {
 
 fn dispatcher(rx: MpscReceiver<Work>) {
     let mut slots: HashMap<u32, Slot> = HashMap::new();
+    // ADR-0013 §D1: set once the seal is in force; every later `Load` is refused.
+    let mut sealed = false;
     while let Ok(Work::Frame(m, fds)) = rx.recv() {
         let Some(o) = out() else {
             return;
@@ -359,6 +366,16 @@ fn dispatcher(rx: MpscReceiver<Work>) {
                 config,
             } => {
                 let _ = config;
+                if sealed {
+                    // A plugin added, reloaded or upgraded always gets a new worker (ADR-0013 §D1).
+                    drop(fds);
+                    o.send(&FromWorker::LoadFailed {
+                        slot,
+                        status: Status::STATE.0,
+                        reason: "sealed".into(),
+                    });
+                    continue;
+                }
                 if slots.contains_key(&slot) {
                     o.send(&FromWorker::LoadFailed {
                         slot,
@@ -419,6 +436,27 @@ fn dispatcher(rx: MpscReceiver<Work>) {
                 );
                 o.end(seq, st);
             }
+            ToWorker::Seal => {
+                // Runs on this thread, after every load and before any call: TSYNC filters every thread at once.
+                match crate::seal::seal() {
+                    Ok(()) => {
+                        sealed = true;
+                        tracing::info!(plugins = slots.len(), "plugin worker sealed: no new executable memory");
+                        o.send(&FromWorker::Sealed {
+                            ok: true,
+                            failed: None,
+                        });
+                    }
+                    Err(check) => {
+                        // Fail closed: the host refuses this worker's plugins; nothing here serves a call.
+                        o.send(&FromWorker::Sealed {
+                            ok: false,
+                            failed: Some(check),
+                        });
+                        die(5);
+                    }
+                }
+            }
             ToWorker::HostReply { .. } | ToWorker::Shutdown => {}
         }
     }
@@ -426,6 +464,8 @@ fn dispatcher(rx: MpscReceiver<Work>) {
 
 /// Serves the host on `sock` until it closes the channel or sends `Shutdown`; returns the exit code.
 pub fn run(sock: OwnedFd) -> i32 {
+    // What the seal reads from /proc (ADR-0013 §D2): now, unless the child mode did before its sandbox.
+    crate::seal::prepare();
     let stream = UnixStream::from(sock);
     let Ok(write_half) = stream.try_clone() else {
         return 2;

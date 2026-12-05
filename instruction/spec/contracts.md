@@ -1,7 +1,10 @@
 # ViNetwork contracts sheet: canonical vocabulary and cross-ADR contracts
 
-- Status: **Proposed** (rev 3, revision 4.4). Owner: chief-architect. Date: 2026-11-29. Written against the human
+- Status: **Proposed** (rev 3, revision 4.5). Owner: chief-architect. Date: 2026-11-29. Written against the human
   decisions D1-D11 and the orchestrator's binding reading of D11 (`instruction/decisions.md`; D6 is superseded by D9).
+- Revision 4.5 (2026-12-03) accepts ADR-0012 (cluster time; its contract deltas are applied: §0, §2.5, §3.1, B8, A3,
+  C6, S6, §5.4, T13, §5.9, §6), ratifies the wave-7 choices (B12, P3 codes, P6 evidence classes and key liveness,
+  T-key set, §4.1 crates) and records ADR-0013 (plugin worker sealing) in P8; changelog entry at the end.
 - Revision 4.4 (2026-12-02) answers the wave-6 reviews (`../handoff/wave6/R1-code-review.md`,
   `R2-security-review.md`): TD5 interim and its gate, B1 note, new B12, P3, P6 (receipt v2, evidence, key-set
   freshness), P8, J3 and the register; the changelog entry is at the end. Implementation: `../handoff/wave6/fix-plan.md`
@@ -44,6 +47,7 @@
 | **Ambient owner** / **resource monitor** | Client that simulates unowned ambient entities / `vn admin top` | "population owner" / "resmon" |
 | **Trust domain** | `core`, `edge` or `script` (§3.1) | — |
 | **Framework store** | Embedded store of framework-internal state (§3.6); never an owner database | "the DB", "persistence" |
+| **Cluster time** / **world time** | The world's single timeline owned by the cell manager (the reference), from which ticks derive (ADR-0012, rev 4.5); its **time anchor** (`ClusterEpoch`) is not an epoch in the §2.6 sense | "wall − t0" |
 
 ## 1. Framework vs owner boundary (D11, normative)
 
@@ -243,7 +247,7 @@ to subscribing executors, and ADR-0004 caps `space` state size.
 | NodeId | u32 | cell manager at enrollment | certificate lifetime | internal |
 | Service partition | stable hash(key) mod P | fixed per keyed service | changing P is a migration | internal |
 | Lease key | UTF-8 ≤128 B, per resource | caller | per key | scripts |
-| Tick | u64 (u32 wire) | `floor((t − t0) × 30)`, t0 in the ConsensusLog | monotonic | scripts |
+| Tick | u64 (u32 wire) | the cell manager: `floor(w × 30)`, w = world time on the cluster timeline (B8): advances with the reference's monotonic clock, resumes beyond the committed ClockMark after any restart (downtime not counted), never derived from the wall clock; t0 in the ConsensusLog is display only (rev 4.5, ADR-0012) | strictly increasing per process; beyond every pre-restart tick; restore advances it like ids (S6) | scripts |
 | CallId | UUIDv7 [INVENTED] | runtime at first attempt | stable across retries | scripts |
 | Resource ref | `name@semver` + bundle SHA-256 | `vn build` | immutable | operators, scripts |
 
@@ -272,7 +276,7 @@ to subscribing executors, and ADR-0004 caps `space` state size.
 | `cell-worker` | `vn-cell-worker` | authority for leased Cells, ghosts, handoffs, checkpoints; one sim executor | dynamic entities | script | private |
 | `services` | `vn-services` | resource service executors | activations | script | private |
 | `plugin-host` | `vn-plugin-host` | native plugins and their services, identity providers and hooks (P8) | its plugins' secrets | script | via `egress` |
-| `cell-manager` | `vn-cell-manager` | lease authority (cell, partition, fenced), node sessions, layer placer, partition map, id blocks, tick epoch, reload coordinator, `Resolve` | ConsensusLog (openraft from M1) | core | private |
+| `cell-manager` | `vn-cell-manager` | lease authority (cell, partition, fenced), node sessions, layer placer, partition map, id blocks, cluster time reference (anchor, ClockMark, horizon; ADR-0012), reload coordinator, `Resolve` | ConsensusLog (openraft from M1) | core | private |
 | `ca` | `vn-ca` | intermediate CA: enrollment, node certificates, append-only issuance log; MAY be TPM/HSM-backed | CA key | core | local |
 | `auth` | `vn-auth` | identity providers, `/join`, connection hooks, tokens, resume, sessions, PlayerIds, issuance, receipt key set | token, resume, route keys | core | via `front` only |
 | `store` | `vn-store`, `vn-kv` | framework store (§3.6), KV, `vn backup`/`restore` | store files | core | private |
@@ -358,8 +362,13 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
 - **B7** Messages carry trace context; authority-bearing ones carry the sender's (cell, lease_epoch), and every
   Cell-to-Cell frame also names the receiver's (cell, lease_epoch): a node that does not hold exactly that lease
   drops the frame, without a security event (rev 4.2).
-- **B8** Leases use local monotonic time with rate drift ≤1,000 ppm [INVENTED]; tick alignment uses a measured per-node
-  offset (warn at 5 ms; refuse leases only on drift). One world is one site.
+- **B8** (rev 4.5, ADR-0012) Timers and leases use local monotonic time. World time follows the cell manager's
+  reference timeline: on its host through the published anchor on the shared monotonic clock; elsewhere through the
+  heartbeat four-timestamp exchange (error ≤ δ/2). Corrections slew ≤ 5 % and step only forward (> 1 s). No process
+  adopts a peer's tick, and the reference is never corrected by a child. Heartbeat answers carry the committed horizon
+  (ClockMark), beyond which no process ticks; the reference renews leases only while the horizon leads by ≥ 10 s.
+  Drift (≤ 1,000 ppm [INVENTED]) is measured on raw monotonic progress; a node gets new leases only while its offset
+  bound is ≤ 5 ms [INVENTED] (warn at 5 ms). One world is one site.
 - **B9** Different operators' worlds never share a process, cell manager, CA or bus.
 - **B10 Tenants:** each world has its own OS user (or container/VM), private data, secrets (0700/0600, Windows ACL) and
   caches, its own cgroup or job object; no cross-world caches; shared memory within one world only. `vn doctor
@@ -374,7 +383,9 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
 - **B12 Side follows role** (rev 4.4). The `side` of an asserted caller context is fixed by the sender certificate's
   roles: `cell-worker` → `sim`, `services` → `service` (a dedicated child carries the role of the executor it runs); a
   gateway relays only `client` calls, each with a receipt (P6). A side that none of the sender's roles gives is refused
-  (`bus.assignment_denied`, rule `B12`); plugin hosts, core roles and other edge roles assert no script side.
+  (`bus.assignment_denied`, rule `B12`); plugin hosts, core roles and other edge roles assert no script side, and a
+  plugin host is no `ServiceCall` sender (rev 4.5). A `ClientBatch` `Event` item's receipt names the item's resource
+  (`receipt.resource` = item resource, checked at the bus body check, rev 4.5).
   `callers=self-sim|self-service` and P6's service-child rule read this bound side.
 
 ### 3.4 Authority invariants
@@ -422,6 +433,9 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
     Offer also carries the source's proof for *k*, which must verify and not be dead.
   - **Unseen Spawn/Ghost** need an id from a block granted to the sender's node within that block's issue window + 2 s
     (§2.5) and the position inside the sender's bounds.
+  - **Receiver clocks** (rev 4.5, ADR-0012): tick-dependent checks (id-block window, gap timer, RTJ, RESYNC) use the
+    receiver's clock or cm-logged ticks, never the sender's stamp; authority-bearing frames stamped > 1 s ahead of the
+    receiver are refused.
   - **Resolve** (`{entity, epoch, winner, winner lease_epoch, decision id}`, signed by the cell manager, carried with the
     winner's next `AuthorityChanged`) is accepted only if the entity matches, winner = sender, winner lease_epoch = the
     sender's current lease epoch, epoch > last_known and the decision id is unseen. An `AuthorityRecord` is accepted
@@ -508,7 +522,10 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
   exactly *k* + 1 — a signed Offer naming the writer's lease or an earlier one of the same continuity, with its
   Commit once received and with a binding decision record if it carries a decision id; or a Resolve — or a fresh id
   from the writer node's block; an Offer copy carries its source's own proof; tombstones only for entities the
-  same Cell's previous batch held. A failing batch is refused with a `repl` security event. **A new proof is not
+  same Cell's previous batch held; the batch tick is ≤ the store's world time + 1 s and below the horizon, the
+  store's world time following the cell manager's frames, never the wall clock (rev 4.5, ADR-0012). The cm's sweep
+  read of a fenced lease L also closes writes under L and gates every later lease until that lease's sweep result
+  (rev 4.5, ADR-0003 rev 4.4). A failing batch is refused with a `repl` security event. **A new proof is not
   dead** (rev 4.3): a record or Offer copy new to the batch whose proof verifies but is dead is not a failure — the
   store leaves it out, commits the rest and names the skipped entities in its answer (a counter, no security
   event, no fencing); the Cell keeps the entity, reports it (C4) and writes it again under the sweep's Resolve.
@@ -534,7 +551,8 @@ below the security floor. Spares for reference sizings: N + max(1, ⌈0.2·N⌉)
   adapter, measured at N0 against C2 and P9; openraft is pinned exactly and its adapter gets Jepsen-style chaos before M3.
 - **S6** `vn backup` takes an online consistent snapshot, without secrets unless `--secrets` (encrypted to an
   operator public key). `vn restore` runs on a stopped world and advances every id high-water mark and fenced-lease
-  epoch past anything issued since the snapshot, so ids and epochs never go backwards. A tested restore gates M3.
+  epoch past anything issued since the snapshot, so ids and epochs never go backwards; the cluster timeline is advanced
+  like the counters (ADR-0008 §D6, 31.5 ticks/s; rev 4.5, ADR-0012). A tested restore gates M3.
 
 ## 4. Crates, targets, repository layout, C ABIs, C++ dialect
 
@@ -546,15 +564,15 @@ Cargo packages `vn-*` (libraries `vn_*`), one workspace; C/C++ via CMake; "Hold"
 |---|---|---|---|
 | root | `LICENSE-MIT`, `LICENSE-APACHE`, `SECURITY.md`, `deny.toml`, `rust-toolchain.toml` | — | M0; `SECURITY.md` M1 |
 | `abi/` | `vn_adapter.h` (ADR-0005), `vn_client_core.h` (cbindgen), `vn_plugin.h`/`.hpp` (from `vn-idl`), tests | C11, C++23 | M1; plugin M3 |
-| `core/` | `vn-types`, `vn-proto`, `vn-net`, `vn-repl`, `vn-spatial`, `vn-bus`, `vn-storage` (store engine and log storage, ADR-0008), `vn-mockworld` | Rust | M0-M1 |
+| `core/` | `vn-types`, `vn-proto`, `vn-net`, `vn-repl`, `vn-spatial`, `vn-bus`, `vn-storage` (store engine and log storage, ADR-0008), `vn-mockworld`, `vn-seclog` (security-event writer, `vn:security/event` v1, threat model §9; rev 4.5) | Rust | M0-M1; seclog M2 |
 | `server/` edge | `vn-relay`, `vn-gateway`, `vn-front`, `vn-egress`, `vn-assets`, `vn-voice` (deferred) | Rust | M1 relay, gateway; M2 front, egress, assets; M3 off-site relays, web pool |
 | `server/` script | `vn-cell-worker`, `vn-services`, `vn-plugin-host` | Rust | M1; plugin host M3 |
 | `server/` core | `vn-cell-manager`, `vn-ca`, `vn-auth`, `vn-store`, `vn-kv`, `vn-mgmt` | Rust | M1 (mgmt local socket); M2 kv; M5 network mgmt API |
 | `server/` bins | `vn-server` (roles, supervisor, child modes); `vn-list` | Rust | M1; M5 |
-| `runtime/` | `vn-runtime-core` (manifest, capabilities, scheduler, events, budgets, reload, §5.3 API), `vn-runtime-luau`, `vn-api` (generated), `vn-plugin`, `vn-plugin-sdk`; `vn-runtime-wasm` optional later; `vn-runtime-v8` reserved, not built (D8) | Rust | M2; plugin M3 |
+| `runtime/` | `vn-runtime-core` (manifest, capabilities, scheduler, events, budgets, reload, §5.3 API), `vn-runtime-luau`, `vn-api` (generated), `vn-idl-ir` (API IR `api.json`, `@vn` tags, IR-driven validators; ADR-0006), `vn-receipt` (P6 receipts: minting and the reference verifier), `vn-plugin`, `vn-plugin-sdk`; `vn-runtime-wasm` optional later; `vn-runtime-v8` reserved, not built (D8) | Rust | M2; plugin M3 |
 | `client/` | `core/vn-client-core` (one staticlib), `host/` (`vn::host`, `vn-mock-client`), `adapters/` (`vn-adapter-mock` cdylib, `vn-adapter-stub` C++, conformance) | Rust, C++23 | M1 |
 | `client/` held | `shell/`, `overlay/`, `ui-cef/` (if ADR-0009 picks CEF), `adapters/vn-adapter-gtavi` | C++23 | **Hold** |
-| `sdk/` | `api/` (WIT, `api.lock.json`), `types/`, `templates/`, `examples/` (non-normative) | WIT, TS, Luau | M2 |
+| `sdk/` | `api/` (WIT, `api.lock.json`), `types/`, `templates/`, `examples/` (non-normative), `guides/` (owner guides, e.g. `time.md`), `receipt/` (`@vinetwork/receipt` Node verifier; `vectors/` = `vn-receipt-vectors`, test-only, shared with `vn-receipt`), `mgmt/` (`vn:mgmt` operations catalogue, own train and lock, ADR-0007 slice A; `@vinetwork/mgmt` TS client slice D) | WIT, TS, Luau, Rust (vectors) | M2; receipt M2; mgmt M3 catalogue, M5 client |
 | `tools/` | `vn-cli` (bin `vn`), `vn-idl`, `vn-tsc` (TS → Luau; pinned TSTL 1.37.3 fork + audited lualib; Node only at build time), `vn-luau-dap` (dev only), `vn-bot`, `vn-capture`, `vn-launcher`, `vn-updater`, `release/`, `ci/` | Rust; `vn-tsc` TS | M1 `vn`, bot; M2 idl, tsc; M3 dap, capture; M5 launcher, updater |
 | `data/mockworld`, `tests/`, `deploy/` | synthetic map (G7); integration, sim, chaos, load, fuzz, conformance (P3-P9, adapters, ABIs); container, compose, k8s, systemd, windows-service, examples, hosting | TOML, Rust, C++ | M1+; hosting M3 |
 
@@ -626,7 +644,10 @@ The IDL declares each member's class (ADR-0006).
 - **P2 Delivery semantics** per class (§5.2).
 - **P3 Idempotency keys** (rewritten in rev 4.4). Every at-least-once call carries a CallId (UUIDv7) and an attempt
   number; `vn.durableKey(parts…)` derives deterministic **owner keys** (lease key ‖ epoch ‖ slot gives at-most-once
-  per lease and slot), passed as the call's `idem`. A retry is deduplicated or refused, never applied twice.
+  per lease and slot), passed as the call's `idem`. A retry is deduplicated or refused, never applied twice. Wire
+  (rev 4.5, `spec/net.md` N-A1): `duplicate` and the claim-rate or full-table refusal are `ServiceReply` codes 16
+  `DUPLICATE` and 17 `IDEM_UNAVAILABLE`, both final; an `idem` that is empty or equals the CallId's text form is
+  refused at decode (one spelling per key); a gateway-relayed client call never carries one.
   - *CallId keys* (the default `idem`) need no durable record. The receiving host keeps each outcome in memory ≥10 min
     [INVENTED] (≫ the 20 s deadline) and answers a duplicate with it; it refuses a retry (attempt ≥1) of a CallId it
     does not remember (`BehindDedupeWatermark`, final). An explicit "not run" answer keeps the attempt number, a
@@ -697,8 +718,17 @@ The IDL declares each member's class (ADR-0006).
     player: the receiving host runs every verification check except audience, event type and single use, records
     nothing, and raises no event for a foreign audience. The service runtime and the plugin host set the callee's
     `ctx.player` and `ctx.session` only from a receipt that passed the spend or the evidence check and names the
-    asserted player; otherwise they strip both, and a failed signature, world, resource or digest check also raises
+    asserted player; otherwise they strip both, and a failure no honest call chain produces also raises
     `val.attest_invalid` (rule `P6.evidence`). Nothing else a caller sends sets an acting player at a receiver.
+    **Failure classes** (rev 4.5): forgery class (raised) = malformed envelope, wrong world, bad signature under a
+    known key, wrong declaring resource, foreign player, lifetime above 30 s, digest mismatch; counted only (refused,
+    no security event) = expired, moved session, no or stale key set, and **unknown gateway key** — a key announced
+    moments ago can reach a receipt before a verifier installed the set that carries it, so an honest player must not
+    be raised for it (a sustained rate is an operator metric).
+  - **Gateway key liveness** (rev 4.5 [INVENTED]): `auth` drops a gateway's receipt keys when the gateway has not
+    announced for 45 s (announce every 10 s), and at once on its deny-listing; 45 s ≥ the receipt lifetime (30 s) +
+    one announce period + the 2 s skew, so a receipt never outlives its key while its gateway is honest and silent.
+    Announces are rate-limited (4/s per gateway; ≤4 new keys per 5 min; ≤2 keys per gateway; ≤512 gateways).
   - **Bound:** a compromised child can spend only receipts it received, once per audience, within `exp`, on calls whose
     bound arguments equal what the player sent; `vn idl lint` makes every unbound argument an explicit owner choice.
     Owners choose what to require.
@@ -708,7 +738,9 @@ The IDL declares each member's class (ADR-0006).
   what it provides and needs (egress destinations, `net.direct` for drivers that open their own sockets, its data
   directory, its secrets), and the plugin host enforces it; plugins receive caller context and the host-verified
   `ctx.attested` (P6); `ctx.player` and `ctx.session` come only from a receipt the host verified (P6 evidence), so a
-  plugin that acts for a player on a mutating call uses `receipt=` and `ctx.attested`. Code that must not share a
+  plugin that acts for a player on a mutating call uses `receipt=` and `ctx.attested`. A plugin worker maps no new
+  executable memory after its last load (sealed, ADR-0013) unless its signed, approved manifest declares
+  `exec_memory`; the plugin host reads no resource files (rev 4.5). Code that must not share a
   principal with co-hosted code runs with `isolation = "dedicated"` in its own child (TD5 interim: refused until its
   gate).
 - **P9 KV.** One namespace per resource: get, set, delete, compare-and-set on a version, paged prefix list; keys
@@ -721,7 +753,10 @@ The IDL declares each member's class (ADR-0006).
 
 - The cell manager is the single authority for cell, partition and fenced leases.
 - **Node sessions:** a 1 s heartbeat renews all of a node's leases; TTL 5 s; a node unacknowledged for 4 s fences
-  itself; reassignment ≥6 s after the last acknowledged heartbeat [INVENTED].
+  itself; reassignment ≥6 s after the last acknowledged heartbeat [INVENTED]. The self-fence runs on local monotonic
+  time (until M3 on world time, safe while slew < 21 % [computed]); the cell manager reassigns only after 6 s of its
+  own continuous liveness (rev 4.5, ADR-0012). A cm-initiated fence of a live holder (ADR-0003 §D3 rev 4.4) is
+  re-granted no earlier than 6 s after the end committed, and the holder drops the Cell on its map mirror.
 - **ConsensusLog:** grants, revocations, expiries, partition-map and layer-table changes, membership, high-water marks
   and fenced-lease grants; never renewals. At 50k: ≤1,000 appends/s; placer decisions ≤1,000/s from memory; fenced
   checks ≤2,000/s as linearizable reads [INVENTED].
@@ -798,10 +833,13 @@ removed only on real Space changes.
   PROXY v2 is accepted only on internal listeners from relay-link or gateway streams. Passthrough allow-map entries and
   `/join` rates are tagged and capped per carrying relay.
 - **T12** `auth` binds exactly one gateway per session; a later SessionBind is refused without a security event.
+- **T13** (rev 4.5, ADR-0012) Wall time is used only at the credential boundary: token, ticket, receipt and certificate
+  checks read the current wall clock with explicit skew (tokens and receipts 2 s, certificates back-dated 60 s);
+  `auth`, gateways and verifiers need wall clocks within that skew, which the cell manager measures (`vn doctor`).
 
 | Key / credential | Holder | Rotation |
 |---|---|---|
-| Connect-token key | `auth` + one gateway group | daily, overlap, destroy |
+| Connect-token key | `auth` + one gateway group; an edge accepts ≤4 at once (its own, `auth`'s current, prepared, previous; rev 4.5 [INVENTED]) | daily, overlap, destroy |
 | Resume-ticket key; per-session resume keys (Ed25519) | `auth`; the client (`auth` keeps the public key) | daily and on `front` suspicion; each `/resume` |
 | Route-ticket key | `auth`, gateways, relays | daily |
 | `k_epoch` → `k_gw` (relays, gateways), `k_sel` (`auth`) | `auth` | per relay epoch |
@@ -836,8 +874,9 @@ data and a 72 h breach runbook; the security event schema is in `spec/threat-mod
 
 ### 5.9 Time dilation
 
-Rejected: owner clients simulate in real time and time-scaling GTA VI is [UNKNOWN]. `vn.time.now()` is tick-derived;
-`vn.time.wall()` is the wall clock.
+Rejected: owner clients simulate in real time and time-scaling GTA VI is [UNKNOWN]. `vn.time.now()` is world time
+(§2.5; rev 4.5, ADR-0012): monotonic, approximately real-rate, not counting downtime, skipping ≈30-60 s at a world
+restart; persisted real-time deadlines use `vn.time.wall()`, the wall clock.
 
 ### 5.10 Script CPU and memory budgets (single source; all [INVENTED])
 
@@ -1014,7 +1053,7 @@ service turn, A6).
 | **M0** Foundations (Phase 0) | skeleton, CI tier 0, licence files, SPDX, `deny.toml`, dynamic-dependency check; this sheet accepted | CI green; seeded D3DX9-include, architecture and licence violations fail |
 | **M1** Cluster of one + mock client (Phase 1, N0) | minimal supervisor; core children (one-voter cell manager, `ca`, store, auth, local-socket mgmt); edge child; ≥2 cell workers, services; checkpoints and RTJ; static Cells with layer groups (base Space only); A3 rules; attributed quarantine; `vn-mock-client`, `vn-bot`, `SECURITY.md` | 200 bots at tick p99 < 15 ms; seeded Cell panic quarantines only the attributed session; child abort recovered with ring attribution; cell-manager, store and auth child kills recover within RTO, and a supervisor kill leaves no orphans; serialize-always green; RTJ chaos: 0 duplicate, 0 lost; an entity with ≥3 transfers outside a gateway's subscription routes correctly on return without a security event; a "+1 with correct previous" claim without a link and a poisoned checkpoint batch capture nothing, and a whole-world power cut loses no checkpointed entity (C6); the trace-replay tests of H6-1…H6-12 green (ADR-0003 rev 4.2; decision binding with M2); store latency measured |
 | **M2** Scripting and primitives (Phase 2) | Luau and TS both sides; IDL codegen; hot reload; P1-P7, P9; `device-key`, `oidc`, J3/J4 hooks; `front`, `egress`, `assets`; production layout with the fail-closed self-test; deterministic `vn-tsc`, `vn verify`, attestations; Luau fuzzing; TS differential suite; backup/restore | example gamemode in both languages on both sides; reload < 1 s; hostile-client fuzz clean; A6 test; primitives conformance (P4 split holder, stale copy, P9 hostile resource, replayed/expired, substituted-argument, cross-audience and foreign-gateway receipts); resume-proof negative test; I5 escape tests incl. sibling probes on Linux and Windows, "no Landlock, single uid" refuses public exposure; I5 overhead ≤10% tick p99 [INVENTED] |
-| **M3** Distributed (Phase 3, N1-N3) | multi-host bus, role-bound enrollment, child-certificate revocation; store replication; off-site relays, web pool, DNS-01/CAA checks; T9; plugin hosts and P8; tenant separation, `vn doctor --hosting/--exposure`; runbooks, tested restore; Raft-adapter chaos; TLA+ (partial observers, loss, Byzantine holder, also as replacement and as reporter among ≥3 Cells; rev 4.2 and rev 4.3 rules on by default; liveness of the relay and of sweep results) | 2,000 bots per box; 10k on a small cluster; 0 duplicate and 0 lost entities in 10^6 transfers under chaos; Attacks C, E′, F pass in both modes; ADR-0007 accepted before any public world |
+| **M3** Distributed (Phase 3, N1-N3) | multi-host bus, role-bound enrollment, child-certificate revocation; store replication; off-site relays, web pool, DNS-01/CAA checks; T9; plugin hosts and P8; tenant separation, `vn doctor --hosting/--exposure`; runbooks, tested restore; Raft-adapter chaos; TLA+ (partial observers, loss, Byzantine holder, also as replacement and as reporter among ≥3 Cells; rev 4.2, 4.3 and 4.4 rules on by default; liveness of the relay and of sweep results); cross-host cluster time (ADR-0012 D5 horizon, D6 anchor and correction; rev 4.5); sealed plugin workers (ADR-0013) | 2,000 bots per box; 10k on a small cluster; 0 duplicate and 0 lost entities in 10^6 transfers under chaos; Attacks C, E′, F pass in both modes; ADR-0007 accepted before any public world; ADR-0012 T1-T9 pass; no Windows child-layout world before ADR-0012 F3 |
 | **M4** Layers and 50k (N4-N6) | placer, layers, drain, group-edge attachment, deferred admission, predictive approach placement, split/merge, 3-voter HA | 2k/5k crowds layered with no queue; L10 within budget for the worst crosser class; L13 within V7(c) budgets; 50k bots in one world: design target, benchmark-gated (no GTA platform has exceeded 2,048 slots) |
 | **M5** Platform (Phase 4) | network management API (ADR-0007), `vn-list` delisting, launcher + TUF updater + SDK channel, voice ADR | launcher → browser → join with `vn-mock-client` |
 | Hold (Phase 5) | GTA VI adapter, shell, overlay, UI | only after Q-002 (D1) |
@@ -1232,3 +1271,17 @@ revision 1.1 carry the detail.
 | W6secu-11 (minor): key sets carry no freshness | P6 "Key-set freshness"; RES-4 wording |
 | W6secu-16 (minor): ADR-0007's residual ids collide | register: RES-21..RES-26 reserved; ADR-0007 revision 1.1 renumbers them |
 | W6code-26 (minor): bus ALPN still `vn-bus/1` | B1 note: `vn-bus/2`, no fallback (as `spec/net.md` N-A1 already states) |
+
+## Revision 4.5 — 2026-12-03 (ADR-0012 accepted; wave-7 ratifications; chief-architect, T3)
+
+Rulings: `../handoff/wave8/CA-rulings.md`. ADR-0003 revision 4.4, ADR-0004 revision 4.4, ADR-0011 rev 2.1, ADR-0012
+(Accepted) and ADR-0013 (new, Accepted) carry the detail. No world is deployed; clean breaks per B1.
+
+| Source | Change |
+|---|---|
+| ADR-0012 accepted (deltas 1-10, 12) | §0 "Cluster time / world time" row; §2.5 Tick row; §3.1 `cell-manager` "cluster time reference"; B8 rewritten; A3 "Receiver clocks"; C6 batch tick bound; S6 timeline advance at restore; §5.4 self-fence clock and cm liveness; T13 wall time only at the credential boundary; §5.9 `vn.time.now()` semantics; §6 M3 scope and exit (D5, D6, T1-T9, F3 gate). Delta 11 (ADR cross-references) is applied in ADR-0003 §D3 and listed for the other owners |
+| G4 / N3 (wave 7) | P3 wire codes 16 `DUPLICATE`, 17 `IDEM_UNAVAILABLE` (final); `idem` = CallId text or empty refused at decode; B12: a plugin host sends no `ServiceCall`; `ClientBatch` receipt names the item's resource; P6 failure classes (unknown gateway key moved to "counted only"); gateway key liveness 45 s and announce limits |
+| G3 (wave 7) | §5.7 key table: an edge accepts ≤4 connect-token keys |
+| A5 / G2 (wave 7), ADR-0003 rev 4.4 | C6: the cm's fenced read closes writes under the fenced lease and gates later leases; §5.4: a cm-initiated fence of a live holder waits 6 s from its commit and the holder drops the Cell on its map |
+| ADR-0013 | P8: sealed plugin workers, `exec_memory` opt-out, plugin host reads no resource files |
+| §4.1 | `vn-seclog` (core), `vn-idl-ir`, `vn-receipt` (runtime), `sdk/guides`, `sdk/receipt` (+ test-only `vn-receipt-vectors`), `sdk/mgmt` |

@@ -125,6 +125,7 @@ async fn relay_sending_control_plane_rpc_is_denied() {
             entity: EntityId::new(1).unwrap(),
             anchor: None,
             request: vn_bus::msg::FetchId(1),
+            claim: None,
         };
         let renew = CertRenewRequest {
             csr: BoundedBytes::from_slice(&[0x30; 64]).unwrap(),

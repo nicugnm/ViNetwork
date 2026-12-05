@@ -15,9 +15,11 @@
 //!   watchdog fires on the wall clock; on Linux the interrupt then kills only if the entry's thread has used its
 //!   deadline in CPU time (`CLOCK_THREAD_CPUTIME_ID`), and otherwise re-arms for the CPU time left, so time the OS
 //!   gave to other threads is never charged to a script. Re-arming stops at a hard wall-clock backstop of
-//!   [`WALL_BACKSTOP_FACTOR`] times the deadline from the entry's start (W6secu-14): an entry that keeps its thread off
-//!   the CPU (blocked or starved) is killed at its next interrupt after that, whatever CPU time it has left. Once an
-//!   entry is killed every later interrupt fails again, so `pcall` cannot swallow the kill.
+//!   [`WALL_BACKSTOP_FACTOR`] times the deadline (W6secu-14): an entry that keeps its thread off the CPU by blocking
+//!   is killed at its next interrupt after that much wall time, whatever CPU time it has left. Time the thread spent
+//!   waiting in the run queue for a CPU (the host's load) is not counted toward the backstop either (C2-budgets),
+//!   where Linux reports it. Once an entry is killed every later interrupt fails again, so `pcall` cannot swallow
+//!   the kill.
 //! - Host functions run under `catch_unwind`; a panic **taints** the VM (A6), and the executor replaces it.
 //!
 //! ## Binding
@@ -149,22 +151,68 @@ fn thread_cpu() -> Option<Duration> {
     None
 }
 
+/// The calling thread's total time spent **runnable but waiting for a CPU** (the scheduler's run-queue delay: the
+/// second field of `/proc/thread-self/schedstat`, `CONFIG_SCHED_INFO`), through a descriptor each thread opens once
+/// and re-reads with `pread` (about as cheap as the CPU clock). `None` where it cannot be read (no procfs, a sandbox
+/// that closes `/proc`): the wall-clock backstop then counts every moment, as before C2-budgets. A kernel without
+/// `CONFIG_SCHED_INFO` reports 0 here, which has the same effect.
+#[cfg(target_os = "linux")]
+fn run_queue_wait() -> Option<Duration> {
+    use std::cell::OnceCell;
+    use std::fs::File;
+    use std::os::unix::fs::FileExt;
+    thread_local! {
+        static SCHEDSTAT: OnceCell<Option<File>> = const { OnceCell::new() };
+    }
+    let kernel = SCHEDSTAT
+        .try_with(|cell| {
+            // Opened once per thread (a failed open is remembered, not retried per entry). `/proc/thread-self`
+            // resolves to the opening thread, which is the only one that reads through it.
+            let file = cell
+                .get_or_init(|| File::open("/proc/thread-self/schedstat").ok())
+                .as_ref()?;
+            let mut buf = [0u8; 96];
+            let n = file.read_at(&mut buf, 0).ok()?;
+            let text = core::str::from_utf8(buf.get(..n)?).ok()?;
+            let ns: u64 = text.split_ascii_whitespace().nth(1)?.parse().ok()?;
+            Some(Duration::from_nanos(ns))
+        })
+        .ok()
+        .flatten();
+    // Tests add a wait the kernel did not see (a sleep standing in for a starved thread).
+    #[cfg(test)]
+    if let Some(extra) = budget_tests::extra_run_queue_wait() {
+        return Some(kernel.unwrap_or_default().saturating_add(extra));
+    }
+    kernel
+}
+
+/// No run-queue clock on this platform.
+#[cfg(not(target_os = "linux"))]
+fn run_queue_wait() -> Option<Duration> {
+    None
+}
+
 /// The hard wall-clock cap of an entry, as a multiple of its CPU-time deadline (W6secu-14) `[INVENTED]`: 16 x leaves a
 /// preempted entry on a loaded host room (Q2-regress saw 0.7 ms runs take 3.4-5.5 ms of wall time) while bounding an
 /// entry that keeps its thread off the CPU: a 4 ms sim entry ends within 64 ms, a 250 ms service turn within 4 s.
 /// Above [`UNENFORCEABLE_FACTOR`](crate::UNENFORCEABLE_FACTOR), so an entry killed by the backstop has used far less
-/// CPU than the A6 restart threshold and its VM is not restarted.
+/// CPU than the A6 restart threshold and its VM is not restarted. The wall time counted excludes the time the thread
+/// waited in the run queue where the OS reports it ([`Budget`]).
 pub const WALL_BACKSTOP_FACTOR: u32 = 16;
 
 /// The running entry's budget (contracts §5.10, A6). Without fuel the watchdog fires when the entry's deadline has
 /// passed on the wall clock; the kill then happens only if the entry's thread also **used** that much CPU time. A
 /// thread that was off the CPU (preempted on a loaded host) has its deadline re-armed for the CPU time it has left,
 /// so a script is never killed for time the OS gave to other threads (Q2-regress, wave 5: entries that ran 0.7 ms
-/// were killed after 3.4-5.5 ms in the run queue). Re-arming never goes past the wall-clock backstop
-/// ([`WALL_BACKSTOP_FACTOR`] x the deadline after the entry began): at or after it the entry is killed (W6secu-14;
+/// were killed after 3.4-5.5 ms in the run queue). Re-arming stops at the wall-clock backstop: once the entry has
+/// been charged [`WALL_BACKSTOP_FACTOR`] x its deadline of wall time it is killed at its next interrupt (W6secu-14;
 /// before, each re-arm restarted the clock, so an entry whose thread stayed off the CPU was never killed, and each
-/// re-registration also restarted the watchdog's overrun timer). Where no per-thread CPU clock exists, the wall
-/// clock decides.
+/// re-registration also restarted the watchdog's overrun timer). The wall time charged is the time since the entry
+/// began **minus the time its thread waited in the run queue** for a CPU ([`run_queue_wait`], Linux): time the entry
+/// spent blocked (a host call that sleeps or waits on I/O) or running counts, the host's load does not, so a starved
+/// entry is not killed by the backstop either (C2-budgets, wave 8). Where the run queue cannot be read every moment
+/// counts. Where no per-thread CPU clock exists, the wall clock decides.
 #[derive(Debug, Default)]
 pub(crate) struct Budget {
     active: Cell<bool>,
@@ -181,9 +229,11 @@ pub(crate) struct Budget {
     limit: Cell<Duration>,
     /// The thread's CPU clock when the entry began (`None`: fuel mode, or no CPU clock: wall-clock deadline).
     cpu0: Cell<Option<Duration>>,
-    /// The hard wall-clock cap: the entry's start plus [`WALL_BACKSTOP_FACTOR`] x its deadline.
-    backstop: Cell<Option<Instant>>,
-    /// When the entry began (wall clock), for the watchdog's overrun report.
+    /// The thread's run-queue wait when the entry began (`None`: not read, every moment of wall time counts).
+    wait0: Cell<Option<Duration>>,
+    /// The hard wall-clock cap: [`WALL_BACKSTOP_FACTOR`] x the deadline of wall time charged (see [`Budget`]).
+    backstop: Cell<Duration>,
+    /// When the entry began (wall clock): the backstop's origin and the watchdog's overrun report.
     started: Cell<Option<Instant>>,
     /// Who the watchdog reports if the entry is still running far past its deadline (kept for re-arming).
     overrun: RefCell<Option<Arc<OverrunInfo>>>,
@@ -199,15 +249,16 @@ impl Budget {
         self.limit.set(limits.deadline);
         self.cpu0
             .set(limits.fuel.is_none().then(thread_cpu).flatten());
+        // Only where the CPU clock re-arms the deadline: elsewhere the backstop is never consulted.
+        self.wait0
+            .set(self.cpu0.get().and_then(|_| run_queue_wait()));
         *self.overrun.borrow_mut() = overrun;
         let now = Instant::now();
         let at = now.checked_add(limits.deadline);
         self.deadline.set(at);
         self.started.set(Some(now));
-        self.backstop.set(
-            now.checked_add(limits.deadline.saturating_mul(WALL_BACKSTOP_FACTOR))
-                .or(at),
-        );
+        self.backstop
+            .set(limits.deadline.saturating_mul(WALL_BACKSTOP_FACTOR));
         match limits.fuel {
             Some(f) => {
                 // Deterministic: the fuel, but never more than the deadline expressed in fuel units.
@@ -260,9 +311,24 @@ impl Budget {
         Some(thread_cpu()?.saturating_sub(c0))
     }
 
+    /// Wall time charged to the entry at `now` (the backstop's measure): the time since it began minus the time its
+    /// thread waited in the run queue since then. Blocked and running time count; waiting for a CPU does not.
+    fn wall_charged(&self, now: Instant) -> Duration {
+        let wall = self
+            .started
+            .get()
+            .map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+        let waited = self
+            .wait0
+            .get()
+            .and_then(|w0| Some(run_queue_wait()?.saturating_sub(w0)))
+            .unwrap_or_default();
+        wall.saturating_sub(waited)
+    }
+
     /// The deadline passed on the wall clock. If the thread has CPU time left (it was preempted) and the wall-clock
-    /// backstop has not passed, re-arms the deadline for that time (never past the backstop) under a new sequence (the
-    /// expiry that fired cannot match it) and returns `true`.
+    /// backstop has not been reached, re-arms the deadline for that time (never past the wall time the backstop has
+    /// left) under a new sequence (the expiry that fired cannot match it) and returns `true`.
     fn rearm_if_cpu_left(&self) -> bool {
         let Some(used) = self.cpu_used() else {
             return false;
@@ -271,12 +337,17 @@ impl Budget {
             return false;
         };
         let now = Instant::now();
-        let Some(backstop) = self.backstop.get().filter(|b| now < *b) else {
+        let Some(wall_left) = self
+            .backstop
+            .get()
+            .checked_sub(self.wall_charged(now))
+            .filter(|l| !l.is_zero())
+        else {
             return false;
         };
         self.seq.set(self.seq.get().wrapping_add(1));
         self.fallback.set(None);
-        let at = Some(now.checked_add(left).map_or(backstop, |a| a.min(backstop)));
+        let at = Some(now.checked_add(left.min(wall_left)).unwrap_or(now));
         self.deadline.set(at);
         self.arm(at);
         true
@@ -318,12 +389,14 @@ impl Budget {
                 .get()
                 .saturating_mul(u32::try_from(f).unwrap_or(u32::MAX)),
             None => match self.cpu_used() {
-                // CPU time left, never more than the wall time to the backstop.
+                // CPU time left, never more than the wall time the backstop has left.
                 Some(used) => {
                     let cpu_left = self.limit.get().saturating_sub(used);
-                    self.backstop.get().map_or(cpu_left, |b| {
-                        cpu_left.min(b.saturating_duration_since(Instant::now()))
-                    })
+                    let wall_left = self
+                        .backstop
+                        .get()
+                        .saturating_sub(self.wall_charged(Instant::now()));
+                    cpu_left.min(wall_left)
                 }
                 None => self.deadline.get().map_or(Duration::ZERO, |d| {
                     d.saturating_duration_since(Instant::now())
@@ -1278,11 +1351,42 @@ pub(crate) fn task_id(id: u64) -> TaskId {
 mod budget_tests {
     use super::*;
 
+    thread_local! {
+        /// Run-queue wait [`run_queue_wait`] adds to the kernel's figure on this test thread (`None`: the kernel's
+        /// figure alone).
+        static EXTRA_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// The run-queue wait this test thread pretends to have had on top of the kernel's figure.
+    pub(super) fn extra_run_queue_wait() -> Option<Duration> {
+        EXTRA_WAIT.with(Cell::get)
+    }
+
+    /// Pretend the thread also waited `w` for a CPU (a sleep standing in for a starved thread, which a test cannot
+    /// produce reliably); real waits are still added, so the scenario holds on a loaded host too.
+    fn set_extra_wait(w: Option<Duration>) {
+        EXTRA_WAIT.with(|c| c.set(w));
+    }
+
     fn limits(deadline: Duration) -> EntryLimits {
         EntryLimits {
             deadline,
             fuel: None,
         }
+    }
+
+    /// Busy until `b` kills; returns the CPU time used then.
+    fn burn_until_killed(b: &Budget) -> Duration {
+        let t = Instant::now();
+        let mut x = 0u64;
+        while !b.check() {
+            x = std::hint::black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "a busy entry was never killed"
+            );
+        }
+        b.cpu_used().expect("Linux has a per-thread CPU clock")
     }
 
     /// Waits (off the CPU) until the watchdog has fired for the budget's current sequence.
@@ -1410,5 +1514,104 @@ mod budget_tests {
             "40 ms asleep were charged as CPU: {used:?}"
         );
         b.end();
+    }
+
+    /// Regression (C2-budgets, wave 8): time the entry's thread spent **waiting in the run queue** for a CPU (a loaded
+    /// host) is not charged to the wall-clock backstop. An entry that waited past the backstop with almost all of its
+    /// CPU time left is not killed by it (the deadline re-arms, `remaining` still has the CPU time), and is still
+    /// killed once it has used its CPU time. Before the fix the backstop counted every moment since the entry began,
+    /// so this entry was killed at its first interrupt after the wait.
+    #[test]
+    fn an_entry_waiting_for_a_cpu_past_the_backstop_is_not_killed_until_it_used_its_cpu_time() {
+        let deadline = Duration::from_millis(4);
+        let backstop = deadline * WALL_BACKSTOP_FACTOR;
+        set_extra_wait(Some(Duration::ZERO));
+        let b = Budget::default();
+        let start = Instant::now();
+        b.begin(limits(deadline), Duration::from_nanos(100), None);
+        // Off the CPU well past the backstop, all of it waiting for a CPU.
+        std::thread::sleep(backstop + Duration::from_millis(16));
+        set_extra_wait(Some(start.elapsed()));
+        wait_for_expiry(&b);
+        assert!(
+            !b.check(),
+            "killed by the backstop after {:?} spent waiting for a CPU (cpu used {:?})",
+            start.elapsed(),
+            b.cpu_used()
+        );
+        assert!(
+            b.remaining() > deadline / 2,
+            "the wait was charged: remaining {:?}",
+            b.remaining()
+        );
+        let used = burn_until_killed(&b);
+        set_extra_wait(None);
+        assert!(
+            used >= deadline,
+            "killed before using its CPU time: {used:?}"
+        );
+        b.end();
+    }
+
+    /// Blocked time still counts (W6secu-14 is kept): an entry off the CPU of which only half was run-queue wait is
+    /// killed by the backstop once the other half reaches it, with its CPU time still unused.
+    #[test]
+    fn only_the_run_queue_wait_is_left_out_of_the_backstop() {
+        let deadline = Duration::from_millis(4);
+        let backstop = deadline * WALL_BACKSTOP_FACTOR;
+        set_extra_wait(Some(Duration::ZERO));
+        let b = Budget::default();
+        let start = Instant::now();
+        b.begin(limits(deadline), Duration::from_nanos(100), None);
+        loop {
+            std::thread::sleep(Duration::from_millis(2));
+            // Half of the time off the CPU was spent waiting for one, half blocked.
+            set_extra_wait(Some(start.elapsed() / 2));
+            if b.check() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "never killed (cpu used {:?})",
+                b.cpu_used()
+            );
+        }
+        let wall = start.elapsed();
+        let used = b.cpu_used().expect("Linux has a per-thread CPU clock");
+        set_extra_wait(None);
+        assert!(
+            wall >= backstop * 2,
+            "killed after {wall:?}: the run-queue half was charged to the {backstop:?} backstop"
+        );
+        assert!(
+            used < deadline,
+            "killed by its CPU time ({used:?}), not by the backstop: the test proves nothing"
+        );
+        assert!(b.check(), "once killed, every later check fails again");
+        b.end();
+    }
+
+    /// The kernel's run-queue clock is read on Linux, never goes back, and does not count a sleep: what the thread
+    /// waited for a CPU fits in the wall time it was not asleep.
+    #[test]
+    fn the_run_queue_wait_is_read_from_the_kernel_and_excludes_sleep() {
+        let t = Instant::now();
+        let Some(w0) = run_queue_wait() else {
+            assert!(
+                std::fs::metadata("/proc/thread-self/schedstat").is_err(),
+                "schedstat exists but could not be read"
+            );
+            return;
+        };
+        let nap = Duration::from_millis(30);
+        std::thread::sleep(nap);
+        let w1 = run_queue_wait().expect("readable a moment ago");
+        let wall = t.elapsed();
+        assert!(w1 >= w0, "the run-queue wait went back: {w0:?} -> {w1:?}");
+        let waited = w1.saturating_sub(w0);
+        assert!(
+            waited + nap <= wall + Duration::from_millis(1),
+            "a {nap:?} sleep was counted as run-queue wait: waited {waited:?} in {wall:?}"
+        );
     }
 }

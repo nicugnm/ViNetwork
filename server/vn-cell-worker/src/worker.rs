@@ -308,10 +308,11 @@ impl CellWorker {
             .map(Cell::id)
     }
 
-    /// Answers the cell manager's `AuthorityQuery{e}` (ADR-0003 §D7 forwarding chain): `Holder{epoch}` from the
-    /// Cell holding it ACTIVE (`HolderVia{epoch, link}` when it arrived by an Offer), `Offering{k, Y, sig}` from a Cell that offered it to Y and has no Accept yet (the
-    /// target may already hold it at *k* + 1: T4code-9), else `Moved{k+1, Y, sig}` from a forwarding or accepted
-    /// outgoing RTJ entry, with the answering Cell's fencing token. `None`: no Cell here knows it.
+    /// Answers the cell manager's `AuthorityQuery{e}` (ADR-0003 §D7 forwarding chain; rev 4.2 §3.4, H6-4):
+    /// `Holder{k, proof}` from the Cell holding it (ACTIVE, or ARRIVING with its uncommitted Offer as the proof),
+    /// `Offering{k, offer, proof}` from a Cell that offered it and has no Accept yet (the target may already hold it at
+    /// *k* + 1: T4code-9), else `Moved{link}` (the committed link) from a forwarding or accepted outgoing RTJ entry,
+    /// with the answering Cell's fencing token. `None`: no Cell here knows it.
     pub fn answer_query(
         &self,
         entity: EntityId,
@@ -323,33 +324,19 @@ impl CellWorker {
             .filter(|c| c.phase() == CellPhase::Active)
         {
             if let Some(h) = c.entities().get(&entity) {
+                // H6-4 (ADR-0003 rev 4.2 §3.4): every holder answer carries the proof of its epoch (`Fresh`, the committed
+                // link it arrived by, a Resolve). An ARRIVING entity answers with its uncommitted Offer as the proof (rev
+                // 4.2 §3.2 item 1): the cell manager counts it only with that Offer's Commit.
                 let answer = match &h.state {
                     crate::cell::EntityState::Offering(of) => AnswerKind::Offering {
                         epoch: h.record.authority_epoch,
-                        to: of.offer.header.target.cell,
-                        link: of.offer,
+                        offer: of.offer,
+                        proof: h.inbound,
                     },
-                    // An ARRIVING entity answers like a holder, with its (uncommitted) Offer as the evidence (rev 4.2
-                    // §3.2 item 1; the walk's proof rules are step 4).
                     crate::cell::EntityState::Active | crate::cell::EntityState::Arriving(_) => {
-                        // The evidence it arrived by, so a chain broken at a fenced Cell can still be corroborated: the
-                        // inbound Offer itself, or for a committed proof (which keeps no Offer signature) the
-                        // lineage's last element, which is that Offer.
-                        let via = match h.inbound {
-                            vn_repl::InboundLink::Offer(link) => Some(link),
-                            vn_repl::InboundLink::Committed(_) => {
-                                h.lineage.last().copied().filter(|o| h.inbound.names(o))
-                            }
-                            _ => None,
-                        };
-                        match via {
-                            Some(link) => AnswerKind::HolderVia {
-                                epoch: h.record.authority_epoch,
-                                link,
-                            },
-                            None => AnswerKind::Holder {
-                                epoch: h.record.authority_epoch,
-                            },
+                        AnswerKind::Holder {
+                            epoch: h.record.authority_epoch,
+                            proof: h.inbound,
                         }
                     }
                 };
@@ -358,35 +345,21 @@ impl CellWorker {
         }
         for c in self.cells.values() {
             let rtj = c.rtj();
-            // The Commit rides along (from the outgoing entry of that Offer) so the cell manager can relay it.
-            let commit_of = |o: &vn_repl::SignedOffer| {
+            // `Moved` is the full committed link (rev 4.2 §2.2): the forwarding entry's, else the accepted outgoing
+            // entry's. An Offer this Cell never committed is no evidence that the entity left (no answer from here).
+            let link = rtj.forward(entity).and_then(|f| f.link()).or_else(|| {
                 rtj.outgoing(entity)
-                    .filter(|x| x.offer == *o)
-                    .and_then(|x| x.commit)
-            };
-            if let Some(f) = rtj.forward(entity) {
-                return Some((
-                    c.token(),
-                    AnswerKind::Moved {
-                        epoch: f.epoch,
-                        to: f.target,
-                        link: f.offer,
-                        commit: commit_of(&f.offer),
-                    },
-                ));
-            }
-            if let Some(o) = rtj.outgoing(entity).filter(|o| o.accepted.is_some())
-                && let Ok(next) = o.offer.header.epoch.pair_successor()
-            {
-                return Some((
-                    c.token(),
-                    AnswerKind::Moved {
-                        epoch: next,
-                        to: o.offer.header.target.cell,
-                        link: o.offer,
-                        commit: o.commit,
-                    },
-                ));
+                    .filter(|o| o.accepted.is_some())
+                    .and_then(|o| {
+                        o.commit.map(|commit| vn_repl::CommittedLink {
+                            header: o.offer.header,
+                            signer: o.offer.signer,
+                            commit,
+                        })
+                    })
+            });
+            if let Some(link) = link {
+                return Some((c.token(), AnswerKind::Moved { link }));
             }
         }
         None

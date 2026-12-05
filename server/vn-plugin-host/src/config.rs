@@ -49,6 +49,10 @@ pub struct Manifest {
     pub data_dir: bool,
     /// It reads `secrets/plugins/<id>/`.
     pub secrets: bool,
+    /// It maps executable memory after start (a JIT, libffi closures, a late `dlopen`; ADR-0013 §D3): its worker is
+    /// never sealed and hosts no plugin without this flag. Takes effect only with the operator's approval of the
+    /// manifest (the approved world config is that approval); `execve` stays denied either way.
+    pub exec_memory: bool,
 }
 
 impl Manifest {
@@ -92,6 +96,8 @@ pub enum ConfigError {
     BadGrant(String),
     /// Process-isolated plugins but no worker spawner.
     NoSpawner,
+    /// A worker group mixes `exec_memory` plugins with plugins that do not declare it (ADR-0013 §D3).
+    ExecMemoryShared(String),
 }
 
 impl core::fmt::Display for ConfigError {
@@ -113,6 +119,11 @@ impl core::fmt::Display for ConfigError {
             ),
             ConfigError::BadGrant(g) => write!(f, "bad grant `{g}`"),
             ConfigError::NoSpawner => f.write_str("process-isolated plugins need a worker spawner"),
+            ConfigError::ExecMemoryShared(g) => write!(
+                f,
+                "worker group `{g}` mixes exec_memory plugins with plugins that do not declare it: an exec_memory \
+                 plugin's worker is never sealed, so it gets a group of its own (ADR-0013 §D3)"
+            ),
         }
     }
 }

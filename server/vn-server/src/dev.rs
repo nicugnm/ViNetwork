@@ -597,7 +597,7 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
             world_dir: cfg.world_dir.clone(),
             section: cfg.plugins.clone(),
             attestation_root: root_pub,
-            hub: Some(hub.clone()),
+            grants: crate::plugins::Grantor::Hub(hub.clone()),
             spawner: crate::plugins::dev_spawner().map_err(|e| anyhow::anyhow!(e))?,
             authority: Some(crate::fence::bus_client(nb.bus.clone(), cm_node)),
         };

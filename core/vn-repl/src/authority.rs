@@ -586,7 +586,39 @@ impl<'de> Decode<'de> for AuthorityChanged {
     }
 }
 
-/// `AuthorityFetch{entity, anchor}` from a receiver to the cell manager (A3 gap rule).
+/// The claim that caused a receiver's gap (ADR-0003 rev 4.2 §3.5, H6-5): the announcing holder's token, the epoch it
+/// claimed and the link it presented. The cell manager uses a verified committed link in it to refute a stale
+/// `Holder` answer of that link's source, and a verified Resolve to refute a holder below it; an unverified claim is
+/// ignored (it is never evidence for the claimant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AuthorityClaim {
+    /// The claimant (the announcing sender's token).
+    pub holder: CellLeaseToken,
+    /// The epoch it claimed.
+    pub epoch: AuthorityEpoch,
+    /// The link it presented.
+    pub link: AuthorityLink,
+}
+
+impl Encode for AuthorityClaim {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.holder.encode(w)?;
+        self.epoch.encode(w)?;
+        self.link.encode(w)
+    }
+}
+impl<'de> Decode<'de> for AuthorityClaim {
+    fn decode(r: &mut Reader<'de>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            holder: CellLeaseToken::decode(r)?,
+            epoch: AuthorityEpoch::decode(r)?,
+            link: AuthorityLink::decode(r)?,
+        })
+    }
+}
+
+/// `AuthorityFetch{entity, anchor, claim}` from a receiver to the cell manager (A3 gap rule; the claim since ADR-0003
+/// rev 4.2 §3.5, schema 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AuthorityFetch {
     /// The entity.
@@ -595,6 +627,8 @@ pub struct AuthorityFetch {
     pub anchor: Option<(AuthorityEpoch, CellId)>,
     /// Request id echoed by the record.
     pub request: FetchId,
+    /// The claim that caused the gap, when it carried a link (H6-5).
+    pub claim: Option<AuthorityClaim>,
 }
 
 impl Encode for AuthorityFetch {
@@ -608,7 +642,8 @@ impl Encode for AuthorityFetch {
                 c.encode(w)?;
             }
         }
-        self.request.encode(w)
+        self.request.encode(w)?;
+        self.claim.encode(w)
     }
 }
 impl<'de> Decode<'de> for AuthorityFetch {
@@ -623,6 +658,7 @@ impl<'de> Decode<'de> for AuthorityFetch {
             entity,
             anchor,
             request: FetchId::decode(r)?,
+            claim: Option::<AuthorityClaim>::decode(r)?,
         })
     }
 }
@@ -768,8 +804,21 @@ pub trait AuthorityContext {
     /// Verifies the Offer signature against the certificate key of `offer.signer`, which must be the node that held
     /// `offer.header.source` at that lease epoch.
     fn verify_offer(&self, offer: &SignedOffer) -> bool;
-    /// True if `decision` is in the cm's signed decision stream and moves `entity` to `holder`.
-    fn verify_decision(&self, decision: DecisionId, entity: EntityId, holder: CellId) -> bool;
+    /// Superseded by [`Self::decision_binds`] (ADR-0003 rev 4.2 §3.3, H6-3: a decision bound to (entity, holder) only
+    /// can be replayed for another transfer). Never consulted by [`AuthorityView`]; kept with a failing default so
+    /// existing implementations (fuzz harnesses) still compile until they move to `decision_binds`.
+    fn verify_decision(&self, decision: DecisionId, entity: EntityId, holder: CellId) -> bool {
+        let _ = (decision, entity, holder);
+        false
+    }
+    /// H6-3: true only if the cell manager's decision record `decision` (signed decision stream) binds exactly
+    /// `header.entity`, `header.epoch`, `header.source` (cell and lease) and `header.target.cell`. A transfer under a
+    /// decision is a committed link whose header carries the id; a decision id alone is never a link. Fails closed by
+    /// default (M1 has no decision stream).
+    fn decision_binds(&self, decision: DecisionId, header: &OfferHeader) -> bool {
+        let _ = (decision, header);
+        false
+    }
     /// Verifies a cell-manager signature.
     fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool;
     /// Verifies a Commit (H6-2): `link.signer` held `link.header.source` at that lease epoch and the Commit signature
@@ -909,7 +958,10 @@ struct PendingFetch {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Claim {
     epoch: AuthorityEpoch,
-    holder: CellId,
+    /// The claimant's token (the sender of the message that caused the gap).
+    holder: CellLeaseToken,
+    /// The link it presented, sent with the fetch (H6-5).
+    link: Option<AuthorityLink>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1105,6 +1157,8 @@ impl AuthorityView {
         }
     }
 
+    // The verdict may carry a fetch with its H6-5 claim (≈200 B); this is the refusal path, not the hot path.
+    #[allow(clippy::result_large_err)]
     fn lease_check(
         &self,
         ctx: &impl AuthorityContext,
@@ -1195,6 +1249,14 @@ impl AuthorityView {
         let request = FetchId(self.next_fetch);
         self.next_fetch = self.next_fetch.saturating_add(1);
         let anchor = entry.last.map(|l| (l.epoch, l.holder.cell));
+        // H6-5: the claim that caused the gap travels with the fetch (the cm refutes a stale holder with it).
+        let claim = entry.claim.and_then(|c| {
+            c.link.map(|link| AuthorityClaim {
+                holder: c.holder,
+                epoch: c.epoch,
+                link,
+            })
+        });
         if let Some(e) = self.entries.get_mut(&entity) {
             e.fetch = Some(PendingFetch { request, sent: now });
         }
@@ -1202,6 +1264,7 @@ impl AuthorityView {
             entity,
             anchor,
             request,
+            claim,
         })
     }
 
@@ -1262,7 +1325,8 @@ impl AuthorityView {
         }
         let claim = Claim {
             epoch: msg.epoch,
-            holder: sender.cell,
+            holder: sender,
+            link: Some(msg.link),
         };
         let last = match self.entries.get(&msg.entity) {
             Some(e) if !e.unknown => match e.last {
@@ -1346,7 +1410,7 @@ impl AuthorityView {
         let continuous = match hd.decision {
             None => true,
             Some(d) => {
-                if !ctx.verify_decision(d, msg.entity, sender.cell) {
+                if !ctx.decision_binds(d, hd) {
                     return self.violation(
                         ReplEventKind::PairViolation,
                         "A3.decision",
@@ -1413,10 +1477,14 @@ impl AuthorityView {
         let b = &res.body;
         let entry = self.entries.get(&msg.entity).copied();
         let last = entry.and_then(|e| e.last);
+        // QA7 product failure 1 (wave 8): whether the decision was seen is **not** part of genuineness. The winner
+        // restates its Resolve in every announcement for as long as it is its proof (a Ghost to a new receiver lease,
+        // a keyframe, and the first Ghosts of the next lease after a planned migration), so an applied decision
+        // presented again by its winner's continuity is a restatement or stale, never a failed Resolve; the decision
+        // memory only keeps it from being applied twice (below).
         let genuine = b.entity == msg.entity
             && serves(ctx, b.winner, sender)
             && b.epoch == msg.epoch
-            && !self.decisions.contains(&b.decision)
             && ctx.verify_cm(&b.digest(), &res.signature);
         if !genuine {
             return self.violation(
@@ -1445,7 +1513,8 @@ impl AuthorityView {
                     msg.entity,
                     Some(Claim {
                         epoch: msg.epoch,
-                        holder: sender.cell,
+                        holder: sender,
+                        link: Some(AuthorityLink::Resolve(*res)),
                     }),
                     now,
                 );
@@ -1460,6 +1529,19 @@ impl AuthorityView {
                 msg.position,
                 l.speed,
                 msg.tick,
+                now,
+            );
+        }
+        if self.decisions.contains(&b.decision) {
+            // An applied decision above what the view holds now (it forgot the entity: a despawn, an unsubscription):
+            // replay protection — never applied twice. The cell manager decides; no event (the Resolve is genuine).
+            return self.gap(
+                msg.entity,
+                Some(Claim {
+                    epoch: msg.epoch,
+                    holder: sender,
+                    link: Some(AuthorityLink::Resolve(*res)),
+                }),
                 now,
             );
         }
@@ -1683,7 +1765,8 @@ impl AuthorityView {
             };
         }
         let event = entry.claim.and_then(|c| {
-            let refuted = c.epoch > b.epoch || (c.epoch == b.epoch && c.holder != b.holder.cell);
+            let refuted =
+                c.epoch > b.epoch || (c.epoch == b.epoch && c.holder.cell != b.holder.cell);
             refuted.then_some(ReplEvent {
                 kind: ReplEventKind::PairViolation,
                 entity: b.entity,
@@ -1712,6 +1795,8 @@ impl AuthorityView {
     }
 
     /// Target-side pair check of an Offer (A3: Offers count only from the current authority in the verified view).
+    // A refusal may carry a fetch with its H6-5 claim (≈200 B); returned only when the Offer is refused.
+    #[allow(clippy::result_large_err)]
     pub fn check_offer(
         &mut self,
         ctx: &impl AuthorityContext,

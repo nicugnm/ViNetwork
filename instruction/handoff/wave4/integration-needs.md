@@ -379,3 +379,66 @@ the review/CI follow-ups take their tasks from here. Status: open unless marked.
   `n1_2_cm_restart_with_open_decision` (cm-restart harness), `n1_2_world_crash_with_open_decision`,
   `n1_3_chain_lost_commit_two_crashes`, mutation-checked test for an already-sent Activate staying with its run.
 - qa-engineer: §9.8 chaos items on the real bus.
+
+## Added from CA-rulings (wave 8, chief-architect, 2026-12-03; `handoff/wave8/CA-rulings.md`)
+
+- Ruled: every chief-architect item of the wave-7 sections above (N3, G2, G3/G4, F2, A5). Records: ADR-0013 (new,
+  Accepted), ADR-0003 revision 4.4, ADR-0004 revision 4.4, ADR-0011 rev 2.1, ADR-0012 Accepted, ADR-0007 status,
+  contracts revision 4.5, Q-039/Q-047 updates; arch-lint `pending_contracts` emptied.
+- server-engineer (authority, A6 or next): `grant(.., Recover)` refuses without the store's `Fence` ack for the
+  previous lease; store `Fence{cell, L}` also refuses later writes at ≤ L; worker drops a hosted Cell when its map
+  mirror shows the lease ended (and a mirror gap > 4 s counts as no heartbeat answer); cm re-grants a live-holder
+  fence ≥6 s after its commit. Each with a fail-first test.
+- server-engineer (plugins): ADR-0013 "Remaining for implementers" 1-5 (seal frames, filter, self-test, grouping,
+  `PluginGrants`, no `resources/` for the `plugins` child).
+- server-engineer (services/receipts): move `UnknownGateway` out of `ReceiptError::is_forgery` (contracts P6 failure
+  classes, rev 4.5) with a test (an honest receipt under a key the verifier's set lacks raises no security event);
+  `[connection] hook = "plugin:<id>"` refused at config resolve until the plugin hook is wired (M3); `first_join`
+  stays log-only until it comes from durable state; auth snapshot rewrite bandwidth capped (Q-047).
+- server-engineer (config): `[resources.limits.<r>]` instead of `[resources.<r>]`, `[resources]` refuses unknown keys
+  (ADR-0004 revision 4.4); tooling/scripting: templates and docs.
+- network-architect: run `handoff/wave8/CA-tla-watch-brief.md`; confirm the A4/A5 net.md rows (ratified); ADR-0012
+  delta 11 for ADR-0002 §D5/§D9 and net.md; review ADR-0007 §D1, §D11-§D13, deltas 14-15 (its only acceptance
+  blocker); `LaneMsg::TokenKeys` and the idem lane stay interim until their bus types (before multi-host).
+- security-engineer: review of ADR-0011 rev 2 deltas (its only acceptance blocker); catalogue `plugin.seal_failed`,
+  `plugin.unsealed`, `voice.limit_changed` (audit); threat-model F-4 skew 5 s → 2 s (ADR-0012 δ9); review the
+  ADR-0013 code when it lands.
+
+## Added from S2-security (wave 8)
+
+- chief-architect: accept ADR-0011 applying C1–C5 (client-side frame filter before libopus; no auto spurt roll-over in
+  latch mode; telemetry export rules a–f; no real frame bytes in shadow-decoder reports; rate-limit set-spurt-limit);
+  Q-033 note; W8secu-1 as an ADR-0013 revision.
+- human (DPA owner): legal classification of the opt-in aggregate voice telemetry (S2: personal data unless exported
+  under rules a–f).
+- network-architect: auth-signed session binding in the receipt envelope so `https:` verifiers can check the bound
+  gateway (RES-4).
+- server-engineer: W8secu-3 (vn-ca CSRs accept small-order Ed25519 keys, service.rs:143), W8secu-4 (plugin-host
+  load-refusal type chosen by a substring of plugin-controlled text, host.rs:452), W8secu-5 (5 of 6 edge net.* events
+  logged with rule "unspecified", edge/mod.rs:252); derive `receives_keyset` from the bus rule; design the store copy
+  of audit families.
+- tooling-engineer: W8secu-2 (seclog emit queue drops audit/high records without naming their types, writer.rs:325).
+- Routed to S3 now: W8secu-1, plugin.unsealed action none, seal_failed per plugin. ADR-0013 T4 code review after S3.
+
+## Added from C2-budgets (wave 8)
+
+- DONE: script_budgets fixed (test sizing; 0/671 vs 21/671), backstop excludes run-queue wait (schedstat, Linux).
+- server-engineer + security-engineer: Landlock closes /proc in all children, so script children keep the wave-7
+  backstop; pre-open each executor thread's `/proc/thread-self/schedstat` before `restrict_self` (export from
+  runtime-luau lib.rs) and keep `pread64` in the script-child seccomp allow-list.
+- scripting-engineer (real bug): repeating timer wakes of a throttled resource pile up uncapped in `Executor.deferred`
+  and are re-deferred every tick (43,776 re-deferrals for 229 entries in 120 frames) — cap/coalesce.
+- runtime-architect: a future production overrun hook must check thread CPU before acting (wall time since arm).
+- chief-architect: Windows per-thread CPU clock (new open question above); ADR-0004 §h note on the backstop.
+- orchestrator: re-run `run-all.sh --quick` once wave-8 edits build.
+
+## Added from A6-authority (wave 8)
+
+- chief-architect: confirm in contracts A3 that a Resolve already applied, restated by its winner's continuity, is a
+  restatement (no event, never applied twice); and that the walk certifies no holder whose proof died with a fenced
+  lease (waits for the sweep's Resolve), incl. in corroboration.
+- network-architect: confirm AuthorityAnswer schema 3 (interim v2 retired), AuthorityFetch v2 `claim` (cap 256), seeding
+  refuting evidence from the cm equivocation index as H6-5's "once seen".
+- security-engineer: fz07 → `decision_binds`; fz27 stop generating `InboundLink::Decision`; review the on_resolve
+  event-semantics change and the walk blaming the answering node.
+- qa-engineer: m1_rebalance_after_recovery now runs in the gate's nextest step (~17 s per transport).

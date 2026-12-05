@@ -4,6 +4,8 @@
   T4 sign-off, which needs `spec/threat-model.md` v0 (contracts §5.19).
 - Revision 4.2 (2026-12-01): §D9 follows the authority ruling in ADR-0003 "Revision 4.2" (frame header, receiver
   table, link definition, fetch claim); accepted by chief-architect with that ruling.
+- Revision 4.3 (2026-12-03, network-architect): ADR-0012 delta 11 — §D5 TIMESYNC `resync` flag, §D9 heartbeat v2 and
+  `TimeProbe` (changelog at the end).
 - Review r4 2026-11-29: **converged** — accept with minor edits / milestone gates after the r4.1 paragraph fixes; see
   `reviews/2026-11-29-review-r4.md`. Revision 4.1 applies them (changelog at the end).
 - Reviews: r1 `reviews/2026-11-28-review-0001-0006.md`, r2 `reviews/2026-11-28-review-r2.md`, r3
@@ -269,7 +271,7 @@
 | 0x04 PROXY | S→C | `n u8`, then `slot 9b, gen 3b, x 16b, y 16b, z 12b, kind 4b, heading 7b` | far tier |
 | 0x05 OWNER | C→S | `n u8`, then `slot 9b, gen 3b, ownership_epoch u16, owner_seq u16, record` | velocity checked vs server-derived (V8) |
 | 0x06 INPUT | C→S | `aim 2×12b, camera fwd 2×10b, buttons u16` | camera ≤5 Hz |
-| 0x07 TIMESYNC | both | `client_time u32 µs, server_tick u32, tick_phase u16`; S→C `path_token u32`; C→S `interp_delay u8 (2 ms), echo u32` | S→C ≥2/s; interp_delay 66-200 ms, ≤1 change per 5 s |
+| 0x07 TIMESYNC | both | `client_time u32 µs, server_tick u32, tick_phase u16`; S→C `path_token u32, flags u8` ⟨rev 4.3⟩; C→S `interp_delay u8 (2 ms), echo u32` | S→C ≥2/s; interp_delay 66-200 ms, ≤1 change per 5 s; ⟨rev 4.3, ADR-0012 §D6, M3⟩ `flags` b0 `resync`: the gateway rebased its timeline, the client flushes interpolation and its clock filter and drops pre-rebase delta baselines; set until echoed (`spec/net.md` VNP) |
 | 0x08 BUDGET | both | S→C `down_Bps u16 (×16), up_hz u8`; C→S capacity hint (reported K) | K only clamped to the adapter class (L2) |
 | 0x09 PATH | both | `kind u8, rebind_id u64, value u64` | candidates only |
 | 0x80-0xFF | both | optional extensions | unknown optional skipped; unknown <0x80 → disconnect |
@@ -343,7 +345,7 @@ builds below the TUF-signed floor (ADR-0001 §5) with `DENIED{update_required}`.
 | AuthorityRecord (fetch answer), AuthorityQuery | cell-manager only, signed | record answers this receiver's fetch; holder lease_epoch current; Cells answer AuthorityQuery only from `cm`, ⟨rev 4.2⟩ with the proof of the epoch they state |
 | Spawn or Ghost of an unseen entity | cell-worker | id from a block granted to the sender's node within its issue window + 2 s (§2.5); position inside the sender's bounds |
 | Resolve | cell-manager, signed | entity matches; winner = sender; winner lease_epoch = sender's current; epoch > last_known; decision id unseen |
-| Leases, heartbeat acks, partition map, layer table, PlaceDecision, fence, fenced-lease records, certificate deny-list | cell-manager | role certificate; monotonic version |
+| Leases, heartbeat acks, ⟨rev 4.3⟩ time-probe answers, partition map, layer table, PlaceDecision, fence, fenced-lease records, certificate deny-list | cell-manager | role certificate; monotonic version; ⟨rev 4.3⟩ a heartbeat or probe answer moves the receiver's clock only through the ADR-0012 §D3/§D6 filter, never by adopting its `tick` |
 | SessionBind results, Evict, session records, receipt key set | auth | role certificate |
 | Resource service and plugin calls | per method ACL | asserted context bound to assignment (TD5); receipts verified where required (P6) |
 | Link frames, passthrough streams | relay | pair key; listener of the gateway's group, or a web relay of `front` |
@@ -374,6 +376,13 @@ builds below the TUF-signed floor (ADR-0001 §5) with `DENIED{update_required}`.
   relays have none. One heartbeat per node per second renews all its leases (≈200 nodes at 50k, ADR-0003 §D3);
   renewals never hit the log. ConsensusLog: openraft from M1, one voter in a cluster of one, `add_learner` →
   `change_membership`, `transfer_leader`; storage ADR-0008.
+- ⟨rev 4.3, ADR-0012 delta 11⟩ **Cluster time on the heartbeat.** `HeartbeatAck` v2 carries the reference's world
+  times at receipt and answer and the committed **horizon** (built); `NodeHeartbeat` v2 adds the node's raw monotonic
+  time, the receipt time of the previous ack and its `sync` state (M3); new `TimeProbe`/`TimeProbeAck` (M3) serve
+  qualification bursts and renew nothing (≤16/s per node, ≤2,000/s at the reference [INVENTED]). Four timestamps give
+  the offset with error ≤ δ/2; no process adopts a peer's tick, and nothing ticks at or beyond the horizon (ADR-0012
+  §D5-§D6). Senders: every role but relays, which have no cluster clock. Layouts and rollout order (cm first):
+  `spec/net.md` "Bus control plane".
 - Bus and control-plane decoders are fuzzed like VNP. **Assets:** content-addressed, signed manifests over HTTPS via
   `front` or any static host. **Voice** (own ADR): voice-scoped tokens through relays, SFUs never public, V6.
 
@@ -478,3 +487,11 @@ Edits by chief-architect with the ruling on the TLA+ findings (ADR-0003 "Revisio
 | H6-4, H6-5 bare or stale `Holder` certified | `AuthorityQuery` answers carry proofs; `AuthorityFetch` carries the claim |
 | H6-11 signatures of a fenced lease | dead-link rule in the link definition and the gap list |
 | Version | changed bus types at schema version 2 without a version-1 reader (clean break before the first release); VNP `protocol_id` unchanged |
+
+## Revision 4.3 — 2026-12-03
+ADR-0012 (cluster time, Accepted) delta 11, applied by network-architect. No other section changed.
+
+| Item | Change |
+|---|---|
+| §D5 TIMESYNC | S→C body gains `flags u8` (b0 `resync`, M3): a gateway that rebased its timeline (ADR-0012 §D6) tells its clients to flush interpolation and drop pre-rebase delta baselines; 14 → 15 B; VNP v1 draft change logged in `spec/net.md` |
+| §D9 control plane | heartbeat v2 fields (`HeartbeatAck` built, `NodeHeartbeat` M3) and `TimeProbe`/`TimeProbeAck` (0x2017/0x2018, M3); receiver-table row: time-probe answers from the cell manager only, applied through the ADR-0012 filter |

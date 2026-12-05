@@ -298,7 +298,10 @@ or a readable file with keys, the CA or the framework store. Servers and `vn-cli
       `connect`, `accept`/`accept4`; `kill`, `tkill`, `tgkill` and `pidfd_send_signal` only with the child's own pid;
       `ioctl` only for an allow-listed set of request numbers, never `TIOCSTI` or `TIOCLINUX` [CONFIRMED V36]; `prctl`
       only for listed options. A plugin host with `net.direct` may create TCP sockets and connect, with ports bounded
-      by Landlock TCP rules where ABI ≥ 4 (destination hosts are not enforced in-process: RES-8).
+      by Landlock TCP rules where ABI ≥ 4 (destination hosts are not enforced in-process: RES-8). ⟨2026-12-03,
+      ADR-0013⟩ A plugin worker may map executable memory only until its last load: then a second filter (TSYNC)
+      forbids `PROT_EXEC` mappings for its life, checked by a seal self-test, unless an approved plugin declares
+      `exec_memory`; the `plugins` child reads no file under `resources/` (the supervisor sends it the grants).
     - edge children: sockets of their listener families; no exec, ptrace, unshare, setns, mount, bpf or keyctl.
     - core children: no exec, ptrace, unshare, setns, mount or bpf.
   - *Limits:* each child gets its own cgroup v2 leaf (`memory.max`, `pids.max`) when the hierarchy is delegated, rlimits
@@ -577,6 +580,12 @@ Found while revising: `ca` is an M1 child (M1 children need certificates); scrip
 bus links dialled by the supervisor; the `egress` child; `net.direct` for database drivers; the parent-death signal
 follows the spawning thread and is cleared on uid change [CONFIRMED V38]. The per-finding table (r3 ids) was removed
 in revision 4.1 for length; the r4 reviews' "Earlier findings: status" tables record each outcome.
+
+## Pointer — 2026-12-03 (ADR-0013)
+
+I5 seccomp for plugin workers and the `plugins` child's read set are amended by ADR-0013 (Accepted): seal after the
+last load, `exec_memory` opt-out, grants pushed by the supervisor instead of reading `resources/`. No other I5 text
+changes.
 
 ## Revision 4.1 — 2026-11-29
 

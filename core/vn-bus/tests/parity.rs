@@ -208,6 +208,7 @@ async fn scenario(mode: Mode) -> Vec<String> {
         entity: EntityId::new(42).unwrap(),
         anchor: None,
         request: vn_bus::msg::FetchId(1),
+        claim: None,
     };
     let (nohandler, ()) = tokio::join!(
         a_cm.request(&fetch, SendMeta::default(), Duration::from_secs(5)),

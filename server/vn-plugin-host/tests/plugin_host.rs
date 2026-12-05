@@ -713,3 +713,99 @@ fn the_acting_player_reaches_a_plugin_only_with_verified_evidence() {
     // No asserted player: none.
     assert_eq!(seen(None, Some(b"good")), (0, 0));
 }
+
+/// A host whose workers run with `env` (fault injections of the seal and the fixture).
+fn host_env(spec: PluginSpec, env: &[(&str, &str)]) -> PluginHost {
+    let mut sp = CommandSpawner::new(env!("CARGO_BIN_EXE_vn-plugin-worker"));
+    for (k, v) in env {
+        sp = sp.env(*k, *v);
+    }
+    PluginHost::builder(schema())
+        .spawner(Arc::new(sp))
+        .host_functions(Arc::new(Host))
+        .limits(fast_limits())
+        .grants(grants())
+        .plugin(spec)
+        .build()
+        .unwrap()
+}
+
+fn map_exec(h: &PluginHost) -> i32 {
+    from_bytes::<i32>(&call(h, "map-exec", vec![]).unwrap()).unwrap()
+}
+
+/// ADR-0013 test (a): once its worker is sealed, a plugin that asks for executable memory (what a JIT or injected
+/// code does) gets `EPERM`, and the worker lives on and keeps serving. Before the seal existed `mprotect` succeeded.
+#[test]
+fn a_sealed_worker_refuses_executable_memory_and_keeps_serving() {
+    let w = world();
+    let h = host_with(spec(&w), fast_limits());
+    assert_eq!(h.start(), vec![("probe".to_string(), PluginStatus::Ready)]);
+    let worker = pid(&h);
+    assert_eq!(map_exec(&h), libc::EPERM);
+    assert_eq!(echo(&h, "still here"), "still here");
+    assert_eq!(pid(&h), worker, "the worker was not restarted");
+    assert!(!info(&h).label.contains("exec"), "{}", info(&h).label);
+}
+
+/// ADR-0013 §D2: a worker whose seal self-test fails (here: the filter skipped by the test-only fault injection, so
+/// every probe succeeds) never serves a call; its plugins are refused. Before the seal the plugin was Ready.
+#[test]
+fn a_failed_seal_self_test_refuses_the_workers_plugins() {
+    let w = world();
+    let h = host_env(spec(&w), &[("VN_PLUGIN_SEAL_FAULT", "skip-filter")]);
+    let states = h.start();
+    match &states[0].1 {
+        PluginStatus::Refused(why) => {
+            assert!(why.contains("seal failed: mmap-exec"), "{why}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let e = call(&h, "echo", to_bytes(&"x".to_string()).unwrap()).unwrap_err();
+    assert!(matches!(e.failure, Failure::Refused(_)), "{e:?}");
+}
+
+/// W8secu-1 (S2-security, wave 8): an executable mapping made before the seal that could still change (here a
+/// read-write-execute page the plugin maps in its `init`) fails the seal: the plugin is refused. Before the map scan
+/// the seal passed and the plugin could rewrite that page for ever.
+#[test]
+fn an_executable_mapping_made_before_the_seal_fails_it() {
+    let w = world();
+    let h = host_env(spec(&w), &[("VN_PROBE_RWX_AT_INIT", "1")]);
+    let states = h.start();
+    match &states[0].1 {
+        PluginStatus::Refused(why) => assert!(why.contains("exec-mappings"), "{why}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // The same plugin without the page seals and serves.
+    let ok = host_env(spec(&w), &[]);
+    assert_eq!(ok.start(), vec![("probe".to_string(), PluginStatus::Ready)]);
+}
+
+/// ADR-0013 §D3 test (c): a plugin whose approved manifest declares `exec_memory` maps executable memory after start
+/// (its worker is not sealed, and `vn admin top` labels it "exec"), and an `exec_memory` plugin never shares a worker
+/// with a plugin that does not declare it.
+#[test]
+fn an_exec_memory_plugin_runs_unsealed_in_a_worker_of_its_own() {
+    let w = world();
+    let mut s = spec(&w);
+    s.manifest.exec_memory = true;
+    let h = host_with(s.clone(), fast_limits());
+    assert_eq!(h.start(), vec![("probe".to_string(), PluginStatus::Ready)]);
+    assert_eq!(map_exec(&h), 0, "an exec_memory worker maps executable memory");
+    assert!(info(&h).label.contains("exec"), "{}", info(&h).label);
+    let mut a = s;
+    a.group = Some("shared".into());
+    let mut b = spec(&w);
+    b.manifest.id = "probe-two".into();
+    b.group = Some("shared".into());
+    let err = PluginHost::builder(schema())
+        .spawner(Arc::new(CommandSpawner::new(env!(
+            "CARGO_BIN_EXE_vn-plugin-worker"
+        ))))
+        .plugin(a)
+        .plugin(b)
+        .build()
+        .unwrap_err();
+    assert_eq!(err, ConfigError::ExecMemoryShared("shared".into()));
+}

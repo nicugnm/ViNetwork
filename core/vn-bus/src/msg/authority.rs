@@ -18,6 +18,7 @@ use vn_types::{
 
 use super::common::{Signature, SignedOffer};
 use crate::authz::{CELL_MANAGER, CELL_WORKER};
+use vn_repl::{CommittedLink, InboundLink};
 use vn_types::{Role, RoleSet};
 
 pub use vn_repl::authority::{
@@ -332,81 +333,70 @@ bus_message!(AuthorityQuery {
     clause: "ADR-0002 §D9 row 5; B11 AuthorityQuery only from cell-manager",
 });
 
-/// A Cell's answer to an `AuthorityQuery` (ADR-0003 §D7 forwarding chain).
+/// A Cell's answer to an `AuthorityQuery` (ADR-0003 §D7 forwarding chain; rev 4.2 §2.2 and §3.4, H6-4: every holder
+/// answer carries the **proof** of its epoch, and a `Moved` answer is the full committed link). Schema 3, no reader
+/// of the earlier versions (the interim version 2 carried bare holders and an optional Commit).
 #[derive(Debug, Clone, PartialEq)]
 pub enum AnswerKind {
-    /// `Holder{e, epoch}`: this Cell holds it.
+    /// `Holder{e, k, proof}`: this Cell holds the entity at `epoch`, established by `proof` (`Fresh`, the committed
+    /// link it arrived by, a Resolve; an ARRIVING Cell answers with its uncommitted Offer, which the cell manager counts
+    /// only with that Offer's Commit). A bare holder claim no longer exists (H6-4).
     Holder {
-        /// The epoch held.
+        /// The epoch held (*k*).
         epoch: AuthorityEpoch,
+        /// How this Cell got *k*.
+        proof: InboundLink,
     },
-    /// `Moved{e, k+1, Y, sig}`: it left for `to`.
+    /// `Moved{link}`: the entity left by this committed link (epoch *k* + 1 at `link.header.target`). An honest source
+    /// answers `Moved` only with the Commit it signed (the cell manager relays it to an ARRIVING target, §3.9 item 3).
     Moved {
-        /// The epoch issued by `to` (*k* + 1).
-        epoch: AuthorityEpoch,
-        /// The target Cell.
-        to: CellId,
-        /// The source's signed Offer naming `to` (the forwarding entry's evidence).
-        link: SignedOffer,
-        /// The source's Commit of `link` (ADR-0003 rev 4.2 §3.9 item 3: the cell manager relays it to an ARRIVING
-        /// target whose Commit frame was lost). Always set by an honest source (it moved the entity by committing).
-        commit: Option<Signature>,
+        /// The source's committed link.
+        link: CommittedLink,
     },
     /// This Cell has no record.
     Unknown,
-    /// `Offering{e, k, Y, sig}`: this Cell still holds the entity at `epoch` (*k*) but has offered it to `to` and no
-    /// Accept has arrived yet. The target may already be ACTIVE at *k* + 1 and announcing it, so the cell manager
-    /// also asks `to` and prefers a `Holder` at *k* + 1 there; otherwise this Cell is the holder at *k* (T4code-9).
+    /// `Offering{e, k, offer, proof}`: this Cell still holds the entity at `epoch` (*k*) but has offered it with
+    /// `offer` and holds no Accept yet. The cell manager also asks the target and prefers a proven `Holder` at *k* + 1
+    /// there; otherwise this Cell is the holder at *k* (T4code-9).
     Offering {
         /// The epoch still held here (*k*).
         epoch: AuthorityEpoch,
-        /// The Offer's target Cell.
-        to: CellId,
-        /// This Cell's signed Offer naming `to`.
-        link: SignedOffer,
+        /// This Cell's signed Offer.
+        offer: SignedOffer,
+        /// How this Cell got *k*.
+        proof: InboundLink,
     },
-    /// `Holder{e, k}` with the evidence it arrived by: this Cell holds the entity ACTIVE at `epoch`, received with the
-    /// signed Offer `link` (its inbound link, naming this Cell). When the chain is broken at a fenced Cell whose
-    /// forwarding entries died with it, the cell manager accepts such an answer only if `link` chains from that Cell
-    /// (its source) and verifies against the lease history (T4code-9 follow-up: re-entry after a target kill).
-    HolderVia {
-        /// The epoch held (*k*).
-        epoch: AuthorityEpoch,
-        /// The inbound Offer (its target is this Cell, its epoch *k* − 1).
-        link: SignedOffer,
-    },
+}
+
+impl AnswerKind {
+    /// The epoch a `Moved` answer hands on (*k* + 1), if representable.
+    pub fn moved_epoch(link: &CommittedLink) -> Option<AuthorityEpoch> {
+        link.header.epoch.pair_successor().ok()
+    }
 }
 
 impl vn_types::Encode for AnswerKind {
     fn encode(&self, w: &mut vn_types::Writer) -> Result<(), vn_types::EncodeError> {
         match self {
-            AnswerKind::Holder { epoch } => {
+            AnswerKind::Holder { epoch, proof } => {
                 w.write_u8(0)?;
-                epoch.encode(w)
-            }
-            AnswerKind::Moved {
-                epoch,
-                to,
-                link,
-                commit,
-            } => {
-                w.write_u8(1)?;
                 epoch.encode(w)?;
-                to.encode(w)?;
-                link.encode(w)?;
-                commit.encode(w)
+                proof.encode(w)
+            }
+            AnswerKind::Moved { link } => {
+                w.write_u8(1)?;
+                link.encode(w)
             }
             AnswerKind::Unknown => w.write_u8(2),
-            AnswerKind::Offering { epoch, to, link } => {
+            AnswerKind::Offering {
+                epoch,
+                offer,
+                proof,
+            } => {
                 w.write_u8(3)?;
                 epoch.encode(w)?;
-                to.encode(w)?;
-                link.encode(w)
-            }
-            AnswerKind::HolderVia { epoch, link } => {
-                w.write_u8(4)?;
-                epoch.encode(w)?;
-                link.encode(w)
+                offer.encode(w)?;
+                proof.encode(w)
             }
         }
     }
@@ -416,23 +406,18 @@ impl<'de> vn_types::Decode<'de> for AnswerKind {
         match r.read_u8()? {
             0 => Ok(AnswerKind::Holder {
                 epoch: AuthorityEpoch::decode(r)?,
+                proof: InboundLink::decode(r)?,
             }),
             1 => Ok(AnswerKind::Moved {
-                epoch: AuthorityEpoch::decode(r)?,
-                to: CellId::decode(r)?,
-                link: SignedOffer::decode(r)?,
-                commit: Option::<Signature>::decode(r)?,
+                link: CommittedLink::decode(r)?,
             }),
             2 => Ok(AnswerKind::Unknown),
             3 => Ok(AnswerKind::Offering {
                 epoch: AuthorityEpoch::decode(r)?,
-                to: CellId::decode(r)?,
-                link: SignedOffer::decode(r)?,
+                offer: SignedOffer::decode(r)?,
+                proof: InboundLink::decode(r)?,
             }),
-            4 => Ok(AnswerKind::HolderVia {
-                epoch: AuthorityEpoch::decode(r)?,
-                link: SignedOffer::decode(r)?,
-            }),
+            // 4 (`HolderVia`) was folded into `Holder` (rev 4.2 §2.2).
             _ => Err(vn_types::DecodeError::InvalidValue { what: "AnswerKind" }),
         }
     }
@@ -447,7 +432,7 @@ wire_struct! {
         pub answer: AnswerKind,
     }
 }
-bus_message!(AuthorityAnswer v2 breaking {
+bus_message!(AuthorityAnswer v3 breaking {
     ty: 0x100C,
     max: 512,
     plane: Control,
@@ -458,7 +443,7 @@ bus_message!(AuthorityAnswer v2 breaking {
     stream: None,
     monotonic: false,
     delivery: Rpc,
-    clause: "ADR-0003 §D7 Holder/Moved/Offering",
+    clause: "ADR-0003 §D7 Holder/Moved/Offering; rev 4.2 §3.4 H6-4 proofs in walk answers",
 });
 
 /// Entities named in one `CellFenced` (the fenced Cell's last committed batch): ≤65,536 `[INVENTED]`.
@@ -766,3 +751,70 @@ bus_message!(ArrivalCheckpointed v2 breaking {
     clause: "C3 Offer copy kept until B's checkpoint has e",
     addressed: required,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{sample_signed_offer, sample_token};
+    use vn_types::Versioned;
+    use vn_types::codec::{decode_versioned, encode_versioned};
+
+    /// ADR-0003 rev 4.2 §3.4 (H6-4): every `AuthorityAnswer` form round-trips at schema 3 within its cap; the interim
+    /// schema 2 (bare holders, `HolderVia`) and the old tag 4 are refused, never misread.
+    #[test]
+    fn every_answer_form_round_trips_and_older_schemas_are_refused() {
+        let token = sample_token(1, 2);
+        let offer = sample_signed_offer(42, token, CellId::new(2));
+        let link = CommittedLink {
+            header: offer.header,
+            signer: offer.signer,
+            commit: offer.signature,
+        };
+        let forms = [
+            AnswerKind::Holder {
+                epoch: AuthorityEpoch::new(5),
+                proof: InboundLink::Committed(link),
+            },
+            AnswerKind::Holder {
+                epoch: AuthorityEpoch::new(5),
+                proof: InboundLink::Offer(offer),
+            },
+            AnswerKind::Moved { link },
+            AnswerKind::Unknown,
+            AnswerKind::Offering {
+                epoch: AuthorityEpoch::new(4),
+                offer,
+                proof: InboundLink::Offer(offer),
+            },
+        ];
+        for answer in forms {
+            let a = AuthorityAnswer {
+                entity: offer.header.entity,
+                answer,
+            };
+            let b = encode_versioned(&a).unwrap();
+            assert!(b.len() <= AuthorityAnswer::MAX_ENCODED_LEN);
+            assert_eq!(
+                decode_versioned::<AuthorityAnswer>(AuthorityAnswer::VERSION, &b).unwrap(),
+                a
+            );
+            for old in [1, 2] {
+                assert!(
+                    decode_versioned::<AuthorityAnswer>(vn_types::SchemaVersion::new(old), &b)
+                        .is_err()
+                );
+            }
+        }
+        assert_eq!(AuthorityAnswer::VERSION.get(), 3);
+        // Tag 4 (`HolderVia`) does not decode any more.
+        let mut b = encode_versioned(&AuthorityAnswer {
+            entity: offer.header.entity,
+            answer: AnswerKind::Unknown,
+        })
+        .unwrap();
+        if let Some(last) = b.last_mut() {
+            *last = 4;
+        }
+        assert!(decode_versioned::<AuthorityAnswer>(AuthorityAnswer::VERSION, &b).is_err());
+    }
+}

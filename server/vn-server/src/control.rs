@@ -232,6 +232,29 @@ pub enum Msg {
         /// The worker's pid.
         pid: u32,
     },
+    /// (to `plugins`) the resources' names and `plugin:` grants of resources `generation` (ADR-0013 §D4): one sealed
+    /// memfd attached holding `len` bytes of JSON ([`crate::plugins::GrantTable`], ≤
+    /// [`crate::plugins::MAX_GRANT_TABLE`]). Sent after `Start` and after every reload the supervisor accepted; the
+    /// `plugins` child reads no resource file.
+    PluginGrants {
+        /// The table's generation (a newer one replaces an older one; an older one is ignored).
+        generation: u64,
+        /// Bytes in the memfd.
+        len: u32,
+    },
+    /// Certificate renewal of a running child (ADR-0001 §4 I5, contracts §5.7: child certificates live ≤24 h): (from
+    /// a child, `req` 0) a CSR of its own key and its current leaf; (to `ca`) the same with the supervisor's request
+    /// id, answered by [`Msg::Issued`] or [`Msg::Failed`]; the child gets the new chain as [`Msg::Credentials`].
+    Renew {
+        /// Request id (0 from the child).
+        req: u32,
+        /// The child's NodeId (must be the one the supervisor allocated it).
+        node: u32,
+        /// The child's current leaf certificate (DER).
+        presented: Vec<u8>,
+        /// The CSR (DER).
+        csr: Vec<u8>,
+    },
     /// `vn admin kick` (J5, W6code-24): (from `mgmt`) kick `session`; (to `auth`) kick it: close it at once (receivers
     /// despawn its avatar) and evict it from its gateway.
     Kick {
@@ -601,6 +624,23 @@ impl Msg {
                 o.push(34);
                 u32le(&mut o, *pid);
             }
+            Msg::PluginGrants { generation, len } => {
+                o.push(37);
+                u64le(&mut o, *generation);
+                u32le(&mut o, *len);
+            }
+            Msg::Renew {
+                req,
+                node,
+                presented,
+                csr,
+            } => {
+                o.push(38);
+                u32le(&mut o, *req);
+                u32le(&mut o, *node);
+                put_bytes(&mut o, presented);
+                put_bytes(&mut o, csr);
+            }
             Msg::Backup { req, step, body } => {
                 o.push(30);
                 u32le(&mut o, *req);
@@ -921,6 +961,16 @@ impl Msg {
             },
             33 => Msg::PluginKill { pid: r.u32()? },
             34 => Msg::PluginExited { pid: r.u32()? },
+            37 => Msg::PluginGrants {
+                generation: r.u64()?,
+                len: r.u32()?,
+            },
+            38 => Msg::Renew {
+                req: r.u32()?,
+                node: r.u32()?,
+                presented: r.bytes(MAX_BYTES)?,
+                csr: r.bytes(MAX_BYTES)?,
+            },
             30 => Msg::Backup {
                 req: r.u32()?,
                 step: r.u8()?,
@@ -1093,6 +1143,16 @@ mod tests {
             Msg::PluginSpawned { req: 5, pid: 4242 },
             Msg::PluginKill { pid: 4242 },
             Msg::PluginExited { pid: 4242 },
+            Msg::PluginGrants {
+                generation: 7,
+                len: 1 << 20,
+            },
+            Msg::Renew {
+                req: 0,
+                node: 9,
+                presented: vec![3; 40],
+                csr: vec![4; 50],
+            },
             Msg::Backup {
                 req: 4,
                 step: BACKUP_WRITE,

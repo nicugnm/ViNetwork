@@ -1294,16 +1294,7 @@ impl Sim {
                 });
             // An entity whose earlier Activate is out to a Cell this sweep does not fence stays with that run (it may
             // still apply there); this sweep only adds the leases whose batches name it to its entry.
-            let busy: BTreeSet<EntityId> = run
-                .decisions()
-                .map(|d| d.entity)
-                .filter(|e| {
-                    self.cm.runs.values().any(|r| {
-                        r.activating_cell(*e)
-                            .is_some_and(|c| !s.fenced.contains(&c))
-                    })
-                })
-                .collect();
+            let busy: BTreeSet<EntityId> = run.kept_by_sent_activates(self.cm.runs.values());
             for e in &busy {
                 run.withdraw(*e);
                 let kept = names.get(e).cloned().unwrap_or_default();

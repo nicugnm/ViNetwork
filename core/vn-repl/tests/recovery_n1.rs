@@ -15,6 +15,9 @@ use vn_types::{
     Tick, Vec3,
 };
 
+/// The one decision record of these tests (H6-3).
+const D1: DecisionId = DecisionId(41);
+
 /// Signs by copying the digest into the signature (verifiable without keys).
 struct Signer(u32);
 impl OfferSigner for Signer {
@@ -44,8 +47,21 @@ impl BatchContext for Ctx {
         o.signature.0[..32] == o.header.digest().0
             && o.signer == NodeId::new(o.header.source.cell.get())
     }
-    fn verify_decision(&self, _d: DecisionId, _e: EntityId, _c: CellId) -> bool {
-        false
+    // Legacy (entity, holder) check: true for d1, to show C6 no longer consults it (H6-3).
+    fn verify_decision(&self, d: DecisionId, _e: EntityId, _c: CellId) -> bool {
+        d == D1
+    }
+    // d1 binds (e, 3, Cell 1 lease 1, Cell 2).
+    fn decision_binds(&self, d: DecisionId, h: &OfferHeader) -> bool {
+        d == D1
+            && h.entity == e()
+            && h.epoch == AuthorityEpoch::new(3)
+            && h.source
+                == (CellLeaseToken {
+                    cell: CellId::new(1),
+                    lease_epoch: LeaseEpoch::new(1),
+                })
+            && h.target.cell == CellId::new(2)
     }
     fn verify_cm(&self, _d: &Digest32, _s: &Signature64) -> bool {
         false
@@ -177,4 +193,47 @@ fn n1_1_dead_proof_record_is_skipped_not_refused() {
         validate_batch(&next, Some(&b), &dead, &r).unwrap();
         assert!(dead_proofs(&next, Some(&b), &dead).is_empty());
     }
+}
+
+/// H6-3 (trace b3, the C6 half; ADR-0003 rev 4.2 §3.3): a transfer under a decision is a committed link whose header
+/// carries the id, and it proves its epoch only if the decision record binds exactly that (entity, k, source lease,
+/// target Cell). The same id on the next transfer (a record at k + 2) is `BatchError::Link`, and a bare decision id is
+/// never a link, even where the superseded (entity, holder) check would accept it.
+#[test]
+fn h6_3_decision_bound_to_one_transfer_in_c6() {
+    let r = BatchRules::default();
+    let ctx = Ctx {
+        cont1: LeaseEpoch::new(1),
+    };
+    let src = Signer(1);
+    let with_d1 = |k: u32| OfferHeader {
+        epoch: AuthorityEpoch::new(k),
+        decision: Some(D1),
+        ..header(2)
+    };
+    // The bound transfer: accepted.
+    let h = with_d1(3);
+    let b = batch(
+        200,
+        vec![entity(InboundLink::Committed(h.commit(&src)), h.sign(&src))],
+    );
+    validate_batch(&b, None, &ctx, &r).unwrap();
+    // The same id on another transfer: the record at k + 2.
+    let h4 = with_d1(4);
+    let mut reused = entity(InboundLink::Committed(h4.commit(&src)), h4.sign(&src));
+    reused.record = record(5);
+    assert_eq!(
+        validate_batch(&batch(200, vec![reused]), None, &ctx, &r),
+        Err(BatchError::Link(e()))
+    );
+    // A bare decision id.
+    let bare = CheckpointEntity {
+        record: record(4),
+        inbound: InboundLink::Decision(D1),
+        lineage: BoundedVec::empty(),
+    };
+    assert_eq!(
+        validate_batch(&batch(200, vec![bare]), None, &ctx, &r),
+        Err(BatchError::Link(e()))
+    );
 }

@@ -194,6 +194,31 @@ impl EquivocationIndex {
             .is_some_and(|v| v.iter().any(|s| s.digest != d))
     }
 
+    /// The verified Commits indexed for `entity` at epochs ≥ `from`, newest first, at most `max`: the handoffs of the
+    /// entity the cell manager has seen (ADR-0003 rev 4.2 §3.5, H6-5: they refute a stale `Holder` in a walk whose fetch
+    /// carries no claim).
+    pub fn commits_of(
+        &self,
+        entity: EntityId,
+        from: AuthorityEpoch,
+        max: usize,
+    ) -> Vec<CommittedLink> {
+        let start = (entity, from, CellId::new(0), LeaseEpoch::new(0));
+        let mut out: Vec<CommittedLink> = self
+            .transfers
+            .range(start..)
+            .take_while(|(k, _)| k.0 == entity)
+            .flat_map(|(_, v)| v.iter())
+            .filter_map(|s| match s.evidence {
+                Artefact::Commit(l) => Some(l),
+                Artefact::Offer(_) => None,
+            })
+            .collect();
+        out.sort_by_key(|l| core::cmp::Reverse(l.header.epoch));
+        out.truncate(max);
+        out
+    }
+
     /// Records a verified signed Offer.
     pub fn observe_offer(&mut self, o: &SignedOffer, now: Tick) -> Option<Equivocation> {
         self.observe(Artefact::Offer(*o), now)

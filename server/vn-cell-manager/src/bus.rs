@@ -238,6 +238,9 @@ pub struct CmBusStats {
     pub records: AtomicU64,
     /// Fetches refused (chain broken, over budget).
     pub fetches_refused: AtomicU64,
+    /// Walk answers refused with `repl.pair_violation` (ADR-0003 rev 4.2 §3.4, H6-4: a proof that does not prove the
+    /// answered epoch, a link that does not verify).
+    pub walk_refused: AtomicU64,
     /// Sweeps started.
     pub sweeps_started: AtomicU64,
     /// Sweeps finished.
@@ -352,6 +355,119 @@ enum ChainFrom {
     Cell(CellId),
     /// The creator node the walk started at: the inbound Offer was signed under a lease that node held.
     Node(NodeId),
+}
+
+/// One hop's answer future of the chain walk.
+pub(crate) type QueryFut<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<(AnswerKind, CellLeaseToken), FetchError>>
+            + Send
+            + 'a,
+    >,
+>;
+/// The chain walk's hop query (the bus in production; scripted answers in tests).
+pub(crate) type WalkQuery<'a> = dyn Fn(NodeId, EntityId) -> QueryFut<'a> + Sync + 'a;
+
+/// What a walk answer's proof established (ADR-0003 rev 4.2 §3.4, H6-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    /// It proves the answered epoch for the answering lease.
+    Yes,
+    /// An uncommitted Offer whose Commit the walk could not obtain (the source has not committed).
+    NotYet,
+    /// A transfer proof signed under a fenced lease: only the sweep's Resolve re-certifies the holder.
+    Dead,
+    /// It proves nothing for that lease: a pair violation.
+    Invalid,
+}
+
+/// Most verified Commits and Resolves one walk keeps as refuting evidence `[INVENTED]` (claim + ≤ `max_hops` hops,
+/// each adding at most two, + the index's).
+const WALK_EVIDENCE_MAX: usize = 32;
+
+/// The verified links one walk saw (H6-5: the fetch's claim, `Moved` links, holder proofs, the equivocation index):
+/// what can refute a stale `Holder` answer.
+#[derive(Debug, Default)]
+struct WalkEvidence {
+    commits: Vec<vn_repl::CommittedLink>,
+    resolves: Vec<vn_repl::ResolveBody>,
+}
+
+impl WalkEvidence {
+    fn commit(&mut self, l: vn_repl::CommittedLink) {
+        if self.commits.len() < WALK_EVIDENCE_MAX && !self.commits.contains(&l) {
+            self.commits.push(l);
+        }
+    }
+    fn resolve(&mut self, r: vn_repl::ResolveBody) {
+        if self.resolves.len() < WALK_EVIDENCE_MAX && !self.resolves.contains(&r) {
+            self.resolves.push(r);
+        }
+    }
+    /// The newest verified Commit `holder` signed for `entity` at or above `epoch` ([`vn_repl::commit_refutes`]).
+    fn refuting_commit(
+        &self,
+        continuity: Option<LeaseEpoch>,
+        entity: EntityId,
+        holder: CellLeaseToken,
+        epoch: AuthorityEpoch,
+    ) -> Option<vn_repl::CommittedLink> {
+        self.commits
+            .iter()
+            .filter(|l| vn_repl::commit_refutes(continuity, entity, holder, epoch, l))
+            .max_by_key(|l| l.header.epoch)
+            .copied()
+    }
+    /// The newest verified Resolve above `epoch` for another winner ([`vn_repl::resolve_refutes`]).
+    fn refuting_resolve(
+        &self,
+        entity: EntityId,
+        holder: CellLeaseToken,
+        epoch: AuthorityEpoch,
+    ) -> Option<vn_repl::ResolveBody> {
+        self.resolves
+            .iter()
+            .filter(|r| vn_repl::resolve_refutes(r, entity, holder, epoch))
+            .max_by_key(|r| r.epoch)
+            .copied()
+    }
+}
+
+/// The cell manager's view for the walk rules ([`vn_repl::check_proof`]): its lease table and history, the peers'
+/// certificate keys and its own key.
+struct CmWalkCtx<'a> {
+    bus: &'a CmBus,
+}
+
+impl vn_repl::AuthorityContext for CmWalkCtx<'_> {
+    fn current_lease(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.bus.cm.read(|s| {
+            s.cell(cell)
+                .filter(|l| l.state.is_held())
+                .map(|l| l.lease_epoch)
+        })
+    }
+    fn lease_holder(&self, cell: CellId) -> Option<NodeId> {
+        self.bus.held_by(cell)
+    }
+    fn in_bounds(&self, _cell: CellId, _pos: vn_types::Vec3, _margin: f32) -> bool {
+        false
+    }
+    fn verify_offer(&self, offer: &SignedOffer) -> bool {
+        self.bus.offer_verifies(offer)
+    }
+    fn verify_cm(&self, digest: &vn_repl::Digest32, signature: &vn_repl::Signature64) -> bool {
+        ed25519::verify(&self.bus.cm.signing_public_key(), digest, signature)
+    }
+    fn verify_commit(&self, link: &vn_repl::CommittedLink) -> bool {
+        self.bus.commit_verifies(link)
+    }
+    fn id_block_admits(&self, _entity: EntityId, _node: NodeId, _now: Tick) -> bool {
+        false
+    }
+    fn continuity_epoch(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.bus.walk_continuity(cell)
+    }
 }
 /// Most EntityId block grants sent to one new link `[INVENTED]` (the store follows at most 4096; the newest go).
 const MAX_ID_GRANTS_ON_LINK: usize = 4096;
@@ -1458,7 +1574,18 @@ impl CmBus {
                 };
                 tokio::spawn(async move {
                     let _permit = permit;
-                    match self.walk(&f).await {
+                    let mut links = Vec::new();
+                    let walked = self
+                        .walk_with(
+                            &f,
+                            &|n, e| -> QueryFut<'_> { Box::pin(self.query(n, e)) },
+                            &mut links,
+                        )
+                        .await;
+                    // ADR-0003 rev 4.2 §3.8: every verified Commit the walk saw (the claim's, `Moved` links, proofs) is
+                    // evidence for the equivocation index (b6 (i): P1 from a fetch claim).
+                    self.observe_links(links.into_iter().map(vn_repl::Artefact::Commit).collect());
+                    match walked {
                         Ok(body) => {
                             bump(&self.stats.records);
                             let rec = self.cm.sign_record(body);
@@ -1466,14 +1593,7 @@ impl CmBus {
                         }
                         Err(e) => {
                             bump(&self.stats.fetches_refused);
-                            if e == FetchError::BadLink {
-                                security::event(
-                                    "repl",
-                                    "pair_violation",
-                                    Some(node.get()),
-                                    &format_args!("A3 fetch chain for {} refused", f.entity),
-                                );
-                            }
+                            // A refused answer was logged by the walk, naming the answering node (H6-4).
                             tracing::debug!(entity = %f.entity, error = %e, "authority fetch not answered");
                             let _ =
                                 inbound.respond_error(BusErrorCode::Refused, "no verified record");
@@ -2195,15 +2315,7 @@ impl CmBus {
             // An entity whose earlier Activate is out to a Cell this sweep does not fence stays with that run (it may
             // still apply there, its `was` can be ABSENT); this sweep only adds the leases whose batches name it to its
             // unsettled entry (rev 4.3 §9.2 item 5 withdraws only Activates that cannot apply any more).
-            let busy: BTreeSet<EntityId> = run
-                .decisions()
-                .map(|d| d.entity)
-                .filter(|e| {
-                    st.runs
-                        .values()
-                        .any(|r| r.activating_cell(*e).is_some_and(|c| !fenced.contains(&c)))
-                })
-                .collect();
+            let busy: BTreeSet<EntityId> = run.kept_by_sent_activates(st.runs.values());
             for e in &busy {
                 run.withdraw(*e);
                 let kept = names.get(e).cloned().unwrap_or_default();
@@ -2908,8 +3020,9 @@ impl CmBus {
             return;
         };
         let verdict = match self.query(node, h.entity).await {
-            Ok((AnswerKind::HolderVia { link, .. }, token))
-                if token.cell == h.target.cell && link.header == h =>
+            // The target holds that very attempt: ARRIVING (its proof is the Offer) or ACTIVE with its Commit (H6-4).
+            Ok((AnswerKind::Holder { proof, .. }, token))
+                if token.cell == h.target.cell && proof.offer_header() == Some(&h) =>
             {
                 RelayVerdict::Have
             }
@@ -2928,20 +3041,11 @@ impl CmBus {
             return;
         };
         let verdict = match self.query(node, h.entity).await {
-            Ok((AnswerKind::Offering { link, .. }, _)) if link.header == h => return,
-            Ok((
-                AnswerKind::Moved {
-                    link,
-                    commit: Some(commit),
-                    ..
-                },
-                token,
-            )) if token.cell == h.source.cell && link.header == h => {
-                let committed = vn_repl::CommittedLink {
-                    header: h,
-                    signer: link.signer,
-                    commit,
-                };
+            Ok((AnswerKind::Offering { offer, .. }, _)) if offer.header == h => return,
+            Ok((AnswerKind::Moved { link: committed }, token))
+                if token.cell == h.source.cell && committed.header == h =>
+            {
+                let commit = committed.commit;
                 if !self.commit_verifies(&committed) {
                     security::event(
                         "repl",
@@ -2961,19 +3065,7 @@ impl CmBus {
             }
             // The source committed another Offer of the entity: its Commit is evidence too (P1-P3 with the escalated
             // Offer, ADR-0003 rev 4.2 §3.8); the target discards.
-            Ok((
-                AnswerKind::Moved {
-                    link,
-                    commit: Some(commit),
-                    ..
-                },
-                token,
-            )) if token.cell == h.source.cell => {
-                let committed = vn_repl::CommittedLink {
-                    header: link.header,
-                    signer: link.signer,
-                    commit,
-                };
+            Ok((AnswerKind::Moved { link: committed }, token)) if token.cell == h.source.cell => {
                 if self.commit_verifies(&committed) {
                     self.observe_links(vec![vn_repl::Artefact::Commit(committed)]);
                 }
@@ -3473,8 +3565,9 @@ impl CmBus {
     /// The walk's start (ADR-0003 §D7 rev 4.2, H6-4): the winner of this cell manager's own newest Resolve of the
     /// entity when that epoch is above the receiver's anchor (or the receiver has none), else the anchor, else the
     /// entity's creator. Before, an unanchored fetch always started at the creator: once the creator node had died and
-    /// the entity lived on by a Resolve, nobody could certify it (the corroboration accepts only Offer-proven
-    /// holders), and every receiver that had never seen it refused it for ever.
+    /// the entity lived on by a Resolve, nobody could certify it, and every receiver that had never seen it refused it
+    /// for ever. `resolved` is the newest Resolve this cell manager knows (its index, the decision log, or — rev 4.3
+    /// §9.6 item 1 — a verified Resolve in the fetch's claim).
     ///
     /// Also returns where a chain broken at the start is corroborated from (W6code-3): the start Cell (the Resolve's
     /// winner or the anchor), or the creator node. Before, a start Cell that no longer knew the entity (its forwarding
@@ -3482,9 +3575,9 @@ impl CmBus {
     fn walk_start(
         &self,
         f: &AuthorityFetch,
+        resolved: Option<(AuthorityEpoch, CellId)>,
         creator: Option<NodeId>,
     ) -> Result<(NodeId, Option<AuthorityEpoch>, Option<ChainFrom>), FetchError> {
-        let resolved = self.resolved_hint(f.entity);
         if let Some((k, cell)) = resolved
             && f.anchor.is_none_or(|(ka, _)| k > ka)
             && let Some(node) = self.held_by(cell)
@@ -3512,87 +3605,287 @@ impl CmBus {
         })
     }
 
-    /// The chain walk (ADR-0003 §D7): from the receiver's anchor (its last verified holder), or for an unseen
-    /// entity from its creator (the node its id block was granted to), follow `Moved{k+1, Y, sig}` answers whose
-    /// signed Offer verifies against the lease history, ≤ `max_hops`, until a `Holder` answers at an epoch not behind
-    /// the chain. An `Offering{k, Y, sig}` answer (the source has not seen the Accept yet) is followed to Y as well:
-    /// a `Holder` at ≥ *k* + 1 there (or a `Moved` onwards) wins, otherwise the source holds it at *k*. Without that
-    /// the record would name the source at *k* while the target already announced *k* + 1, and an honest receiver
-    /// would count the target's claim as refuted (T4code-9).
+    /// The `continuity_epoch` the walk applies to `cell` (H6-11): the lease's own while it is held or migrated; one
+    /// above a fenced (released or expired) lease, whose signatures are dead from the fence on.
+    fn walk_continuity(&self, cell: CellId) -> Option<LeaseEpoch> {
+        self.cm.read(|s| {
+            s.cell(cell).map(|l| match l.state {
+                LeaseState::Released | LeaseState::Expired => {
+                    LeaseEpoch::new(l.lease_epoch.get().saturating_add(1))
+                }
+                _ => l.continuity_epoch,
+            })
+        })
+    }
+
+    /// A walk answer the cell manager refuses (H6-4: a proof that does not prove the answered epoch for that Cell, a
+    /// `Moved` link that does not verify): `repl.pair_violation` naming the **answering** node, and `BadLink`.
+    fn refuse_answer(&self, node: NodeId, entity: EntityId, why: &str) -> FetchError {
+        bump(&self.stats.walk_refused);
+        security::event(
+            "repl",
+            "pair_violation",
+            Some(node.get()),
+            &format_args!("A3 fetch walk for {entity}: {why}"),
+        );
+        FetchError::BadLink
+    }
+
+    /// The chain walk (ADR-0003 §D7; rev 4.2 §3.4-§3.5, H6-4/H6-5): from the newest Resolve, the receiver's anchor or
+    /// the entity's creator, follow `Moved{link}` answers whose committed link verifies, ≤ `max_hops`, until a holder
+    /// answers whose **proof** proves its epoch for its lease ([`vn_repl::check_proof`]) and that nothing the walk saw
+    /// refutes. An `Offering{k, offer, proof}` answer is followed to the Offer's target as well: a proven holder at
+    /// ≥ *k* + 1 there (or a `Moved` onwards) wins, otherwise the source holds it at *k* (T4code-9). An ARRIVING
+    /// target's uncommitted Offer counts only with that Offer's Commit, from a `Moved` answer the walk holds or from
+    /// the source, asked once. A holder is refuted by a verified Commit it signed at or above its epoch (the fetch's
+    /// claim, a proof, a `Moved` link: the walk continues at that link's target) or by a Resolve above it for another
+    /// winner. The record is never below this cell manager's own newest Resolve.
     pub async fn walk(&self, f: &AuthorityFetch) -> Result<AuthorityRecordBody, FetchError> {
+        let mut links = Vec::new();
+        self.walk_with(
+            f,
+            &|node, e| -> QueryFut<'_> { Box::pin(self.query(node, e)) },
+            &mut links,
+        )
+        .await
+    }
+
+    /// [`Self::walk`] with the hop query injected (tests script Byzantine answers); the verified Commits the walk saw
+    /// are appended to `links` (evidence for the equivocation index, rev 4.2 §3.8).
+    pub(crate) async fn walk_with(
+        &self,
+        f: &AuthorityFetch,
+        query: &WalkQuery<'_>,
+        links: &mut Vec<vn_repl::CommittedLink>,
+    ) -> Result<AuthorityRecordBody, FetchError> {
         let e = f.entity;
+        let ctx = CmWalkCtx { bus: self };
         let creator = self.cm.read(|s| s.id_block_of(e)).map(|b| b.node);
-        let (mut node, mut need, start_from) = self.walk_start(f, creator)?;
+        let mut ev = WalkEvidence::default();
+        // H6-5: the handoffs of the entity this cell manager already verified (walks, reports, relays: the
+        // equivocation index) refute a stale holder even without a claim ("once its proof is seen").
+        let from = f.anchor.map_or(AuthorityEpoch::ZERO, |(k, _)| k);
+        for l in self
+            .st()
+            .equivocation
+            .commits_of(e, from, WALK_EVIDENCE_MAX / 2)
+        {
+            ev.commit(l);
+        }
+        // H6-5: a verified link in the fetch's claim is evidence (refuting a stale holder; never proof for the
+        // claimant itself, which must answer with its own proof).
+        let mut claim_resolve = None;
+        if let Some(c) = f.claim.as_ref() {
+            match &c.link {
+                vn_repl::AuthorityLink::Committed(l)
+                    if l.header.entity == e && self.commit_verifies(l) =>
+                {
+                    ev.commit(*l);
+                }
+                vn_repl::AuthorityLink::Resolve(r)
+                    if r.body.entity == e && self.verify_resolve(r) =>
+                {
+                    ev.resolve(r.body);
+                    claim_resolve = Some((r.body.epoch, r.body.winner.cell));
+                }
+                _ => {}
+            }
+        }
+        // Never certify below this cell manager's own newest Resolve (rev 4.2 §3.4).
+        let resolved = match (self.resolved_hint(e), claim_resolve) {
+            (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        };
+        let floor = resolved.map(|(k, _)| k);
+        let (node, need, start_from) = self.walk_start(f, resolved, creator)?;
+        let result = self
+            .walk_hops(
+                f,
+                &ctx,
+                creator,
+                floor,
+                (node, need, start_from),
+                &mut ev,
+                query,
+            )
+            .await;
+        links.extend(ev.commits);
+        result
+    }
+
+    /// The hops of [`Self::walk_with`] from its start.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn walk_hops(
+        &self,
+        f: &AuthorityFetch,
+        ctx: &CmWalkCtx<'_>,
+        creator: Option<NodeId>,
+        floor: Option<AuthorityEpoch>,
+        start: (NodeId, Option<AuthorityEpoch>, Option<ChainFrom>),
+        ev: &mut WalkEvidence,
+        query: &WalkQuery<'_>,
+    ) -> Result<AuthorityRecordBody, FetchError> {
+        let e = f.entity;
+        let (mut node, mut need, start_from) = start;
         // The OFFERING source this hop follows, if any: the record falls back to it.
         let mut offering: Option<(AuthorityEpoch, CellLeaseToken)> = None;
         // Where a broken chain is corroborated from: the Cell the last verified `Moved` link named, or (before any
         // hop) the start Cell or the creator node (W6code-3).
         let mut moved_to: Option<ChainFrom> = start_from;
         for _ in 0..self.cfg.max_hops.max(1) {
-            let answer = match self.query(node, e).await {
+            let (answer, token) = match query(node, e).await {
                 Ok(a) => a,
                 // The target of an Offer does not answer: the source still holds the entity.
                 Err(_) if offering.is_some() => break,
                 Err(FetchError::NoAnswer) if moved_to.is_some() => {
-                    return self.corroborate(f, moved_to, need, Some(node)).await;
+                    return self.corroborate(f, moved_to, need, Some(node), query).await;
                 }
                 Err(err) => return Err(err),
             };
-            let (answer, token) = answer;
             match answer {
-                AnswerKind::Holder { epoch } | AnswerKind::HolderVia { epoch, .. } => {
+                AnswerKind::Holder { epoch, proof } => {
+                    match self
+                        .proven(ctx, e, epoch, token, &proof, creator, ev, query)
+                        .await
+                    {
+                        Proof::Yes => {}
+                        // An arrival without its Commit, or a proof that died with its source lease: not a holder of
+                        // record (no event); the OFFERING source, if any, still holds it at k.
+                        Proof::NotYet | Proof::Dead => {
+                            if offering.is_some() {
+                                break;
+                            }
+                            return Err(FetchError::Broken);
+                        }
+                        Proof::Invalid => {
+                            return Err(self.refuse_answer(
+                                node,
+                                e,
+                                "holder proof does not prove its epoch",
+                            ));
+                        }
+                    }
                     if need.is_some_and(|k| epoch < k) {
                         if offering.is_some() {
                             break;
                         }
-                        return Err(FetchError::BadLink);
+                        return Err(self.refuse_answer(node, e, "holder behind the chain"));
+                    }
+                    // H6-5 (a): a Commit this Cell signed at or above the epoch it claims: stale, follow that link.
+                    if let Some(l) =
+                        ev.refuting_commit(self.walk_continuity(token.cell), e, token, epoch)
+                    {
+                        let next = l
+                            .header
+                            .epoch
+                            .pair_successor()
+                            .map_err(|_| FetchError::BadLink)?;
+                        tracing::debug!(entity = %e, stale = %token.cell, epoch = %epoch, to = %l.header.target.cell, "walk: holder refuted by its own Commit");
+                        offering = None;
+                        moved_to = Some(ChainFrom::Cell(l.header.target.cell));
+                        need = Some(next);
+                        match self.held_by(l.header.target.cell) {
+                            Some(n) => {
+                                node = n;
+                                continue;
+                            }
+                            None => return self.corroborate(f, moved_to, need, None, query).await,
+                        }
+                    }
+                    // H6-5 (b): a Resolve above it naming another winner.
+                    if let Some(r) = ev.refuting_resolve(e, token, epoch) {
+                        tracing::debug!(entity = %e, stale = %token.cell, epoch = %epoch, winner = %r.winner.cell, "walk: holder refuted by a Resolve");
+                        offering = None;
+                        moved_to = Some(ChainFrom::Cell(r.winner.cell));
+                        need = Some(r.epoch);
+                        match self.held_by(r.winner.cell) {
+                            Some(n) => {
+                                node = n;
+                                continue;
+                            }
+                            None => return Err(FetchError::Broken),
+                        }
+                    }
+                    if floor.is_some_and(|k| epoch < k) {
+                        if offering.is_some() {
+                            break;
+                        }
+                        return Err(FetchError::Broken);
                     }
                     return Ok(self.record_body(f, epoch, token));
                 }
-                AnswerKind::Moved {
-                    epoch, to, link, ..
-                } => {
+                AnswerKind::Moved { link } => {
                     let h = link.header;
                     let linked = h.entity == e
-                        && h.source.cell == token.cell
-                        && h.target.cell == to
-                        && h.epoch.pair_successor().ok() == Some(epoch)
+                        && vn_repl::same_continuity(
+                            self.walk_continuity(token.cell),
+                            h.source,
+                            token,
+                        )
                         && need.is_none_or(|k| h.epoch >= k)
-                        && self.offer_verifies(&link);
+                        && self.commit_verifies(&link);
                     if !linked {
                         if offering.is_some() {
                             break;
                         }
-                        return Err(FetchError::BadLink);
+                        return Err(self.refuse_answer(node, e, "Moved link does not verify"));
                     }
+                    let next = h.epoch.pair_successor().map_err(|_| FetchError::BadLink)?;
+                    ev.commit(link);
                     offering = None;
-                    moved_to = Some(ChainFrom::Cell(to));
-                    need = Some(epoch);
-                    match self.held_by(to) {
+                    moved_to = Some(ChainFrom::Cell(h.target.cell));
+                    need = Some(next);
+                    match self.held_by(h.target.cell) {
                         Some(n) => node = n,
                         // The Cell it moved to is fenced or vacant: its forwarding entries are gone.
-                        None => return self.corroborate(f, moved_to, need, None).await,
+                        None => return self.corroborate(f, moved_to, need, None, query).await,
                     }
                 }
-                AnswerKind::Offering { epoch, to, link } => {
+                AnswerKind::Offering {
+                    epoch,
+                    offer,
+                    proof,
+                } => {
                     // (A target that is itself OFFERING onwards accepted first; its own Offer is followed the same
-                    // way and must verify like any other link.)
-                    let h = link.header;
+                    // way and must verify like any other link.) Its proof must prove k for it (H6-4).
+                    let h = offer.header;
                     let linked = h.entity == e
-                        && h.source.cell == token.cell
-                        && h.target.cell == to
+                        && vn_repl::same_continuity(
+                            self.walk_continuity(token.cell),
+                            h.source,
+                            token,
+                        )
                         && h.epoch == epoch
                         && need.is_none_or(|k| epoch >= k)
-                        && self.offer_verifies(&link);
+                        && self.offer_verifies(&offer);
                     if !linked {
                         if offering.is_some() {
                             break;
                         }
-                        return Err(FetchError::BadLink);
+                        return Err(self.refuse_answer(node, e, "Offering link does not verify"));
+                    }
+                    match self
+                        .proven(ctx, e, epoch, token, &proof, creator, ev, query)
+                        .await
+                    {
+                        Proof::Yes => {}
+                        Proof::NotYet | Proof::Dead => {
+                            if offering.is_some() {
+                                break;
+                            }
+                            return Err(FetchError::Broken);
+                        }
+                        Proof::Invalid => {
+                            return Err(self.refuse_answer(
+                                node,
+                                e,
+                                "Offering proof does not prove its epoch",
+                            ));
+                        }
                     }
                     let next = epoch.pair_successor().map_err(|_| FetchError::BadLink)?;
                     offering = Some((epoch, token));
-                    match self.held_by(to) {
+                    match self.held_by(h.target.cell) {
                         Some(n) => {
                             node = n;
                             need = Some(next);
@@ -3604,62 +3897,126 @@ impl CmBus {
                     if offering.is_some() {
                         break;
                     }
-                    // A replacement of a fenced Cell does not know entities that left the old lease before its
-                    // last checkpoint: corroborate the holder from the live Cells instead of refusing for ever.
-                    return self.corroborate(f, moved_to, need, Some(node)).await;
+                    // A replacement of a fenced Cell does not know entities that left the old lease before its last
+                    // checkpoint: corroborate the holder from the live Cells instead of refusing for ever.
+                    return self.corroborate(f, moved_to, need, Some(node), query).await;
                 }
             }
         }
         match offering {
+            Some((epoch, _)) if floor.is_some_and(|k| epoch < k) => Err(FetchError::Broken),
             Some((epoch, token)) => Ok(self.record_body(f, epoch, token)),
             None => Err(FetchError::TooLong),
         }
     }
 
+    /// H6-4: does `proof` prove `epoch` for `token`? An uncommitted Offer proof is completed by the Commit of exactly
+    /// that header: one the walk already holds, else the source's `Moved` answer (asked once).
+    #[allow(clippy::too_many_arguments)]
+    async fn proven(
+        &self,
+        ctx: &CmWalkCtx<'_>,
+        entity: EntityId,
+        epoch: AuthorityEpoch,
+        token: CellLeaseToken,
+        proof: &vn_repl::InboundLink,
+        creator: Option<NodeId>,
+        ev: &mut WalkEvidence,
+        query: &WalkQuery<'_>,
+    ) -> Proof {
+        let fresh_ok = || {
+            // Fresh (epoch 0): the entity's id block was granted to a node that held this Cell at a lease of its
+            // present continuity (the creator, or a planned migration of its Cell since).
+            let Some(creator) = creator else {
+                return false;
+            };
+            let from = self
+                .walk_continuity(token.cell)
+                .unwrap_or(token.lease_epoch);
+            let st = self.st();
+            (from.get()..=token.lease_epoch.get())
+                .rev()
+                .take(LEASE_HISTORY)
+                .any(|l| st.holder_at(token.cell, LeaseEpoch::new(l)) == Some(creator))
+        };
+        match vn_repl::check_proof(ctx, entity, epoch, token, proof, fresh_ok) {
+            vn_repl::ProofCheck::Proven => {
+                if let Some(l) = proof.committed() {
+                    ev.commit(*l);
+                }
+                Proof::Yes
+            }
+            vn_repl::ProofCheck::Dead => Proof::Dead,
+            vn_repl::ProofCheck::Invalid => Proof::Invalid,
+            vn_repl::ProofCheck::NeedsCommit(h) => {
+                if ev.commits.iter().any(|l| vn_repl::commit_completes(&h, l)) {
+                    return Proof::Yes;
+                }
+                let Some(src) = self.held_by(h.source.cell) else {
+                    return Proof::NotYet;
+                };
+                match query(src, entity).await {
+                    Ok((AnswerKind::Moved { link }, at))
+                        if at.cell == h.source.cell
+                            && vn_repl::commit_completes(&h, &link)
+                            && self.commit_verifies(&link) =>
+                    {
+                        ev.commit(link);
+                        Proof::Yes
+                    }
+                    _ => Proof::NotYet,
+                }
+            }
+        }
+    }
+
     /// A chain broken at `from` (the Cell the last verified `Moved` link named, now fenced, vacant or a replacement
     /// that never knew the entity; or the creator node the walk started at, now dead): every live worker
-    /// (≤ [`MAX_CORROBORATION`], except `skip`) is asked, and only a `HolderVia{k, link}` whose inbound Offer chains
-    /// from `from` (its source is that Cell, or a lease that node held per the lease history; the signature verifies
-    /// against the lease history; epoch ≥ the chain's) counts. Exactly one such holder answers the fetch; none, or two
-    /// that disagree, is `Broken` (the receiver retries). No weaker than the walk itself, which trusts a hop's
-    /// `Holder`; before this, an entity that left a Cell before that Cell's last checkpoint could never re-enter its
-    /// replacement (every Offer refused for want of a verified record).
+    /// (≤ [`MAX_CORROBORATION`], except `skip`) is asked, and only a `Holder{k, proof}` whose proof is a committed link
+    /// chaining from `from` (its source is that Cell, or a lease that node held per the lease history), that proves *k*
+    /// for that holder (H6-4: never a link signed under a fenced lease — that holder waits for the sweep's Resolve) and
+    /// is not behind the chain counts. Exactly one such holder answers the fetch; none, or two that disagree, is
+    /// `Broken` (the receiver retries). Before, an entity that left a Cell before that Cell's last checkpoint could never
+    /// re-enter its replacement (every Offer refused for want of a verified record).
     async fn corroborate(
         &self,
         f: &AuthorityFetch,
         from: Option<ChainFrom>,
         need: Option<AuthorityEpoch>,
         skip: Option<NodeId>,
+        query: &WalkQuery<'_>,
     ) -> Result<AuthorityRecordBody, FetchError> {
         let Some(from) = from else {
             return Err(FetchError::Broken);
         };
         let e = f.entity;
+        let ctx = CmWalkCtx { bus: self };
         let nodes: Vec<NodeId> = self
             .live_workers()
             .into_iter()
             .filter(|n| Some(*n) != skip)
             .take(MAX_CORROBORATION)
             .collect();
-        let answers = futures_util::future::join_all(nodes.iter().map(|n| self.query(*n, e))).await;
+        let answers = futures_util::future::join_all(nodes.iter().map(|n| query(*n, e))).await;
         let mut found: Option<(AuthorityEpoch, CellLeaseToken)> = None;
         for (answer, token) in answers.into_iter().flatten() {
-            let AnswerKind::HolderVia { epoch, link } = answer else {
+            let AnswerKind::Holder { epoch, proof } = answer else {
                 continue;
             };
-            let h = link.header;
+            let Some(l) = proof.committed() else {
+                continue;
+            };
+            let h = l.header;
             let from_ok = match from {
                 ChainFrom::Cell(c) => h.source.cell == c,
                 ChainFrom::Node(n) => {
                     self.st().holder_at(h.source.cell, h.source.lease_epoch) == Some(n)
                 }
             };
-            let chained = h.entity == e
-                && from_ok
-                && h.target.cell == token.cell
-                && h.epoch.pair_successor().ok() == Some(epoch)
+            let chained = from_ok
                 && need.is_none_or(|k| h.epoch >= k)
-                && self.offer_verifies(&link);
+                && vn_repl::check_proof(&ctx, e, epoch, token, &proof, || false)
+                    == vn_repl::ProofCheck::Proven;
             if !chained {
                 continue;
             }
@@ -3670,7 +4027,7 @@ impl CmBus {
             found = Some((epoch, token));
         }
         let (epoch, token) = found.ok_or(FetchError::Broken)?;
-        tracing::debug!(entity = %e, ?from, holder = %token.cell, epoch = %epoch, "broken chain corroborated by the holder's inbound link");
+        tracing::debug!(entity = %e, ?from, holder = %token.cell, epoch = %epoch, "broken chain corroborated by the holder's committed link");
         Ok(self.record_body(f, epoch, token))
     }
 
@@ -4176,6 +4533,320 @@ mod tests {
             );
             assert!(st.sweeps[0].awaiting.is_empty(), "the reporter answered");
             assert_eq!(f.cmb.stats.reports_refused.load(Ordering::Relaxed), 1);
+        }
+
+        // ---- H6-4 / H6-5 (ADR-0003 rev 4.2 §3.4-§3.5): proofs in walk answers, the claim refutes stale holders ----
+
+        type Answers = HashMap<NodeId, (AnswerKind, CellLeaseToken)>;
+
+        /// The walk with every hop's answer scripted per node (a missing node does not answer).
+        async fn walk_scripted(
+            f: &Fixture,
+            fetch: &AuthorityFetch,
+            answers: Answers,
+        ) -> (
+            Result<AuthorityRecordBody, FetchError>,
+            Vec<vn_repl::CommittedLink>,
+        ) {
+            let answers = Arc::new(answers);
+            let q = move |n: NodeId, _e: EntityId| -> QueryFut<'static> {
+                let a = answers.get(&n).cloned();
+                Box::pin(async move { a.ok_or(FetchError::NoAnswer) })
+            };
+            let mut links = Vec::new();
+            let r = f.cmb.walk_with(fetch, &q, &mut links).await;
+            (r, links)
+        }
+
+        fn fetch_of(
+            e: EntityId,
+            anchor: Option<(u32, CellId)>,
+            claim: Option<vn_repl::AuthorityClaim>,
+        ) -> AuthorityFetch {
+            AuthorityFetch {
+                entity: e,
+                anchor: anchor.map(|(k, c)| (AuthorityEpoch::new(k), c)),
+                request: vn_repl::FetchId(1),
+                claim,
+            }
+        }
+
+        /// The committed handoff of `e` at `k` from `from` to `to`, Commit by `key` (the source lease's holder).
+        fn handoff(
+            e: EntityId,
+            k: u32,
+            from: CellLeaseToken,
+            to: CellLeaseToken,
+            key: &Ed25519Signer,
+        ) -> vn_repl::CommittedLink {
+            OfferHeader {
+                entity: e,
+                epoch: AuthorityEpoch::new(k),
+                source: from,
+                target: to,
+                decision: None,
+                attempt: 1,
+            }
+            .commit(key)
+        }
+
+        fn holder(epoch: u32, proof: vn_repl::InboundLink) -> AnswerKind {
+            AnswerKind::Holder {
+                epoch: AuthorityEpoch::new(epoch),
+                proof,
+            }
+        }
+
+        fn cm_resolve(e: EntityId, k: u32, winner: CellLeaseToken, id: u64) -> vn_repl::Resolve {
+            DecisionSigner::from_secret(&[9; 32], WORLD)
+                .sign_resolve(crate::resolve::Resolve {
+                    entity: e,
+                    epoch: AuthorityEpoch::new(k),
+                    winner: winner.cell,
+                    winner_lease_epoch: winner.lease_epoch,
+                    decision_id: id,
+                })
+                .unwrap()
+                .to_repl()
+        }
+
+        /// b4 (H6-4): Z (Cell B) legitimately holds e at k + 1 by A's committed link. A `Holder` answer counts only with
+        /// the proof of the epoch it claims for that lease: a bare claim of k + 2 (no proof of it: `Fresh`), its real
+        /// k + 1 proof presented for k + 2, and a Resolve naming another Cell are each refused with
+        /// `repl.pair_violation` and no record; `Holder{k + 1}` with its real proof is certified as (k + 1, Z).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn h6_4_bare_holder_not_certified() {
+            let f = fixture().await;
+            let e = EntityId::new(400).unwrap();
+            let k = 3;
+            let a_to_z = handoff(e, k, f.token, f.b_token, &f.signer);
+            let real = vn_repl::InboundLink::Committed(a_to_z);
+            let foreign = cm_resolve(e, k + 2, f.token, 5);
+            let fetch = fetch_of(e, Some((k, A)), None);
+            let bad = [
+                (
+                    "a bare claim of k + 2",
+                    holder(k + 2, vn_repl::InboundLink::Fresh),
+                ),
+                ("its k + 1 proof for k + 2", holder(k + 2, real)),
+                (
+                    "a Resolve for another Cell",
+                    holder(k + 2, vn_repl::InboundLink::Resolve(foreign)),
+                ),
+            ];
+            for (i, (what, z_answers)) in bad.into_iter().enumerate() {
+                let answers = HashMap::from([
+                    (f.node, (AnswerKind::Moved { link: a_to_z }, f.token)),
+                    (f.other, (z_answers, f.b_token)),
+                ]);
+                let (r, _) = walk_scripted(&f, &fetch, answers).await;
+                assert_eq!(r, Err(FetchError::BadLink), "{what}: certified");
+                assert_eq!(
+                    f.cmb.stats.walk_refused.load(Ordering::Relaxed),
+                    i as u64 + 1,
+                    "{what}: no repl.pair_violation"
+                );
+            }
+            let answers = HashMap::from([
+                (f.node, (AnswerKind::Moved { link: a_to_z }, f.token)),
+                (f.other, (holder(k + 1, real), f.b_token)),
+            ]);
+            let (r, links) = walk_scripted(&f, &fetch, answers).await;
+            let body = r.expect("the proven holder is certified");
+            assert_eq!(
+                (body.epoch, body.holder),
+                (AuthorityEpoch::new(k + 1), f.b_token)
+            );
+            assert!(
+                links.contains(&a_to_z),
+                "the verified Commit is evidence (§3.8)"
+            );
+            assert_eq!(f.cmb.stats.walk_refused.load(Ordering::Relaxed), 3);
+        }
+
+        /// H6-4: an ARRIVING target (its proof is the uncommitted Offer) is a holder only with that Offer's Commit: while
+        /// the source is still OFFERING the record names the source at k; once the source answers `Moved` with the
+        /// Commit, the target at k + 1.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn h6_4_an_arrival_counts_only_with_its_commit() {
+            let f = fixture().await;
+            let e = EntityId::new(401).unwrap();
+            let k = 2;
+            let offer = OfferHeader {
+                entity: e,
+                epoch: AuthorityEpoch::new(k),
+                source: f.token,
+                target: f.b_token,
+                decision: None,
+                attempt: 1,
+            }
+            .sign(&f.signer);
+            let a_proof = vn_repl::InboundLink::Resolve(cm_resolve(e, k, f.token, 6));
+            let fetch = fetch_of(e, Some((k, A)), None);
+            let arriving = (holder(k + 1, vn_repl::InboundLink::Offer(offer)), f.b_token);
+            let offering = AnswerKind::Offering {
+                epoch: AuthorityEpoch::new(k),
+                offer,
+                proof: a_proof,
+            };
+            let (r, _) = walk_scripted(
+                &f,
+                &fetch,
+                HashMap::from([(f.node, (offering, f.token)), (f.other, arriving.clone())]),
+            )
+            .await;
+            let body = r.unwrap();
+            assert_eq!(
+                (body.epoch, body.holder),
+                (AuthorityEpoch::new(k), f.token),
+                "no Commit yet: the source"
+            );
+            // The source committed: the walk follows `Moved`, and the arrival's Offer proof is completed.
+            let committed = offer.header.commit(&f.signer);
+            let (r, _) = walk_scripted(
+                &f,
+                &fetch,
+                HashMap::from([
+                    (f.node, (AnswerKind::Moved { link: committed }, f.token)),
+                    (f.other, arriving),
+                ]),
+            )
+            .await;
+            let body = r.unwrap();
+            assert_eq!(
+                (body.epoch, body.holder),
+                (AuthorityEpoch::new(k + 1), f.b_token)
+            );
+            assert_eq!(f.cmb.stats.walk_refused.load(Ordering::Relaxed), 0);
+        }
+
+        /// b5 (H6-5): A hands e to Z (k + 1), Z hands it back (A at k + 2); A's announcement to the gateway was dropped
+        /// and Z still answers `Holder{k + 1}` with its valid proof. A fetch whose claim is A's announcement gets
+        /// (k + 2, A): Z's own Commit at k + 1 refutes it and the walk follows that link. Once the cell manager saw
+        /// that Commit, a fetch without a claim gets no record for Z either. A Commit Z signed below the claimed epoch
+        /// refutes nothing. Third case: A → Z → C with the claim from C. No answer here is a security event.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn h6_5_stale_holder_refuted() {
+            let f = fixture().await;
+            let e = EntityId::new(402).unwrap();
+            let k = 4;
+            let a_to_z = handoff(e, k, f.token, f.b_token, &f.signer);
+            let z_to_a = handoff(e, k + 1, f.b_token, f.token, &f.other_signer);
+            let stale = (
+                holder(k + 1, vn_repl::InboundLink::Committed(a_to_z)),
+                f.b_token,
+            );
+            let a_holds = (
+                holder(k + 2, vn_repl::InboundLink::Committed(z_to_a)),
+                f.token,
+            );
+            let answers = || HashMap::from([(f.other, stale.clone()), (f.node, a_holds.clone())]);
+            let claim = vn_repl::AuthorityClaim {
+                holder: f.token,
+                epoch: AuthorityEpoch::new(k + 2),
+                link: vn_repl::AuthorityLink::Committed(z_to_a),
+            };
+            let (r, links) =
+                walk_scripted(&f, &fetch_of(e, Some((k + 1, B)), Some(claim)), answers()).await;
+            let body = r.unwrap();
+            assert_eq!(
+                (body.epoch, body.holder),
+                (AuthorityEpoch::new(k + 2), f.token)
+            );
+            // The handler feeds the walk's verified Commits to the index; then a claim-less fetch is not fooled.
+            f.cmb
+                .observe_links(links.into_iter().map(vn_repl::Artefact::Commit).collect());
+            let (r, _) = walk_scripted(&f, &fetch_of(e, Some((k + 1, B)), None), answers()).await;
+            let body = r.unwrap();
+            assert_eq!(
+                (body.epoch, body.holder),
+                (AuthorityEpoch::new(k + 2), f.token),
+                "the stale holder is not certified once its own Commit was seen"
+            );
+            // A Commit Z signed **below** the claimed epoch refutes nothing (Z got the entity back since).
+            let e2 = EntityId::new(403).unwrap();
+            let old = handoff(e2, k, f.b_token, f.token, &f.other_signer);
+            let back = handoff(e2, k + 1, f.token, f.b_token, &f.signer);
+            let claim2 = vn_repl::AuthorityClaim {
+                holder: f.token,
+                epoch: AuthorityEpoch::new(k + 1),
+                link: vn_repl::AuthorityLink::Committed(old),
+            };
+            let (r, _) = walk_scripted(
+                &f,
+                &fetch_of(e2, Some((k + 1, A)), Some(claim2)),
+                HashMap::from([
+                    (f.node, (AnswerKind::Moved { link: back }, f.token)),
+                    (
+                        f.other,
+                        (
+                            holder(k + 2, vn_repl::InboundLink::Committed(back)),
+                            f.b_token,
+                        ),
+                    ),
+                ]),
+            )
+            .await;
+            let body = r.unwrap();
+            assert_eq!(
+                (body.epoch, body.holder),
+                (AuthorityEpoch::new(k + 2), f.b_token)
+            );
+
+            // Third case: Cell C on a third node; A → Z (k), Z → C (k + 1); Z answers a stale Holder{k + 1}; the claim
+            // is C's announcement.
+            const C: CellId = CellId::new(3);
+            let third = f
+                .cmb
+                .cm
+                .enroll_node(RoleSet::single(Role::CellWorker))
+                .await
+                .unwrap();
+            f.cmb.cm.define_cell(def(C)).await.unwrap();
+            f.cmb.cm.heartbeat(third, 1).unwrap();
+            let c_token = f.cmb.grant(C, third, GrantMode::Fresh).await.unwrap();
+            let third_signer = Ed25519Signer::from_secret(third, [4; 32]);
+            assert!(f.cmb.bus.peer_keys().insert(third, third_signer.public()));
+            let e3 = EntityId::new(404).unwrap();
+            let a_to_z3 = handoff(e3, k, f.token, f.b_token, &f.signer);
+            let z_to_c = handoff(e3, k + 1, f.b_token, c_token, &f.other_signer);
+            let claim3 = vn_repl::AuthorityClaim {
+                holder: c_token,
+                epoch: AuthorityEpoch::new(k + 2),
+                link: vn_repl::AuthorityLink::Committed(z_to_c),
+            };
+            let (r, _) = walk_scripted(
+                &f,
+                &fetch_of(e3, Some((k, A)), Some(claim3)),
+                HashMap::from([
+                    (f.node, (AnswerKind::Moved { link: a_to_z3 }, f.token)),
+                    (
+                        f.other,
+                        (
+                            holder(k + 1, vn_repl::InboundLink::Committed(a_to_z3)),
+                            f.b_token,
+                        ),
+                    ),
+                    (
+                        third,
+                        (
+                            holder(k + 2, vn_repl::InboundLink::Committed(z_to_c)),
+                            c_token,
+                        ),
+                    ),
+                ]),
+            )
+            .await;
+            let body = r.unwrap();
+            assert_eq!(
+                (body.epoch, body.holder),
+                (AuthorityEpoch::new(k + 2), c_token)
+            );
+            assert_eq!(
+                f.cmb.stats.walk_refused.load(Ordering::Relaxed),
+                0,
+                "a stale holder is no security event"
+            );
         }
     }
 

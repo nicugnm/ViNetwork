@@ -5,13 +5,14 @@
 //!
 //! The writer refuses a type that is not listed here (§9 "unknown types refused by the writer").
 //!
-//! **Extensions.** Types the §9 table of threat model v0 does not list but its "Catalogue extension, revision 4.2"
-//! table does (types the framework emits, or that a ruling names) carry [`Origin::Extension`] and name their emitter
-//! or the rule that introduced them. The types that table reserves until their ADRs are accepted (`voice.*` and the
-//! reserved `mgmt.*` names) are not listed: the writer refuses them until they are. Default severities are
-//! `[INVENTED]` (the threat model gives none per type). The audit flag follows §9: the families mgmt, supply, node and
-//! `sbx.selftest_*`, plus the extension types marked audit (`log.chain_broken`, `repl.equivocation`,
-//! `auth.hook_unconfigured`).
+//! **Extensions.** Types the §9 table of threat model v0 does not list but its "Catalogue extension" tables (revision
+//! 4.2 and 4.3) do (types the framework emits, or that a ruling names) carry [`Origin::Extension`] and name their
+//! emitter or the rule that introduced them. The types those tables reserve until their ADRs are accepted (`voice.*`
+//! other than the ratified `voice.limit_changed`, and the reserved `mgmt.*` names) are not listed: the writer refuses
+//! them until they are. Default severities are `[INVENTED]` (the threat model gives none per type). The audit flag
+//! follows §9: the families mgmt, supply, node and `sbx.selftest_*`, plus the extension types marked audit
+//! (`log.chain_broken`, `repl.equivocation`, `auth.hook_unconfigured`; revision 4.3: `plugin.seal_failed`,
+//! `plugin.unsealed`, `voice.limit_changed`).
 //!
 //! `core/vn-seclog/tests/catalogue_scan.rs` scans the workspace's sources for every type an emitter can produce, so
 //! an emitted type missing here fails a test instead of being dropped at run time (threat model §9 rev 4.2).
@@ -230,6 +231,18 @@ pub static CATALOGUE: &[TypeInfo] = &[
         Medium,
         "vn-cell-manager manager.rs (heartbeat from an unknown node)",
     ),
+    ext_audit(
+        "plugin.seal_failed",
+        High,
+        "threat model §9 rev 4.3 (ADR-0013 §D2: a plugin worker's seal or seal self-test failed; its plugins are \
+         marked failed; audit like sbx.selftest_fail); no emitter yet",
+    ),
+    ext_audit(
+        "plugin.unsealed",
+        Info,
+        "threat model §9 rev 4.3 (ADR-0013 §D3: an approved exec_memory plugin's worker started unsealed, one record \
+         per spawn); no emitter yet",
+    ),
     tm("repl.bounds_fail", High),
     ext_audit(
         "repl.equivocation",
@@ -318,6 +331,12 @@ pub static CATALOGUE: &[TypeInfo] = &[
     tm("val.reach_reject", Low),
     tm("val.review", Info),
     tm("val.shot_reject", Low),
+    ext_audit(
+        "voice.limit_changed",
+        Info,
+        "threat model §9 rev 4.3 (ADR-0011 rev 2.1, ratified: one audit record per talk-limits.set-spurt-limit \
+         call, capability voice.long-spurt, never aggregated); no emitter yet (slice V4/V5)",
+    ),
 ];
 
 /// The entry of `name`.
@@ -347,11 +366,14 @@ pub fn extensions() -> impl Iterator<Item = &'static TypeInfo> {
 mod tests {
     use super::*;
 
-    /// Extension types threat model §9 rev 4.2 marks "audit".
-    const AUDIT_EXTENSIONS: [&str; 3] = [
+    /// Extension types threat model §9 rev 4.2 and rev 4.3 mark "audit".
+    const AUDIT_EXTENSIONS: [&str; 6] = [
         "log.chain_broken",
         "repl.equivocation",
         "auth.hook_unconfigured",
+        "plugin.seal_failed",
+        "plugin.unsealed",
+        "voice.limit_changed",
     ];
 
     #[test]
@@ -472,6 +494,11 @@ mod tests {
             ("repl", "future_tick", Low),
             ("sbx", "plugin_malformed", Medium),
             ("auth", "hook_unconfigured", Info),
+            // The §9 "Catalogue extension, revision 4.3" table (2026-12-03, S2-security): ADR-0013 §D2/§D3 and the
+            // ratified ADR-0011 rev 2.1 audit record.
+            ("plugin", "seal_failed", High),
+            ("plugin", "unsealed", Info),
+            ("voice", "limit_changed", Info),
         ];
         let mut x = 0;
         for (fam, types, sev) in extension {
@@ -496,14 +523,28 @@ mod tests {
             CATALOGUE.len(),
             "every entry is either in the §9 table or its rev 4.2 extension"
         );
-        // Reserved until their ADRs are accepted: refused.
+        // Reserved until their ADRs are accepted: refused (`voice.limit_changed` alone was ratified ahead of ADR-0011,
+        // rev 2.1; the rest of the family stays reserved).
         for reserved in [
             "voice.frame_reject",
             "voice.report",
+            "voice.mute_applied",
+            "voice.route_mismatch",
             "mgmt.key_rotate",
             "mgmt.stop",
         ] {
             assert!(lookup(reserved).is_none(), "{reserved} is reserved");
+        }
+        // Revision 4.3 audit types: chained, never aggregated or sampled, never pre-authentication, and outside the
+        // families whose records require `rule` (§9: val, net and sbx only).
+        for t in [
+            "plugin.seal_failed",
+            "plugin.unsealed",
+            "voice.limit_changed",
+        ] {
+            let info = lookup(t).unwrap();
+            assert!(info.audit && !info.pre_auth, "{t}");
+            assert!(!rule_required(t), "{t}");
         }
         assert!(lookup("x.y").is_none());
         assert!(lookup("").is_none());

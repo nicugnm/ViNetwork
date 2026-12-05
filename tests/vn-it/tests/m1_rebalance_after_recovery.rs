@@ -17,11 +17,13 @@
 //! recovered. Asserted: the migrations happened (not vacuous), 0 lost / 0 duplicated, and no `repl.*` security event
 //! on live workers other than the late frames of the fenced lease (`repl.stale_lease`, as `m1_rtj_chaos_bus`).
 //!
-//! KNOWN FAILURE (wave 7, QA7-exit): both transports fail deterministically (victim held Cells 2 and 4, 4 Resolves,
-//! migrations of Cells 4 and 3 at the same continuity, then `repl.resolve_fail` / `A3.resolve` at Cells 2 and 3 for
-//! the migrated Cell 4's entities, sender `(Cell 4, lease 3)`). Owner: server-engineer (authority: `vn-repl`
-//! `AuthorityView::on_resolve`, `vn-cell-worker` migrate-in). The tests are `#[ignore]` and named `known_failure_`
-//! until the fix lands (run: `sh tests/ci/exit-suites.sh known`); then the prefix and the `ignore` go.
+//! Was a KNOWN FAILURE (wave 7, QA7-exit): both transports failed deterministically (victim held Cells 2 and 4, 4
+//! Resolves, migrations of Cells 4 and 3 at the same continuity, then `repl.resolve_fail` / `A3.resolve` at Cells 2
+//! and 3 for the migrated Cell 4's entities, sender `(Cell 4, lease 3)`). Cause (A6-authority, wave 8): the new
+//! lease's first Ghosts restate the Resolve the neighbours had already applied, and `AuthorityView::on_resolve`
+//! counted "decision already seen" as a failed Resolve before its restatement branch. Fixed in `vn-repl` (an applied
+//! decision is never applied twice, and restating it is no event); unit regressions
+//! `core/vn-repl/tests/authority_a3.rs::qa7_*`. Gated by `sh tests/ci/exit-suites.sh m1`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::Ordering;
@@ -164,14 +166,12 @@ async fn rebalance_after_recovery(mode: Mode) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "KNOWN FAILURE (wave 7): repl.resolve_fail on honest receivers after a planned migration; run with --ignored"]
-async fn known_failure_inproc_a_planned_migration_of_recovered_cells_raises_no_security_event() {
+async fn inproc_a_planned_migration_of_recovered_cells_raises_no_security_event() {
     rebalance_after_recovery(Mode::InProc).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "KNOWN FAILURE (wave 7): repl.resolve_fail on honest receivers after a planned migration; run with --ignored"]
-async fn known_failure_uds_a_planned_migration_of_recovered_cells_raises_no_security_event() {
+async fn uds_a_planned_migration_of_recovered_cells_raises_no_security_event() {
     rebalance_after_recovery(Mode::Uds).await;
 }

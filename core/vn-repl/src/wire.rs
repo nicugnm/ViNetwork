@@ -11,37 +11,41 @@
 //! | [`Offer`] | `0x1001` | 256 KiB |
 //! | [`AuthorityChanged`] | `0x1007` | 512 B |
 //! | [`Resolve`] | `0x1008` | 256 B |
-//! | [`AuthorityFetch`] | `0x1009` | 64 B |
+//! | [`AuthorityFetch`] | `0x1009` | 256 B (schema 2: the claim, H6-5) |
 //! | [`AuthorityRecord`] | `0x100A` | 256 B |
 //! | [`CellDelta`] | `0x1104` | [`crate::stream::MAX_FRAME_BYTES`] |
 //! | [`Keyframe`] (`Resync`) | `0x1105` | 8 MiB |
 //!
-//! Every schema is at version 1; the bump rule of B1 (decode N and N−1) applies from the first change. Caps are
-//! `[INVENTED]` upper bounds of the encodings (a frame above its cap is refused before decoding, FZ-6).
+//! Every schema is at version 1 except [`AuthorityFetch`], at 2 since ADR-0003 rev 4.2 §3.5 (the claim; a clean break
+//! without a version-1 reader, brief §0); the bump rule of B1 (decode N and N−1) applies from the first release. Caps
+//! are `[INVENTED]` upper bounds of the encodings (a frame above its cap is refused before decoding, FZ-6).
 
 use vn_types::{DecodeError, MessageType, Reader, SchemaVersion, Versioned};
 
 use crate::authority::{AuthorityChanged, AuthorityFetch, AuthorityRecord, Offer, Resolve};
 use crate::stream::{CellDelta, Keyframe, MAX_FRAME_BYTES};
 
-/// Every schema here is at version 1.
+/// The schema version of every type here except [`AuthorityFetch`] ([`FETCH_VERSION`]).
 pub const WIRE_VERSION: SchemaVersion = SchemaVersion::new(1);
 
 macro_rules! versioned {
     ($t:ty, $ty:literal, $max:expr) => {
+        versioned!($t, $ty, $max, WIRE_VERSION);
+    };
+    ($t:ty, $ty:literal, $max:expr, $version:expr) => {
         impl Versioned for $t {
             const TYPE: MessageType = MessageType::new($ty);
-            const VERSION: SchemaVersion = WIRE_VERSION;
+            const VERSION: SchemaVersion = $version;
             const MAX_ENCODED_LEN: usize = $max;
             fn decode_body(
                 version: SchemaVersion,
                 r: &mut Reader<'_>,
             ) -> Result<Self, DecodeError> {
-                if version != WIRE_VERSION {
+                if version != $version {
                     return Err(DecodeError::UnsupportedVersion {
                         ty: $ty,
                         got: version.get(),
-                        current: WIRE_VERSION.get(),
+                        current: $version.get(),
                     });
                 }
                 <Self as vn_types::Decode<'_>>::decode(r)
@@ -53,7 +57,9 @@ macro_rules! versioned {
 versioned!(Offer, 0x1001, 256 * 1024);
 versioned!(AuthorityChanged, 0x1007, 512);
 versioned!(Resolve, 0x1008, 256);
-versioned!(AuthorityFetch, 0x1009, 64);
+/// `AuthorityFetch` schema 2 (ADR-0003 rev 4.2 §3.5, H6-5: the claim); no version-1 reader.
+pub const FETCH_VERSION: SchemaVersion = SchemaVersion::new(2);
+versioned!(AuthorityFetch, 0x1009, 256, FETCH_VERSION);
 versioned!(AuthorityRecord, 0x100A, 256);
 versioned!(CellDelta, 0x1104, MAX_FRAME_BYTES);
 versioned!(Keyframe, 0x1105, 8 * 1024 * 1024);
@@ -147,12 +153,34 @@ mod tests {
             entity: e,
             anchor: Some((AuthorityEpoch::new(2), CellId::new(1))),
             request: FetchId(4),
+            claim: Some(crate::authority::AuthorityClaim {
+                holder: tok(2, 3),
+                epoch: AuthorityEpoch::new(6),
+                link: AuthorityLink::Resolve(resolve),
+            }),
         };
         let b = encode_versioned(&fetch).unwrap();
+        assert!(b.len() <= AuthorityFetch::MAX_ENCODED_LEN);
         assert_eq!(
-            decode_versioned::<AuthorityFetch>(WIRE_VERSION, &b).unwrap(),
+            decode_versioned::<AuthorityFetch>(FETCH_VERSION, &b).unwrap(),
             fetch
         );
+        // Schema 2 is a clean break: version 1 is not read (brief §0).
+        assert!(decode_versioned::<AuthorityFetch>(WIRE_VERSION, &b).is_err());
+        // The largest claim (a committed link) fits the cap.
+        let big = AuthorityFetch {
+            claim: Some(crate::authority::AuthorityClaim {
+                holder: tok(2, 3),
+                epoch: AuthorityEpoch::new(4),
+                link: AuthorityLink::Committed(crate::authority::CommittedLink {
+                    header: signed.header,
+                    signer: NodeId::new(5),
+                    commit: Signature64([3; 64]),
+                }),
+            }),
+            ..fetch
+        };
+        assert!(encode_versioned(&big).unwrap().len() <= AuthorityFetch::MAX_ENCODED_LEN);
         let rec = AuthorityRecord {
             body: AuthorityRecordBody {
                 entity: e,

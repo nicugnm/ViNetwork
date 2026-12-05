@@ -10,6 +10,11 @@
 - **Revision 4.3 (2026-12-01):** chief-architect ruling on the second model round (N1-1…N1-5 of `spec/tla/README.md`)
   and on the arrival promotion found in the implementation. It amends §D7 and §D13; changed rules carry ⟨N1-n⟩.
   **Accepted** with contracts revision 4.3 and ADR-0008 §D4; the ruling is "Revision 4.3" at the end.
+- **Revision 4.4 (2026-12-03):** chief-architect ruling on the wave-7 implementation deviations (A5's store gate and
+  narrowed re-decision, sent Activates; G2's forced end of an unfinished drain). Amends §D3 and §D7 (⟨rev 4.4⟩).
+  The store gate and the live-holder fence are **accepted**; the narrowed re-decision and the sent-Activate rule are
+  **accepted provisionally** until the model run in `../handoff/wave8/CA-tla-watch-brief.md` passes. "Revision 4.4"
+  at the end.
 - Reviews: r1 `reviews/2026-11-28-review-0001-0006.md`, r2 `reviews/2026-11-28-review-r2.md`, r3
   `reviews/2026-11-29-review-r3.md` (red team: changes required; security: accept with edits).
 - Date: 2026-11-28 (rev 1-3), 2026-11-29 (rev 4). Author: network-architect. Reviewers: chief-architect (acceptance),
@@ -111,12 +116,19 @@ authority spaces and layers are invisible to clients; every decision that moves 
 - **Cell lease** `{CellId, AuthSpaceId, interior, bounds, holder NodeId, lease_epoch, continuity_epoch}`: `GRANTED →
   ACTIVE → REVOKING → RELEASED` or `ACTIVE → EXPIRED → FENCED`. **Planned migration:** freeze at tick n (≤2 ticks),
   ship snapshot and queued input; the new holder starts at lease_epoch + 1; the map update makes gateways resubscribe.
+  ⟨rev 4.4⟩ **A fence of a live holder** (a drain unfinished after 2 × `migration_timeout`, a result unacknowledged
+  after 4 × `report_wait`, a reporter silent after 2 × `report_wait`, a deny-list) ends the lease in the log as a
+  fence, never as a planned release: the next grant raises `continuity_epoch`, the store's sweep read pins and
+  gates the lease first (`CheckpointLatest{fenced}`, which also refuses later writes under that lease), the holder
+  gets `CellLeaseRevoke{Fenced}` and `CellFenced`, and drops a hosted Cell as soon as its map mirror shows that
+  lease ended (a third, independent path), and the Cell is swept (§D7) and re-granted only after its sweep decided
+  and no earlier than 6 s after the end was committed (the reassignment delay, counted from the commit).
   **`continuity_epoch`** ⟨rev 4.2, H6-11, H6-12⟩ is the lease epoch since which the Cell's state is continuous: set
   by the first grant and by every grant that follows a fence; a planned migration and an intact resume (A4) keep it.
   A signature made under a lease epoch below it is **dead** (§D7 Recovery), and a link that names the Cell as target
   serves only the lease it names or a later one of the same continuity.
 - **Node sessions:** a 1 s heartbeat renews all of a node's leases; TTL 5 s; self-fence after 4 s unacknowledged;
-  reassignment ≥6 s after the last ack. Clocks (B8): drift ≤1,000 ppm; per-node tick offset (warn at 5 ms).
+  reassignment ≥6 s after the last ack. Clocks (B8): per ADR-0012 (Accepted 2026-12-03): one cluster timeline owned by the cm, drift ≤1,000 ppm on raw monotonic progress, offset bound ≤5 ms for new leases (warn at 5 ms).
 - **Budgets at 50k:** ≈200 node sessions (153 cell-worker children + ≈45 others [ASSUMED]) and heartbeats/s (budget
   1,000); ≤1,000 log appends/s; ≤1,000 placer decisions/s (≈405 expected); ≤2,000 fenced checks/s and ≤2,000
   authority fetches/s [INVENTED; N3].
@@ -369,8 +381,14 @@ Offer and holding its Commit.
     record with a complete proof (committed link or Resolve; never an ARRIVING record), as that Cell's own Offer
     copy, or as a tombstone. Until then the decision stays open: the store keeps every fenced-lease batch it read
     that names the entity (`SweepClosed{cell, lease_epoch}` only when no open decision needs that batch), and the
-    next sweep, whatever it fences — a cold start included —, decides the entity again with those batches as
-    evidence of fenced Cells; an Activate not yet acknowledged is then void. The cm logs which fenced leases are not closed and sweeps them
+    next sweep that fences a Cell the decision watches (the Cell it left holding the entity; with no holder, the
+    live Cells whose evidence superseded the batches and both ends of every pending pair) — any sweep when it
+    watches none, a cold start included — decides the entity again with those batches as evidence of fenced Cells
+    ⟨rev 4.4, provisional until the model run: was "whatever it fences"⟩. A sweep that fences only unwatched Cells
+    decides from its own evidence and merges the kept batches into the entry it writes. An Activate not yet sent
+    is withdrawn; an entity whose Activate was already sent to a Cell the new sweep does not fence stays with its
+    earlier run (not decided again; the new sweep's batches join its kept set) ⟨rev 4.4: "not yet acknowledged is
+    void" is not realizable⟩. The cm logs which fenced leases are not closed and sweeps them
     again after a restart. So a winner, or a chain of holders, that dies before any batch of it holds the entity
     costs a rollback to the newest committed batch that does (RES-19), never the entity.
 - **Equivocation ⟨H6-8⟩.** An honest source signs at most one Commit per (e, k, lease), always for its highest
@@ -556,7 +574,7 @@ engine; N0/N1 measure it.
 | Relay crash, flood, link loss | silence 1 s; link keep-alive | validated REBIND; attributed replacement; links redialled | ≤2 s; ≤5 s under Attack C |
 | Split-brain lease | lease epochs | self-fence at 4 s; reassignment ≥6 s; A3 everywhere | never two writers |
 | Equivocating holder ⟨rev 4.2⟩ | a proof P1-P3 reaches the `cm` (fetch claim, walk, C4 report, batch, escalation) | `repl.equivocation`; the node's certificate is deny-listed, its Cells fenced and swept from committed batches; the entity goes to one honest claimant by Resolve (§D7) | ≤ one sweep after the proof; no proof: only ARRIVING copies, discarded ≤1 s + relay |
-| `cm` loss | acks stop | one voter: nodes self-fence at 4 s; the supervisor restarts `cm`; log replay; holders with intact fenced Cell state are re-granted at lease_epoch + 1 without rehydration (A4); in-flight transfers go through the sweep. ≥3 voters: election | ≈10-20 s one voter [ASSUMED]; <2 s with 3 |
+| `cm` loss | acks stop | one voter: nodes self-fence at 4 s; the supervisor restarts `cm`; log replay; holders with intact fenced Cell state are re-granted at lease_epoch + 1 without rehydration (A4); in-flight transfers go through the sweep. ≥3 voters: election; the timeline continues via hand-back (one host) or follower estimate (≥3 voters), else skips ≤60 s (ADR-0012) | ≈10-20 s one voter [ASSUMED]; <2 s with 3 |
 | `store` loss | write errors | checkpoint, KV and lock writes stall and retry; Cells keep ticking; Offer copies stay until checkpoints are acknowledged (C3), ≤160 MB per minute world-wide at 50k | restart ≤5 s |
 | `auth`, `front`, `ca`, `egress`, `mgmt` loss | supervisor | `/join`, `/resume`, SessionBind, HTTPS, enrollment or management pause; live sessions continue | ≤2 s |
 | Supervisor loss | service manager | all children die (parent-death signal, job object); restart from the store | service-manager RTO |
@@ -793,3 +811,24 @@ disk allows. (2) server-engineer removes the promotion with brief step 5 and rep
 z7b as regression tests. (3) The liveness check of the relay and of sweep results, and a model with despawn, are
 owed before M3 (Q-039, Q-043). (4) No [ASSUMED] game fact is involved; every number is [INVENTED], [ASSUMED] as
 tagged, or [computed].
+
+## Revision 4.4 — 2026-12-03 (ruling on the wave-7 deviations)
+Chief-architect ruling (T3) on what A5-authority, A4-authority and G2-lease built differently from the revision 4.2/4.3
+brief (`handoff/wave7/A5-authority.md` "Deviations", `G2-lease.md` "Deviations", `A4-authority.md`). Edited here:
+§D3 (live-holder fence), §D7 "Settled before closed". No wire change beyond what `spec/net.md` N-A4/N-A7 already
+record (ratified below). No game fact is involved; every number is [INVENTED] (Q-047) or [computed].
+
+| Item | Ruling | Why, and conditions |
+|---|---|---|
+| A5 (a): the store gate is closed by the cm's sweep read (`CheckpointLatest{cell, lease, fenced: true}` = one replicated `Fence`), not by an Open on every grant; a lease above no fence is open from its grant | **accept** | Same guarantee as H6-12b where it matters: a fenced Cell is re-granted only after its sweep decided (`sweeping` guard), and the decision needs the fenced read, so the gate is closed before the replacement's lease exists. Conditions: (1) `grant(.., Recover)` refuses unless the store acknowledged `Fence` for the previous lease (a structural check, not only the current ordering), with a test; (2) `Fence{cell, L}` also refuses later writes at lease ≤ L (fence floor L + 1): with a live holder fenced (below) the store's followed lease table can lag the cm, and a zombie write at L must not replace the batch the sweep read |
+| A5 (b): §9.2 item 5 narrowed to sweeps that fence a watched Cell, or any sweep when the entry watches none | **accept provisionally** | The model (`spec/tla`, rule `ReopenSweep`) re-decides on every fence and has one global decision, so it neither shows nor refutes the narrowing. Argument: re-deciding only adds the kept batches as evidence; while no watched Cell is fenced, a live watched Cell holds the entity at ≥ the decided epoch (record, arrival or own Offer copy, C3) until its own batch settles the entry, so the kept batches (below that epoch) cannot change a correct decision, and they stay kept (merged) for a later one; closing is unchanged, so nothing is dropped early. The narrowing removed real duplicates in vn-it `m1_rtj_chaos_sim` (stale kept records restored beside a live holder that an unrelated sweep did not hear from). Condition: network-architect runs the brief `handoff/wave8/CA-tla-watch-brief.md` (WatchDue, invariant `WatchCovers`, k3w…w6w, k9, mutant mW1); a failing run reopens this row |
+| A5: an Activate already sent to a Cell the new sweep does not fence keeps the entity with its earlier run | **accept provisionally**; the rev 4.3 text "an Activate not yet acknowledged is then void" is withdrawn | A sent frame cannot be recalled and still applies when its compare-and-set matches. The model withdraws in-flight Activates (`SelectSeq(.., NotActivate)` in `Fence`), an idealization; the brief adds `SentMode` and mutant mW2, which must show the duplicate the realizable "apply" reading produces |
+| A5: ids 0x1307 `CheckpointOpen`, 0x1308 `SweepClosed`, 0x1309 `CheckpointControlAck`; `CheckpointLatest` v2 `{cell, lease_epoch, fenced}` | **ratify** (network-architect confirms the net.md rows) | Store range, cm-only senders (`from: CELL_MANAGER`), acknowledged RPCs. A read that mutates is acceptable only because the sender is the cm alone and `Fence` is idempotent; any second sender needs a new message |
+| A5 caps: 8 kept batches and 16 pinned leases per Cell (`Recovering` past them, fail closed), 2^20 unsettled entries, 65,536 open sweep leases, 2^18 equivocation entries, `settle_every` 5 s | **ratify as [INVENTED]** (Q-047) | Condition (liveness only): `settle_every` ≤ the C3 copy-retention window minus one checkpoint interval, else an entity that moved on before the poll never settles through its watched Cell; the 60 s `repl.sweep_unsettled_age_max` warning covers misses meanwhile |
+| A5: a reporter silent after 2 × `report_wait` is released and fenced into the sweep, not deny-listed; duplicate reports keep the latest per (Cell, entity, kind) | **ratify** | Liveness rule of N1-5; deny-listing stays reserved for proofs (P1-P3) |
+| A4: `AuthorityRelay` 0x1016, `AuthorityAnswer` v2 (`Moved{.., commit: Option<Sig64>}`, max 512) | **ratify as interim** | The interim answer carries the Commit so the relay can pass it on; H6-4's `Moved{link: CommittedLink}` replaces it with the next authority task as a clean break (B1), no dual reader |
+| G2: an unfinished planned drain fenced after 2 × `migration_timeout` as `Released`, re-granted without a reassignment wait | **accept with conditions** (now §D3 "A fence of a live holder") | It is a fence of a live, heart-beating holder, like A5's silent reporter and A4's stall fence. Safety rests on epochs, as the model's: the next grant raises continuity (state `Released`, never `Migrated`), the old lease's signatures die, receivers' lease checks and the store refuse it, the sweep decides. What timing protected for `Expired` (the holder stops before the successor starts) is restored by: the holder dropping the Cell on its map mirror (the cm link is FIFO: any heartbeat answer after the end follows the map delta; a holder without answers self-fences at 4 s; a mirror gap older than 4 s counts as no answer), and the re-grant not before 6 s after the end committed. Implementers: the mirror drop in vn-cell-worker (test: revoke and `CellFenced` dropped, the holder stops on the delta), the 6 s floor in the cm, and the store floor of A5 (a) |
+| G2: ≤1,024 expiries journaled per authority pass; surrender retry 200 ms doubling to 5 s; escalation re-send at 1 ×, fence at 2 × `migration_timeout` | **ratify as [INVENTED]** (Q-047) | — |
+
+**Still open (unchanged from revision 4.3):** H6-3, H6-4, H6-5, the gateway on `vn_repl::AuthorityView`, the cm-restart
+and world-crash replays (`n1_2_cm_restart_with_open_decision`, `n1_2_world_crash_with_open_decision`), Q-039, Q-043.

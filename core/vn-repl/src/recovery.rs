@@ -1511,6 +1511,29 @@ impl SweepRun {
             .map(|(_, c)| *c)
     }
 
+    /// The entities this (new) run decided that must stay with an **earlier** run instead (rev 4.3 §9.2 item 5 as
+    /// built; ADR-0003 rev 4.4, accepted provisionally): an earlier run's emitted, unacknowledged `Activate` for the
+    /// entity is out to a Cell this run does not fence. That frame cannot be recalled and still applies where its
+    /// compare-and-set matches (its `was` can be ABSENT, which a restored Cell matches), so a second winner would make
+    /// two holders. The caller withdraws them from this run and merges their kept leases into the unsettled entry. An
+    /// Activate to a Cell this run fences cannot apply any more and keeps nothing.
+    pub fn kept_by_sent_activates<'a>(
+        &self,
+        earlier: impl IntoIterator<Item = &'a SweepRun>,
+    ) -> BTreeSet<EntityId> {
+        let earlier: Vec<&SweepRun> = earlier.into_iter().collect();
+        self.decisions
+            .keys()
+            .copied()
+            .filter(|e| {
+                earlier.iter().any(|r| {
+                    r.activating_cell(*e)
+                        .is_some_and(|c| !self.fenced.contains(&c))
+                })
+            })
+            .collect()
+    }
+
     /// `cell` was fenced while the run waited for it: it no longer blocks an Activate.
     pub fn on_fenced(&mut self, cell: CellId) -> Vec<SweepStep> {
         let mut steps = Vec::new();
@@ -2184,6 +2207,65 @@ mod tests {
         );
         assert!(run.on_applied(c(2), &discard).is_empty(), "emitted once");
         assert!(!run.is_settled(), "the Activate is not acknowledged yet");
+    }
+
+    /// Rev 4.3 §9.2 item 5 as built (A5; ADR-0003 rev 4.4, accepted provisionally): run 1 emitted its Activate of e to
+    /// Cell 1 (not acknowledged yet). A later sweep that decides e again keeps its hands off e while that Activate can
+    /// still apply — it fences an unrelated Cell (3), so e stays with run 1 — but takes e when it fences Cell 1 itself
+    /// (the Activate cannot apply any more), and once run 1 withdrew e. Before A5's rule the later run activated a
+    /// second winner beside the Activate in flight (vn-it `m1_rtj_chaos_sim` duplicate).
+    #[test]
+    fn an_already_sent_activate_keeps_its_entity_with_its_run() {
+        let b1 = batch(1, vec![ce(rec(3), InboundLink::Fresh)], vec![]);
+        let o = offer(1, 3, 2);
+        let (mut run1, steps) = SweepRun::start(
+            fenced(&[1]),
+            BTreeMap::new(),
+            vec![b1.clone()],
+            vec![arriving(2, o)],
+            |_| None,
+        );
+        let discard = steps
+            .iter()
+            .find_map(|s| match s {
+                SweepStep::Plain { cell, action } if *cell == c(2) => Some(action.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let sent = run1.on_applied(c(2), &discard);
+        assert!(matches!(sent.as_slice(), [SweepStep::Activate { cell, .. }] if *cell == c(1)));
+        assert_eq!(run1.activating_cell(e()), Some(c(1)));
+        // A later sweep fencing Cell 3, whose batch also names e: e is not decided again.
+        let b3 = batch(3, vec![ce(rec(3), InboundLink::Fresh)], vec![]);
+        let (run2, _) = SweepRun::start(
+            fenced(&[3]),
+            BTreeMap::new(),
+            vec![b3.clone()],
+            vec![],
+            |_| None,
+        );
+        assert!(
+            run2.decision(e()).is_some(),
+            "the later run decides e on its own evidence"
+        );
+        assert_eq!(
+            run2.kept_by_sent_activates([&run1]),
+            BTreeSet::from([e()]),
+            "the Activate out to Cell 1 keeps e with run 1"
+        );
+        // A later sweep that fences Cell 1 itself: the Activate cannot apply; e is decided again.
+        let (run3, _) = SweepRun::start(
+            fenced(&[1, 3]),
+            BTreeMap::new(),
+            vec![b1, b3.clone()],
+            vec![],
+            |_| None,
+        );
+        assert!(run3.kept_by_sent_activates([&run1]).is_empty());
+        // Run 1 withdrew e: nothing is out any more.
+        run1.withdraw(e());
+        let (run4, _) = SweepRun::start(fenced(&[3]), BTreeMap::new(), vec![b3], vec![], |_| None);
+        assert!(run4.kept_by_sent_activates([&run1]).is_empty());
     }
 
     /// Rev 4.2 §3.9 item 7 (`h6_9_cas_nack`, rule level): the loser nacks with a fresh report (it got the Commit after

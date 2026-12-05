@@ -1074,6 +1074,7 @@ async fn handoff_then_target_crash(mode: Mode) {
             entity: e0,
             anchor,
             request: vn_repl::FetchId(70 + i as u64),
+            claim: None,
         };
         let meta = vn_bus::SendMeta::at(c.clock.now());
         let h =
@@ -2591,6 +2592,7 @@ async fn unanchored_fetch_finds_a_resolve_restored_entity(mode: Mode, index_cap:
             entity: e,
             anchor: None,
             request: vn_repl::FetchId(7 + i as u64),
+            claim: None,
         };
         let meta = vn_bus::SendMeta::at(c.clock.now());
         let h =
@@ -2714,6 +2716,7 @@ async fn walk_from_a_stale_resolve_hint(mode: Mode) {
         entity: e,
         anchor: None,
         request: vn_repl::FetchId(9),
+        claim: None,
     };
     let meta = vn_bus::SendMeta::at(c.clock.now());
     let h = tokio::spawn(async move { link.request(&fetch, meta, Duration::from_secs(4)).await });

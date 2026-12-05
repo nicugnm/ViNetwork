@@ -130,9 +130,18 @@ CONSTANTS
     ColdKeeps,      \* rev 4.3 (run zW0): a cold start also reads the kept fenced-lease batches of an open decision
     Rebind,         \* rev 4.3 (N-A10): a receiver re-binds a verified holder to a later lease of the same continuity
                     \*       without a gap (never across a fence)
-    ForgetIncoming  \* rev 4.3 (brief 9.2 items 9-10): a sweep Drop forgets the incoming RTJ entry of the entity it
+    ForgetIncoming, \* rev 4.3 (brief 9.2 items 9-10): a sweep Drop forgets the incoming RTJ entry of the entity it
                     \*       drops, and an ARRIVING winner activated by a Resolve forgets its uncommitted one, so a
                     \*       "passed" report always shows a link whose Commit the Cell held
+    \* ---- revision 4.4 (A5's two sweep deviations, accepted provisionally; handoff/wave8/CA-tla-watch-brief.md) ----
+    WatchDue,       \* A5 (b), rev 4.3 9.2 item 5 narrowed: an open decision is decided again only by a sweep that
+                    \*       fences a Cell of its watch set W (or any sweep when W is empty); another sweep decides
+                    \*       e from its own evidence and the open entry's batches stay kept (Unsettled::due/keep_more).
+                    \*       FALSE: every fence re-decides (rev 4.3)
+    SentMode        \* the earlier decision's Activates at a re-deciding fence: "withdraw" = all withdrawn (rev 4.3
+                    \*       model; a real cm cannot recall a sent frame), "stick" = A5: an Activate already sent to a
+                    \*       Cell the new sweep does not fence keeps e with its run (the new sweep does not decide e),
+                    \*       "apply" = sent Activates still apply and the new sweep decides anyway (mutant mW2)
 
 ASSUME Byz \in Cells \cup {NoCell}
 ASSUME C0 \in Cells
@@ -146,6 +155,8 @@ ASSUME WithDetect => (Arriving /\ FixAttempt)
 ASSUME (EagerClose \/ HolderNeed \/ ColdKeeps) => ReopenSweep
 ASSUME (SkipDeadProof \/ CarriedByEpoch) => FixDeadLease
 ASSUME ReportScope => Arriving
+ASSUME WatchDue \in BOOLEAN /\ SentMode \in {"withdraw", "stick", "apply"}
+ASSUME (WatchDue \/ SentMode # "withdraw") => ReopenSweep
 
 Receivers == Cells \cup Obs
 Epochs    == 0..MaxEpoch
@@ -342,8 +353,11 @@ SetView(r, res) ==
 (* ------------------------------------------------------------------------ *)
 NoSnaps == [c \in Cells |-> NoneSnap]
 NoBks   == [c \in Cells |-> {}]   \* per Cell: the set of fenced-lease batches a sweep read
+\* Rev 4.4 fields (all empty unless WatchDue or SentMode # "withdraw"): W the open decision's watch set; kF / kb the
+\* open entry's kept Cells and batches that are NOT evidence of the decision being made (a sweep that does not
+\* re-decide the entry); bz the Cells an earlier decision's Activate was already sent to when this sweep fenced.
 NoSweep == [on |-> FALSE, F |-> {}, reports |-> {}, reported |-> {}, cold |-> FALSE, snap |-> NoSnaps, bk |-> NoBks,
-            need |-> 0]
+            need |-> 0, W |-> {}, kF |-> {}, kb |-> NoBks, bz |-> {}]
 
 Init ==
     /\ alive    = [c \in Cells |-> TRUE]
@@ -1100,6 +1114,8 @@ NewCont(c) == lease[c] + 1
 \* new one: its fenced Cells join the new F with the batches it read, and its queued Activates are withdrawn (a
 \* winner fenced before acknowledging is a nack). The model settles on any Cell's batch (the ruled cm reads the
 \* Cells in its watch set: a subset of these closings). Without checkpoints there is nothing to keep (Settle).
+\* Rev 4.4 (WatchDue, SentMode; operators Due, KeepRes, Narrow above Fence): only a due fence re-decides, and with
+\* "stick" not while an Activate of the decision is already sent to a Cell it does not fence.
 Settle == ReopenSweep /\ WithCkpt
 SweepClosed ==
     \/ sweep.F = {}
@@ -1116,24 +1132,55 @@ CloseSweepNow ==
     /\ UNCHANGED <<alive, lease, phase, sres, resolves, decs, nextId, crashes, worlds, cellVars, obsVars, chan, ann,
                    walk, recs, ckpt, ghost, newVars>>
 
+\* ---- revision 4.4 (A5's deviations; handoff/wave8/CA-tla-watch-brief.md) ----
+\* WatchDue: a fence of the Cells Fn re-decides the open decision only if it fences a watched Cell (or W is empty).
+Due(Fn) == ~WatchDue \/ sweep.W = {} \/ sweep.W \cap Fn # {}
+\* An earlier decision's Activate is out (sent) to c in the results s: the cm sends an Activate only once every
+\* live loser acknowledged its Drop (vn_repl::SweepRun::release); a fenced loser no longer blocks it (on_fenced).
+LosersDoneIn(s) == \A c \in Cells : \A i \in DOMAIN s[c] : s[c][i].kind # "drop"
+SentIn(s, c)    == LosersDoneIn(s) /\ \E i \in DOMAIN s[c] : s[c][i].kind = "activate"
+\* What a re-decision leaves in flight of the earlier decision's results: no Activate ("withdraw", rev 4.3), except
+\* with SentMode = "apply" the sent ones (a sent frame cannot be recalled and still applies). With "stick" a
+\* re-decision never happens while one is sent (bz / BusyNow), so it withdraws only unsent ones (realizable).
+KeepRes(s) == [c \in Cells |-> SelectSeq(s[c], LAMBDA a : a.kind # "activate" \/ (SentMode = "apply" /\ LosersDoneIn(s)))]
+\* The sweep in progress (or last decided) does not decide the open entry together with its kept batches: they are
+\* kept only (kF, kb) -- a sweep that fenced no watched Cell (WatchDue) or found e busy (SentMode = "stick").
+Narrow == sweep.kF # {}
+\* Brief reading of "stick": a sweep that found an Activate already sent at its fence leaves e to the earlier run
+\* even if that Activate is acknowledged before the sweep decides. The code tests only at decision time
+\* (`activating_cell`, emitted and not acknowledged); AuthorityMutants.BusyKept_Code is that reading.
+BusyKept == TRUE
+
 Fence ==
     /\ IF WithSweepCrash THEN ~sweep.on ELSE SweepIdle
-    /\ LET F  == {c \in Cells : ~Up(c)}
-           Re == Settle /\ ~SweepClosed IN
+    /\ LET F    == {c \in Cells : ~Up(c)}
+           Open == Settle /\ ~SweepClosed
+           s0   == [c \in Cells |-> IF c \in F THEN <<>> ELSE sres[c]]   \* results to the fenced Cells are void
+           bz   == IF SentMode = "stick" THEN {c \in Cells \ F : SentIn(s0, c)} ELSE {}
+           \* rev 4.3 re-decision (Re): every fence of an open decision; rev 4.4: only a due one, and (stick)
+           \* only if no Activate of it is out to a Cell this sweep does not fence
+           ReD  == Open /\ Due(F) /\ bz = {}
+           Nar  == Open /\ ~ReD IN
        /\ F # {}
        /\ \A c \in F : lease[c] <= MaxLease
-       /\ sres' = IF WithSweepCrash
-                  THEN [c \in Cells |-> IF c \in F THEN <<>> ELSE IF Re THEN SelectSeq(sres[c], NotActivate) ELSE sres[c]]
-                  ELSE sres
+       /\ sres' = IF WithSweepCrash THEN (IF ReD THEN KeepRes(s0) ELSE s0) ELSE sres
        /\ lease' = [c \in Cells |-> IF c \in F THEN lease[c] + 1 ELSE lease[c]]
        /\ cont'  = [c \in Cells |-> IF c \in F THEN NewCont(c) ELSE cont[c]]
        /\ alive' = [c \in Cells |-> alive[c] \/ c \in F]
        /\ phase' = [c \in Cells |-> IF c \in F THEN "recovering" ELSE phase[c]]
-       /\ sweep' = [NoSweep EXCEPT !.on = TRUE, !.F = IF Re THEN F \cup sweep.F ELSE F,
-                    !.bk = IF FixStoreGate
-                           THEN [c \in Cells |-> (IF c \in F THEN {ckpt[c]} ELSE {})
-                                                 \cup (IF Re /\ c \in sweep.F THEN sweep.bk[c] ELSE {})]
-                           ELSE NoBks]
+       \* ReD: the open entry's Cells and batches join the new sweep as evidence (rev 4.3). Nar: the new sweep's
+       \* evidence is Fn's batches (and the reports); the entry's batches stay kept only, its need and W stay.
+       /\ sweep' = [NoSweep EXCEPT !.on = TRUE,
+                    !.F    = IF ReD THEN F \cup sweep.F \cup sweep.kF ELSE F,
+                    !.bk   = IF FixStoreGate
+                             THEN [c \in Cells |-> (IF c \in F THEN {ckpt[c]} ELSE {})
+                                                   \cup (IF ReD THEN sweep.bk[c] \cup sweep.kb[c] ELSE {})]
+                             ELSE NoBks,
+                    !.kF   = IF Nar THEN sweep.F \cup sweep.kF ELSE {},
+                    !.kb   = IF Nar /\ FixStoreGate THEN [c \in Cells |-> sweep.bk[c] \cup sweep.kb[c]] ELSE NoBks,
+                    !.W    = IF Nar THEN sweep.W ELSE {},
+                    !.need = IF Nar THEN sweep.need ELSE 0,
+                    !.bz   = IF Nar THEN bz ELSE {}]
     /\ UNCHANGED <<cellVars, obsVars, chan, ann, walk, recs, ckpt, resolves, decs, nextId,
                    crashes, worlds, ghost, win, rel, clm, byzSeen, resumes>>
 
@@ -1143,18 +1190,32 @@ Fence ==
 \* next sweep (Fence), which voids the results still addressed to it.
 JoinSweep ==
     /\ WithSweepCrash /\ sweep.on /\ ~sweep.cold
-    /\ LET D == {c \in Cells : ~Up(c) /\ c \notin sweep.F} IN
+    /\ LET D   == {c \in Cells : ~Up(c) /\ c \notin sweep.F}
+           s0  == [c \in Cells |-> IF c \in D THEN <<>> ELSE sres[c]]
+           \* rev 4.4 (a sweep that does not re-decide the open entry): the join may make it due (a watched Cell
+           \* died) and no longer busy (the Activate's Cell died): then it re-decides with the kept batches.
+           bz  == IF SentMode = "stick"
+                  THEN (IF BusyKept THEN sweep.bz \ D ELSE {}) \cup {c \in Cells \ (sweep.F \cup D) : SentIn(s0, c)}
+                  ELSE {}
+           Up2 == Narrow /\ Due(D) /\ bz = {} IN
        /\ D # {}
        /\ \A c \in D : lease[c] <= MaxLease
        /\ lease' = [c \in Cells |-> IF c \in D THEN lease[c] + 1 ELSE lease[c]]
        /\ cont'  = [c \in Cells |-> IF c \in D THEN NewCont(c) ELSE cont[c]]
        /\ alive' = [c \in Cells |-> alive[c] \/ c \in D]
        /\ phase' = [c \in Cells |-> IF c \in D THEN "recovering" ELSE phase[c]]
-       /\ sres'  = [c \in Cells |-> IF c \in D THEN <<>> ELSE sres[c]]
-       /\ sweep' = [sweep EXCEPT !.F = @ \cup D, !.reports = {}, !.reported = {}, !.snap = NoSnaps,
+       /\ sres'  = IF Up2 THEN KeepRes(s0) ELSE s0
+       /\ sweep' = [sweep EXCEPT !.F = @ \cup D \cup (IF Up2 THEN sweep.kF ELSE {}),
+                                 !.reports = {}, !.reported = {}, !.snap = NoSnaps,
                                  !.bk = IF FixStoreGate
-                                        THEN [c \in Cells |-> IF c \in D THEN sweep.bk[c] \cup {ckpt[c]} ELSE sweep.bk[c]]
-                                        ELSE @]
+                                        THEN [c \in Cells |-> (IF c \in D THEN sweep.bk[c] \cup {ckpt[c]} ELSE sweep.bk[c])
+                                                              \cup (IF Up2 THEN sweep.kb[c] ELSE {})]
+                                        ELSE @,
+                                 !.kF = IF Up2 THEN {} ELSE @,
+                                 !.kb = IF Up2 THEN NoBks ELSE @,
+                                 !.W = IF Up2 THEN {} ELSE @,
+                                 !.need = IF Up2 THEN 0 ELSE @,
+                                 !.bz = IF Narrow /\ ~Up2 THEN bz ELSE {}]
     /\ UNCHANGED <<cellVars, obsVars, chan, ann, walk, recs, ckpt, resolves, decs, nextId,
                    crashes, worlds, ghost, win, rel, clm, byzSeen, resumes>>
 
@@ -1400,14 +1461,49 @@ WasLoser(c) ==
 \* All live workers reported: decide, sign the Resolve, send results. max_seen: the cm's own Resolves.
 \* Candidates that fail ValidCand are dropped (a pair-rule security event in the design's terms).
 ReportsComplete == \A c \in Cells : (Up(c) /\ MustReport(c)) => c \in sweep.reported \/ sweep.cold
+
+\* Rev 4.4: a sweep that does not re-decide the open entry (Narrow) and finds e busy -- an earlier decision's
+\* Activate is out to a Cell it does not fence (SentMode = "stick": at its fence (bz, BusyKept), or now, as the code's
+\* `activating_cell` test at decision time) -- or has no evidence of e at all (the code then makes no decision of e)
+\* leaves e to the earlier decision: results "ready" for its fenced Cells only, the entry's need and W unchanged,
+\* and its batches join the entry's kept ones (Unsettled::keep_more).
+BusyNow == /\ Narrow
+           /\ \/ SentMode = "stick" /\ BusyKept /\ sweep.bz \ sweep.F # {}
+              \/ SentMode = "stick" /\ \E c \in Cells \ sweep.F : SentIn(sres, c)
+              \/ sweep.reports \cup BatchCands(sweep.F) = {}
+SweepKeepsEarlier ==
+    /\ sweep.on
+    /\ ReportsComplete
+    /\ BusyNow
+    /\ sres' = [c \in Cells |-> sres[c] \o (IF c \in sweep.F
+                                            THEN <<[kind |-> "ready", r |-> NoRes, upto |-> 0, was |-> Snap(c)]>>
+                                            ELSE <<>>)]
+    /\ sweep' = [sweep EXCEPT !.on = FALSE, !.reports = {}, !.reported = {}, !.snap = NoSnaps,
+                              !.F = @ \cup sweep.kF, !.kF = {},
+                              !.bk = [c \in Cells |-> sweep.bk[c] \cup sweep.kb[c]], !.kb = NoBks, !.bz = {}]
+    /\ UNCHANGED <<alive, lease, phase, decs, crashes, worlds, cellVars, obsVars, chan, ann, walk, recs,
+                   ckpt, resolves, nextId, ghost, newVars>>
+
+\* The watch set of a decision (rev 4.3 9.2 item 2; only recorded with WatchDue): its winner's Cell; without a
+\* winner the live Cells whose "passed" or copy evidence counted and both ends of every pending pair.
+WatchOf(wc, cands, F, all) ==
+    IF ~WatchDue THEN {}
+    ELSE IF wc # NoCell THEN {wc}
+    ELSE {c.holder : c \in {x \in cands : x.live /\ x.kind \in {"passed", "copy"}}}
+         \cup UNION {{c.holder, c.inb.o.src} : c \in {x \in all : PendingClaim(x, F, all)}}
+
 SweepDecide ==
     /\ sweep.on
     /\ ReportsComplete
+    /\ ~BusyNow
     /\ LET F     == sweep.F
            all   == sweep.reports \cup BatchCands(F)
            cands == {c \in all : ValidCand(c, all)}
            H     == Holders(cands, F, all)
            maxv  == Max({c.ep : c \in all} \cup {R2.ep : R2 \in resolves} \cup {0})
+           \* rev 4.4: a narrow decision withdraws the earlier decision's Activates that are not sent (the code's
+           \* SweepRun::withdraw of earlier runs); a re-deciding one did so at its fence
+           sres0 == IF Narrow THEN KeepRes(sres) ELSE sres
        IN \E best \in (IF H = {} THEN {NoBest} ELSE Top(H)) :
           LET wc    == IF H = {} THEN NoCell ELSE IntoCell(best, F)
               res    == H # {} /\ NeedsResolve(best, H, F)
@@ -1426,7 +1522,7 @@ SweepDecide ==
                          ELSE legit
           /\ flags'    = IF ByzWinIllegit(best, F) THEN [flags EXCEPT !.byzwin = TRUE] ELSE flags
           /\ sres' = [c \in Cells |->
-                        sres[c] \o
+                        sres0[c] \o
                           (IF c = wc /\ res
                            THEN <<[kind |-> "activate", r |-> R, upto |-> 0, was |-> WasWin(wc, best)]>>
                            ELSE IF c \in losers
@@ -1436,9 +1532,13 @@ SweepDecide ==
                               ELSE <<>>)]
           \* the decided epoch (Settle): the Resolve's; HolderNeed (rev 4.3): else the kept holder's, else the
           \* highest verified; wave-5 model: the highest verified whenever no Resolve was signed
+          \* rev 4.4: the decision's watch set; a narrow decision keeps the entry's other batches kept only (kF, kb:
+          \* evidence of a later due sweep and of a cold start, not of this decision's nack re-decisions, as the
+          \* code's run re-decides with its own evidence only)
           /\ sweep' = IF FixNack THEN [sweep EXCEPT !.on = FALSE, !.reports = {}, !.reported = {}, !.snap = NoSnaps,
                                                 !.need = IF ~Settle THEN 0 ELSE IF res THEN R.ep
-                                                         ELSE IF HolderNeed /\ H # {} THEN best.ep ELSE maxv]
+                                                         ELSE IF HolderNeed /\ H # {} THEN best.ep ELSE maxv,
+                                                !.W = WatchOf(wc, cands, F, all), !.bz = {}]
                       ELSE NoSweep
     /\ UNCHANGED <<alive, lease, phase, decs, crashes, worlds, cellVars, obsVars, chan, ann, walk, recs,
                    ckpt, offers, commits, gone, cancelled, newVars>>
@@ -1474,7 +1574,7 @@ ApplySweep(c) ==
        /\ (FixSweepCAS /\ a.kind = "activate") => LosersDone
        /\ IF FixNack /\ a.kind \in {"activate", "drop"} /\ SnapN(c) # a.was
           THEN /\ sres' = [d \in Cells |-> SelectSeq(IF d = c THEN Tail(sres[c]) ELSE sres[d], NotActivate)]
-               /\ sweep' = [sweep EXCEPT !.on = TRUE, !.reports = {}, !.reported = {}, !.snap = NoSnaps]
+               /\ sweep' = [sweep EXCEPT !.on = TRUE, !.reports = {}, !.reported = {}, !.snap = NoSnaps, !.bz = {}]
                /\ UNCHANGED <<cellVars, view, ann, phase, cancelled, chan>>
           ELSE
           /\ sres' = [sres EXCEPT ![c] = Tail(@)]
@@ -1560,7 +1660,7 @@ WorldCrash ==
     /\ sweep' = [NoSweep EXCEPT !.on = TRUE, !.F = Cells, !.cold = TRUE,
                                 !.bk = IF FixStoreGate
                                        THEN [c \in Cells |-> {ckpt[c]} \cup (IF ColdKeeps /\ Settle /\ ~SweepClosed
-                                                                             THEN sweep.bk[c] ELSE {})]
+                                                                             THEN sweep.bk[c] \cup sweep.kb[c] ELSE {})]
                                        ELSE NoBks]
     /\ worlds' = worlds + 1
     /\ UNCHANGED <<natt, ckpt, sres, resolves, decs, nextId, crashes, ghost, win, byzSeen, resumes>>
@@ -1722,6 +1822,7 @@ Next ==
     \/ JoinSweep
     \/ \E c \in Cells : Report(c) \/ ApplySweep(c)
     \/ SweepDecide
+    \/ SweepKeepsEarlier
     \/ WorldCrash
     \/ Detect
     \/ \E r \in Receivers : ByzAnnounce(r) \/ ByzGap(r)
@@ -1817,6 +1918,22 @@ Quiescent ==
     /\ \A p \in Pairs : chan[p] = <<>>
 NoLostEntity == Quiescent => (\E c \in Cells : HeldNow(c)) \/ ByzHeldLegit
 
+\* Rev 4.4 diagnostic (the argument of the WatchDue ruling, CA-tla-watch-brief.md): while a decision is open and no
+\* sweep runs or has results in flight, either it watches no Cell, or a watched Cell is down (its fence will be
+\* due), or a live watched Cell holds evidence of e at >= need: e ACTIVE / ARRIVING / OFFERING, an own Offer copy
+\* (copy at k), an incoming RTJ entry (arrival at k + 1), or a committed batch of its current lease that settles.
+BatchSettles(b) == (b.rec.has /\ ~b.rec.arr /\ b.rec.ep >= sweep.need) \/ \E cp \in b.copies : cp.o.k >= sweep.need
+WatchHolds(c) ==
+    \/ (st[c] \in {"active", "arriving", "offering"} /\ ep[c] >= sweep.need)
+    \/ \E o \in rtj[c] : o.k >= sweep.need
+    \/ \E o \in rin[c] : o.k + 1 >= sweep.need
+    \/ (ckpt[c].le = lease[c] /\ BatchSettles(ckpt[c]))
+WatchCovers ==
+    (WatchDue /\ Settle /\ ~sweep.on /\ sweep.F # {} /\ ~SweepClosed /\ \A c \in Cells : sres[c] = <<>>)
+        => \/ sweep.W = {}
+           \/ \E c \in sweep.W : ~Up(c)
+           \/ \E c \in sweep.W : Up(c) /\ WatchHolds(c)
+
 \* After the Byzantine node's Cell was fenced (detection or crash) and the sweep has run, no duplicate is left.
 NoDuplicateAfterFence ==
     (Quiescent /\ Byz # NoCell /\ lease[Byz] > ByzLease) => NoDuplicateAuthority
@@ -1883,6 +2000,7 @@ TraceAlias ==
                 ELSE IF sweep.F # {} THEN "decided " \o ToString(sweep.F) \o " need " \o NS(sweep.need)
                                           \o (IF Settle /\ ~SweepClosed THEN " (open: batches kept)" ELSE "")
                 ELSE "-",
+     watch  |-> [W |-> sweep.W, keptOnly |-> sweep.kF, sentAtFence |-> sweep.bz],
      sres   |-> [c \in {q \in Cells : sres[q] # <<>>} |-> [i \in DOMAIN sres[c] |-> SresS(sres[c][i])]],
      signed |-> {OS(o) : o \in offers} \cup {"commit " \o OS(o) : o \in commits}
                 \cup {RS(R) : R \in resolves} \cup {"dec" \o NS(d.id) \o " " \o NS(d.src) \o ">" \o NS(d.tgt) : d \in decs},

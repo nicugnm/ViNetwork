@@ -1,6 +1,8 @@
 # ADR-0012: Cluster time — one world timeline, ratified for one host and extended across hosts (M3)
 
-- Status: **Proposed** (rev 1). Date: 2026-12-01. Author: network-architect. Reviewers: chief-architect (accepts; owns
+- Status: **Accepted** (rev 1.1, 2026-12-03, chief-architect; contract deltas 1-10 and 12 applied in contracts revision
+  4.5; delta 11 applied in ADR-0003 §D3/§D13 and ADR-0008 §D6, ADR-0004 SR9 already cites it; ADR-0002 §D5/§D9
+  (revision 4.3) and `spec/net.md` done by network-architect on 2026-12-03). Date: 2026-12-01. Author: network-architect. Reviewers: chief-architect (accepts; owns
   the contract deltas), server-engineer (implementation owner, H1a-clock), security-engineer (T-43, clock attacks),
   qa-engineer (simulation plan), runtime-architect (`vn.time`, ADR-0004 SR9).
 - Number: 0012 is the next free number. 0009 (UI) and 0010 (legal) stay reserved by the ADR queue in
@@ -538,3 +540,16 @@ entities before each kill, and that a second kill of the replacement restores th
 
 ## Revision history
 - rev 1 (2026-12-01): first version; ratifies H1a-clock and specifies M3/M4 cross-host time.
+- rev 1.1 (2026-12-03, chief-architect): **Accepted.** Reviews on record: security-engineer T4 on §D10 and T-43
+  ("sound"; T-43a and `repl.future_tick` added, `handoff/wave6/R2-security-review.md`), runtime-architect on δ10 / SR9
+  (`handoff/wave5/RA-rulings.md`), server-engineer implementation of the single-host part (H1a, F1/F2/F4/F5). No game
+  fact is used; the platform facts P1-P7 stay [ASSUMED] and gate only what they touch (Q-036: D2 on Windows and macOS
+  via F3, the reference-pause rule of D8; Q-037: the cross-host tunables of D6), both before M3. Contract deltas 1-10
+  and 12 applied in contracts revision 4.5. Delta 11: ADR-0003 §D3 clocks line and §D13 `cm` row, ADR-0008 §D6 counter
+  list done; ADR-0004 SR9 already cites this ADR; ADR-0002 §D9 (heartbeat v2, `TimeProbe`), §D5 (`resync` flag) and
+  `spec/net.md` layouts are network-architect's. Delta 9's F-4 alignment (receipt skew "≤5 s" → 2 s) is
+  security-engineer's (threat model).
+- 2026-12-03 (network-architect, wave 8 N4): delta 11 finished. ADR-0002 revision 4.3 (§D5 TIMESYNC `flags` b0
+  `resync`, S→C 14 → 15 B; §D9 heartbeat v2 and `TimeProbe`); `spec/net.md`: `NodeHeartbeat` v2 (cap 32 → 64, cm-first
+  rollout), `TimeProbe` 0x2017 / `TimeProbeAck` 0x2018, `HeartbeatAck` v2 ratified, VNP draft log entry for TIMESYNC.
+  Layouts only; F5/F6 (M3) implement them.

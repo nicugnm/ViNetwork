@@ -198,6 +198,14 @@ fn worker_kills_restore_the_same_entities_twice_and_the_recovered_world_stays_du
         r.to_text()
     );
     assert_eq!(r.decode_errors, 0, "{}", r.to_text());
+    let late = whole_run_security_lines(&s);
+    // Whether the QA7 trigger occurred in this run (a planned migration that moved a Cell holding entities): logged,
+    // not asserted (which Cell the cm migrates when depends on timing).
+    let migrated_with_entities = s
+        .log()
+        .lines()
+        .filter(|l| l.contains("migrated in at the same continuity") && !l.contains("entities=0"))
+        .count();
     let dir_w = s.dir.clone();
     let (code, v) = s.stop();
     assert_eq!(code, Some(0), "{v:#}");
@@ -234,10 +242,34 @@ fn worker_kills_restore_the_same_entities_twice_and_the_recovered_world_stays_du
         "cm store auth edge sim-0 sim-1 and two replacements: {issued:?}"
     );
     eprintln!(
-        "worker kills: entities restored in {back1:?} and {back2:?} (target {:?}); supervisor RTOs {:?}",
+        "worker kills: entities restored in {back1:?} and {back2:?} (target {:?}); supervisor RTOs {:?}; late frames \
+         of the fenced leases (repl.stale_lease) in the whole run: {late}; planned migrations of a Cell holding \
+         entities: {migrated_with_entities}",
         rto(ChildKind::Sim),
         rec.iter().map(|r| r.1).collect::<Vec<_>>()
     );
+}
+
+/// QA7 product failure 1 / QA7 item 3 (wave 8): the two steady windows end ~3 checkpoint intervals after each
+/// recovery, but the cell manager then rebalances the survivor's Cells onto the replacement one Cell every 2 s, and a
+/// planned migration of a Cell recovered by Resolve raised `repl.resolve_fail` on honest neighbours ~30 s after the
+/// recovery, outside both windows. So the whole run — from the supervisor's start to the end of the bots, both kills,
+/// recoveries and every rebalancing included — is checked: no security event at all, except the late frames of a
+/// killed worker's fenced lease (`repl.stale_lease`, by design right after a kill, as in vn-it `m1_rtj_chaos_bus`),
+/// which are counted. Taken before the stop (a shutdown is not part of the run). Returns that count.
+fn whole_run_security_lines(s: &Server) -> usize {
+    let log = s.log();
+    let (late, others): (Vec<&str>, Vec<&str>) = common::security_lines(&log)
+        .into_iter()
+        .partition(|l| l.contains("repl.stale_lease"));
+    let shown: Vec<&str> = others.iter().copied().take(10).collect();
+    assert!(
+        others.is_empty(),
+        "{} security events on honest clients or nodes during the run (both kills and every rebalancing after them): \
+         {shown:#?}",
+        others.len()
+    );
+    late.len()
 }
 
 /// cm and store: the cascade restarts the children that hold the dead NodeId (cm, store, workers), never the edge

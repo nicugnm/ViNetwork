@@ -28,7 +28,8 @@ use vn_plugin::abi::{
     ABI_MAJOR, ABI_VERSION, Status, VnCallCtx, VnCompletion, VnHostV1, VnSink, VnStr, abi_major,
 };
 use vn_plugin::ipc::{
-    AttestedWire, CallCtxWire, FromWorker, LoadConfig, MAX_LOG, MAX_NAME, ServiceDesc, ToWorker,
+    AttestedWire, CallCtxWire, FromWorker, LoadConfig, MAX_LOG, MAX_NAME, SealCheck, ServiceDesc,
+    ToWorker,
 };
 use vn_plugin::schema::Schema;
 use vn_plugin::wire::MAX_MESSAGE;
@@ -459,6 +460,11 @@ impl Plugin {
         *lock(&self.status) = PluginStatus::Refused(why);
     }
 
+    /// Refuses the plugin; the caller logged the security event (one per worker, `plugin.seal_failed`).
+    fn refuse_unlogged(&self, why: String) {
+        *lock(&self.status) = PluginStatus::Refused(why);
+    }
+
     fn is_refused(&self) -> bool {
         matches!(*lock(&self.status), PluginStatus::Refused(_))
     }
@@ -580,6 +586,10 @@ impl Plugin {
         }
         if m.secrets {
             caps.push("secrets".into());
+        }
+        // ADR-0013 §D3: `vn admin top` labels an unsealed worker's plugin.
+        if m.exec_memory {
+            caps.push("exec".into());
         }
         if caps.is_empty() {
             "isolated".to_string()
@@ -760,6 +770,7 @@ fn frame_kind(m: &FromWorker) -> &'static str {
         FromWorker::HostCall { .. } => "host-call",
         FromWorker::Log { .. } => "log",
         FromWorker::Pong { .. } => "pong",
+        FromWorker::Sealed { .. } => "sealed",
     }
 }
 
@@ -789,6 +800,12 @@ fn strip_controls(s: &str) -> String {
 impl Group {
     fn member(&self, slot: u32) -> Option<&Arc<Plugin>> {
         self.members.get(usize::try_from(slot).ok()?)
+    }
+
+    /// True if this worker runs unsealed: its plugins declare `exec_memory` (a group never mixes, see
+    /// `Builder::build`; any non-declaring member seals the worker, fail closed).
+    fn exec_memory(&self) -> bool {
+        !self.members.is_empty() && self.members.iter().all(|m| m.spec.manifest.exec_memory)
     }
 
     fn finish(&self, p: Pending, status: i32, data: &[u8]) {
@@ -1069,6 +1086,38 @@ impl Group {
                 other => {
                     return Err(kill(format!(
                         "unexpected load answer: {}",
+                        frame_kind(&other)
+                    )));
+                }
+            }
+        }
+        // ADR-0013 §D1: every load answered, so seal the worker before it serves a call. An `exec_memory` group
+        // (operator-approved; never mixed with other plugins, `Builder::build`) runs unsealed and says so per spawn.
+        if self.exec_memory() {
+            for (p, _) in &loads {
+                tracing::info!(target: SECURITY, r#type = "plugin.unsealed", action = "none",
+                    rule = "ADR-0013.exec_memory", plugin = p.id(), group = %self.name, pid = conn.pid,
+                    "plugin worker runs unsealed: its plugin declares exec_memory (operator-approved)");
+            }
+        } else {
+            direct(&ToWorker::Seal, &[]).map_err(|e| kill(format!("seal: {e}")))?;
+            match self.next_boot_frame(&mut rx).map_err(kill)? {
+                FromWorker::Sealed { ok: true, .. } => {}
+                FromWorker::Sealed { ok: false, failed } => {
+                    let check = failed.map_or("unknown", SealCheck::name);
+                    // One record per plugin (subject = the plugin; S2-security, wave 8).
+                    for (p, _) in &loads {
+                        tracing::error!(target: SECURITY, r#type = "plugin.seal_failed", action = "refuse_start",
+                            rule = "ADR-0013.seal", plugin = p.id(), group = %self.name, pid = conn.pid, check,
+                            "plugin worker seal failed: the plugin is refused and serves no call");
+                        p.refuse_unlogged(format!("worker seal failed: {check}"));
+                    }
+                    conn.kill();
+                    return Ok(Boot::Again);
+                }
+                other => {
+                    return Err(kill(format!(
+                        "unexpected seal answer: {}",
                         frame_kind(&other)
                     )));
                 }
@@ -1686,6 +1735,14 @@ impl Builder {
                 p.group.clone().unwrap_or_else(|| p.manifest.id.clone())
             };
             members.entry((name, inproc)).or_default().push(p);
+        }
+        // ADR-0013 §D3: an `exec_memory` plugin's worker is never sealed, so it never hosts a plugin that does not
+        // declare `exec_memory` too.
+        for ((name, inproc), specs) in &members {
+            let exec = specs.iter().filter(|s| s.manifest.exec_memory).count();
+            if !inproc && exec > 0 && exec < specs.len() {
+                return Err(ConfigError::ExecMemoryShared(name.clone()));
+            }
         }
         let mut groups = Vec::new();
         let mut plugins = BTreeMap::new();

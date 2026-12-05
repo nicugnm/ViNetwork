@@ -77,21 +77,20 @@ reserved_not_built = ["vn-runtime-v8"]
 # that the contracts sheet has not caught up with yet.
 [canonical]
 packages = [
-    "vn-types", "vn-proto", "vn-net", "vn-repl", "vn-spatial", "vn-bus", "vn-storage", "vn-mockworld",
+    "vn-types", "vn-proto", "vn-net", "vn-repl", "vn-spatial", "vn-bus", "vn-storage", "vn-mockworld", "vn-seclog",
     "vn-relay", "vn-gateway", "vn-front", "vn-egress", "vn-assets", "vn-voice",
     "vn-cell-worker", "vn-services", "vn-plugin-host",
     "vn-cell-manager", "vn-ca", "vn-auth", "vn-store", "vn-kv", "vn-mgmt",
     "vn-server", "vn-list",
-    "vn-runtime-core", "vn-runtime-luau", "vn-api", "vn-plugin", "vn-plugin-sdk", "vn-runtime-wasm",
+    "vn-runtime-core", "vn-runtime-luau", "vn-api", "vn-idl-ir", "vn-receipt",
+    "vn-plugin", "vn-plugin-sdk", "vn-runtime-wasm",
     "vn-client-core", "vn-adapter-mock", "vn-mock-client",
     "vn-cli", "vn-idl", "vn-tsc", "vn-luau-dap", "vn-bot", "vn-capture", "vn-launcher", "vn-updater",
 ]
 # Shipping crates that exist ahead of the contracts §4.1 table (accepted without a warning, but named on every run
-# until chief-architect adds them to §4.1 and they move up into `packages`):
-#   vn-idl-ir   runtime/: the API IR (api.json), @vn tags, IR-driven validators (R1-idl-sdk, wave 5; ADR-0006)
-#   vn-receipt  runtime/: P6 gateway receipts, minting and the reference verifier (H2, wave 4b; ADR-0006 P6)
-#   vn-seclog   core/: the security-event writer, vn:security/event v1 (H2, wave 4b; threat model §9)
-pending_contracts = ["vn-idl-ir", "vn-receipt", "vn-seclog"]
+# until chief-architect adds them to §4.1 and they move up into `packages`). Empty since contracts revision 4.5
+# (2026-12-03), which added vn-idl-ir, vn-receipt and vn-seclog to §4.1.
+pending_contracts = []
 # Test-only crates (§4.1 lists tests/ and conformance suites by path, not by package). Exempt from the name check;
 # the lint warns when a shipping crate links one through a normal or build edge.
 #   vn-it                   tests/vn-it: M1/M2 exit-criteria integration, chaos and conformance tests

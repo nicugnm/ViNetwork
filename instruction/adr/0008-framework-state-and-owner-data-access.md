@@ -235,7 +235,8 @@ secrets/<child>/                                         separate root (contract
   are untrusted input), rebuilds partitions and cell-manager state, re-applies the union of the erasure logs it finds
   (§D9), expires every lease, invalidates all sessions, and disables network management accounts until re-enabled over
   the local socket (revocations after the snapshot are gone). Start-up is a cold start (§D4).
-- **Ids and epochs never go backwards.** Each counter (EntityId blocks, SpaceId, AuthSpaceId, CellId, NodeId, SessionId,
+- **Ids and epochs never go backwards.** Each counter (EntityId blocks, SpaceId, AuthSpaceId, CellId, NodeId, SessionId, the
+  cluster timeline Tick at 31.5 ticks/s (ADR-0012, Accepted 2026-12-03),
   lease_epoch, the fenced-lease epoch floor) becomes max(manifest value, value in `--from-live` or any reachable
   surviving voter) + cap × (age + 24 h) × 2; age = now − snapshot time (future snapshots are refused); cap = the issue
   rate the cell manager and `auth` enforce [INVENTED: 50 EntityId blocks/s, 20,000 SessionIds/s, 1,000 Spaces/s, 1

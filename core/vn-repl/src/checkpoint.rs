@@ -305,8 +305,18 @@ pub trait BatchContext {
     fn in_bounds(&self, cell: CellId, pos: Vec3, margin: f32) -> bool;
     /// Verifies an Offer signature (signer held the source lease).
     fn verify_offer(&self, offer: &SignedOffer) -> bool;
-    /// True if `decision` moved `entity` to `cell` in the cm's signed decision stream.
-    fn verify_decision(&self, decision: DecisionId, entity: EntityId, cell: CellId) -> bool;
+    /// Superseded by [`Self::decision_binds`] (ADR-0003 rev 4.2 §3.3, H6-3); never consulted by [`validate_batch`]. Kept
+    /// with a failing default so existing implementations still compile.
+    fn verify_decision(&self, decision: DecisionId, entity: EntityId, cell: CellId) -> bool {
+        let _ = (decision, entity, cell);
+        false
+    }
+    /// H6-3: true only if the cm's decision record `decision` binds exactly `header.entity`, `header.epoch`,
+    /// `header.source` and `header.target.cell` (see `AuthorityContext::decision_binds`). Fails closed by default.
+    fn decision_binds(&self, decision: DecisionId, header: &crate::authority::OfferHeader) -> bool {
+        let _ = (decision, header);
+        false
+    }
     /// Verifies a cell-manager signature.
     fn verify_cm(&self, digest: &Digest32, signature: &Signature64) -> bool;
     /// True if `entity` comes from a block granted to `node` that could issue it at `at`.
@@ -416,15 +426,23 @@ pub fn link_proves(
             o.header.entity == record.id
                 && o.header.target.cell == cell
                 && epoch.is_pair_successor_of(o.header.epoch)
+                && o.header
+                    .decision
+                    .is_none_or(|d| ctx.decision_binds(d, &o.header))
                 && ctx.verify_offer(o)
         }
         InboundLink::Committed(l) => {
             l.header.entity == record.id
                 && l.header.target.cell == cell
                 && epoch.is_pair_successor_of(l.header.epoch)
+                && l.header
+                    .decision
+                    .is_none_or(|d| ctx.decision_binds(d, &l.header))
                 && ctx.verify_commit(l)
         }
-        InboundLink::Decision(d) => ctx.verify_decision(*d, record.id, cell),
+        // H6-3 (ADR-0003 rev 4.2 §3.3): a decision id alone is never a link; a transfer under a decision is a committed
+        // link whose header carries the id and whose decision record binds exactly that transfer.
+        InboundLink::Decision(_) => false,
         InboundLink::Resolve(r) => {
             r.body.entity == record.id
                 && r.body.epoch == epoch
@@ -517,7 +535,7 @@ pub fn explain_offer_copy(
             InboundLink::Committed(_) => {
                 "not carried; committed link does not prove the epoch here"
             }
-            InboundLink::Decision(_) => "not carried; decision link unverified",
+            InboundLink::Decision(_) => "not carried; a decision id alone is never a link (H6-3)",
             InboundLink::Resolve(_) => "not carried; Resolve does not prove the epoch here",
         });
     }

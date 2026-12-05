@@ -47,6 +47,8 @@ struct World {
     /// `continuity_epoch` per Cell (ADR-0003 §D3 rev 4.2); absent = unknown.
     continuity: HashMap<CellId, LeaseEpoch>,
     decisions: HashSet<(DecisionId, EntityId, CellId)>,
+    /// H6-3 decision records: (id, entity, k, source lease, target Cell).
+    bindings: HashSet<(DecisionId, EntityId, AuthorityEpoch, CellLeaseToken, CellId)>,
     blocks: Vec<EntityIdBlock>,
 }
 
@@ -58,6 +60,7 @@ impl World {
                 .collect(),
             continuity: HashMap::new(),
             decisions: HashSet::new(),
+            bindings: HashSet::new(),
             blocks: vec![EntityIdBlock {
                 index: EntityIdBlockIndex::new(1).unwrap(),
                 node: NodeId::new(1),
@@ -121,6 +124,10 @@ impl AuthorityContext for World {
     }
     fn verify_decision(&self, d: DecisionId, e: EntityId, c: CellId) -> bool {
         self.decisions.contains(&(d, e, c))
+    }
+    fn decision_binds(&self, d: DecisionId, h: &OfferHeader) -> bool {
+        self.bindings
+            .contains(&(d, h.entity, h.epoch, h.source, h.target.cell))
     }
     fn verify_commit(&self, l: &CommittedLink) -> bool {
         // The signer must hold the source Cell (node c holds cell c at every lease) and the Commit must be its key's.
@@ -513,11 +520,12 @@ fn resolve_rules() {
             .outcome,
         Outcome::Accepted
     );
-    // Replay of the same decision fails.
+    // The same decision presented again by its winner is a restatement (QA7, wave 8): never applied twice, no event.
     let verdict = v.on_authority_changed(&w, w.token(3), &msg, Tick::new(6));
+    assert_eq!((verdict.outcome, verdict.event), (Outcome::Unchanged, None));
     assert_eq!(
-        verdict.event.map(|e| e.kind),
-        Some(ReplEventKind::ResolveFail)
+        v.verified(ent()).map(|r| (r.epoch, r.holder)),
+        Some((AuthorityEpoch::new(2), w.token(3)))
     );
     // Winner ≠ sender.
     let mut v = spawned_view(&w);
@@ -553,6 +561,7 @@ fn records_only_answer_own_fetches() {
         entity: ent(),
         anchor: None,
         request: vn_repl::FetchId(999),
+        claim: None,
     };
     assert_eq!(
         v.on_record(&w, &w.record(ent(), 7, 4, fake), Tick::new(2))
@@ -1134,17 +1143,16 @@ fn p2_a_resolve_restated_after_the_fetch_answer_is_no_event() {
             .outcome,
         Outcome::Accepted
     );
-    // A replay of the very same decision after it was seen stays a failed Resolve.
+    // A replay of the very same decision after the entity moved on is stale (QA7, wave 8: an applied decision restated
+    // by its winner is never an event): nothing changes, the view keeps the newer holder.
     let verdict = v.on_authority_changed(
         &w,
         w.token(3),
         &resolve_change(&w, 4, 3, 4, 111),
         Tick::new(111),
     );
-    assert_eq!(
-        verdict.event.map(|e| e.kind),
-        Some(ReplEventKind::ResolveFail)
-    );
+    assert_eq!((verdict.outcome, verdict.event), (Outcome::Unchanged, None));
+    assert_eq!(v.verified(ent()).unwrap().holder, w.token(2));
 }
 
 /// A genuine Resolve overtaken by a later verified transfer (another link, another ordering) is stale: no event and
@@ -1188,4 +1196,248 @@ fn p2_a_stale_or_conflicting_resolve_is_a_gap_or_unchanged_never_an_event() {
         verdict.event.map(|e| e.kind),
         Some(ReplEventKind::ResolveFail)
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// QA7 product failure 1 (wave 8): a planned migration of a Cell whose entities came back by Resolve restates that
+// Resolve from the next lease of the same continuity; an applied decision restated by its winner is no event
+// ---------------------------------------------------------------------------------------------------------------
+
+/// `m1_rebalance_after_recovery`: Cell 4's worker died, the sweep restored the entity in Cell 4's replacement lease 2
+/// (continuity 2) with Resolve d3 at epoch 2, and every neighbour applied it from `(4, 2)`. The cell manager then
+/// migrates Cell 4 to a fresh worker at lease 3 (same continuity) and the new lease's first Ghost restates the same
+/// Resolve. That is a restatement by the winner's continuity, never `repl.resolve_fail`: no event, nothing changes
+/// except that the record follows the holder to lease 3 (rev 4.3 re-binding).
+#[test]
+fn qa7_a_resolve_restated_after_a_planned_migration_is_no_event() {
+    let mut w = World::new();
+    // The fence of (4, 1) and the replacement grant at lease 2: a new continuity.
+    w.leases.insert(CellId::new(4), LeaseEpoch::new(2));
+    w.continuity.insert(CellId::new(4), LeaseEpoch::new(2));
+    let mut v = AuthorityView::new(ViewConfig::default());
+    let res = w.resolve(ent(), 2, 4, 3);
+    let first = AuthorityChanged {
+        entity: ent(),
+        epoch: AuthorityEpoch::new(2),
+        holder: w.token(4),
+        previous: None,
+        position: center(4),
+        tick: Tick::new(300),
+        link: AuthorityLink::Resolve(res),
+    };
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(4), &first, Tick::new(300))
+            .outcome,
+        Outcome::Accepted
+    );
+    // Planned migration of Cell 4: lease 3, continuity still 2.
+    w.leases.insert(CellId::new(4), LeaseEpoch::new(3));
+    let mut again = first;
+    again.holder = w.token(4);
+    again.tick = Tick::new(330);
+    let verdict = v.on_authority_changed(&w, w.token(4), &again, Tick::new(330));
+    assert!(
+        verdict.event.is_none(),
+        "an honest restatement after a planned migration raised {:?}",
+        verdict.event
+    );
+    assert_eq!(verdict.outcome, Outcome::Unchanged);
+    let r = *v.verified(ent()).unwrap();
+    assert_eq!(
+        (r.epoch, r.holder),
+        (AuthorityEpoch::new(2), w.token(4)),
+        "the record follows the holder to lease 3"
+    );
+    // The same restatement from the lease that applied it (a resent announcement) is no event either.
+    let mut v = AuthorityView::new(ViewConfig::default());
+    w.leases.insert(CellId::new(4), LeaseEpoch::new(2));
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(4), &first, Tick::new(300))
+            .outcome,
+        Outcome::Accepted
+    );
+    let verdict = v.on_authority_changed(&w, w.token(4), &first, Tick::new(301));
+    assert_eq!((verdict.outcome, verdict.event), (Outcome::Unchanged, None));
+}
+
+/// The replay protection the decision memory gives still holds without an event: an applied decision presented again
+/// never re-applies. After the entity moved on, the old Resolve is stale (unchanged view); after the receiver forgot
+/// the entity (a despawn, an unsubscription), it is a gap answered by the cell manager, never an accepted record.
+/// A Resolve that is not the winner's, or not the cm's, is still a failed Resolve.
+#[test]
+fn qa7_an_applied_decision_never_re_applies_and_forgeries_still_fail() {
+    let w = World::new();
+    let mut v = spawned_view(&w);
+    let applied = resolve_change(&w, 2, 3, 77, 5);
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(3), &applied, Tick::new(5))
+            .outcome,
+        Outcome::Accepted
+    );
+    // The entity moves on: 3 -> 4 at epoch 2 -> 3.
+    let next = transfer(&w, ent(), 2, 3, 4, Vec3::new(305.0, 50.0, 0.0), 10);
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(4), &next, Tick::new(10))
+            .outcome,
+        Outcome::Accepted
+    );
+    let verdict = v.on_authority_changed(&w, w.token(3), &applied, Tick::new(11));
+    assert_eq!((verdict.outcome, verdict.event), (Outcome::Unchanged, None));
+    assert_eq!(v.verified(ent()).unwrap().holder, w.token(4));
+    // The receiver forgets the entity; the old Resolve comes back: a gap with a fetch, nothing accepted.
+    v.forget(ent());
+    let verdict = v.on_authority_changed(&w, w.token(3), &applied, Tick::new(12));
+    assert_eq!(verdict.outcome, Outcome::Gap);
+    assert!(verdict.event.is_none());
+    assert!(verdict.fetch.is_some(), "the cm decides");
+    assert!(v.verified(ent()).is_none());
+    // Not the winner (Cell 4 presents Cell 3's Resolve): a failed Resolve.
+    let mut v = spawned_view(&w);
+    let mut stolen = applied;
+    stolen.holder = w.token(4);
+    let verdict = v.on_authority_changed(&w, w.token(4), &stolen, Tick::new(5));
+    assert_eq!(
+        verdict.event.map(|e| e.kind),
+        Some(ReplEventKind::ResolveFail)
+    );
+    // A forged signature on an applied decision id: a failed Resolve.
+    let mut v = spawned_view(&w);
+    assert_eq!(
+        v.on_authority_changed(&w, w.token(3), &applied, Tick::new(5))
+            .outcome,
+        Outcome::Accepted
+    );
+    let mut forged = applied;
+    if let AuthorityLink::Resolve(r) = &mut forged.link {
+        r.signature = mac(1, &r.body.digest());
+    }
+    let verdict = v.on_authority_changed(&w, w.token(3), &forged, Tick::new(6));
+    assert_eq!(
+        verdict.event.map(|e| e.kind),
+        Some(ReplEventKind::ResolveFail)
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// H6-3 (trace b3): a decision binds exactly (entity, k, source lease, target Cell); a decision id is single-use
+// ---------------------------------------------------------------------------------------------------------------
+
+/// The transfer `from -> to` of `ent()` at `k` under decision `d`, committed by `from`'s node.
+fn decided(w: &World, k: u32, from: u32, to: u32, d: DecisionId, tick: u64) -> AuthorityChanged {
+    AuthorityChanged {
+        entity: ent(),
+        epoch: AuthorityEpoch::new(k + 1),
+        holder: w.token(to),
+        previous: Some(CellId::new(from)),
+        position: center(to),
+        tick: Tick::new(tick),
+        link: AuthorityLink::Committed(
+            OfferHeader {
+                entity: ent(),
+                epoch: AuthorityEpoch::new(k),
+                source: w.token(from),
+                target: w.token(to),
+                decision: Some(d),
+                attempt: 1,
+            }
+            .commit(&NodeKey(NodeId::new(from))),
+        ),
+    }
+}
+
+/// b3 (ADR-0003 rev 4.2 §3.3): the cm decision d1 moves e at k = 1 from Cell 2 (lease 1) to Cell 4 (a discontinuous
+/// move: bounds only, no reachability). After the legitimate transfer, the same announcement replayed changes nothing,
+/// and Z (Cell 4) presenting d1 for its own next move (k + 1, to Cell 1) is refused with `repl.pair_violation`
+/// (`A3.decision`): d1 binds one transfer. A view at (1, Cell 2) refuses d1 on a transfer to another Cell as well.
+/// (The C6 half, a batch record at k + 2 carrying d1, is `recovery_n1::h6_3_decision_bound_to_one_transfer_in_c6`.)
+#[test]
+fn h6_3_decision_is_single_use() {
+    let mut w = World::new();
+    let d1 = DecisionId(41);
+    w.bindings.insert((
+        d1,
+        ent(),
+        AuthorityEpoch::new(1),
+        w.token(2),
+        CellId::new(4),
+    ));
+    let mut v = view_at(&w, 2);
+    // Cell 4 is 200 m from Cell 2's last position, unreachable in one tick: only the bound decision admits it.
+    let legit = decided(&w, 1, 2, 4, d1, 21);
+    let verdict = v.on_authority_changed(&w, w.token(4), &legit, Tick::new(21));
+    assert_eq!((verdict.outcome, verdict.event), (Outcome::Accepted, None));
+    let held = (AuthorityEpoch::new(2), w.token(4));
+    // The replay of the legitimate announcement is not applied again.
+    let again = v.on_authority_changed(&w, w.token(4), &legit, Tick::new(22));
+    assert_eq!((again.outcome, again.event), (Outcome::Unchanged, None));
+    assert_eq!(v.verified(ent()).map(|r| (r.epoch, r.holder)), Some(held));
+    // Z reuses d1 for its next move: refused, the view keeps (2, Z).
+    let reuse = decided(&w, 2, 4, 1, d1, 23);
+    let verdict = v.on_authority_changed(&w, w.token(1), &reuse, Tick::new(23));
+    assert_eq!(
+        verdict.event.map(|e| (e.kind, e.rule)),
+        Some((ReplEventKind::PairViolation, "A3.decision"))
+    );
+    assert_ne!(verdict.outcome, Outcome::Accepted);
+    assert_eq!(
+        v.last_verified(ent()).map(|r| (r.epoch, r.holder)),
+        Some(held)
+    );
+    // d1 on the same k and source but another target Cell: refused.
+    let mut v2 = view_at(&w, 2);
+    let elsewhere = decided(&w, 1, 2, 3, d1, 21);
+    let verdict = v2.on_authority_changed(&w, w.token(3), &elsewhere, Tick::new(21));
+    assert_eq!(
+        verdict.event.map(|e| (e.kind, e.rule)),
+        Some((ReplEventKind::PairViolation, "A3.decision"))
+    );
+    assert_eq!(
+        v2.verified(ent()).map(|r| r.holder),
+        None,
+        "a gap, the view keeps only its last record"
+    );
+    // The legacy (entity, holder) check would have passed it: the binding is what refuses it.
+    w.decisions.insert((d1, ent(), CellId::new(3)));
+    let mut v3 = view_at(&w, 2);
+    let verdict = v3.on_authority_changed(&w, w.token(3), &elsewhere, Tick::new(21));
+    assert_eq!(
+        verdict.event.map(|e| e.rule),
+        Some("A3.decision"),
+        "verify_decision(entity, holder) is never consulted"
+    );
+}
+
+/// H6-5 (receiver side): the fetch a gap sends carries the claim that caused it — the announcing sender's token, the
+/// epoch it claimed and the link it presented — so the cell manager can refute a stale holder with it.
+#[test]
+fn h6_5_the_fetch_carries_the_claim() {
+    let w = World::new();
+    let mut v = view_at(&w, 2);
+    // Cell 4 announces epoch 3 by Cell 3's committed link: the view knows (1, Cell 2), so it is a gap (Ahead).
+    let ch = transfer(&w, ent(), 2, 3, 4, center(4), 40);
+    let verdict = v.on_authority_changed(&w, w.token(4), &ch, Tick::new(40));
+    assert_eq!(verdict.outcome, Outcome::Gap);
+    let f = verdict.fetch.expect("a fetch is due");
+    assert_eq!(f.anchor, Some((AuthorityEpoch::new(1), CellId::new(2))));
+    assert_eq!(
+        f.claim,
+        Some(vn_repl::AuthorityClaim {
+            holder: w.token(4),
+            epoch: AuthorityEpoch::new(3),
+            link: ch.link,
+        })
+    );
+    // A gap without a link (a ghost of an unseen entity) sends no claim.
+    let mut v = AuthorityView::new(ViewConfig::default());
+    let verdict = v.on_ghost(
+        &w,
+        w.token(3),
+        EntityId::new(900_000).unwrap(),
+        AuthorityEpoch::new(5),
+        center(3),
+        0.0,
+        Tick::new(41),
+        Tick::new(41),
+    );
+    assert_eq!(verdict.fetch.map(|f| f.claim), Some(None));
 }

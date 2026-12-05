@@ -23,6 +23,11 @@
 //!   [`host::SECURITY`]) and counted per plugin.
 //! - **Load-time checks**: ABI major, id and version against the manifest, every service declared and pinned, each
 //!   service's schema hash equal to the hash of the pinned IR, and the function table in IR order.
+//! - **Sealed workers** ([`seal`], ADR-0013): after its last load a worker installs a second seccomp filter that
+//!   forbids new executable memory (`PROT_EXEC` mappings, `memfd_create`, `SHM_EXEC`, `READ_IMPLIES_EXEC`) and proves
+//!   it with a self-test; the host routes no call to a worker before `Sealed { ok: true }` and refuses the plugins of
+//!   a worker whose seal failed (security event `plugin.seal_failed`). A plugin whose manifest declares
+//!   `exec_memory` (JIT, late `dlopen`; operator-approved) runs unsealed in a worker of its own (`plugin.unsealed`).
 //! - **Crash containment**: a worker that crashes, hangs (no pong for [`Limits::hang_after`]) or breaks the protocol
 //!   is killed and restarted with backoff; calls in flight are retried once with the same CallId and idempotency
 //!   key (at-least-once), then fail with `VN_E_UNAVAILABLE`; a crash loop faults the plugin until
@@ -100,6 +105,8 @@ pub mod handle;
 pub mod host;
 #[cfg(target_os = "linux")]
 pub mod image;
+#[cfg(target_os = "linux")]
+pub mod seal;
 #[cfg(target_os = "linux")]
 pub mod table;
 #[cfg(target_os = "linux")]

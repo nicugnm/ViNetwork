@@ -10,6 +10,14 @@
 //!
 //! The host treats every [`FromWorker`] frame as hostile: decoding is bounded ([`MAX_FRAME`], per-field caps) and
 //! panic-free, and a malformed frame ends the child.
+//!
+//! **Seal (ADR-0013 §D1).** After the worker answered every [`ToWorker::Load`], the host sends [`ToWorker::Seal`]: the
+//! worker forbids new executable memory for the rest of its life (a second seccomp filter), runs the self-test and
+//! answers [`FromWorker::Sealed`]; the host routes no [`ToWorker::Call`] before `Sealed { ok: true }` (an
+//! `exec_memory` worker is never sealed). Host and worker always come from the same build (vn-server's child mode or
+//! `vn-plugin-host`'s `vn-plugin-worker`), so the frames carry no version of their own and the plugin ABI
+//! ([`crate::abi::ABI_VERSION`], `vn_plugin.h`, plugin to worker) is unchanged: a worker that does not know `Seal`
+//! refuses the frame and closes the channel, which fails the boot closed.
 
 use crate::wire::{Reader, Wire, WireError, Writer};
 
@@ -176,6 +184,77 @@ pub struct LoadConfig {
     pub secrets_dir: Option<String>,
 }
 
+/// The seal step that failed (ADR-0013 §D2): the worker reports the first; every one is fail-closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SealCheck {
+    /// The seal filter could not be installed on every thread (TSYNC), or the platform has no seal.
+    Install,
+    /// `mmap(PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS)` succeeded.
+    MmapExec,
+    /// `mprotect` of a fresh read-write page to `PROT_READ | PROT_EXEC` succeeded (or the page could not be mapped).
+    MprotectExec,
+    /// `pkey_mprotect` of that page with `PROT_EXEC` succeeded.
+    PkeyMprotectExec,
+    /// `memfd_create` succeeded (the way to an executable mapping of a fresh memfd).
+    MemfdExec,
+    /// The process runs with `READ_IMPLIES_EXEC`, or could switch it on (a readable mapping would be executable
+    /// without `PROT_EXEC` in the call the filter sees).
+    ReadImpliesExec,
+    /// An executable mapping made before the seal could still change (writable, shared, a memfd that is not a
+    /// verified sealed image, or a file the worker might write; W8secu-1), or the mappings could not be read.
+    ExecMappings,
+}
+
+impl SealCheck {
+    /// Every check, in the order the worker runs them.
+    pub const ALL: [SealCheck; 7] = [
+        SealCheck::Install,
+        SealCheck::MmapExec,
+        SealCheck::MprotectExec,
+        SealCheck::PkeyMprotectExec,
+        SealCheck::MemfdExec,
+        SealCheck::ReadImpliesExec,
+        SealCheck::ExecMappings,
+    ];
+
+    /// The wire code.
+    pub const fn code(self) -> u8 {
+        match self {
+            SealCheck::Install => 1,
+            SealCheck::MmapExec => 2,
+            SealCheck::MprotectExec => 3,
+            SealCheck::PkeyMprotectExec => 4,
+            SealCheck::MemfdExec => 5,
+            SealCheck::ReadImpliesExec => 6,
+            SealCheck::ExecMappings => 7,
+        }
+    }
+
+    /// The check of a wire code.
+    pub fn from_code(c: u8) -> Option<SealCheck> {
+        SealCheck::ALL.into_iter().find(|k| k.code() == c)
+    }
+
+    /// The name in logs and security events.
+    pub const fn name(self) -> &'static str {
+        match self {
+            SealCheck::Install => "install",
+            SealCheck::MmapExec => "mmap-exec",
+            SealCheck::MprotectExec => "mprotect-exec",
+            SealCheck::PkeyMprotectExec => "pkey-mprotect-exec",
+            SealCheck::MemfdExec => "memfd-exec",
+            SealCheck::ReadImpliesExec => "read-implies-exec",
+            SealCheck::ExecMappings => "exec-mappings",
+        }
+    }
+}
+
+impl core::fmt::Display for SealCheck {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// Host to child.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ToWorker {
@@ -229,6 +308,9 @@ pub enum ToWorker {
     },
     /// Shut the plugins down and exit.
     Shutdown,
+    /// Every assigned plugin was loaded: forbid new executable memory from now on, run the self-test and answer
+    /// [`FromWorker::Sealed`]; refuse every later [`ToWorker::Load`] (ADR-0013 §D1).
+    Seal,
 }
 
 /// Child to host.
@@ -296,6 +378,14 @@ pub enum FromWorker {
     Pong {
         /// Echoed.
         nonce: u64,
+    },
+    /// Answer to [`ToWorker::Seal`]: `ok` only if the seal filter is in force on every thread and every self-test
+    /// probe failed as it must; otherwise the first failed check (the worker exits after sending it).
+    Sealed {
+        /// The seal is in force.
+        ok: bool,
+        /// The first failed check (`None` exactly when `ok`).
+        failed: Option<SealCheck>,
     },
 }
 
@@ -378,6 +468,7 @@ impl ToWorker {
             }),
             ToWorker::Ping { nonce } => frame(0x05, |w| w.u64(*nonce)),
             ToWorker::Shutdown => frame(0x06, |_| {}),
+            ToWorker::Seal => frame(0x07, |_| {}),
         }
     }
 
@@ -425,6 +516,7 @@ impl ToWorker {
             },
             0x05 => ToWorker::Ping { nonce: r.u64()? },
             0x06 => ToWorker::Shutdown,
+            0x07 => ToWorker::Seal,
             k => return Err(FrameError::Kind(k)),
         };
         r.finish()?;
@@ -500,6 +592,10 @@ impl FromWorker {
                 w.str(msg);
             }),
             FromWorker::Pong { nonce } => frame(0x87, |w| w.u64(*nonce)),
+            FromWorker::Sealed { ok, failed } => frame(0x88, |w| {
+                w.u8(u8::from(*ok));
+                w.u8(failed.map_or(0, SealCheck::code));
+            }),
         }
     }
 
@@ -568,6 +664,22 @@ impl FromWorker {
                 msg: capped_str(&mut r, MAX_LOG, "log message")?,
             },
             0x87 => FromWorker::Pong { nonce: r.u64()? },
+            0x88 => {
+                let ok = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(FrameError::Cap("sealed flag")),
+                };
+                let failed = match r.u8()? {
+                    0 => None,
+                    c => Some(SealCheck::from_code(c).ok_or(FrameError::Cap("seal check"))?),
+                };
+                // "ok" with a failed check, or a failure without its check, is no answer the host can trust.
+                if ok == failed.is_some() {
+                    return Err(FrameError::Cap("sealed answer"));
+                }
+                FromWorker::Sealed { ok, failed }
+            }
             k => return Err(FrameError::Kind(k)),
         };
         r.finish()?;
@@ -685,6 +797,7 @@ mod tests {
         });
         round_to(ToWorker::Ping { nonce: 77 });
         round_to(ToWorker::Shutdown);
+        round_to(ToWorker::Seal);
         round_from(FromWorker::HelloAck { abi: 1, pid: 42 });
         round_from(FromWorker::Loaded {
             slot: 0,
@@ -719,6 +832,42 @@ mod tests {
             msg: "hi".into(),
         });
         round_from(FromWorker::Pong { nonce: 1 });
+        round_from(FromWorker::Sealed {
+            ok: true,
+            failed: None,
+        });
+        for c in SealCheck::ALL {
+            round_from(FromWorker::Sealed {
+                ok: false,
+                failed: Some(c),
+            });
+            assert_eq!(SealCheck::from_code(c.code()), Some(c));
+        }
+    }
+
+    /// ADR-0013 §D1: a `Sealed` answer is exactly "ok" or "failed with its check"; anything else is a malformed frame
+    /// (the host kills the worker), never read as a seal in force.
+    #[test]
+    fn a_contradictory_or_unknown_sealed_answer_is_malformed() {
+        for body in [
+            &[0x88, 1, 2][..], // ok with a failed check
+            &[0x88, 0, 0],     // failed without its check
+            &[0x88, 2, 0],     // not a flag
+            &[0x88, 0, 0xEE],  // unknown check
+            &[0x88, 1],        // truncated
+            &[0x88, 1, 0, 0],  // trailing byte
+        ] {
+            assert!(FromWorker::decode(body).is_err(), "{body:?}");
+        }
+        assert_eq!(
+            FromWorker::decode(&[0x88, 1, 0]),
+            Ok(FromWorker::Sealed {
+                ok: true,
+                failed: None
+            })
+        );
+        assert_eq!(SealCheck::from_code(0), None);
+        assert_eq!(ToWorker::decode(&[0x07]), Ok(ToWorker::Seal));
     }
 
     #[test]

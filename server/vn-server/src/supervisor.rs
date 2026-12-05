@@ -346,6 +346,10 @@ struct Supervisor {
     plugin_workers: HashMap<ChildId, ChildId>,
     /// `vn admin kick`s relayed to `auth`: supervisor request id -> (mgmt, mgmt's request id, when).
     kicks: HashMap<u32, (ChildId, u32, Instant)>,
+    /// The generation of the last grant table pushed to the `plugins` child (ADR-0013 §D4).
+    grant_generation: u64,
+    /// Certificate renewals relayed to `ca`: supervisor request id -> (the child, when).
+    pending_renew: HashMap<u32, (ChildId, Instant)>,
 }
 
 /// A backup the supervisor relays between mgmt, cm and store.
@@ -675,6 +679,8 @@ impl Supervisor {
             next_backup: 1,
             plugin_workers: HashMap::new(),
             kicks: HashMap::new(),
+            grant_generation: 0,
+            pending_renew: HashMap::new(),
         })
     }
 
@@ -705,6 +711,48 @@ impl Supervisor {
         let r = self.next_req;
         self.next_req = self.next_req.wrapping_add(1).max(1);
         r
+    }
+
+    /// A running child of `kind` (ready or still starting), not on its way out.
+    fn live_id(&self, kind: ChildKind) -> Option<ChildId> {
+        self.procs
+            .iter()
+            .find(|(_, p)| p.kind == kind && !p.expected_exit)
+            .map(|(i, _)| *i)
+    }
+
+    /// The plugin host's grant table of the resources on disk now (ADR-0013 §D4).
+    fn grant_table(&mut self) -> Result<(Msg, OwnedFd), String> {
+        let res = crate::resources::WorldResources::load(
+            &self.cfg.world_dir,
+            self.cfg.profile == crate::config::Profile::Dev,
+            &self.cfg.resources,
+        )
+        .map_err(|e| e.to_string())?;
+        self.grant_table_of(&res)
+    }
+
+    /// `res`'s grant table as a [`Msg::PluginGrants`] and its sealed memfd, at the next generation; refused above
+    /// [`crate::plugins::MAX_GRANT_TABLE`].
+    fn grant_table_of(
+        &mut self,
+        res: &crate::resources::WorldResources,
+    ) -> Result<(Msg, OwnedFd), String> {
+        #[cfg(target_os = "linux")]
+        {
+            let generation = self.grant_generation.saturating_add(1);
+            let b = crate::plugins::GrantTable::of(generation, res).encode()?;
+            let len = u32::try_from(b.len()).map_err(|_| "grant table length".to_owned())?;
+            let fd = crate::plugins::sealed_memfd(c"vn-plugin-grants", &b)
+                .map_err(|e| format!("grant table memfd: {e}"))?;
+            self.grant_generation = generation;
+            Ok((Msg::PluginGrants { generation, len }, fd))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = res;
+            Err("native plugins run on Linux only".to_owned())
+        }
     }
 
     fn ready_id(&self, kind: ChildKind) -> Option<ChildId> {
@@ -872,6 +920,17 @@ impl Supervisor {
         if let Err(e) = sent {
             kill(pid, true);
             return fail(format!("{name}: Start not sent: {e}"));
+        }
+        // ADR-0013 §D4: the plugin host reads no resource file; its grant table follows `Start` at once. A table that
+        // cannot be built or is too large refuses the start (fail closed, named in the error).
+        if kind == ChildKind::Plugins {
+            let pushed = self
+                .grant_table()
+                .and_then(|(m, fd)| sender.try_send(&m, &[fd.as_fd()]).map_err(|e| e.to_string()));
+            if let Err(e) = pushed {
+                kill(pid, true);
+                return fail(format!("{name}: plugin grant table not sent: {e}"));
+            }
         }
         let mut child = child;
         if let Some(o) = child.stdout.take() {
@@ -1627,14 +1686,33 @@ impl Supervisor {
             return;
         }
         // R0-5: a reload that breaks the world's rules (`[connection]`, grants) is refused before any child applies it.
-        if let Err(e) = crate::resources::WorldResources::load(
+        let res = match crate::resources::WorldResources::load(
             &self.cfg.world_dir,
             self.cfg.profile == crate::config::Profile::Dev,
             &self.cfg.resources,
         ) {
-            let o = merge_reload(&[], &[format!("reload refused: {e}")]);
-            self.answer_reload(mgmt, mgmt_req, &o);
-            return;
+            Ok(r) => r,
+            Err(e) => {
+                let o = merge_reload(&[], &[format!("reload refused: {e}")]);
+                self.answer_reload(mgmt, mgmt_req, &o);
+                return;
+            }
+        };
+        // ADR-0013 §D4: the plugin host gets the new grant table before any child runs the reloaded resources (no
+        // plugin worker restarts); a table too large refuses the reload.
+        if let Some(ph) = self.live_id(ChildKind::Plugins) {
+            match self.grant_table_of(&res) {
+                Ok((m, fd)) => {
+                    if !self.send(ph, &m, &[fd.as_fd()]) {
+                        tracing::warn!("plugin grant table not delivered (the plugin host gets a fresh one at its restart)");
+                    }
+                }
+                Err(e) => {
+                    let o = merge_reload(&[], &[format!("reload refused: {e}")]);
+                    self.answer_reload(mgmt, mgmt_req, &o);
+                    return;
+                }
+            }
         }
         crate::hooks::log_unconfigured(
             &self.cfg.resources.connection.clone().unwrap_or_default(),
@@ -2707,12 +2785,18 @@ pub fn run(
     crate::seclog::spawn_pruner(cfg.world_dir.clone(), stop.clone());
     // R0-5: the world's resources load under its rules (grants name loaded resources, `[connection]` names a
     // loadable handler) or the world does not start; children would otherwise run without scripts.
-    crate::resources::WorldResources::load(
+    let res = crate::resources::WorldResources::load(
         &cfg.world_dir,
         cfg.profile == crate::config::Profile::Dev,
         &cfg.resources,
     )
     .map_err(|e| anyhow::anyhow!("{e}: the world does not start"))?;
+    // ADR-0013 §D4: the plugin host's grant table must fit its bound, or the world does not start.
+    if !cfg.plugins.is_empty() {
+        crate::plugins::GrantTable::of(0, &res)
+            .encode()
+            .map_err(|e| anyhow::anyhow!("{e}: the world does not start"))?;
+    }
     let mut sup = Supervisor::new(cfg.clone(), opts, stop.clone())?;
     {
         let stop = stop.clone();

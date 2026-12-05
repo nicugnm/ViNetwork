@@ -480,6 +480,7 @@ pub fn sample_messages() -> Vec<BusMessage> {
             entity: eid(42),
             anchor: Some((AuthorityEpoch::new(3), cell2)),
             request: FetchId(12),
+            claim: None,
         }
         .into(),
         AuthorityRecord {
@@ -494,13 +495,13 @@ pub fn sample_messages() -> Vec<BusMessage> {
         }
         .into(),
         AuthorityQuery { entity: eid(42) }.into(),
+        // The largest answer form (an Offering whose proof is an uncommitted Offer), to exercise the cap.
         AuthorityAnswer {
             entity: eid(42),
-            answer: AnswerKind::Moved {
-                epoch: AuthorityEpoch::new(5),
-                to: cell2,
-                link: sample_signed_offer(42, token, cell2),
-                commit: Some(sig(0x5c)),
+            answer: AnswerKind::Offering {
+                epoch: AuthorityEpoch::new(4),
+                offer: sample_signed_offer(42, token, cell2),
+                proof: vn_repl::InboundLink::Offer(sample_signed_offer(42, token, cell2)),
             },
         }
         .into(),

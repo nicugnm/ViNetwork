@@ -150,6 +150,31 @@ RebindView_AcrossFence(r) ==
        /\ view' = [view EXCEPT ![r].hl = lease[x]]
     /\ UNCHANGED <<cmVars, cellVars, fetch, seen, chan, ann, walk, recs, ckpt, ghost, newVars>>
 
+(* ---- rev 4.4 (CA-tla-watch-brief.md) ------------------------------------ *)
+
+(* MW1. WatchDue broken: no fence is ever due, so an open decision is never   *)
+(*      decided again (the k1 mechanism: a watched winner dies before its     *)
+(*      batch and nothing re-decides).                                        *)
+Due_Never(Fn) == FALSE
+
+(* Reading, not a mutant: SentMode = "stick" as coded -- busy only while the  *)
+(* earlier Activate is sent and not acknowledged at decision time             *)
+(* (`activating_cell`), not already when it was sent at the fence (brief).   *)
+BusyKept_Code == FALSE
+
+(* MW2 needs no operator: SentMode = "apply" (a sent Activate still applies   *)
+(*      and the re-decision ignores it) is a value of the constant.           *)
+
+(* Reachability probes for the rev 4.4 branches (not mutants: each is an     *)
+(* invariant that must FAIL on a WatchDue / "stick" configuration, showing   *)
+(* that the branch is reached; README "Revision 4.4 runs").                  *)
+ProbeNoNarrowDecision == ~(Narrow /\ ~sweep.on)             \* a sweep decided e without the kept batches
+ProbeNoSentAtFence    == sweep.bz = {}                      \* a fence found an Activate already sent
+ProbeNoKeepEarlier    == ~(sweep.on /\ ReportsComplete /\ BusyNow)   \* a sweep left e to the earlier decision
+ProbeWatchVacuous     ==                                    \* WatchCovers' premise with a non-empty, live W
+    ~(/\ Settle /\ ~sweep.on /\ sweep.F # {} /\ ~SweepClosed /\ \A c \in Cells : sres[c] = <<>>
+      /\ sweep.W # {} /\ \A c \in sweep.W : Up(c))
+
 (* No operator needed for SkipDeadProof, ColdKeeps and ForgetIncoming: the   *)
 (* switch off inside a rev 4.3 configuration is the broken rule (models       *)
 (* h1_*, w5_* and p2_*; README "Rules, switches and configurations").         *)

@@ -71,4 +71,7 @@ interface probe {
 
   /// Answers the acting player and session it got.
   player-echo: async func() -> player-view;
+
+  /// Maps a fresh read-write page and asks for `PROT_EXEC` on it: 0 if that worked, else the errno (ADR-0013 seal).
+  map-exec: async func() -> s32;
 }

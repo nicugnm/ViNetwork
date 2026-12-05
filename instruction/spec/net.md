@@ -10,7 +10,47 @@ Status legend: **implemented** (code and tests on `main`'s working tree) / **rat
 
 ## Bus control plane (`0x20xx`, `core/vn-bus/src/msg/control.rs`)
 
-### 0x2002 `HeartbeatAck` — schema 2 (ADR-0012 F1, D5/D6) — implemented (H1a, wave 4b); reviewed by A1 (wave 5)
+⟨ADR-0012 delta 11, network-architect 2026-12-03⟩ Cluster-time messages: `HeartbeatAck` v2 (implemented, ratified
+below), `NodeHeartbeat` v2 and `TimeProbe`/`TimeProbeAck` (ratified layouts, not implemented: M3, ADR-0012 F5/F6).
+Relays send none of them (B11: no control-plane RPCs, no cluster clock; ADR-0012 §D6).
+
+### 0x2001 `NodeHeartbeat` — schema 2 (ADR-0012 §D6, F5/F6) — ratified, not implemented (M3; the code sends v1)
+
+| Field | Type | Since | Meaning |
+|---|---|---|---|
+| `seq` | u64 | v1 | heartbeat sequence |
+| `tick` | Tick (u64) | v1 | the node's tick (diagnostics; never adopted by the cm, ADR-0012 §D10) |
+| `wall` | UnixMillis (u64) | v1 | the node's wall clock (diagnostics and `node_wall_skew_ms` only, ADR-0012 §D9) |
+| `tick_offset_us` | i32 | v1 | n1: the node's timeline when it sent, as the offset the v1 cm already reads |
+| `mono_us` | u64 | v2 | m(t1): raw local monotonic µs, arbitrary per-process origin (drift, §D7) |
+| `prev_ack_rx_us` | i64 | v2 | n4 of the previous ack (the node's timeline when it received ack `prev_seq`); `i64::MIN` = none |
+| `prev_seq` | u64 | v2 | the ack `prev_ack_rx_us` belongs to |
+| `sync` | u8 | v2 | §D6 state: `0 ANCHORED`, `1 UNSYNCED`, `2 QUALIFIED`, `3 DEGRADED`, `4 HELD`; other values refused |
+
+- Size: v1 body 28 B (cap 32); v2 body 53 B, **cap 32 → 64**. Request (`HeartbeatAck`), control plane, `NON_RELAY` →
+  cell-manager, `lease: none`, Rpc. One per node per second renews all its leases (contracts §5.4).
+- Compatibility (B1): append-only, so a v2 cm reads a v1 body as a prefix (no `mono_us`: the cm keeps its one-way
+  estimate for that node and the node cannot qualify cross-host). **Rollout order: the cm first**; a node sends v2 only
+  after it received a v2 `HeartbeatAck` (a v1 cm would refuse a v2 body with `UnsupportedVersion`). v3 refused.
+- The cm computes θ and δ from (n1, w2, w3, n4) itself; it never trusts `sync` for the qualification gate (§D6), which
+  uses its own `|θ| + E`. `sync` is reported for `vn doctor` and metrics.
+
+### 0x2017 `TimeProbe` / 0x2018 `TimeProbeAck` — schema 1, new (ADR-0012 §D6, F6) — ratified, not implemented (M3)
+
+| Id | Type | Kind | Body | Cap | Senders → receiver |
+|---|---|---|---|---|---|
+| 0x2017 | `TimeProbe` | request (`TimeProbeAck`) | `probe_id u64 ‖ mono_us u64` | 16 | `NON_RELAY` → cell-manager |
+| 0x2018 | `TimeProbeAck` | response | `probe_id u64 ‖ world_rx_us i64 ‖ world_tx_us i64 ‖ horizon Tick (u64)` | 32 | cell-manager → `NON_RELAY` |
+
+- Control plane, `lease: none`, Rpc, not monotonic. **Renews nothing** (a probe never keeps a lease alive).
+- Use: a probe burst of ≤ 8 probes in ≤ 1 s on entering UNSYNCED (other host) or before asking for qualification;
+  HELD processes probe on local monotonic time (§D5); the store, which holds no lease, follows the horizon through its
+  heartbeat until `TimeProbe` exists (ratified). The minimum-δ answer feeds the same filter as heartbeat samples.
+- Limits [INVENTED, ADR-0012 tunables]: ≤ 16/s per node (excess answered by nothing, counter
+  `clock.probe_dropped`, no security event) and ≤ 2,000/s at the reference in total (oldest-first drop). Ids are the
+  next free ones of the `0x20xx` family (0x2011-0x2016 are the P4 lease calls).
+
+### 0x2002 `HeartbeatAck` — schema 2 (ADR-0012 F1, D5/D6) — implemented (H1a, wave 4b); reviewed by A1 (wave 5); ratified (network-architect, 2026-12-03)
 
 | Field | Type | Since | Meaning |
 |---|---|---|---|
@@ -29,6 +69,8 @@ Status legend: **implemented** (code and tests on `main`'s working tree) / **rat
   read. A zero `horizon` is ignored by receivers (vn-types `ClusterClock::observe_horizon`), so "no horizon known" is
   `Tick::MAX` and never 0. No change requested. Ratification of the edit and of ADR-0012 D5 ("HELD processes probe
   on local monotonic time"; "the store heartbeats for the horizon until `TimeProbe`") stays with network-architect.
+- Ratified (network-architect, 2026-12-03, ADR-0012 delta 11): layout, sizes and the v1 prefix rule as above; both D5
+  statements hold (see `TimeProbe` above). The `tick` field stays for v1 readers only; no receiver adopts it (§D10).
 
 ### 0x200A `FenceCheck` — schema 2 (P4 receiving-host admission) — implemented (A1, wave 5)
 
@@ -88,6 +130,30 @@ Shared value types:
   not (§5.4). Durations are "from the answer"; callers convert to UTC with one fresh wall-clock reading.
 - Tests: `msg::control::tests::lease_messages_round_trip_at_their_largest`,
   `fence_and_lease_senders_are_the_p4_hosts`; end to end `vn-cell-manager tests/fence.rs` (10 tests).
+
+## Client protocol VNP (`core/vn-proto`, ADR-0002 §D5) — draft v1 change log
+
+VNP v1 is a draft until the first public release (ADR-0002 §D8): a layout change needs no version bump but is logged
+here, and client and server builds of one tree must agree.
+
+### 0x07 TIMESYNC S→C gains `flags u8` (ADR-0012 §D6 / delta 11; ADR-0002 rev 4.3) — ratified, not implemented (M3)
+
+- S→C body: `client_time_us u32 ‖ server_tick u32 ‖ tick_phase u16 ‖ path_token u32 ‖ flags u8` — **14 → 15 B**
+  (`TIMESYNC_S2C_BYTES`); C→S unchanged (15 B). `flags` b0 **`resync`**: the gateway's timeline was rebased (ADR-0012
+  §D6: ahead of the reference by > `FENCE_AHEAD`, logged `clock.rebase_back`), so `server_tick` may be below earlier
+  values. b1-b7 are sent as 0 and ignored on receipt (future flags must be safe to ignore).
+- Gateway: after a rebase it sets `resync` on every S→C TIMESYNC until the client's C→S TIMESYNC echoes a
+  `server_tick` at or above the first post-rebase tick (TIMESYNC is unreliable; ≥ 2/s), and its next SNAPSHOT to that
+  client carries no delta against a pre-rebase baseline (`baseline_age` 0 for every entity).
+- Client: on `resync` it flushes its interpolation and extrapolation buffers and its clock filter, re-anchors on this
+  TIMESYNC and drops delta baselines older than it. A `resync` repeated for the same rebase is idempotent.
+- Until M3 the flag is always 0 (one host: the anchor is exact, no rebase). The size change lands with ADR-0012 F6, and
+  in any case before the first public release (after it, it would need a VNP minor version and a Hello feature bit).
+
+### CONTROL `Welcome` — pending ADR-0007 delta 14 (server build); not changed yet
+
+`Welcome` (schema 1: `proto_minor, features, tick, down_bps_div16, up_hz, route_ticket, profile`) gains the server
+build only after ADR-0007 is accepted (layout proposed in ADR-0007's network-architect review note, 2026-12-03).
 
 ## ConsensusLog entries (`server/vn-cell-manager/src/state.rs`; not a bus type, recorded here as a durable format)
 
@@ -190,11 +256,17 @@ bytes [computed]. `CellLeaseToken` = `cell u32 ‖ lease_epoch u32` (8 B). `Sig6
 | ⟨rev 4.4⟩ `ServiceReply` 0x1402 | codes 1–15 | schema 1 unchanged; **codes 16 `DUPLICATE`, 17 `IDEM_UNAVAILABLE`** added (both final) | a reader maps an unknown code to `OTHER` (15), final |
 | ⟨rev 4.4⟩ Caller side (contracts B12, `check_caller`) | `side` asserted freely by script hosts | **side bound to the sender certificate's roles** (no layout change; R0-6) | a side no role gives → `bus.assignment_denied` rule `B12` |
 | ⟨rev 4.4⟩ Bus link ALPN | `vn-bus/1` in code (N-A9) | `vn-bus/2` confirmed as a clean break with no fallback (R0-10, G1) | as the first row |
+| ⟨wave 7-8, A4/A6⟩ `AuthorityAnswer` 0x100C (N-A4) | schema 2 = the wave-7 interim (`Moved{epoch, to, link SignedOffer, commit Option<Sig64>}`, `Holder`/`HolderVia`; ratified as interim, CA-rulings wave 8) | **schema 3, no version-2 reader**: the H6-4 form of N-A4 (proofs in `Holder`/`Offering`, `Moved{link CommittedLink}`), max 512 | a v2 body is refused with `UnsupportedVersion`, never misread |
+| ⟨rev 4.2, built wave 8 (A6)⟩ `AuthorityFetch` 0x1009 (N-A4) | schema 1 `{entity, anchor, request}` | **schema 2, no version-1 reader**: `+ claim Option<AuthorityClaim>`, max 256 | a v1 body is refused |
+| ⟨wave 7, A5⟩ `CheckpointLatest` 0x1305 (N-A7) | schema 1 `{cell}` (the Cell's newest batch) | **schema 2, no version-1 reader**: `{cell, lease_epoch u32, fenced bool}` (newest committed batch at a lease ≤ `lease_epoch`; `fenced` pins it and closes the gate first), max 16, sender cell-manager only | a v1 body is refused |
+| ⟨wave 7, A5⟩ `CheckpointWriteResult` 0x1302 (N-A7) | schema 2 as the rev 4.3 row | same schema 2 plus `WriteOutcome` tag 5 `Recovering` (the lease is not open yet; transient, the writer retries next interval); max **33,042 B** as built (`4 + 8 + 1 + 5 + 4,096 × 8 + 256`; the rev 4.3 row's 33,100 B was the estimate) | part of the schema-2 break; no older reader |
+| ⟨wave 7, A4/A5⟩ new types `AuthorityRelay` 0x1016 (N-A4), `CheckpointOpen` 0x1307, `SweepClosed` 0x1308, `CheckpointControlAck` 0x1309 (N-A7) | — | schema 1, control plane; 0x1016 cm → cell-worker (oneway, at-most-once, max 96); 0x1307/0x1308 cm → store (Rpc, max 16) answered by 0x1309 store → cm (max 16) | no older reader; ids ratified 2026-12-03 (network-architect, against `core/vn-bus/src/msg/{authority,store}.rs`) |
 
 Retired encodings are never reused: tags 0 (bare signed Offer) and 1 (bare decision id) of `AuthorityLink`, tag 4
-(`HolderVia`) of `AuthorityAnswer`, `InboundLink::Decision`, the body field `to: CellId` of `ForwardedOwner`,
+(`HolderVia`) of `AuthorityAnswer`, `InboundLink::Decision` (tag 2 still decodes for old fuzz corpora but proves
+nothing anywhere; never produced), the body field `to: CellId` of `ForwardedOwner`,
 `ArrivalCheckpointed`, `Ghost`, `GhostDrop`. ⟨rev 4.4⟩ Also: receipt domain `vn-bus/receipt/v1\0`, receipt envelope
-version byte 1, `ServiceCall` schemas 1–2.
+version byte 1, `ServiceCall` schemas 1–2. ⟨wave 8⟩ Also: `AuthorityAnswer` schema 2 (the wave-7 interim).
 
 **⟨rev 4.4⟩ Receipt v2, `ServiceCall` v3 and B12 — normative layout** (network-architect, wave 7 N3; sources that win
 if they differ: contracts revision 4.4 B1/B12/P3/P6, ADR-0004 revision 4.3 item 1, ADR-0006 revision 4.3 "Receipt
@@ -352,22 +424,33 @@ schema version; "addr" = the N-A2 rule column.
 | 0x1007 | `AuthorityChanged` | 2 | none | `entity ‖ epoch ‖ holder CellLeaseToken ‖ previous Option<CellId> ‖ position Vec3 ‖ tick u64 ‖ link AuthorityLink` | 256 |
 | 0x1009 | `AuthorityFetch` | 2 | none | `entity ‖ anchor Option<(epoch u32, CellId)> ‖ request FetchId ‖ claim Option<AuthorityClaim>` | 256 |
 | 0x100B | `AuthorityQuery` | 1 | none | `entity` (cm → cell-worker only, B11) | 16 |
-| 0x100C | `AuthorityAnswer` | 2 | none | `entity ‖ answer` : `0 Holder{epoch, proof Proof}` \| `1 Moved{link CommittedLink}` \| `2 Unknown` \| `3 Offering{epoch, offer SignedOffer, proof Proof}`; tag 4 retired | 512 |
+| 0x100C | `AuthorityAnswer` | 3 (wave 8; 2 = the ratified interim, retired) | none | `entity ‖ answer` : `0 Holder{epoch, proof Proof}` \| `1 Moved{link CommittedLink}` \| `2 Unknown` \| `3 Offering{epoch, offer SignedOffer, proof Proof}`; tag 4 retired | 512 |
 | 0x100D | `CellFenced` | 1 | none | `cell ‖ lease_epoch ‖ named` (unchanged; receivers apply N-A6 on receipt) | as before |
 | 0x100E | `RtjReturn` | 2 | none | `fenced CellLeaseToken ‖ reports [LiveReport]`; `LiveState` = `0 Active{epoch, proof, record, lineage}` \| `1 Offering{offer, record, proof, lineage}` \| `2 AcceptedCopy(OfferCopy)` \| `3 Passed{link CommittedLink, lineage}` \| `4 Arriving{offer SignedOffer, record}` | 8 MiB |
 | 0x100F | `AuthorityEscalate` | 2 | none | `offer SignedOffer ‖ side u8` (`0 Source`, `1 Target`) | 160 |
 | 0x1010 | `SweepResult` | 2 | none | `cell CellLeaseToken ‖ seq u32 (rev 4.3, per (cell, lease_epoch); N1-5) ‖ actions [SweepAction]`; every action carries `was ReportedState`; `Drop` gains `cancel bool`; new `Discard{entity, attempt}` | 8 MiB |
 | 0x1015 | `SweepAck` (new) | 1 | none | `cell CellLeaseToken ‖ seq u32 (echo of the result's) ‖ nacks [LiveReport]` (cell-worker → cm, control, at-most-once) | 8 MiB |
-| 0x1016 | `AuthorityRelay` (new, wave 7 A4; id = next free) | 1 | none | `cell CellLeaseToken (receiver) ‖ entity ‖ epoch (k) ‖ attempt u32 ‖ verdict` : `0 Have` \| `1 Refused` \| `2 Commit{commit Sig64}` \| `3 Discard` (cm → cell-worker, control, at-most-once; the relay of N-A6; the Cell acts only if it still OFFERS (Have, Refused) or is ARRIVING on (Commit, Discard) exactly that attempt) | 96 |
+| 0x1016 | `AuthorityRelay` (new, wave 7 A4; ratified 2026-12-03) | 1 | none | `cell CellLeaseToken (receiver) ‖ entity ‖ epoch (k) ‖ attempt u32 ‖ verdict` : `0 Have` \| `1 Refused` \| `2 Commit{commit Sig64}` \| `3 Discard` (cm → cell-worker, control, at-most-once; the relay of N-A6; the Cell acts only if it still OFFERS (Have, Refused) or is ARRIVING on (Commit, Discard) exactly that attempt) | 96 |
 | 0x1011, 0x1012, `ArrivalCheckpointed`, `Ghost`, `GhostDrop` | — | 2 | required | body field `to` removed (the header carries the receiver) | — |
 
 Implementation status (wave 7, A4-authority): 0x1010 v2 with `seq`, 0x1015, 0x1016, 0x100F v2 with `side`, `LiveState`
 tags 3 (`Passed{link CommittedLink, lineage}`) and 4 (`Arriving{offer, record, lineage}` — the implementation also
-carries the arrival's lineage) and the `ReportedState`/`SweepAction` encodings are built. 0x100C is built as an interim
-v2 (max 512): `Moved{epoch, to, link SignedOffer, commit Option<Sig64>}` (the relay passes the Commit on), `Holder`
-/`HolderVia` unchanged; the H6-4 form above (proofs in every answer) is not built yet. The per-entity proof is
+carries the arrival's lineage) and the `ReportedState`/`SweepAction` encodings are built. The per-entity proof is
 `InboundLink` with a new tag 4 `Committed(CommittedLink)` (= `Proof::Offer` with `LinkSig::Commit`; tag 1 `Offer` =
-`LinkSig::Offer`); tag 2 `Decision` is still present until H6-3 lands.
+`LinkSig::Offer`).
+
+Implementation status (wave 8, A6-authority): 0x100C is built in the H6-4 form above at **schema 3** (max 512; the
+wave-7 interim schema 2 `Moved{epoch, to, link SignedOffer, commit Option<Sig64>}` / `HolderVia`, ratified as interim,
+is retired and refused, never misread; `Proof` = `InboundLink`). An
+ARRIVING Cell answers `Holder{k+1, proof Offer}`; `Moved` is sent only with the Commit. 0x1009 is built at v2 with
+`claim Option<AuthorityClaim{holder CellLeaseToken, epoch u32, link AuthorityLink}>` after `request` (max 256); a
+receiver sends the claim that caused its gap. The cm walk counts a holder only with the proof of its epoch for its
+lease (`vn_repl::walk::check_proof`: Fresh, a committed live link, the cm's Resolve; an uncommitted Offer only with
+the Commit of that header, from a `Moved` answer or the source asked once) and refutes a stale holder with a verified
+Commit it signed at or above its epoch (from the claim, a proof, a `Moved` link or the cm's equivocation index) or a
+Resolve above it naming another winner. H6-3: `InboundLink` tag 2 `Decision` still decodes (fuzz corpora) but proves
+nothing anywhere; a decision id counts only inside a committed link's header whose decision record binds (entity, k,
+source lease, target Cell) (`decision_binds`; M1 has no decision stream, so it fails closed).
 
 `ReportedState` = `kind u8 ‖ epoch u32 ‖ attempt u32` as the Cell reported it (kind: `0 Absent`, `1 Arriving`,
 `2 Active`, `3 Offering`). `OfferCopy` gains `commit Option<Sig64>` (set once the source signed it).
@@ -508,11 +591,12 @@ frames for another lease are counters.
 
 - Batch schema 2: `entities[]{EntityId, authority_epoch, position, proof Proof, lineage Lineage, components}`,
   `offer_copies[]{offer SignedOffer, record, proof Proof, lineage, commit Option<Sig64>}`, tombstones unchanged.
-- `CheckpointLatest{cell, lease_epoch}` returns the last committed batch **of that lease**; the store keeps a fenced
+- `CheckpointLatest{cell, lease_epoch}` returns the newest committed batch **at a lease ≤ `lease_epoch`** (the fenced
+  lease's own batch, or its predecessor's when the fenced lease wrote none); the store keeps a fenced
   lease's last batch until `SweepClosed{cell, lease_epoch}` (cm → store, new). `CheckpointWrite` under lease L is
-  refused with `StoreRefusal::Recovering` until `CheckpointOpen{cell, lease_epoch: L}` (cm → store, new; sent with
-  that Cell's sweep result, or with the grant when there is no sweep: first grant, planned migration, intact
-  resume; after a cold start with its result). Ids: the next free ones in `msg/store.rs`.
+  refused with `WriteOutcome::Recovering` until `CheckpointOpen{cell, lease_epoch: L}` (cm → store, new; sent with
+  that Cell's sweep result; as built a lease above no fence is open from its grant: first grant, planned migration,
+  intact resume — see "As built" below). Ids 0x1307 / 0x1308, answered by 0x1309 (N-A1).
 - ⟨rev 4.3⟩ **Kept batches.** The store keeps fenced-lease batches per (cell, lease_epoch) until that lease's
   `SweepClosed`, which the cm sends only when every entity the batch names is settled (N-A6); a Cell fenced again
   before its first decision closed keeps both batches; a successor's writes never replace them.
@@ -604,7 +688,7 @@ lets any candidate of the best kind win: a superset of the ruled order).
 | Delta | Required by | Action |
 |---|---|---|
 | Receiver token in the answer **body** (`to`, +8 B per answer; caps 64/112/48) instead of the frame header; ALPN still `vn-bus/1` | N-A1, N-A2 | move to the 57-byte header with the `addressed` column and ALPN `vn-bus/2` before the M1 exit; until then the body `to` must be checked with the same drop rule (it is) |
-| `AuthorityLink` still `Offer`/`Decision`/`Resolve` (tags 0/1/2); `AuthorityAnswer` still `Holder{epoch}`/`HolderVia` | N-A3, N-A4 | A1 brief steps 3-4 |
+| `AuthorityLink` still `Offer`/`Decision`/`Resolve` (tags 0/1/2); `AuthorityAnswer` still `Holder{epoch}`/`HolderVia` | N-A3, N-A4 | A1 brief steps 3-4. Done: `AuthorityLink` = `Resolve`/`Committed` (tags 2/3, wave 6-7); `AuthorityAnswer` H6-4 form (wave 8) |
 | `Forwarded`, `ArrivalCheckpointed`, `Ghost`, `GhostDrop` still carry `to: CellId` | N-A4 | with the header change |
 | `Defer.retry_after_ms` width | N-A4 | u16 ms ratified as implemented |
 

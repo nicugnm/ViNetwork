@@ -148,7 +148,19 @@ macro_rules! bus_message {
     // (a stated exception to B1's N−1 rule, valid until the first release; brief §0). Version 1 is refused with
     // `UnsupportedVersion`, never misread.
     (
-        $name:ident v2 breaking {
+        $name:ident v2 breaking { $($body:tt)* }
+    ) => {
+        bus_message!(@breaking 2, $name { $($body)* });
+    };
+    // The same at schema version 3 (a second clean break before the first release: `AuthorityAnswer`, ADR-0003 rev 4.2
+    // §3.4, whose interim version 2 was never released). Versions 1 and 2 are refused.
+    (
+        $name:ident v3 breaking { $($body:tt)* }
+    ) => {
+        bus_message!(@breaking 3, $name { $($body)* });
+    };
+    (
+        @breaking $ver:literal, $name:ident {
             ty: $ty:literal,
             max: $max:expr,
             plane: $plane:ident,
@@ -164,7 +176,7 @@ macro_rules! bus_message {
     ) => {
         impl vn_types::Versioned for $name {
             const TYPE: vn_types::MessageType = vn_types::MessageType::new($ty);
-            const VERSION: vn_types::SchemaVersion = vn_types::SchemaVersion::new(2);
+            const VERSION: vn_types::SchemaVersion = vn_types::SchemaVersion::new($ver);
             const MAX_ENCODED_LEN: usize = $max;
             fn decode_body(
                 version: vn_types::SchemaVersion,
@@ -174,7 +186,7 @@ macro_rules! bus_message {
                     return Err(vn_types::DecodeError::UnsupportedVersion {
                         ty: $ty,
                         got: version.get(),
-                        current: 2,
+                        current: $ver,
                     });
                 }
                 <Self as vn_types::Decode<'_>>::decode(r)

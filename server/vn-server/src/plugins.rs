@@ -108,6 +108,10 @@ pub struct PluginEntry {
     /// Shared objects preloaded before the plugin (RES-13), pinned like it.
     #[serde(default)]
     pub deps: Vec<DepEntry>,
+    /// The plugin maps executable memory after start (JIT, late `dlopen`; ADR-0013 §D3): its worker is never sealed
+    /// and hosts no plugin without the flag. This entry is the operator's approval of it (`execve` stays denied).
+    #[serde(default)]
+    pub exec_memory: bool,
 }
 
 /// A pinned dependency library.
@@ -215,8 +219,22 @@ impl PluginsSection {
                 return Err(format!("{}: provides lists no interface", p.id));
             }
         }
-        if self.groups().len() > usize::from(u16::MAX) {
+        let groups = self.groups();
+        if groups.len() > usize::from(u16::MAX) {
             return Err("too many plugin groups".to_owned());
+        }
+        // ADR-0013 §D3: an `exec_memory` plugin's worker is never sealed, so it shares it with no sealed plugin.
+        for (g, ids) in &groups {
+            let exec = ids
+                .iter()
+                .filter(|id| self.get(id).is_some_and(|p| p.exec_memory))
+                .count();
+            if exec > 0 && exec < ids.len() {
+                return Err(format!(
+                    "group {g} mixes exec_memory plugins with plugins that do not declare it: an exec_memory plugin's \
+                     worker is never sealed, so it needs a group of its own (ADR-0013 §D3)"
+                ));
+            }
         }
         Ok(())
     }
@@ -329,6 +347,255 @@ pub fn grants_of(res: &crate::resources::WorldResources) -> vn_plugin_host::Gran
         }
     }
     g
+}
+
+/// Largest encoded [`GrantTable`] (ADR-0013 §D4, `[INVENTED]`): a larger table refuses the start or the reload.
+pub const MAX_GRANT_TABLE: usize = 1 << 20;
+
+/// What the `plugins` child needs of the world's resources (ADR-0013 §D4): the loaded resources' names (the TD5
+/// interim assignment, [`follow_script_nodes`]) and each resource's `plugin:<plugin>/<service>[#<method>]` grants
+/// after world config (what [`grants_of`] computes). The supervisor builds it from the resources it loaded and
+/// validated, and pushes it ([`crate::control::Msg::PluginGrants`]) with `Start` and after every reload it accepted,
+/// before it relays the reload; the `plugins` child reads no resource file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantTable {
+    /// The supervisor's resources generation (a newer table replaces an older one).
+    pub generation: u64,
+    /// The loaded resources, in start order.
+    pub resources: Vec<String>,
+    /// `plugin:` grants per resource (only resources with at least one).
+    pub grants: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+impl GrantTable {
+    /// The table of `res` at `generation`.
+    pub fn of(generation: u64, res: &crate::resources::WorldResources) -> GrantTable {
+        let mut grants: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for (resource, approval) in &res.approvals {
+            for c in &approval.capabilities {
+                if let vn_runtime_core::capability::Capability::Plugin {
+                    plugin,
+                    service,
+                    method,
+                } = c
+                {
+                    let g = vn_plugin_host::Grant {
+                        plugin: plugin.clone(),
+                        service: service.clone(),
+                        method: method.clone(),
+                    };
+                    grants
+                        .entry(resource.as_str().to_owned())
+                        .or_default()
+                        .push(g.to_string());
+                }
+            }
+        }
+        GrantTable {
+            generation,
+            resources: res.names().iter().map(|r| r.as_str().to_owned()).collect(),
+            grants,
+        }
+    }
+
+    /// The encoded table (JSON), refused above [`MAX_GRANT_TABLE`] (fail closed: the start or reload is refused).
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let b = serde_json::to_vec(self).map_err(|e| format!("plugin grant table: {e}"))?;
+        if b.len() > MAX_GRANT_TABLE {
+            return Err(format!(
+                "plugin grant table of {} bytes is larger than {MAX_GRANT_TABLE} (ADR-0013 §D4): too many resources \
+                 or plugin: grants",
+                b.len()
+            ));
+        }
+        Ok(b)
+    }
+
+    /// Decodes and checks a pushed table (bounded; every name and grant must parse).
+    pub fn decode(b: &[u8]) -> Result<GrantTable, String> {
+        if b.len() > MAX_GRANT_TABLE {
+            return Err(format!("grant table larger than {MAX_GRANT_TABLE} bytes"));
+        }
+        let t: GrantTable =
+            serde_json::from_slice(b).map_err(|e| format!("grant table: {e}"))?;
+        for r in t.resources.iter().chain(t.grants.keys()) {
+            vn_types::ResourceId::new(r).map_err(|e| format!("grant table: {r:?}: {e}"))?;
+        }
+        t.grants_checked()?;
+        Ok(t)
+    }
+
+    fn grants_checked(&self) -> Result<vn_plugin_host::Grants, String> {
+        let mut g = vn_plugin_host::Grants::new();
+        for (resource, list) in &self.grants {
+            for s in list {
+                let grant: vn_plugin_host::Grant = s
+                    .parse()
+                    .map_err(|e| format!("grant table: {resource}: {e}"))?;
+                g.grant(resource, grant);
+            }
+        }
+        Ok(g)
+    }
+
+    /// The grants (a table that failed [`GrantTable::decode`] never gets here; a bad entry grants nothing).
+    pub fn plugin_grants(&self) -> vn_plugin_host::Grants {
+        self.grants_checked().unwrap_or_default()
+    }
+
+    /// The loaded resources as ids (names that do not parse are skipped; [`GrantTable::decode`] refused them).
+    pub fn resource_ids(&self) -> Vec<vn_types::ResourceId> {
+        self.resources
+            .iter()
+            .filter_map(|r| vn_types::ResourceId::new(r).ok())
+            .collect()
+    }
+}
+
+/// The grant table the supervisor pushed to the `plugins` child (newest generation wins).
+#[derive(Debug, Default)]
+pub struct PushedGrants {
+    table: std::sync::RwLock<Option<GrantTable>>,
+}
+
+impl PushedGrants {
+    /// Applies `t` atomically if it is newer than the current table; returns whether it was applied.
+    pub fn apply(&self, t: GrantTable) -> bool {
+        let mut cur = self
+            .table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cur.as_ref().is_some_and(|c| c.generation >= t.generation) {
+            return false;
+        }
+        *cur = Some(t);
+        true
+    }
+    /// The current table, if one arrived.
+    pub fn current(&self) -> Option<GrantTable> {
+        self.table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    /// The current generation (0: none yet).
+    pub fn generation(&self) -> u64 {
+        self.table
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |t| t.generation)
+    }
+}
+
+/// Where the plugins node reads the resources' names and `plugin:` grants.
+#[derive(Clone)]
+pub enum Grantor {
+    /// No resources: no resource may call a plugin.
+    Nothing,
+    /// The one-process dev layout: the world's resource hub (ADR-0013 §D4: unchanged).
+    Hub(std::sync::Arc<crate::scripts::ResourceHub>),
+    /// The child layout: the table the supervisor pushes ([`PushedGrants`]).
+    Pushed(std::sync::Arc<PushedGrants>),
+}
+
+impl core::fmt::Debug for Grantor {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let kind = match self {
+            Grantor::Nothing => "nothing",
+            Grantor::Hub(_) => "hub",
+            Grantor::Pushed(_) => "pushed",
+        };
+        f.debug_struct("Grantor")
+            .field("kind", &kind)
+            .field("generation", &self.generation())
+            .finish()
+    }
+}
+
+impl Grantor {
+    /// Changes whenever the grants or the resource set may have changed.
+    pub fn generation(&self) -> u64 {
+        match self {
+            Grantor::Nothing => 0,
+            Grantor::Hub(h) => h.generation(),
+            Grantor::Pushed(p) => p.generation(),
+        }
+    }
+    /// The current grants.
+    pub fn grants(&self) -> vn_plugin_host::Grants {
+        match self {
+            Grantor::Nothing => vn_plugin_host::Grants::new(),
+            Grantor::Hub(h) => grants_of(&h.current().1),
+            Grantor::Pushed(p) => p
+                .current()
+                .map(|t| t.plugin_grants())
+                .unwrap_or_default(),
+        }
+    }
+    /// The loaded resources.
+    pub fn resources(&self) -> Vec<vn_types::ResourceId> {
+        match self {
+            Grantor::Nothing => Vec::new(),
+            Grantor::Hub(h) => h.current().1.names(),
+            Grantor::Pushed(p) => p.current().map(|t| t.resource_ids()).unwrap_or_default(),
+        }
+    }
+}
+
+/// A sealed memfd holding `bytes` (the supervisor's side of [`crate::control::Msg::PluginGrants`]).
+#[cfg(target_os = "linux")]
+pub fn sealed_memfd(name: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::io::Write as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    // SAFETY: `name` is NUL-terminated and outlives the call; memfd_create only reads it.
+    let fd = unsafe {
+        libc::memfd_create(
+            name.as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just created by memfd_create and nothing else owns it.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let mut f = std::fs::File::from(fd);
+    f.write_all(bytes)?;
+    let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    // SAFETY: F_ADD_SEALS on our own memfd with an integer argument.
+    if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::os::fd::OwnedFd::from(f))
+}
+
+/// Reads a pushed grant table from its sealed memfd (the `plugins` child's side): `len` bytes, at most
+/// [`MAX_GRANT_TABLE`], sealed against writes and size changes (so nobody can change it while it is read).
+#[cfg(target_os = "linux")]
+pub fn read_grant_table(fd: std::os::fd::OwnedFd, len: u32) -> Result<GrantTable, String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::FileExt as _;
+    let len = usize::try_from(len).map_err(|_| "grant table length")?;
+    if len > MAX_GRANT_TABLE {
+        return Err(format!("grant table of {len} bytes is larger than {MAX_GRANT_TABLE}"));
+    }
+    let f = std::fs::File::from(fd);
+    // SAFETY: F_GET_SEALS on a descriptor we own; integer result only.
+    let seals = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GET_SEALS) };
+    let need = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    if seals < 0 || seals & need != need {
+        return Err("grant table descriptor is not a sealed memfd".to_owned());
+    }
+    let size = f.metadata().map_err(|e| format!("grant table: {e}"))?.len();
+    if u64::try_from(len).ok() != Some(size) {
+        return Err(format!("grant table holds {size} bytes, {len} announced"));
+    }
+    let mut b = vec![0u8; len];
+    f.read_exact_at(&mut b, 0)
+        .map_err(|e| format!("grant table: {e}"))?;
+    GrantTable::decode(&b)
 }
 
 /// `vn-server plugin-worker` (dev layout): the worker of one plugin group on the descriptor named by
@@ -458,6 +725,7 @@ mod linux {
                     net_direct: p.net_direct.clone(),
                     data_dir: p.data_dir,
                     secrets: p.secrets,
+                    exec_memory: p.exec_memory,
                 },
                 path: dir.join(&p.library),
                 sha256: sha(&p.sha256)?,
@@ -1085,8 +1353,8 @@ mod linux {
         pub section: PluginsSection,
         /// The pinned attestation root public key.
         pub attestation_root: [u8; 32],
-        /// The world's resources (grants); `None`: no resource may call a plugin.
-        pub hub: Option<Arc<crate::scripts::ResourceHub>>,
+        /// The resources' names and `plugin:` grants (dev: the hub; child layout: the supervisor's pushed table).
+        pub grants: super::Grantor,
         /// Starts the workers.
         pub spawner: Arc<dyn Spawner>,
         /// The P4 lease authority client (`None`: every fenced function is refused).
@@ -1124,12 +1392,7 @@ mod linux {
         let mut b = PluginHost::builder(api)
             .spawner(spec.spawner.clone())
             .gatekeeper(gate)
-            .grants(
-                spec.hub
-                    .as_ref()
-                    .map(|h| super::grants_of(&h.current().1))
-                    .unwrap_or_default(),
-            );
+            .grants(spec.grants.grants());
         for p in specs(&spec.world_dir, &spec.section)? {
             b = b.plugin(p);
         }
@@ -1279,8 +1542,9 @@ mod linux {
         tracing::info!(node = %spec.node, plugins = spec.section.plugin.len(), "plugins node running");
         stats.running.store(true, Ordering::Release);
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT));
-        let mut generation = spec.hub.as_ref().map_or(0, |h| h.generation());
-        let mut every = tokio::time::interval(Duration::from_secs(1));
+        let mut generation = spec.grants.generation();
+        // Grants changes apply without touching a worker (ADR-0013: reloads never restart plugin workers).
+        let mut every = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {
                 m = inbox.recv() => {
@@ -1293,11 +1557,9 @@ mod linux {
                     }
                 }
                 _ = every.tick() => {
-                    if let Some(h) = &spec.hub
-                        && h.generation() != generation
-                    {
-                        generation = h.generation();
-                        host.set_grants(super::grants_of(&h.current().1));
+                    if spec.grants.generation() != generation {
+                        generation = spec.grants.generation();
+                        host.set_grants(spec.grants.grants());
                         tracing::info!(generation, "plugins: grants re-read");
                     }
                 }
@@ -1374,16 +1636,14 @@ mod linux {
     pub async fn follow_script_nodes(
         bus: Bus,
         assign: Arc<crate::roles::services::ScriptAssignment>,
-        hub: Option<Arc<crate::scripts::ResourceHub>>,
+        grants: super::Grantor,
         mut stop: watch::Receiver<bool>,
     ) {
         let mut generation = u64::MAX;
         loop {
-            if let Some(h) = &hub
-                && h.generation() != generation
-            {
-                generation = h.generation();
-                assign.set_resources(h.current().1.names());
+            if grants.generation() != generation {
+                generation = grants.generation();
+                assign.set_resources(grants.resources());
             }
             for l in bus.links() {
                 let p = l.peer();
@@ -1838,7 +2098,117 @@ mod tests {
             isolation: None,
             group: None,
             deps: Vec::new(),
+            exec_memory: false,
         }
+    }
+
+    /// ADR-0013 §D3: an `exec_memory` plugin's (never sealed) worker is shared with no plugin that does not declare
+    /// it; alone, or grouped with its kind, it is accepted (the world entry is the operator's approval).
+    #[test]
+    fn exec_memory_plugins_never_share_a_worker_with_sealed_ones() {
+        let mut jit = entry("jit");
+        jit.exec_memory = true;
+        jit.group = Some("g".into());
+        let mut plain = entry("plain");
+        plain.group = Some("g".into());
+        let mixed = PluginsSection {
+            schema: Some("api.json".into()),
+            plugin: vec![jit.clone(), plain.clone()],
+        };
+        assert!(mixed.check().unwrap_err().contains("exec_memory"));
+        plain.group = None;
+        let apart = PluginsSection {
+            schema: Some("api.json".into()),
+            plugin: vec![jit.clone(), plain],
+        };
+        assert_eq!(apart.check(), Ok(()));
+        let s: PluginsSection = toml::from_str(
+            "schema = \"api.json\"\n[[plugin]]\nid = \"jit\"\nversion = \"0.1.0\"\nlibrary = \"libjit.so\"\n\
+             sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"\nprovides = \
+             [\"acme:jit/jit\"]\nexec_memory = true\n",
+        )
+        .unwrap();
+        assert!(s.plugin[0].exec_memory);
+    }
+
+    /// ADR-0013 §D4: the pushed grant table carries what `grants_of` computes and the loaded names, round-trips,
+    /// is bounded, refuses malformed names and grants, and the child applies only a newer generation.
+    #[test]
+    fn the_grant_table_carries_the_grants_and_names_and_only_newer_tables_apply() {
+        use vn_runtime_core::capability::{Approval, Capability};
+        let mut res = crate::resources::WorldResources::default();
+        let mut approval = Approval::default();
+        approval.capabilities.insert(Capability::Plugin {
+            plugin: "acme-garage".into(),
+            service: "garage".into(),
+            method: Some("park".into()),
+        });
+        approval.capabilities.insert(Capability::Plugin {
+            plugin: "acme-bank".into(),
+            service: "shop".into(),
+            method: None,
+        });
+        res.approvals
+            .insert(vn_types::ResourceId::new("parking").unwrap(), approval);
+        let t = GrantTable::of(3, &res);
+        assert_eq!(t.generation, 3);
+        assert_eq!(t.plugin_grants(), grants_of(&res));
+        let back = GrantTable::decode(&t.encode().unwrap()).unwrap();
+        assert_eq!(back, t);
+        assert!(back.plugin_grants().allows("parking", "acme-garage", "garage", "park"));
+        assert!(!back.plugin_grants().allows("parking", "acme-garage", "garage", "take"));
+        // Malformed input is refused whole.
+        for bad in [
+            r#"{"generation":1,"resources":["Bad Name"],"grants":{}}"#,
+            r#"{"generation":1,"resources":[],"grants":{"parking":["plugin:"]}}"#,
+            r#"{"generation":1,"resources":[],"grants":{},"extra":1}"#,
+        ] {
+            assert!(GrantTable::decode(bad.as_bytes()).is_err(), "{bad}");
+        }
+        // Too large: refused at encode (the supervisor refuses the start or reload) and at decode.
+        let mut huge = t.clone();
+        huge.grants.insert(
+            "parking".into(),
+            vec!["plugin:acme-garage/garage".to_owned(); MAX_GRANT_TABLE / 20],
+        );
+        assert!(huge.encode().unwrap_err().contains("larger than"));
+        assert!(GrantTable::decode(&vec![b' '; MAX_GRANT_TABLE + 1]).is_err());
+        // Newer generations apply atomically; older or equal ones are ignored.
+        let p = PushedGrants::default();
+        assert_eq!(p.generation(), 0);
+        assert!(p.apply(GrantTable::of(2, &res)));
+        assert!(!p.apply(GrantTable::of(2, &crate::resources::WorldResources::default())));
+        assert!(!p.apply(GrantTable {
+            generation: 1,
+            ..GrantTable::default()
+        }));
+        assert_eq!(p.generation(), 2);
+        let g = Grantor::Pushed(std::sync::Arc::new(p));
+        assert!(g.grants().allows("parking", "acme-bank", "shop", "buy"));
+    }
+
+    /// ADR-0013 §D4: the table travels in a sealed memfd; the reader refuses an unsealed descriptor or a length that
+    /// does not match.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_grant_table_crosses_in_a_sealed_memfd_only() {
+        let t = GrantTable {
+            generation: 9,
+            resources: vec!["parking".into()],
+            grants: Default::default(),
+        };
+        let b = t.encode().unwrap();
+        let len = u32::try_from(b.len()).unwrap();
+        let fd = sealed_memfd(c"vn-test-grants", &b).unwrap();
+        assert_eq!(read_grant_table(fd, len).unwrap(), t);
+        let fd = sealed_memfd(c"vn-test-grants", &b).unwrap();
+        assert!(read_grant_table(fd, len + 1).is_err());
+        // A plain file is not a sealed memfd.
+        let mut f = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut f, &b).unwrap();
+        assert!(read_grant_table(std::os::fd::OwnedFd::from(f), len)
+            .unwrap_err()
+            .contains("sealed"));
     }
 
     #[test]

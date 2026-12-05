@@ -2,6 +2,8 @@
 
 - Status: **Proposed** (revision 4.3, 2026-12-02). Author: runtime-architect. Reviewers: chief-architect,
   security-engineer (T4 on §h), network-architect (§c, §d.3), scripting-engineer, gameplay-designer (§d.3).
+- Revision 4.4 (2026-12-03, chief-architect): per-resource limits live in `[resources.limits.<r>]`, not in
+  `[resources.<r>]` (changelog at the end).
 - Revision 4.3 (2026-12-02, chief-architect ruling on the wave-6 reviews, runtime items): P3 for services, the acting
   player at receivers, one argument spelling, the configured connection hook; changelog at the end (supersedes the
   revision 4.2 "P3 for resource services at M2" paragraph where they differ).
@@ -535,8 +537,8 @@ M2" paragraph differ, this section wins.
   (B4, TD5, B12), service and method lookup, `callers` and `svc:` grants, argument validation (item 3), the partition
   holder check, receipt verification with `receipt-bind` (the spend is recorded under the CallId, so the same CallId
   may present it again), and P4 fence admission — immediately before the turn. `Fresh` → run; `Seen` → `duplicate`
-  (final, `svc.idem_replay`); the store-side table per calling resource has quota Q and horizon H (`[resources.<r>]
-  idem_keys`, `idem_horizon_h`; defaults 100,000 and 24, H ≥ 1 [INVENTED]); the services node limits each calling
+  (final, `svc.idem_replay`); the store-side table per calling resource has quota Q and horizon H (`[resources.limits.<r>]
+  idem_keys`, `idem_horizon_h` — rev 4.4; defaults 100,000 and 24, H ≥ 1 [INVENTED]); the services node limits each calling
   resource's claims to (Q − 1,000)/H per second with a 1,000 burst [INVENTED], answering excess calls `unavailable` at
   once (a non-retryable code), so the table cannot fill. If it is full anyway (an operator lowered Q), only that
   resource's owner-keyed calls are refused (`svc.idem_full`, once per resource per minute). A claimed call answered
@@ -585,3 +587,22 @@ service side or lacks the `connection.hook` approval, and refuse a missing key w
 `connection.hook`; unknown grant keys or capability names under `[resources.grants]` refuse the start. With
 `hook = "none"`, `auth` logs `auth.hook_unconfigured` (info, audit; rule `J3`) at start and at every config reload.
 `vn doctor` check `connection.hook`: fail on each refusal above, warn on `fail = "open"`, info on `hook = "none"`.
+
+## Revision 4.4 — 2026-12-03 (chief-architect; F2-followups ratification request)
+
+F2 implemented the per-resource owner-key limits as `[resources.<r>] idem_keys / idem_horizon_h` (a serde-flattened
+map beside the `[resources]` fields `load`, `operator_key`, `grants`, `config`, `connection`) and asked to ratify that
+resource names share a namespace with those fields. **Not ratified.** A resource named `grants`, `config`, `load` or
+`connection` could never get limits, every future `[resources]` field would silently reserve one more name, and the
+flatten keeps `[resources]` from refusing unknown keys. Ruling: per-resource limits go under
+**`[resources.limits.<r>]`** (`idem_keys`, `idem_horizon_h`, and every later per-resource quota such as KV size or
+write rate), mirroring `[resources.grants]` and `[resources.config.<r>]`; `[resources]` refuses unknown keys
+(`deny_unknown_fields`), and a stray `[resources.<r>]` table is refused with a hint naming `[resources.limits.<r>]`.
+`check_limits` keeps "names must be loaded". Implementation (server-engineer, before the M2 exit; no world config is
+published yet, so no migration): `server/vn-server/src/resources.rs` (`ResourcesSection.limits` without flatten),
+the tests that F2 added, templates and docs (tooling-engineer, scripting-engineer). Contracts P3 already speaks of
+"world config" only and needs no change.
+
+Also ruled (G3, wave 7): until the plugin connection hook is wired (M3), `[connection] hook = "plugin:<id>"` is
+**refused at config resolve** ("plugin connection hooks arrive with M3") instead of being accepted and failing every
+call; the grammar of revision 4.3 item 4 is unchanged.

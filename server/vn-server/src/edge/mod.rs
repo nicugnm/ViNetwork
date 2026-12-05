@@ -1184,6 +1184,7 @@ impl EdgeNode {
             entity: req.entity,
             anchor: req.anchor,
             request: FetchId(self.fetch_id),
+            claim: None,
         };
         let tx = self.done_tx.clone();
         let meta = SendMeta::at(self.tick());

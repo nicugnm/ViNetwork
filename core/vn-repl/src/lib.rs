@@ -18,6 +18,7 @@
 //! | [`checkpoint`] | checkpoint batches and C6 write-time validation | contracts C1-C6; ADR-0008 §D4 |
 //! | [`recovery`] | reference sweep (one winner per entity from pair evidence), sweep actions | contracts A4, C4-C6; ADR-0003 §D7 |
 //! | [`wire`] | versioned schemas (type ids) of the bodies `vn-bus` carries unchanged | contracts B1; ADR-0002 §D9 |
+//! | [`walk`] | the cell manager's chain-walk rules: proofs in walk answers, refutation by the fetch's claim | contracts A3 gap rule; ADR-0003 §D7 rev 4.2 §3.4-§3.5 |
 //!
 //! Wire type ids for these messages belong to `vn-proto`'s registry; this crate provides the bounded bodies
 //! (`Encode`/`Decode` with validating, panic-free decoders, ADR-0001 §4 I0).
@@ -46,13 +47,14 @@ pub mod recovery;
 pub mod schema;
 pub mod settle;
 pub mod stream;
+pub mod walk;
 pub mod wire;
 
 pub use authority::{
-    AuthorityChanged, AuthorityContext, AuthorityFetch, AuthorityLink, AuthorityRecord,
-    AuthorityRecordBody, AuthorityView, CommittedLink, DecisionId, Digest32, FetchId,
-    OFFER_COMMIT_DOMAIN, Offer, OfferHeader, OfferRefusal, OfferSigner, Outcome, ReplEvent,
-    ReplEventKind, Resolve, ResolveBody, Signature64, SignedOffer, VSample, Verdict,
+    AuthorityChanged, AuthorityClaim, AuthorityContext, AuthorityFetch, AuthorityLink,
+    AuthorityRecord, AuthorityRecordBody, AuthorityView, CommittedLink, DecisionId, Digest32,
+    FetchId, OFFER_COMMIT_DOMAIN, Offer, OfferHeader, OfferRefusal, OfferSigner, Outcome,
+    ReplEvent, ReplEventKind, Resolve, ResolveBody, Signature64, SignedOffer, VSample, Verdict,
     VerifiedRecord, ViewConfig, is_dead, link_alive, same_continuity, serves,
 };
 pub use checkpoint::{
@@ -73,3 +75,4 @@ pub use settle::{KeptLease, Unsettled, UnsettledEntry, batch_settles, naming};
 pub use stream::{
     CellDelta, EntityUpdate, Keyframe, KeyframeEntry, Outgoing, StreamMirror, StreamOutbox,
 };
+pub use walk::{ProofCheck, check_proof, commit_completes, commit_refutes, resolve_refutes};

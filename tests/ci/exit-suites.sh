@@ -88,10 +88,11 @@ perf() {
 
 m1() {
     # m1_loss_oracle (W6code-15): the bounded loss oracle fails an entity stuck in a handoff and passes an honest
-    # crash recovery (deterministic simulator, no binary).
+    # crash recovery (deterministic simulator, no binary). m1_rebalance_after_recovery (QA7 product failure 1, fixed in
+    # wave 8): a planned migration of Cells recovered by Resolve raises no security event on honest nodes.
     run m1-vn-it cargo test --no-fail-fast -p vn-it --test m1_edge_chaos --test m1_gap_routing --test m1_quarantine \
         --test m1_rtj_chaos_bus --test m1_rtj_chaos_sim --test m1_serialize_always --test m1_store_latency \
-        --test m1_tick_p99 --test m1_loss_oracle
+        --test m1_tick_p99 --test m1_loss_oracle --test m1_rebalance_after_recovery
     run m1-build cargo build -p vn-server -p vn-bot
     run m1-process cargo test -p vn-it --test m1_process -- --ignored --skip known_failure --skip binary_dev_200 \
         --test-threads 2 --nocapture
@@ -183,9 +184,6 @@ plugins() {
 
 known() {
     run known cargo test -p vn-it --test m1_process -- --ignored --nocapture known_failure
-    # QA7 (wave 7): a planned migration of recovered Cells raises repl.resolve_fail on honest receivers (both transports).
-    run known-rebalance cargo test -p vn-it --test m1_rebalance_after_recovery -- --ignored --test-threads 1 \
-        --nocapture known_failure
 }
 
 simstress() { run sim-stress sh "$here/sim-stress.sh" "${VN_SIM_STRESS_RUNS:-30}"; }

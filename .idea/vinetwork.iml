@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<module type="CPP_MODULE" version="4">
+  <component name="NewModuleRootManager">
+    <content url="file://$MODULE_DIR$">
+      <sourceFolder url="file://$MODULE_DIR$/client/adapters/vn-adapter-mock/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/client/adapters/vn-adapter-mock/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/client/core/vn-client-core/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/client/core/vn-client-core/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/client/host/vn-mock-client/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/client/host/vn-mock-client/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-bus/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-bus/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-bus/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-mockworld/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-mockworld/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-net/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-net/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-net/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-proto/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-proto/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-proto/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-repl/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-repl/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-repl/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-spatial/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-spatial/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-spatial/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-storage/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-types/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-types/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/core/vn-types/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/runtime/vn-runtime-core/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/runtime/vn-runtime-core/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/runtime/vn-runtime-luau/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/runtime/vn-runtime-luau/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-assets/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-assets/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-assets/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-auth/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-auth/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-auth/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-ca/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-ca/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-cell-manager/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-cell-manager/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-cell-manager/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-cell-worker/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-cell-worker/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-cell-worker/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-egress/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-egress/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-egress/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-gateway/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-gateway/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-gateway/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-kv/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-kv/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-kv/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-mgmt/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-mgmt/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-relay/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-relay/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-relay/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-server/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-services/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-services/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-store/benches" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-store/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/server/vn-store/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/tests/vn-it/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/tests/vn-it/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/tools/vn-bot/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/tools/vn-bot/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/tools/vn-cli/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/tools/vn-idl/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/tools/vn-idl/tests" isTestSource="true" />
+      <sourceFolder url="file://$MODULE_DIR$/tools/vn-tsc/runner/src" isTestSource="false" />
+      <sourceFolder url="file://$MODULE_DIR$/tools/vn-tsc/runner/tests" isTestSource="true" />
+      <excludeFolder url="file://$MODULE_DIR$/target" />
+    </content>
+    <orderEntry type="inheritedJdk" />
+    <orderEntry type="sourceFolder" forTests="false" />
+  </component>
+</module>

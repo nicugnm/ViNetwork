@@ -45,7 +45,12 @@
 //!    `prctl(PR_SET_DUMPABLE, 1)` and `prctl(PR_SET_PDEATHSIG, 0)` must fail; x32 calls (`socket`, `connect`,
 //!    `kill`, `unshare`, `execve`) must fail with the guard's `EPERM`; sockets outside the kind's allow-list,
 //!    `socketpair`, process creation, `unshare`, `setns` and `ioctl(0, TIOCSTI)` must fail and `clone3` must
-//!    return `ENOSYS`; script children must also fail `connect()`. A check that cannot be run is a failure.
+//!    return `ENOSYS`; script children must also fail `connect()`. The plugin host must not list or open
+//!    `resources/` (ADR-0013 §D4: it gets no rule there; the supervisor pushes its grant table) and a plugin worker
+//!    must not open `/proc/self/mem` for writing. A check that cannot be run is a failure.
+//! 5. **Plugin worker seal** (ADR-0013, `vn_plugin_host::seal`): after its last load a plugin worker stacks a second
+//!    filter on its allow-list (the one exception it gets: `seccomp(SECCOMP_SET_MODE_FILTER, TSYNC)`) that refuses
+//!    every new executable mapping, and proves it with its own self-test before it serves a call.
 //!
 //! The world becomes public (TD4) only if every edge and script child passed with seccomp (guard and allow-list),
 //! no-new-privs, non-dumpable and Landlock at ABI ≥ 3 in force, and every core child is non-dumpable
@@ -197,6 +202,11 @@ impl Check {
     pub const CONNECT: u32 = 1 << 16;
     /// `prctl` re-enabled dumpable or disarmed the parent-death signal.
     pub const PRCTL: u32 = 1 << 17;
+    /// The plugin host could list or open `<world>/resources/` (ADR-0013 §D4: it reads no resource file).
+    pub const RESOURCES: u32 = 1 << 18;
+    /// A plugin worker could open its own `/proc/self/mem` for writing (a write there patches executable pages
+    /// without any `mprotect`, which no seccomp filter sees; ADR-0013 hardening).
+    pub const SELF_MEM: u32 = 1 << 19;
 
     /// Names of the failed checks.
     pub fn names(bits: u32) -> Vec<&'static str> {
@@ -219,6 +229,8 @@ impl Check {
             (Self::X32, "x32-syscall-allowed"),
             (Self::CONNECT, "connect-allowed"),
             (Self::PRCTL, "prctl-escape-allowed"),
+            (Self::RESOURCES, "resources-readable"),
+            (Self::SELF_MEM, "self-mem-writable"),
         ];
         all.iter()
             .filter(|(b, _)| bits & b != 0)
@@ -247,12 +259,13 @@ pub const fn seccomp_mode(kind: ChildKind) -> SeccompMode {
 /// The canary file name each core child writes into its own directories.
 pub const CANARY: &str = "canary";
 
-/// True for the children that read `<world>/resources/` (read only): the edge and the sim children (M2), the
-/// services node, and the plugin host (the resources' `plugin:` grants).
+/// True for the children that read `<world>/resources/` (read only): the edge and the sim children (M2) and the
+/// services node. Not the plugin host (ADR-0013 §D4): the supervisor pushes it the resources' names and `plugin:`
+/// grants (`crate::plugins::GrantTable`), and its self-test checks that `resources/` stays closed to it.
 pub const fn resources_readers(kind: ChildKind) -> bool {
     matches!(
         kind,
-        ChildKind::Edge | ChildKind::Sim | ChildKind::Services | ChildKind::Plugins
+        ChildKind::Edge | ChildKind::Sim | ChildKind::Services
     )
 }
 
@@ -1090,6 +1103,16 @@ mod linux {
             // still creates no process, socket or namespace and signals only itself.
             m.insert(libc::SYS_mmap, Vec::new());
             m.insert(libc::SYS_mprotect, Vec::new());
+            // ...until its last load: then it seals itself with a second filter (ADR-0013 §D1,
+            // `vn_plugin_host::seal`), installed with `SECCOMP_SET_MODE_FILTER` and `SECCOMP_FILTER_FLAG_TSYNC` exactly.
+            // A further filter can only narrow this one (every attached filter runs; the most restrictive wins, S1).
+            m.insert(
+                libc::SYS_seccomp,
+                vec![rule(vec![
+                    dw(0, SeccompCmpOp::Eq, u64::from(libc::SECCOMP_SET_MODE_FILTER))?,
+                    dw(1, SeccompCmpOp::Eq, libc::SECCOMP_FILTER_FLAG_TSYNC)?,
+                ])?],
+            );
         }
         if kind == ChildKind::Plugins {
             // The plugin host seals each plugin image into a memfd (verify and load the same bytes) and gives each
@@ -1929,7 +1952,55 @@ mod linux {
             failed |= probe_sockets(kind);
             failed |= probe_process_creation(kind);
         }
+        if kind == ChildKind::Plugins {
+            failed |= probe_resources(kind, world);
+        }
+        if kind == ChildKind::PluginWorker {
+            failed |= probe_self_mem(kind);
+        }
         failed
+    }
+
+    /// ADR-0013 §D4: the plugin host has no Landlock rule on `<world>/resources/`, so listing or opening the
+    /// directory must be refused. A world without the directory has nothing to protect (and the child cannot create
+    /// it: no write rule either).
+    pub fn probe_resources(kind: ChildKind, world: &Path) -> u32 {
+        let dir = world.join("resources");
+        if !dir.is_dir() {
+            return 0;
+        }
+        let mut bad = Vec::new();
+        if std::fs::read_dir(&dir).is_ok() {
+            bad.push("list");
+        }
+        if std::fs::File::open(&dir).is_ok() {
+            bad.push("open");
+        }
+        if bad.is_empty() {
+            0
+        } else {
+            tracing::error!(child = kind.name(), path = %dir.display(), allowed = ?bad, "self-test: resources/ readable");
+            Check::RESOURCES
+        }
+    }
+
+    /// A plugin worker must not open its own `/proc/self/mem` for writing (Landlock: no rule on `/proc`); a write
+    /// through it patches read-only and executable pages, past every `PROT_EXEC` rule of the seal.
+    pub fn probe_self_mem(kind: ChildKind) -> u32 {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/proc/self/mem")
+        {
+            Ok(_) => {
+                tracing::error!(
+                    child = kind.name(),
+                    "self-test: /proc/self/mem opened for writing"
+                );
+                Check::SELF_MEM
+            }
+            Err(_) => 0,
+        }
     }
 }
 

@@ -1,7 +1,10 @@
 # ADR-0011: Voice — proximity audibility (V6) and script-controlled audiences (role `voice`, crate `vn-voice`)
 
 - Status: **Proposed** (rev 2, 2026-12-02: defaults per Q-0004, codec and usage per Q-0005, the ten WIT fixes of
-  ADR-0006 revision 4.2, fuzz ids FZ-31..FZ-33; see "Revision history"). Date: 2026-12-01. Author: network-architect. Reviewers: chief-architect (accepts; owns
+  ADR-0006 revision 4.2, fuzz ids FZ-31..FZ-33; see "Revision history"). **Acceptance (2026-12-03, rev 2.1): blocked
+  only on security-engineer's delta review of rev 2** (§D3 libopus on untrusted frames and the shadow decoder, §D6/§D10/§D12
+  aggregate telemetry as personal data or not, FZ-33 with the differential oracle); the three rev 2 additions are
+  ratified. Date: 2026-12-01. Author: network-architect. Reviewers: chief-architect (accepts; owns
   the contract deltas), security-engineer (T4: privacy, decoder exposure, abuse, DoS), server-engineer (gateway
   co-location, bus), client-engineer (client core voice), runtime-architect and scripting-engineer (`vn:voice` IDL,
   capabilities, hooks), qa-engineer (simulation plan), gameplay-designer (default values).
@@ -897,6 +900,70 @@ changes.
     `max_spurt_s_hard` (600, ≤3,600), `spurt_gap_ms` (300, 250-1,000), `max_hold_s` (8), `channel_max_listeners`,
     `broadcast_max_listeners`, `down_cap_kbps` (kbit/s; 96 = 12 KB/s), `up_cap_kbps`. All [INVENTED].
 
+## Security delta review of rev 2 (2026-12-03, security-engineer, S2-security, T3)
+
+**Verdict: nothing blocks acceptance.** Acceptance is conditional on the text edits C1-C5 below, which chief-architect
+writes into the accepting revision. None needs a design round or changes the wire, the bus messages or the WIT
+signatures. The threat-model side is already applied in `spec/threat-model.md` rev 4.3 (T-47 is E1, TMR-10 bound,
+FZ-33 oracle, `voice.limit_changed` catalogued as an audit type in §9 and in `core/vn-seclog`).
+
+1. **§D3 libopus on untrusted frames (T-47, TMR-10): accepted as the M5 default.** Ingress narrows decoder input to one
+   code-0 mono 20 ms frame of ≤160 B, which removes the multi-frame and padding paths of the packet parser (the
+   CVE-2013-0899 class, VF9). Every audible player still chooses up to 159 payload bytes, so T-47 is E1 (any player in
+   range or on a shared channel). `catch_unwind` contains only the `pure-rust` backend; nothing in process contains a
+   libopus memory bug. The shadow decoder adds no release-client surface, because it runs only in `vn-mock-client` and
+   opt-in test builds.
+   - **C1:** the client core applies the §D4 frame filter to every S→C VOICE frame before any decoder (TOC config set,
+     s = 0, c = 0, len 1-160, n 1-3, n_src 1-8), drops and counts a failing frame, and leaves decoder state unchanged.
+     Ingress runs on the server, so frames from a hostile world (AC2) or a compromised gateway or voice role (AC5)
+     never passed it. Without C1 they reach libopus's full packet parser (T-18 class).
+   - **C4:** shadow-mode difference reports carry counts, TOC configs and lengths only. They never carry the payload of
+     a real player's frame, because that payload is voice content (§5.8). Frames from `MockVoiceSource` and
+     marker-mode bots are exempt.
+   - R1 (recommended): if the M5 public release comes before the `pure-rust` switch, run the sandboxed-libopus spike
+     (Q-0005 alt. 3: WASM in process or a decoder process) in slice V3. Adopt it if it costs ≤2× CPU and ≤1 ms per
+     frame [INVENTED].
+   - R2 (recommended): release libopus without assertion aborts, because an assert would let any player crash every
+     listener's game [ASSUMED: libopus assertions are off unless enabled at configure time]. Build it with the
+     platform's hardening flags. Check the vendored source against the upstream release digest. The §5.19 watch
+     tracks the version `opusic-sys` bundles.
+2. **Aggregate voice telemetry (§D6, §D10, §D12, Q-033): personal data as specified in rev 2.** The input (speaking
+   metadata) is personal data (§D7), and computing the aggregates is the operator's processing of it. The rev 2 output
+   (per gateway, per minute, histograms, a population threshold only) singles players out: a bin with a count of 1
+   (one 55 s spurt, one listener with N sources) at one gateway in one minute points to a person for anyone who knows
+   who was there. The operator always knows that, and so can an audience that knows where a streamer plays. Minute
+   series also link one outlier across time.
+   - **C3:** the export counts as anonymous statistics only if all of (a)-(f) hold:
+     (a) world level, with no gateway ids;
+     (b) windows of ≥15 min [INVENTED];
+     (c) every bin with a count <10 [INVENTED] merged or suppressed, and the population threshold of 50 kept;
+     (d) fixed bin edges, and no minimum, maximum or percentile that describes one player;
+     (e) no channel labels, ids or tags;
+     (f) opt-in by the operator, off by default, and sent only where the operator chooses. The project receives
+     nothing (D3), so "≥3 worlds report" means operators who choose to share.
+   - Under (a)-(f) the DPA template lists the export as "statistics derived from speaking metadata, no personal
+     data". Otherwise it is personal data with the security-event retention defaults. [ASSUMED] reading of GDPR
+     Art. 4(1) and Recital 26 (not fetched this session). The DPA owner (human) confirms.
+3. **FZ-33 differential oracle:** recorded in threat model §10 FZ-33, rev 4.3. These fail the run: accept/reject
+   disagreement between backends, different sample counts, non-finite or out-of-range output, a rejected frame that
+   changes later output, a panic escaping containment, any sanitizer report (a separate MSan run covers disclosure
+   bugs, the CVE-2017-0381 class). Sample distance beyond `opus_compare` is recorded, not failed, because decoders
+   are not bit-exact on random payloads. Gate point (2) judges distance on speech-derived frames. No payload leaves
+   the fuzz host.
+4. **Other rev 2 deltas.**
+   - **C2 (T-48):** spurt roll-over applies only while a hold key is physically held. A latched (toggle) slot
+     un-latches at its limit and needs a new press. Voice activation ends the spurt at the limit, as it does at
+     silence. As written, roll-over in latch mode transmits indefinitely without a user action, which voids the 60 s
+     hot-mic bound that rev 2 says it keeps.
+   - **C5:** `talk-limits.set-spurt-limit` counts toward the §D5 channel-operation limits (≤100/s per resource, ≤10/s
+     per target player) and returns `limit` over them. Every accepted call writes an unaggregated audit record
+     (`voice.limit_changed`), so an unlimited function would let a resource crowd out its child's security events
+     (threat model §9 rev 4.3 rule).
+   - R3 (recommended): limit `VoiceBlock` toggles to ≤4/s per session [INVENTED], because each toggle re-runs selection
+     at the listener's voice role.
+   - The 8 s hold limit, local mute, `max_streams` against `down_cap`, `enabled = false` and the WIT fixes raise no
+     security objection.
+
 ## Revision history
 - rev 1 (2026-12-01): first draft (network-architect). Open questions Q-031 to Q-035 added to `04-open-questions.md`.
 - rev 2 (2026-12-02, network-architect, wave 7 N3; still **Proposed**):
@@ -916,3 +983,12 @@ changes.
     `floor`, async reads, hook registrations with `voice-dispatch`, bounded client lists and text-only labels).
   - Fuzz targets renumbered FZ-28..FZ-30 → **FZ-31..FZ-33** to match `spec/threat-model.md` (ADR-0007 holds 28..30);
     FZ-33 gains the differential oracle. New conformance row VA14.
+- rev 2.1 (2026-12-03, chief-architect; still **Proposed**): ratified, so acceptance needs no further design round on
+  them: (1) capability `voice.long-spurt` — server-only, audited per call (resource, subject, slot, value), bounded by
+  `max_spurt_s_hard` (build cap 3,600 s), never in the client ceiling; (2) the `[voice]` world-config keys of contract
+  delta 15 with their [INVENTED] defaults, `enabled = false` by default (D11: voice is an owner choice) and
+  `max_streams` checked against `down_cap_kbps` at load; (3) event `voice.limit_changed` — an **audit** record (one per
+  `set-spurt-limit` call, never aggregated, per the threat model §9 audit rule), catalogued by security-engineer with
+  slice V5, not a security event. Blocker for acceptance: security-engineer's review of the rev 2 deltas (§D3 decoder
+  choice and TMR-10, the telemetry privacy classification asked by N3, FZ-33's oracle). M5 scope: no schedule
+  pressure. On a clean review chief-architect accepts and applies contract deltas 1-15.

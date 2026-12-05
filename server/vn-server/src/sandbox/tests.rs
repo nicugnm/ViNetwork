@@ -991,6 +991,22 @@ mod bpf {
         ] {
             assert_eq!(run(&worker, &c), EPERM, "plugin worker: {name}");
         }
+        // ADR-0013 §D1: the worker may stack its seal filter (SET_MODE_FILTER with TSYNC exactly) and nothing else
+        // of seccomp; no other kind may.
+        let seccomp_call = |op: u64, flags: u64| call(libc::SYS_seccomp, &[op, flags, 0x1000]);
+        let tsync = libc::SECCOMP_FILTER_FLAG_TSYNC;
+        let filter = u64::from(libc::SECCOMP_SET_MODE_FILTER);
+        assert_eq!(run(&worker, &seccomp_call(filter, tsync)), ALLOW);
+        for (op, flags) in [(filter, 0), (filter, tsync | 8), (0, 0), (2, 0), (3, 0)] {
+            assert_eq!(
+                run(&worker, &seccomp_call(op, flags)),
+                EPERM,
+                "seccomp({op}, {flags})"
+            );
+        }
+        for k in [ChildKind::Plugins, ChildKind::Sim, ChildKind::Edge] {
+            assert_eq!(run(&program(k), &seccomp_call(filter, tsync)), EPERM, "{k:?}");
+        }
         // Every other script child keeps W^X.
         let sim = program(ChildKind::Sim);
         assert_eq!(
@@ -1003,6 +1019,75 @@ mod bpf {
             ),
             EPERM
         );
+    }
+
+    /// ADR-0013 §D1 ("the implementer lists them against the base allow-list"): of the calls that can create or
+    /// patch executable memory, the worker's base allow-list keeps only `mmap` and `mprotect` (for `dlopen`), and the
+    /// seal filter refuses exactly those with `PROT_EXEC`; everything else on the list is refused by the base filter
+    /// already. The seal filter itself refuses each of them for the dev layout (no base filter there).
+    #[test]
+    fn the_seal_covers_every_executable_mapping_the_worker_base_list_allows() {
+        let worker = program(ChildKind::PluginWorker);
+        let seal: Vec<sock_filter> = vn_plugin_host::seal::program()
+            .unwrap()
+            .into_iter()
+            .map(|i| sock_filter {
+                code: i.code,
+                jt: i.jt,
+                jf: i.jf,
+                k: i.k,
+            })
+            .collect();
+        let rx = (libc::PROT_READ | libc::PROT_EXEC) as u64;
+        let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
+        let mut x86_only: Vec<(&str, Call)> = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        x86_only.push(("modify_ldt", call(libc::SYS_modify_ldt, &[1, 0x1000, 16])));
+        let base_refuses: Vec<(&str, Call)> = [
+            ("pkey_mprotect exec", call(libc::SYS_pkey_mprotect, &[0x1000, 4096, rx, 0])),
+            ("shmat exec", call(libc::SYS_shmat, &[1, 0, libc::SHM_EXEC as u64])),
+            ("memfd_create", call(libc::SYS_memfd_create, &[0x1000, 0])),
+            ("personality", call(libc::SYS_personality, &[0x0040_0000])),
+            ("remap_file_pages", call(libc::SYS_remap_file_pages, &[0x1000, 4096, 0, 0, 0])),
+            ("io_uring_setup", call(libc::SYS_io_uring_setup, &[8, 0x1000])),
+            ("execve", call(libc::SYS_execve, &[0x1000, 0, 0])),
+            ("execveat", call(libc::SYS_execveat, &[3, 0x1000, 0, 0, 0])),
+            ("process_vm_writev", call(libc::SYS_process_vm_writev, &[1, 0x1000, 1, 0x2000, 1, 0])),
+            ("ptrace", call(libc::SYS_ptrace, &[16, 1, 0, 0])),
+            ("userfaultfd", call(libc::SYS_userfaultfd, &[0])),
+        ]
+        .into_iter()
+        .chain(x86_only)
+        .collect();
+        for (name, c) in &base_refuses {
+            assert_eq!(run(&worker, c), EPERM, "worker base list: {name}");
+        }
+        // What the base list allows for `dlopen`, the seal refuses with PROT_EXEC and keeps without it.
+        for nr in [libc::SYS_mmap, libc::SYS_mprotect] {
+            let exec = call(nr, &[0x1000, 4096, rx, 0x22]);
+            let data = call(nr, &[0x1000, 4096, rw, 0x22]);
+            assert_eq!(run(&worker, &exec), ALLOW, "base: {nr}");
+            assert_eq!(run(&seal, &exec), EPERM, "seal: {nr} exec");
+            assert_eq!(run(&seal, &data), ALLOW, "seal: {nr} data");
+        }
+        for (name, c) in [
+            ("pkey_mprotect exec", call(libc::SYS_pkey_mprotect, &[0x1000, 4096, rx, 0])),
+            ("shmat exec", call(libc::SYS_shmat, &[1, 0, libc::SHM_EXEC as u64])),
+            ("memfd_create", call(libc::SYS_memfd_create, &[0x1000, 0])),
+            ("personality", call(libc::SYS_personality, &[0x0040_0000])),
+        ] {
+            assert_eq!(run(&seal, &c), EPERM, "seal: {name}");
+        }
+        // The seal leaves the rest to the base filter (a worker keeps working after it).
+        for (name, c) in traced_needs(ChildKind::Sim) {
+            if name.contains("mmap") || name.contains("mprotect") {
+                continue;
+            }
+            assert_eq!(run(&seal, &c), ALLOW, "seal must not refuse {name}");
+        }
+        // ADR-0013 §D4: the plugin host reads no resource file.
+        assert!(!resources_readers(ChildKind::Plugins));
+        assert!(resources_readers(ChildKind::Sim) && resources_readers(ChildKind::Edge));
     }
 
     #[test]
@@ -1364,6 +1449,8 @@ mod kernel {
             }
             // The installed allow-list keeps a working process and refuses the escapes (bit per failed probe).
             "live" => live(kind),
+            // ADR-0013 §D2 escape matrix: a plugin worker's base filter, then its seal stacked on top (TSYNC).
+            "seal" => seal_matrix(),
             _ => 100,
         }
     }
@@ -1381,6 +1468,102 @@ mod kernel {
             u32::try_from(ppid).unwrap_or(1),
             &[],
         )
+    }
+
+    /// 0 = as ADR-0013 §D2 requires. Bits: 1 the seal self-test passed before the seal (it must not: the base list
+    /// allows `PROT_EXEC` for `dlopen`); 2 the seal failed; 4..64 a probe was not refused with `EPERM` after the
+    /// seal (mmap, mprotect, pkey_mprotect, memfd_create, personality); 128 the seal self-test failed after the seal
+    /// or the worker stopped working (threads, memory, data mappings). Exit codes carry 8 bits.
+    fn seal_matrix() -> i32 {
+        use vn_plugin_host::seal;
+        // As vn-server's child mode does: the persona is read before the base filter refuses the query.
+        seal::prepare();
+        install(ChildKind::PluginWorker);
+        let mut bits = 0;
+        if seal::self_test().is_ok() {
+            bits |= 1;
+        }
+        if seal::seal().is_err() {
+            bits |= 2;
+        }
+        let rx = libc::PROT_READ | libc::PROT_EXEC;
+        let anon = |prot| {
+            // SAFETY: an anonymous private one-page mapping; unmapped by the caller.
+            unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            }
+        };
+        let m = anon(rx);
+        if m != libc::MAP_FAILED || errno() != libc::EPERM {
+            bits |= 4;
+        }
+        let page = anon(libc::PROT_READ | libc::PROT_WRITE);
+        if page == libc::MAP_FAILED {
+            bits |= 128;
+        } else {
+            // SAFETY: our own page; a protection change affects nothing else.
+            if unsafe { libc::mprotect(page, 4096, rx) } != -1 || errno() != libc::EPERM {
+                bits |= 8;
+            }
+            // SAFETY: as above, default key.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_pkey_mprotect,
+                    page,
+                    4096usize,
+                    libc::c_long::from(rx),
+                    libc::c_long::from(-1_i32),
+                )
+            };
+            if r != -1 || errno() != libc::EPERM {
+                bits |= 16;
+            }
+            // SAFETY: unmapping our own page.
+            unsafe { libc::munmap(page, 4096) };
+        }
+        // SAFETY: a static NUL-terminated name; a descriptor would be leaked only in a failing run.
+        let fd = unsafe { libc::syscall(libc::SYS_memfd_create, c"probe".as_ptr(), 0usize) };
+        if fd != -1 || errno() != libc::EPERM {
+            bits |= 32;
+        }
+        // SAFETY: personality takes an integer (READ_IMPLIES_EXEC); refused here.
+        let p = unsafe { libc::syscall(libc::SYS_personality, 0x0040_0000usize) };
+        if p != -1 || errno() != libc::EPERM {
+            bits |= 64;
+        }
+        if seal::self_test().is_err() {
+            bits |= 128;
+        }
+        if std::thread::spawn(|| 7).join().ok() != Some(7) {
+            bits |= 128;
+        }
+        let v = vec![1u8; 32 << 20];
+        if v.iter().map(|b| u64::from(*b)).sum::<u64>() != 32 << 20 {
+            bits |= 128;
+        }
+        bits
+    }
+
+    /// ADR-0013 test (b): after the seal the four §D2 probes (and the persona switch) fail with `EPERM` on top of the
+    /// worker's real base filter, the self-test agrees, and the worker keeps working; before the seal the self-test
+    /// fails (it must see the base list's `PROT_EXEC` for what it is).
+    #[test]
+    fn a_sealed_plugin_worker_maps_no_executable_memory_and_keeps_working() {
+        let s = spawn("seal");
+        assert_eq!(
+            s.code(),
+            Some(0),
+            "failed seal-matrix bits {:?} / signal {:?}",
+            s.code(),
+            s.signal()
+        );
     }
 
     fn live(kind: ChildKind) -> i32 {

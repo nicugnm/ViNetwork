@@ -78,6 +78,63 @@ fn freeze() {
 #[cfg(not(unix))]
 fn freeze() {}
 
+/// Maps a fresh read-write page and asks for `PROT_EXEC` on it (what a JIT does): 0 if that worked, else the errno.
+#[cfg(unix)]
+fn map_exec() -> i32 {
+    let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(-1);
+    // SAFETY: an anonymous private page at an address the kernel chooses; unmapped below.
+    let p = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return errno();
+    }
+    // SAFETY: our own page; a protection change affects nothing else.
+    let r = if unsafe { libc::mprotect(p, 4096, libc::PROT_READ | libc::PROT_EXEC) } == 0 {
+        0
+    } else {
+        errno()
+    };
+    // SAFETY: unmapping the page mapped above.
+    let _ = unsafe { libc::munmap(p, 4096) };
+    r
+}
+
+#[cfg(not(unix))]
+fn map_exec() -> i32 {
+    -1
+}
+
+/// With `VN_PROBE_RWX_AT_INIT=1` in the worker's environment, maps a read-write-execute page at load (before the
+/// seal) and keeps it: the code a plugin could still rewrite after the seal (W8secu-1).
+#[cfg(unix)]
+fn rwx_at_init() {
+    if std::env::var("VN_PROBE_RWX_AT_INIT").as_deref() != Ok("1") {
+        return;
+    }
+    // SAFETY: an anonymous private page, deliberately kept for the life of the worker.
+    let _ = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+}
+
+#[cfg(not(unix))]
+fn rwx_at_init() {}
+
 impl rt::Dispatch for Probe {
     fn invoke(&self, fn_index: u32, ctx: Ctx, args: &[u8], done: Completion) -> Status {
         let Some(name) = FUNCTIONS
@@ -124,6 +181,7 @@ impl rt::Dispatch for Probe {
             }
             "count" => Reply::<u32>::new(done).send(COUNT.load(Ordering::SeqCst)),
             "ctx-echo" => Reply::<CtxView>::new(done).send(view(&ctx)),
+            "map-exec" => Reply::<i32>::new(done).send(map_exec()),
             "player-echo" => Reply::<(u32, u32)>::new(done).send((
                 u32::try_from(ctx.player.unwrap_or(0)).unwrap_or(u32::MAX),
                 u32::try_from(ctx.session.unwrap_or(0)).unwrap_or(u32::MAX),
@@ -161,5 +219,8 @@ impl rt::Dispatch for Probe {
 vn_plugin_sdk::export_plugin! {
     id: "probe",
     version: "0.1.0",
-    init: |_host: &rt::Host| vec![rt::Service::new(IFACE, SCHEMA_HASH, FUNCTIONS, Probe)],
+    init: |_host: &rt::Host| {
+        rwx_at_init();
+        vec![rt::Service::new(IFACE, SCHEMA_HASH, FUNCTIONS, Probe)]
+    },
 }
