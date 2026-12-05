@@ -43,6 +43,7 @@ vn-front = { workspace = true }
 # Native plugins (ADR-0001 §2): the plugin host (Linux; its portable config types elsewhere), the pinned IR model.
 vn-plugin-host = { workspace = true }
 vn-plugin = { workspace = true }
+vn-egress = { workspace = true }
 vn-idl-ir = { workspace = true }
 rcgen = { workspace = true }
 sha2 = { workspace = true }

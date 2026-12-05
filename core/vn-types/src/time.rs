@@ -833,6 +833,216 @@ impl fmt::Debug for ClusterClock {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Cross-host cluster time synchronization (ADR-0012 §D6, F3/F5/F6/F9; ADR-0014 §D7)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum accepted probe round-trip time (µs; 200 ms; ADR-0012 §D6).
+pub const MAX_PROBE_RTT_US: u64 = 200_000;
+/// Qualification uncertainty ceiling: remote host transitions `Unsynced → Synced` only when half-RTT ≤ 5 ms.
+pub const QUALIFY_MAX_UNCERTAINTY_US: u64 = 5_000;
+/// Minimum valid probes required before qualification (startup burst; ADR-0012 §D6).
+pub const QUALIFY_MIN_SAMPLES: usize = 4;
+/// Rolling minimum-RTT filter window size.
+pub const TIME_FILTER_WINDOW: usize = 8;
+/// Clock drift threshold (ppm) above which the host is flagged/fenced (contracts B8: > 1,000 ppm).
+pub const DRIFT_REFUSAL_PPM: i64 = 1_000;
+/// Default receiver tick window (F9: ±15 ticks = ±500 ms at 30 Hz).
+pub const DEFAULT_RECEIVER_TICK_WINDOW: u64 = 15;
+
+/// Remote host synchronization state (ADR-0012 §D6; ADR-0014 §D7: remote hosts start `Unsynced`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeSyncState {
+    /// Not yet qualified (≤ 5 ms uncertainty across ≥ 4 probes): refuses leases and simulation ticks.
+    Unsynced,
+    /// Qualified and actively steered against the cell manager reference.
+    Synced,
+    /// Drift exceeded [`DRIFT_REFUSAL_PPM`] (1,000 ppm): host must fence and exit/quarantine.
+    DriftExceeded,
+}
+
+/// One four-timestamp sample from `TimeProbe`/`TimeProbeAck` or `HeartbeatAck` v2 (ADR-0012 §D6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FourTimestampSample {
+    /// Local monotonic transmit time (µs; t1).
+    pub t1_mono_us: u64,
+    /// Reference world time at receipt (µs; t2).
+    pub t2_world_us: i64,
+    /// Reference world time at answer transmit (µs; t3).
+    pub t3_world_us: i64,
+    /// Local monotonic receipt time (µs; t4).
+    pub t4_mono_us: u64,
+}
+
+/// Filtered estimate produced from a valid [`FourTimestampSample`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeEstimate {
+    /// Round-trip network delay `(t4 - t1) - (t3 - t2)` in µs.
+    pub rtt_us: u64,
+    /// Half-RTT uncertainty upper bound (`rtt_us / 2`) in µs.
+    pub uncertainty_us: u64,
+    /// Estimated `world_us - local_mono_us` offset in µs.
+    pub offset_us: i64,
+    /// Local monotonic midpoint when this sample was taken (µs).
+    pub at_mono_us: u64,
+}
+
+/// Why a four-timestamp probe sample was discarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeProbeError {
+    /// Local or reference timestamps moved backwards.
+    NonMonotonic,
+    /// Reference reported unknown world time (`i64::MIN`).
+    ReferenceUnknown,
+    /// Round-trip exceeded [`MAX_PROBE_RTT_US`] (spike / congestion).
+    RttTooHigh(u64),
+}
+
+/// Cross-host four-timestamp clock estimator and qualification gate (ADR-0012 §D6, F5/F6; ADR-0014 §D7).
+#[derive(Debug, Clone)]
+pub struct RemoteTimeSync {
+    state: TimeSyncState,
+    window: Vec<TimeEstimate>,
+    valid_samples: usize,
+    anchor_sample: Option<TimeEstimate>,
+    last_drift_ppm: i64,
+}
+
+impl Default for RemoteTimeSync {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RemoteTimeSync {
+    /// Starts a remote host `Unsynced` (ADR-0014 §D7: never assumes same-host `ClusterEpoch`).
+    pub fn new() -> Self {
+        Self {
+            state: TimeSyncState::Unsynced,
+            window: Vec::with_capacity(TIME_FILTER_WINDOW),
+            valid_samples: 0,
+            anchor_sample: None,
+            last_drift_ppm: 0,
+        }
+    }
+
+    /// Current sync state.
+    pub const fn state(&self) -> TimeSyncState {
+        self.state
+    }
+    /// True once qualified and not drift-exceeded.
+    pub const fn is_synced(&self) -> bool {
+        matches!(self.state, TimeSyncState::Synced)
+    }
+    /// Most recently measured drift in parts per million.
+    pub const fn last_drift_ppm(&self) -> i64 {
+        self.last_drift_ppm
+    }
+
+    /// Minimum-RTT estimate in the rolling window (NTP clock filter).
+    pub fn best_estimate(&self) -> Option<TimeEstimate> {
+        self.window.iter().copied().min_by_key(|e| e.rtt_us)
+    }
+
+    /// Ingests one four-timestamp exchange sample, updates the min-RTT filter, checks drift (F5) and qualification.
+    pub fn observe(&mut self, s: FourTimestampSample) -> Result<TimeEstimate, TimeProbeError> {
+        if s.t2_world_us == i64::MIN || s.t3_world_us == i64::MIN {
+            return Err(TimeProbeError::ReferenceUnknown);
+        }
+        if s.t4_mono_us < s.t1_mono_us || s.t3_world_us < s.t2_world_us {
+            return Err(TimeProbeError::NonMonotonic);
+        }
+        let local_elapsed = i128::from(s.t4_mono_us).saturating_sub(i128::from(s.t1_mono_us));
+        let ref_processing = i128::from(s.t3_world_us).saturating_sub(i128::from(s.t2_world_us));
+        let rtt = local_elapsed.saturating_sub(ref_processing);
+        if rtt < 0 {
+            return Err(TimeProbeError::NonMonotonic);
+        }
+        let rtt_us = u64::try_from(rtt).unwrap_or(u64::MAX);
+        if rtt_us > MAX_PROBE_RTT_US {
+            return Err(TimeProbeError::RttTooHigh(rtt_us));
+        }
+
+        // offset = ((t2 - t1) + (t3 - t4)) / 2
+        let d1 = i128::from(s.t2_world_us).saturating_sub(i128::from(s.t1_mono_us));
+        let d2 = i128::from(s.t3_world_us).saturating_sub(i128::from(s.t4_mono_us));
+        let offset = d1.saturating_add(d2) / 2;
+        let offset_us = i64::try_from(offset).unwrap_or(0);
+        let at_mono_us = s
+            .t1_mono_us
+            .saturating_add(s.t4_mono_us.saturating_sub(s.t1_mono_us) / 2);
+
+        let est = TimeEstimate {
+            rtt_us,
+            uncertainty_us: rtt_us / 2,
+            offset_us,
+            at_mono_us,
+        };
+
+        if self.window.len() >= TIME_FILTER_WINDOW {
+            self.window.remove(0);
+        }
+        self.window.push(est);
+        self.valid_samples = self.valid_samples.saturating_add(1);
+
+        if let Some(best) = self.best_estimate() {
+            // Check sustained drift over >= 1 s baseline against anchor sample (B8 / F5).
+            if let Some(anchor) = self.anchor_sample {
+                let dt_us = best.at_mono_us.saturating_sub(anchor.at_mono_us);
+                if dt_us >= 1_000_000 {
+                    let d_off =
+                        i128::from(best.offset_us).saturating_sub(i128::from(anchor.offset_us));
+                    let ppm = d_off
+                        .saturating_mul(1_000_000)
+                        .checked_div(i128::from(dt_us))
+                        .unwrap_or(0);
+                    let ppm_i64 = i64::try_from(ppm).unwrap_or(i64::MAX);
+                    self.last_drift_ppm = ppm_i64;
+                    if ppm_i64.saturating_abs() > DRIFT_REFUSAL_PPM {
+                        self.state = TimeSyncState::DriftExceeded;
+                    }
+                    self.anchor_sample = Some(best);
+                }
+            } else if best.uncertainty_us <= QUALIFY_MAX_UNCERTAINTY_US {
+                self.anchor_sample = Some(best);
+            }
+
+            if self.state == TimeSyncState::Unsynced
+                && self.valid_samples >= QUALIFY_MIN_SAMPLES
+                && best.uncertainty_us <= QUALIFY_MAX_UNCERTAINTY_US
+            {
+                self.state = TimeSyncState::Synced;
+            }
+        }
+
+        Ok(est)
+    }
+
+    /// Steers `clock` towards the best filtered estimate at local instant `now` (bounded slew, ADR-0012 §D6).
+    pub fn steer_clock(
+        &self,
+        clock: &ClusterClock,
+        now: Instant,
+        local_mono_us: u64,
+    ) -> Option<Steer> {
+        let best = self.best_estimate()?;
+        let target_world_us = i128::from(local_mono_us).saturating_add(i128::from(best.offset_us));
+        if target_world_us < 0 {
+            return None;
+        }
+        let target_ns = target_world_us.saturating_mul(1_000);
+        let cur_ns = i128::try_from(clock.world_at(now).as_nanos()).unwrap_or(i128::MAX);
+        let delta_ns = i64::try_from(target_ns.saturating_sub(cur_ns)).ok()?;
+        Some(clock.steer(now, delta_ns))
+    }
+}
+
+/// Receiver tick-window admission check (ADR-0012 F9): refuses peer frames stamped outside
+/// `[local_tick - max_skew, local_tick + max_skew]`.
+pub const fn admit_peer_tick(local_tick: Tick, peer_tick: Tick, max_skew_ticks: u64) -> bool {
+    local_tick.get().abs_diff(peer_tick.get()) <= max_skew_ticks
+}
+
 #[cfg(feature = "serde")]
 mod serde_impls {
     use super::{Tick, UnixMillis};
@@ -863,6 +1073,77 @@ mod serde_impls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_time_sync_qualifies_filters_rtt_spikes_detects_drift_and_checks_f9_window() {
+        let mut sync = RemoteTimeSync::new();
+        assert_eq!(sync.state(), TimeSyncState::Unsynced);
+
+        // High-RTT probes (> 10 ms RTT => > 5 ms uncertainty) do NOT qualify even after 4 samples.
+        for i in 0..4u64 {
+            let t1 = 1_000_000 + i * 100_000;
+            let est = sync
+                .observe(FourTimestampSample {
+                    t1_mono_us: t1,
+                    t2_world_us: (t1 as i64) + 500_000 + 8_000,
+                    t3_world_us: (t1 as i64) + 500_000 + 8_050,
+                    t4_mono_us: t1 + 16_050, // RTT = 16 ms -> uncertainty = 8 ms > 5 ms
+                })
+                .unwrap();
+            assert_eq!(est.rtt_us, 16_000);
+        }
+        assert_eq!(sync.state(), TimeSyncState::Unsynced);
+
+        // One low-RTT probe (RTT = 2 ms -> uncertainty = 1 ms <= 5 ms) immediately qualifies!
+        let est = sync
+            .observe(FourTimestampSample {
+                t1_mono_us: 1_500_000,
+                t2_world_us: 2_001_000,
+                t3_world_us: 2_001_050,
+                t4_mono_us: 1_502_050,
+            })
+            .unwrap();
+        assert_eq!(est.rtt_us, 2_000);
+        assert_eq!(est.offset_us, 500_000);
+        assert_eq!(sync.state(), TimeSyncState::Synced);
+
+        // Spike RTT (> 200 ms) is rejected without perturbing the estimate.
+        assert!(matches!(
+            sync.observe(FourTimestampSample {
+                t1_mono_us: 1_600_000,
+                t2_world_us: 2_200_000,
+                t3_world_us: 2_200_010,
+                t4_mono_us: 1_900_010,
+            }),
+            Err(TimeProbeError::RttTooHigh(300_000))
+        ));
+
+        // Sustained excessive drift (> 1,000 ppm over 2 s = 4,000 µs offset jump) triggers DriftExceeded!
+        for i in 0..TIME_FILTER_WINDOW as u64 {
+            let t1 = 3_600_000 + i * 10_000;
+            sync.observe(FourTimestampSample {
+                t1_mono_us: t1,
+                t2_world_us: (t1 as i64) + 505_000 + 1_000,
+                t3_world_us: (t1 as i64) + 505_000 + 1_020,
+                t4_mono_us: t1 + 2_020,
+            })
+            .unwrap();
+        }
+        assert_eq!(sync.state(), TimeSyncState::DriftExceeded);
+        assert!(sync.last_drift_ppm().abs() > DRIFT_REFUSAL_PPM);
+
+        // F9 receiver tick window.
+        assert!(admit_peer_tick(
+            Tick::new(100),
+            Tick::new(115),
+            DEFAULT_RECEIVER_TICK_WINDOW
+        ));
+        assert!(!admit_peer_tick(
+            Tick::new(100),
+            Tick::new(116),
+            DEFAULT_RECEIVER_TICK_WINDOW
+        ));
+    }
 
     #[test]
     fn tick_from_elapsed_is_floor_times_30() {

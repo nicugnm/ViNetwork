@@ -2869,6 +2869,7 @@ dependencies = [
  "vn-ca",
  "vn-cell-manager",
  "vn-cell-worker",
+ "vn-egress",
  "vn-front",
  "vn-gateway",
  "vn-idl-ir",

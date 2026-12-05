@@ -61,4 +61,8 @@ pub use id::{
 };
 pub use resource::{BundleDigest, InvalidResourceName, ResourceId, ResourceRef, ResourceVersion};
 pub use role::{Role, RoleSet, RoleSetError, TrustDomain, UnknownRole};
-pub use time::{TICK_HZ, Tick, TickSpan, UnixMillis, WireTick};
+pub use time::{
+    DEFAULT_RECEIVER_TICK_WINDOW, DRIFT_REFUSAL_PPM, FourTimestampSample, MAX_PROBE_RTT_US,
+    QUALIFY_MAX_UNCERTAINTY_US, QUALIFY_MIN_SAMPLES, RemoteTimeSync, TICK_HZ, Tick, TickSpan,
+    TimeEstimate, TimeProbeError, TimeSyncState, UnixMillis, WireTick, admit_peer_tick,
+};

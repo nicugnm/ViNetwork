@@ -42,6 +42,7 @@ pub mod config;
 pub mod control;
 pub mod dev;
 pub mod edge;
+pub mod egress_child;
 pub mod fence;
 pub mod front;
 #[cfg(unix)]
