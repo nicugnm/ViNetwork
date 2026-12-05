@@ -136,9 +136,9 @@ impl ConnectionSection {
         self.fail.as_deref().map(str::trim) == Some("open")
     }
 
-    /// The section's own rules (no resources needed): `fail` is `closed` or `open`, `hook` is not empty and a
-    /// `plugin:<id>` names an approved plugin.
-    pub fn check(&self, plugins: &[String]) -> Result<(), String> {
+    /// The section's own rules (no resources needed): `fail` is `closed` or `open`, `hook` is not empty, and
+    /// `plugin:<id>` is refused at config time until M3 wires plugin connection hooks (CA-rulings wave 8).
+    pub fn check(&self, _plugins: &[String]) -> Result<(), String> {
         match self.fail.as_deref().map(str::trim) {
             None | Some("closed" | "open") => {}
             Some(other) => {
@@ -149,8 +149,9 @@ impl ConnectionSection {
         }
         match self.target() {
             HookTarget::Resource(r) if r.is_empty() => Err("[connection] hook is empty".to_owned()),
-            HookTarget::Plugin(id) if !plugins.contains(&id) => Err(format!(
-                "[connection] hook = \"plugin:{id}\": no [[plugins.plugin]] with that id is approved"
+            HookTarget::Plugin(id) => Err(format!(
+                "[connection] hook = \"plugin:{id}\": native plugin connection hooks are not yet implemented (M3); \
+                 use a service-side resource or \"none\""
             )),
             _ => Ok(()),
         }
@@ -886,10 +887,11 @@ end)
         assert!(conn(Some("gate"), Some("maybe")).check(&[]).is_err());
         assert!(conn(Some(""), None).check(&[]).is_err());
         assert!(conn(Some("plugin:acme-gate"), None).check(&[]).is_err());
+        // Wave 8 (CA-rulings): `plugin:<id>` connection hooks are refused at config time until M3 even when approved.
         assert!(
             conn(Some("plugin:acme-gate"), None)
                 .check(&["acme-gate".into()])
-                .is_ok()
+                .is_err()
         );
         assert!(conn(Some("gate"), Some("open")).check(&[]).is_ok());
     }

@@ -125,10 +125,26 @@ fn valid_at(cert: &X509Certificate<'_>, now: UnixMillis) -> bool {
     nb <= now && now <= na
 }
 
+/// Returns `(not_before, not_after)` of a DER X.509 certificate, for scheduling renewal before expiry.
+pub fn cert_validity(der: &[u8]) -> Option<(UnixMillis, UnixMillis)> {
+    let cert = parse_one(der).ok()?;
+    let nb = clock::from_unix_secs(cert.validity().not_before.timestamp());
+    let na = clock::from_unix_secs(cert.validity().not_after.timestamp());
+    Some((nb, na))
+}
+
 fn is_ed25519(cert: &X509Certificate<'_>) -> bool {
     cert.signature_algorithm.algorithm == OID_SIG_ED25519
         && cert.tbs_certificate.signature.algorithm == OID_SIG_ED25519
         && cert.public_key().algorithm.algorithm == OID_SIG_ED25519
+}
+
+/// Rejects malformed or small-order Ed25519 public keys (W8secu-3).
+pub(crate) fn is_strong_ed25519_key(raw: &[u8]) -> bool {
+    let Ok(bytes): Result<[u8; 32], _> = raw.try_into() else {
+        return false;
+    };
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).is_ok_and(|k| !k.is_weak())
 }
 
 /// DER `AlgorithmIdentifier` of Ed25519 (RFC 8410 §3: parameters absent).
@@ -262,6 +278,9 @@ pub fn verify_peer(
     if !is_ed25519(&leaf) {
         return Err(VerifyError::Profile("not Ed25519"));
     }
+    if !is_strong_ed25519_key(leaf.public_key().subject_public_key.data.as_ref()) {
+        return Err(VerifyError::Profile("weak Ed25519 key"));
+    }
     if !is_canonical_ed25519_cert(leaf_der, &leaf) {
         return Err(VerifyError::Encoding("non-canonical certificate encoding"));
     }
@@ -355,4 +374,43 @@ pub fn verify_peer(
         serial,
         not_after: clock::from_unix_secs(leaf.validity().not_after.timestamp()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// W8secu-3 regression: small-order Ed25519 public keys (identity and low-order torsion points) are rejected.
+    #[test]
+    fn weak_small_order_ed25519_keys_are_refused() {
+        let weak_points: [[u8; 32]; 4] = [
+            // Identity point (order 1).
+            [
+                1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            ],
+            // Order-2 point (0, -1).
+            [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x7f,
+            ],
+            // Order-4 point.
+            [0; 32],
+            // Order-8 point.
+            [
+                0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+                0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+                0x92, 0xac, 0x03, 0x7a,
+            ],
+        ];
+        for pt in &weak_points {
+            assert!(!is_strong_ed25519_key(pt), "weak key accepted: {pt:02x?}");
+        }
+        assert!(!is_strong_ed25519_key(&[0u8; 31]));
+        let good = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert!(is_strong_ed25519_key(&good));
+    }
 }

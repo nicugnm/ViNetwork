@@ -404,8 +404,12 @@ pub fn decode(b: &[u8]) -> Option<LaneMsg> {
 #[cfg(unix)]
 fn uds_send(fd: &std::os::fd::OwnedFd, m: &LaneMsg) -> Result<(), LaneError> {
     use rustix::net::SendFlags;
+    #[cfg(target_os = "linux")]
+    let flags = SendFlags::NOSIGNAL | SendFlags::DONTWAIT;
+    #[cfg(not(target_os = "linux"))]
+    let flags = SendFlags::DONTWAIT;
     let bytes = encode(m)?;
-    match rustix::net::send(fd, &bytes, SendFlags::NOSIGNAL | SendFlags::DONTWAIT) {
+    match rustix::net::send(fd, &bytes, flags) {
         Ok(n) if n == bytes.len() => Ok(()),
         Ok(_) => Err(LaneError::TooLarge),
         Err(rustix::io::Errno::AGAIN) => Err(LaneError::Full),
@@ -971,8 +975,12 @@ mod tests {
         let Tx::Uds(fd) = &a.tx.tx else {
             unreachable!()
         };
+        #[cfg(target_os = "linux")]
+        let send_flags = rustix::net::SendFlags::NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let send_flags = rustix::net::SendFlags::empty();
         for _ in 0..MAX_MALFORMED {
-            rustix::net::send(fd, b"not json", rustix::net::SendFlags::NOSIGNAL).unwrap();
+            rustix::net::send(fd, b"not json", send_flags).unwrap();
         }
         let end = tokio::time::timeout(Duration::from_secs(5), b.rx.recv())
             .await

@@ -65,7 +65,14 @@ pub fn bind(bind: &str) -> std::io::Result<BoundSocket> {
     } else {
         AddressFamily::INET6
     };
+    #[cfg(target_os = "linux")]
     let fd = rustix::net::socket_with(family, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = {
+        let fd = rustix::net::socket_with(family, SocketType::STREAM, SocketFlags::empty(), None)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        fd
+    };
     rustix::net::sockopt::set_socket_reuseaddr(&fd, true)?;
     rustix::net::bind(&fd, &addr)?;
     let public = !addr.ip().is_loopback();

@@ -2352,6 +2352,7 @@ dependencies = [
 name = "vn-ca"
 version = "0.0.0"
 dependencies = [
+ "ed25519-dalek",
  "proptest",
  "rand",
  "rcgen",

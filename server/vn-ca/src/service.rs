@@ -141,6 +141,7 @@ fn role_names(roles: RoleSet) -> Vec<String> {
 }
 
 fn parse_csr(der: &[u8]) -> Result<CertificateSigningRequestParams, CaError> {
+    use x509_parser::prelude::FromDer;
     if der.len() > MAX_CSR_DER {
         return Err(CaError::Csr("too large"));
     }
@@ -148,6 +149,18 @@ fn parse_csr(der: &[u8]) -> Result<CertificateSigningRequestParams, CaError> {
         .map_err(|_| CaError::Csr("malformed or bad signature"))?;
     if csr.public_key.algorithm() != &PKCS_ED25519 {
         return Err(CaError::Csr("node keys are Ed25519"));
+    }
+    let (_, parsed) = x509_parser::certification_request::X509CertificationRequest::from_der(der)
+        .map_err(|_| CaError::Csr("malformed public key"))?;
+    if !crate::verify::is_strong_ed25519_key(
+        parsed
+            .certification_request_info
+            .subject_pki
+            .subject_public_key
+            .data
+            .as_ref(),
+    ) {
+        return Err(CaError::Csr("weak Ed25519 key"));
     }
     Ok(csr)
 }

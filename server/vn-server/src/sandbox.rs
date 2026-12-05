@@ -263,10 +263,7 @@ pub const CANARY: &str = "canary";
 /// services node. Not the plugin host (ADR-0013 §D4): the supervisor pushes it the resources' names and `plugin:`
 /// grants (`crate::plugins::GrantTable`), and its self-test checks that `resources/` stays closed to it.
 pub const fn resources_readers(kind: ChildKind) -> bool {
-    matches!(
-        kind,
-        ChildKind::Edge | ChildKind::Sim | ChildKind::Services
-    )
+    matches!(kind, ChildKind::Edge | ChildKind::Sim | ChildKind::Services)
 }
 
 /// Paths a child gets beyond its kind's table row (Landlock), from its `Start` spec: the plugin host reads the
@@ -1109,7 +1106,11 @@ mod linux {
             m.insert(
                 libc::SYS_seccomp,
                 vec![rule(vec![
-                    dw(0, SeccompCmpOp::Eq, u64::from(libc::SECCOMP_SET_MODE_FILTER))?,
+                    dw(
+                        0,
+                        SeccompCmpOp::Eq,
+                        u64::from(libc::SECCOMP_SET_MODE_FILTER),
+                    )?,
                     dw(1, SeccompCmpOp::Eq, libc::SECCOMP_FILTER_FLAG_TSYNC)?,
                 ])?],
             );

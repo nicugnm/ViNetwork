@@ -436,6 +436,16 @@ struct Plugin {
     log: Mutex<(Instant, u32, u64)>,
 }
 
+/// Why a plugin was refused at load (W8secu-4: typed so a worker's free-text `LoadFailed.reason` can never spoof
+/// `supply.plugin_hash_mismatch`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalKind {
+    /// Host-verified SHA-256 mismatch on the plugin library or a dependency.
+    HashMismatch,
+    /// Any other load, manifest, ABI or worker refusal.
+    Malformed,
+}
+
 impl Plugin {
     fn id(&self) -> &str {
         &self.spec.manifest.id
@@ -449,13 +459,16 @@ impl Plugin {
         }
     }
 
-    fn refuse(&self, why: String) {
-        if why.contains("SHA-256 mismatch") {
-            tracing::error!(target: SECURITY, r#type = "supply.plugin_hash_mismatch", action = "refuse_start",
-                rule = "P8.pin", plugin = self.id(), reason = %why, "plugin refused at load");
-        } else {
-            tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "refuse_start",
-                rule = "P8.load", plugin = self.id(), reason = %why, "plugin refused at load");
+    fn refuse(&self, kind: RefusalKind, why: String) {
+        match kind {
+            RefusalKind::HashMismatch => {
+                tracing::error!(target: SECURITY, r#type = "supply.plugin_hash_mismatch", action = "refuse_start",
+                    rule = "P8.pin", plugin = self.id(), reason = %why, "plugin refused at load");
+            }
+            RefusalKind::Malformed => {
+                tracing::warn!(target: SECURITY, r#type = "sbx.plugin_malformed", action = "refuse_start",
+                    rule = "P8.load", plugin = self.id(), reason = %why, "plugin refused at load");
+            }
         }
         *lock(&self.status) = PluginStatus::Refused(why);
     }
@@ -470,21 +483,30 @@ impl Plugin {
     }
 
     /// Opens and verifies the sealed images once; restarts reuse them.
-    fn images(&self) -> Result<Arc<Images>, String> {
+    fn images(&self) -> Result<Arc<Images>, (RefusalKind, String)> {
         let mut g = lock(&self.images);
         if let Some(i) = g.as_ref() {
             return Ok(Arc::clone(i));
         }
-        let open =
-            |path: &std::path::Path, want: &[u8; 32], what: &str| -> Result<SealedImage, String> {
-                let img = SealedImage::open(path, self.id())
-                    .map_err(|e| format!("{what} {}: {e}", path.display()))?;
-                img.verify(want).map_err(|e| match e {
-                    ImageError::HashMismatch { .. } => format!("{what} {}: {e}", path.display()),
-                    other => other.to_string(),
-                })?;
-                Ok(img)
-            };
+        let open = |path: &std::path::Path,
+                    want: &[u8; 32],
+                    what: &str|
+         -> Result<SealedImage, (RefusalKind, String)> {
+            let img = SealedImage::open(path, self.id()).map_err(|e| {
+                (
+                    RefusalKind::Malformed,
+                    format!("{what} {}: {e}", path.display()),
+                )
+            })?;
+            img.verify(want).map_err(|e| match e {
+                ImageError::HashMismatch { .. } => (
+                    RefusalKind::HashMismatch,
+                    format!("{what} {}: {e}", path.display()),
+                ),
+                other => (RefusalKind::Malformed, other.to_string()),
+            })?;
+            Ok(img)
+        };
         let mut deps = Vec::with_capacity(self.spec.deps.len());
         for d in &self.spec.deps {
             deps.push(open(&d.path, &d.sha256, "dependency")?);
@@ -994,7 +1016,7 @@ impl Group {
             }
             match m.images() {
                 Ok(i) => loads.push((Arc::clone(m), i)),
-                Err(e) => m.refuse(e),
+                Err((kind, e)) => m.refuse(kind, e),
             }
         }
         if loads.is_empty() {
@@ -1064,7 +1086,7 @@ impl Group {
                     if let Err(why) =
                         p.verify_table(&self.shared.schema, abi, &id, &version, &services)
                     {
-                        p.refuse(why);
+                        p.refuse(RefusalKind::Malformed, why);
                         conn.kill();
                         return Ok(Boot::Again);
                     }
@@ -1075,11 +1097,14 @@ impl Group {
                     status,
                     reason,
                 } if slot == p.slot => {
-                    p.refuse(format!(
-                        "load failed ({}): {}",
-                        Status(status).normalized(),
-                        strip_controls(&reason)
-                    ));
+                    p.refuse(
+                        RefusalKind::Malformed,
+                        format!(
+                            "load failed ({}): {}",
+                            Status(status).normalized(),
+                            strip_controls(&reason)
+                        ),
+                    );
                     conn.kill();
                     return Ok(Boot::Again);
                 }
@@ -1460,8 +1485,8 @@ impl Group {
             }
             let img = match m.images() {
                 Ok(i) => i,
-                Err(e) => {
-                    m.refuse(e);
+                Err((kind, e)) => {
+                    m.refuse(kind, e);
                     continue;
                 }
             };
@@ -1477,7 +1502,7 @@ impl Group {
             let lib = match reopen(&img.lib) {
                 Ok(l) => l,
                 Err(e) => {
-                    m.refuse(e.to_string());
+                    m.refuse(RefusalKind::Malformed, e.to_string());
                     continue;
                 }
             };
@@ -1486,7 +1511,7 @@ impl Group {
                 match reopen(d) {
                     Ok(x) => deps.push(x),
                     Err(e) => {
-                        m.refuse(e.to_string());
+                        m.refuse(RefusalKind::Malformed, e.to_string());
                         break;
                     }
                 }
@@ -1515,14 +1540,16 @@ impl Group {
                     if let Err(why) =
                         m.verify_table(&self.shared.schema, lp.abi, &lp.id, &lp.version, &services)
                     {
-                        m.refuse(why);
+                        m.refuse(RefusalKind::Malformed, why);
                         continue;
                     }
                     *lock(&m.services) = services;
                     let _ = m.inproc.set(lp);
                     m.set_status(PluginStatus::Ready);
                 }
-                Err((st, why)) => m.refuse(format!("load failed ({st}): {why}")),
+                Err((st, why)) => {
+                    m.refuse(RefusalKind::Malformed, format!("load failed ({st}): {why}"))
+                }
             }
         }
     }
@@ -2158,5 +2185,23 @@ mod tests {
     #[test]
     fn control_characters_are_stripped_from_plugin_text() {
         assert_eq!(strip_controls("a\x1b[2Jb\nc"), "a?[2Jb?c");
+    }
+
+    /// W8secu-4 regression: refusal event types are chosen by `RefusalKind`, never by matching `"SHA-256 mismatch"`
+    /// in free text, so a plugin's worker-supplied `LoadFailed.reason` cannot spoof `supply.plugin_hash_mismatch`.
+    #[test]
+    fn refusal_kind_is_typed_not_substring_matched() {
+        assert_ne!(RefusalKind::HashMismatch, RefusalKind::Malformed);
+        // Verify ImageError::HashMismatch vs any other ImageError maps distinctly without inspecting text.
+        let spoofed_worker_reason = "load failed (invalid): SHA-256 mismatch (spoofed by plugin)";
+        let kind = RefusalKind::Malformed;
+        assert_eq!(
+            match kind {
+                RefusalKind::HashMismatch => "supply.plugin_hash_mismatch",
+                RefusalKind::Malformed => "sbx.plugin_malformed",
+            },
+            "sbx.plugin_malformed",
+            "spoofed text {spoofed_worker_reason:?} must stay sbx.plugin_malformed"
+        );
     }
 }

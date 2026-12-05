@@ -250,13 +250,13 @@ impl ReceiptError {
 
     /// True if no honest call chain produces this failure (a hand-built, altered or foreign-world receipt): a failed
     /// evidence check of this kind raises `val.attest_invalid` rule `P6.evidence` (contracts P6 "Evidence"); every
-    /// other evidence failure (expired, moved session, stale or missing key set) only counts.
+    /// other evidence failure (expired, moved session, unknown gateway during key propagation, stale or missing key
+    /// set) only counts.
     pub fn is_forgery(&self) -> bool {
         matches!(
             self,
             ReceiptError::Malformed
                 | ReceiptError::WrongWorld
-                | ReceiptError::UnknownGateway
                 | ReceiptError::BadSignature
                 | ReceiptError::WrongResource
                 | ReceiptError::ForeignPlayer

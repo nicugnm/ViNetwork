@@ -347,6 +347,7 @@ struct Supervisor {
     /// `vn admin kick`s relayed to `auth`: supervisor request id -> (mgmt, mgmt's request id, when).
     kicks: HashMap<u32, (ChildId, u32, Instant)>,
     /// The generation of the last grant table pushed to the `plugins` child (ADR-0013 §D4).
+    #[cfg(target_os = "linux")]
     grant_generation: u64,
     /// Certificate renewals relayed to `ca`: supervisor request id -> (the child, when).
     pending_renew: HashMap<u32, (ChildId, Instant)>,
@@ -679,6 +680,7 @@ impl Supervisor {
             next_backup: 1,
             plugin_workers: HashMap::new(),
             kicks: HashMap::new(),
+            #[cfg(target_os = "linux")]
             grant_generation: 0,
             pending_renew: HashMap::new(),
         })
@@ -924,9 +926,11 @@ impl Supervisor {
         // ADR-0013 §D4: the plugin host reads no resource file; its grant table follows `Start` at once. A table that
         // cannot be built or is too large refuses the start (fail closed, named in the error).
         if kind == ChildKind::Plugins {
-            let pushed = self
-                .grant_table()
-                .and_then(|(m, fd)| sender.try_send(&m, &[fd.as_fd()]).map_err(|e| e.to_string()));
+            let pushed = self.grant_table().and_then(|(m, fd)| {
+                sender
+                    .try_send(&m, &[fd.as_fd()])
+                    .map_err(|e| e.to_string())
+            });
             if let Err(e) = pushed {
                 kill(pid, true);
                 return fail(format!("{name}: plugin grant table not sent: {e}"));
@@ -1211,22 +1215,70 @@ impl Supervisor {
                     self.pending_issue.remove(&req);
                 }
             }
+            Msg::Renew {
+                node,
+                presented,
+                csr: der,
+                ..
+            } if kind.on_bus() => {
+                if !ready || node == 0 || node != expected {
+                    return self.violation(id, "Renew before Ready or for a foreign NodeId");
+                }
+                if self.pending_renew.len() >= 128 {
+                    tracing::warn!(child = id, node, "too many certificate renewals in flight");
+                    return;
+                }
+                let Some(ca) = self.ready_id(ChildKind::Ca) else {
+                    tracing::warn!(child = id, node, "no ready ca to renew a certificate");
+                    return;
+                };
+                let req = self.req();
+                self.pending_renew.insert(req, (id, Instant::now()));
+                if !self.send(
+                    ca,
+                    &Msg::Renew {
+                        req,
+                        node,
+                        presented,
+                        csr: der,
+                    },
+                    &[],
+                ) {
+                    self.pending_renew.remove(&req);
+                }
+            }
             Msg::Issued { req, chain, root } if kind == ChildKind::Ca => {
-                match self.pending_issue.remove(&req) {
-                    Some((to, _)) if self.procs.get(&to).is_some_and(|p| !p.ready) => {
+                if let Some((to, _)) = self.pending_issue.remove(&req) {
+                    if self.procs.get(&to).is_some_and(|p| !p.ready) {
                         self.send(to, &Msg::Credentials { chain, root }, &[]);
+                    } else {
+                        tracing::debug!(
+                            req,
+                            "initial certificate for a gone or ready child dropped"
+                        );
                     }
-                    _ => tracing::debug!(req, "certificate for a gone or unknown request dropped"),
+                } else if let Some((to, _)) = self.pending_renew.remove(&req) {
+                    if self.procs.get(&to).is_some_and(|p| p.ready) {
+                        self.send(to, &Msg::Credentials { chain, root }, &[]);
+                    } else {
+                        tracing::debug!(req, "renewed certificate for a gone child dropped");
+                    }
+                } else {
+                    tracing::debug!(req, "certificate for a gone or unknown request dropped");
                 }
             }
             Msg::Failed { req, message, .. } if kind == ChildKind::Ca => {
-                let to = self.pending_issue.remove(&req);
-                tracing::error!(req, child = ?to.map(|t| t.0), message = %strip(&String::from_utf8_lossy(&message)), "ca refused a certificate");
-                // Fail fast: the child would only wait for its certificate until it times out.
-                if let Some((to, _)) = to
-                    && let Some(p) = self.procs.get(&to)
-                {
-                    kill(p.pid, true);
+                if let Some((to, _)) = self.pending_issue.remove(&req) {
+                    tracing::error!(req, child = to, message = %strip(&String::from_utf8_lossy(&message)), "ca refused a certificate");
+                    // Fail fast: the child would only wait for its certificate until it times out.
+                    if let Some(p) = self.procs.get(&to) {
+                        kill(p.pid, true);
+                    }
+                } else if let Some((to, _)) = self.pending_renew.remove(&req) {
+                    // Live child keeps serving under its current certificate and will retry before expiry.
+                    tracing::warn!(req, child = to, message = %strip(&String::from_utf8_lossy(&message)), "ca refused certificate renewal");
+                } else {
+                    tracing::error!(req, message = %strip(&String::from_utf8_lossy(&message)), "ca refused an unknown certificate request");
                 }
             }
             Msg::NodeAllocated { req, node } if kind == ChildKind::Cm => {
@@ -1704,7 +1756,9 @@ impl Supervisor {
             match self.grant_table_of(&res) {
                 Ok((m, fd)) => {
                     if !self.send(ph, &m, &[fd.as_fd()]) {
-                        tracing::warn!("plugin grant table not delivered (the plugin host gets a fresh one at its restart)");
+                        tracing::warn!(
+                            "plugin grant table not delivered (the plugin host gets a fresh one at its restart)"
+                        );
                     }
                 }
                 Err(e) => {
@@ -2607,6 +2661,8 @@ impl Supervisor {
         let now = Instant::now();
         self.pending_issue
             .retain(|_, (_, t)| now.saturating_duration_since(*t) < ISSUE_TTL);
+        self.pending_renew
+            .retain(|_, (_, t)| now.saturating_duration_since(*t) < ISSUE_TTL);
         self.expire_reloads(now);
         self.expire_backups(now);
         self.expire_kicks(now);
@@ -3258,6 +3314,79 @@ mod tests {
         let mut cm2 = fake(&mut s, ChildKind::Cm, 0);
         ctl(&mut s, &cm2, csr(11));
         assert!(cm2.killed(), "cm claiming a NodeId in use");
+
+        // Certificate renewal (S3.6): a ready bus child renews through ca and receives Credentials without restart;
+        // a foreign NodeId is a violation, and a refused renewal does not kill the live child.
+        let mut ren = fake(&mut s, ChildKind::Sim, 12);
+        ctl(&mut s, &ren, csr(12));
+        let _ = ca.sent();
+        ctl(&mut s, &ren, ready_msg(12));
+        ctl(
+            &mut s,
+            &ren,
+            Msg::Renew {
+                req: 0,
+                node: 12,
+                presented: vec![0xAA],
+                csr: vec![0xBB],
+            },
+        );
+        let renew_req = match ca.sent().as_slice() {
+            [Msg::Renew { req, node: 12, .. }] => *req,
+            other => panic!("expected one Renew for node 12, got {other:?}"),
+        };
+        ctl(
+            &mut s,
+            &ca,
+            Msg::Issued {
+                req: renew_req,
+                chain: vec![vec![9]],
+                root: vec![8],
+            },
+        );
+        assert!(matches!(
+            ren.sent().as_slice(),
+            [Msg::Credentials { chain, root }] if chain == &[vec![9]] && root == &[8]
+        ));
+        assert!(ren.alive());
+        // Failed renewal logs a warning but does NOT kill the live child.
+        ctl(
+            &mut s,
+            &ren,
+            Msg::Renew {
+                req: 0,
+                node: 12,
+                presented: vec![0xAA],
+                csr: vec![0xBB],
+            },
+        );
+        let renew_req2 = match ca.sent().as_slice() {
+            [Msg::Renew { req, node: 12, .. }] => *req,
+            other => panic!("expected second Renew for node 12, got {other:?}"),
+        };
+        ctl(
+            &mut s,
+            &ca,
+            Msg::Failed {
+                req: renew_req2,
+                code: 2,
+                message: b"transient".to_vec(),
+            },
+        );
+        assert!(ren.alive(), "failed renewal must not kill a live child");
+        // Renew naming a foreign NodeId is killed and never reaches ca.
+        ctl(
+            &mut s,
+            &ren,
+            Msg::Renew {
+                req: 0,
+                node: 11,
+                presented: vec![0xAA],
+                csr: vec![0xBB],
+            },
+        );
+        assert!(ren.killed(), "Renew for a foreign NodeId");
+        assert!(ca.sent().is_empty());
         assert!(cm.alive(), "the honest cm is untouched");
     }
 

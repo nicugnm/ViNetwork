@@ -9,7 +9,7 @@
 //!                                         operator_key = ".." production: hex Ed25519 key bundle.dsse.json must verify
 //!                            [resources.grants] <name> = ["cap", ...]   approved capabilities
 //!                            [resources.config.<name>] <key> = <value>  overrides of the resource's [config]
-//!                            [resources.<name>] idem_keys = N, idem_horizon_h = H   owner-key quota and horizon (P3)
+//!                            [resources.limits.<name>] idem_keys = N, idem_horizon_h = H   owner-key quota and horizon (P3)
 //! ```
 //!
 //! A bundle is local operator input, still read defensively: bounded file sizes and counts, every file listed in
@@ -49,12 +49,10 @@ pub const MAX_FILE: u64 = 16 << 20;
 /// Largest bundle record `[INVENTED]`.
 pub const MAX_RECORD: u64 = 8 << 20;
 
-/// `[resources]` of `world.toml`. Every key other than the named ones is a `[resources.<name>]` table of
-/// [`ResourceLimits`]; anything else is refused (a misspelled key is not a table of known limits, so the section still
-/// fails to parse). A resource named like a key of this section (`load`, `grants`, `config`, `connection`) cannot
-/// get limits.
+/// `[resources]` of `world.toml` (ADR-0004 rev 4.4: unknown keys refused; per-resource limits live under
+/// `[resources.limits.<name>]` so no resource name can collide with a section key).
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields, default)]
 pub struct ResourcesSection {
     /// Resources to run (directory names under `resources/`); empty in dev = every directory.
     pub load: Vec<String>,
@@ -68,12 +66,12 @@ pub struct ResourcesSection {
     /// every child applies it: R0-5, `crate::hooks::apply_connection`). `None`: not a world's load (tests).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<crate::hooks::ConnectionSection>,
-    /// `[resources.<name>]`: per-resource limits (contracts P3 revision 4.4; ADR-0004 revision 4.3 item 1).
-    #[serde(flatten)]
+    /// `[resources.limits.<name>]`: per-resource limits (contracts P3 revision 4.4; ADR-0004 rev 4.4).
+    #[serde(default)]
     pub limits: BTreeMap<String, ResourceLimits>,
 }
 
-/// `[resources.<name>]` of `world.toml`: one resource's limits.
+/// `[resources.limits.<name>]` of `world.toml`: one resource's limits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceLimits {
@@ -90,7 +88,7 @@ pub struct ResourceLimits {
 const HOUR_MS: u64 = 3600 * 1000;
 
 impl ResourcesSection {
-    /// Checks the `[resources.<name>]` limits (ranges; names are checked against the loaded resources at load).
+    /// Checks the `[resources.limits.<name>]` limits (ranges; names are checked against the loaded resources at load).
     pub fn check_limits(&self) -> Result<(), String> {
         let max_keys = u64::try_from(vn_store::idem::WORLD_CAP).unwrap_or(u64::MAX);
         let (min_h, max_h) = (
@@ -99,30 +97,28 @@ impl ResourcesSection {
         );
         for (name, l) in &self.limits {
             if ResourceId::new(name).is_err() {
-                return Err(format!(
-                    "[resources.{name}]: not a resource name (and not a key of [resources])"
-                ));
+                return Err(format!("[resources.limits.{name}]: not a resource name"));
             }
             if let Some(k) = l.idem_keys
                 && !(1..=max_keys).contains(&k)
             {
                 return Err(format!(
-                    "[resources.{name}] idem_keys = {k}: must be 1 ..= {max_keys}"
+                    "[resources.limits.{name}] idem_keys = {k}: must be 1 ..= {max_keys}"
                 ));
             }
             if let Some(h) = l.idem_horizon_h
                 && !(min_h..=max_h).contains(&h)
             {
                 return Err(format!(
-                    "[resources.{name}] idem_horizon_h = {h}: must be {min_h} ..= {max_h} hours"
+                    "[resources.limits.{name}] idem_horizon_h = {h}: must be {min_h} ..= {max_h} hours"
                 ));
             }
         }
         Ok(())
     }
 
-    /// The owner-key quota and horizon (ms) of every resource with a `[resources.<name>]` override, the other value
-    /// at its default (`vn_services::script::IdemPolicy::per_resource`).
+    /// The owner-key quota and horizon (ms) of every resource with a `[resources.limits.<name>]` override, the other
+    /// value at its default (`vn_services::script::IdemPolicy::per_resource`).
     pub fn idem_per_resource(&self) -> std::collections::HashMap<String, (usize, u64)> {
         self.limits
             .iter()
@@ -556,7 +552,7 @@ impl WorldResources {
         section.check_limits().map_err(err)?;
         if let Some(k) = section.limits.keys().find(|k| !loaded(k)) {
             return Err(err(format!(
-                "[resources.{k}]: no loaded resource has that name (check the spelling and [resources] load)"
+                "[resources.limits.{k}]: no loaded resource has that name (check the spelling and [resources] load)"
             )));
         }
         let unknown: BTreeSet<&String> = section.config.keys().filter(|k| !loaded(k)).collect();
@@ -727,10 +723,10 @@ pub(crate) mod tests {
         assert!(WorldResources::load(w.path(), true, &ResourcesSection::default()).is_ok());
     }
 
-    /// R0-2 / G4 follow-up (wave 7): `[resources.<r>] idem_keys` / `idem_horizon_h` (contracts P3 revision 4.4) parse
-    /// into the per-resource owner-key policy; a misspelled `[resources]` key, an unknown limit, a value out of range
-    /// and a name that is not loaded are refused. Before, the section refused `[resources.<r>]` outright (unknown
-    /// field) and every resource got the defaults.
+    /// ADR-0004 rev 4.4: `[resources.limits.<r>] idem_keys` / `idem_horizon_h` (contracts P3 revision 4.4) parse
+    /// into the per-resource owner-key policy; `[resources]` refuses unknown keys (including the legacy
+    /// `[resources.<r>]` form), an unknown limit, a value out of range and a name that is not loaded. A resource
+    /// named like a `[resources]` key (e.g. `load`) can still carry limits under `[resources.limits.load]`.
     #[test]
     fn per_resource_owner_key_limits_parse_and_are_checked() {
         #[derive(Deserialize)]
@@ -739,8 +735,10 @@ pub(crate) mod tests {
         }
         let parse = |t: &str| toml::from_str::<W>(t).map(|w| w.resources);
         let s = parse(
-            "[resources]\nload = [\"shop\"]\n[resources.grants]\nshop = [\"kv\"]\n[resources.shop]\nidem_keys = 5\n\
-             idem_horizon_h = 2\n[resources.bank]\nidem_horizon_h = 48\n",
+            "[resources]\nload = [\"shop\"]\n[resources.grants]\nshop = [\"kv\"]\n\
+             [resources.limits.shop]\nidem_keys = 5\nidem_horizon_h = 2\n\
+             [resources.limits.bank]\nidem_horizon_h = 48\n\
+             [resources.limits.load]\nidem_keys = 7\n",
         )
         .unwrap();
         assert_eq!(s.load, ["shop"]);
@@ -752,31 +750,36 @@ pub(crate) mod tests {
             p.get("bank"),
             Some(&(vn_store::idem::DEFAULT_QUOTA, 48 * 3600 * 1000))
         );
-        assert_eq!(p.len(), 2);
+        assert_eq!(
+            p.get("load"),
+            Some(&(7, vn_store::idem::DEFAULT_HORIZON_MS))
+        );
+        assert_eq!(p.len(), 3);
         // The section survives the child spec's JSON round trip.
         let back: ResourcesSection =
             serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back.idem_per_resource(), p);
-        // Refused while parsing: a misspelled key of [resources], an unknown limit.
+        // Refused while parsing: a misspelled key of [resources], the old [resources.<r>] form, an unknown limit.
         assert!(parse("[resources]\nlod = [\"shop\"]\n").is_err());
-        assert!(parse("[resources.shop]\nidem_key = 5\n").is_err());
+        assert!(parse("[resources.shop]\nidem_keys = 5\n").is_err());
+        assert!(parse("[resources.limits.shop]\nidem_key = 5\n").is_err());
         // Refused by the checks: out of range, not a resource name.
         for bad in [
-            "[resources.shop]\nidem_keys = 0\n",
-            "[resources.shop]\nidem_horizon_h = 0\n",
-            "[resources.shop]\nidem_horizon_h = 169\n",
-            "[resources.Shop]\nidem_keys = 1\n",
+            "[resources.limits.shop]\nidem_keys = 0\n",
+            "[resources.limits.shop]\nidem_horizon_h = 0\n",
+            "[resources.limits.shop]\nidem_horizon_h = 169\n",
+            "[resources.limits.Shop]\nidem_keys = 1\n",
         ] {
             assert!(parse(bad).unwrap().check_limits().is_err(), "{bad}");
         }
         // At load, a limit names a loaded resource.
         let w = tempfile::tempdir().unwrap();
         write_bundle(&w.path().join("resources/shop"), "shop", "return 1\n", "");
-        let ok = parse("[resources.shop]\nidem_keys = 5\n").unwrap();
+        let ok = parse("[resources.limits.shop]\nidem_keys = 5\n").unwrap();
         assert!(WorldResources::load(w.path(), true, &ok).is_ok());
-        let typo = parse("[resources.shopp]\nidem_keys = 5\n").unwrap();
+        let typo = parse("[resources.limits.shopp]\nidem_keys = 5\n").unwrap();
         let e = WorldResources::load(w.path(), true, &typo).unwrap_err();
-        assert!(e.0.contains("[resources.shopp]"), "{e}");
+        assert!(e.0.contains("[resources.limits.shopp]"), "{e}");
     }
 
     #[test]

@@ -417,8 +417,7 @@ impl GrantTable {
         if b.len() > MAX_GRANT_TABLE {
             return Err(format!("grant table larger than {MAX_GRANT_TABLE} bytes"));
         }
-        let t: GrantTable =
-            serde_json::from_slice(b).map_err(|e| format!("grant table: {e}"))?;
+        let t: GrantTable = serde_json::from_slice(b).map_err(|e| format!("grant table: {e}"))?;
         for r in t.resources.iter().chain(t.grants.keys()) {
             vn_types::ResourceId::new(r).map_err(|e| format!("grant table: {r:?}: {e}"))?;
         }
@@ -528,10 +527,7 @@ impl Grantor {
         match self {
             Grantor::Nothing => vn_plugin_host::Grants::new(),
             Grantor::Hub(h) => grants_of(&h.current().1),
-            Grantor::Pushed(p) => p
-                .current()
-                .map(|t| t.plugin_grants())
-                .unwrap_or_default(),
+            Grantor::Pushed(p) => p.current().map(|t| t.plugin_grants()).unwrap_or_default(),
         }
     }
     /// The loaded resources.
@@ -550,12 +546,8 @@ pub fn sealed_memfd(name: &std::ffi::CStr, bytes: &[u8]) -> std::io::Result<std:
     use std::io::Write as _;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
     // SAFETY: `name` is NUL-terminated and outlives the call; memfd_create only reads it.
-    let fd = unsafe {
-        libc::memfd_create(
-            name.as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
-    };
+    let fd =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -579,7 +571,9 @@ pub fn read_grant_table(fd: std::os::fd::OwnedFd, len: u32) -> Result<GrantTable
     use std::os::unix::fs::FileExt as _;
     let len = usize::try_from(len).map_err(|_| "grant table length")?;
     if len > MAX_GRANT_TABLE {
-        return Err(format!("grant table of {len} bytes is larger than {MAX_GRANT_TABLE}"));
+        return Err(format!(
+            "grant table of {len} bytes is larger than {MAX_GRANT_TABLE}"
+        ));
     }
     let f = std::fs::File::from(fd);
     // SAFETY: F_GET_SEALS on a descriptor we own; integer result only.
@@ -2155,8 +2149,15 @@ mod tests {
         assert_eq!(t.plugin_grants(), grants_of(&res));
         let back = GrantTable::decode(&t.encode().unwrap()).unwrap();
         assert_eq!(back, t);
-        assert!(back.plugin_grants().allows("parking", "acme-garage", "garage", "park"));
-        assert!(!back.plugin_grants().allows("parking", "acme-garage", "garage", "take"));
+        assert!(
+            back.plugin_grants()
+                .allows("parking", "acme-garage", "garage", "park")
+        );
+        assert!(
+            !back
+                .plugin_grants()
+                .allows("parking", "acme-garage", "garage", "take")
+        );
         // Malformed input is refused whole.
         for bad in [
             r#"{"generation":1,"resources":["Bad Name"],"grants":{}}"#,
@@ -2177,7 +2178,10 @@ mod tests {
         let p = PushedGrants::default();
         assert_eq!(p.generation(), 0);
         assert!(p.apply(GrantTable::of(2, &res)));
-        assert!(!p.apply(GrantTable::of(2, &crate::resources::WorldResources::default())));
+        assert!(!p.apply(GrantTable::of(
+            2,
+            &crate::resources::WorldResources::default()
+        )));
         assert!(!p.apply(GrantTable {
             generation: 1,
             ..GrantTable::default()
@@ -2206,9 +2210,11 @@ mod tests {
         // A plain file is not a sealed memfd.
         let mut f = tempfile::tempfile().unwrap();
         std::io::Write::write_all(&mut f, &b).unwrap();
-        assert!(read_grant_table(std::os::fd::OwnedFd::from(f), len)
-            .unwrap_err()
-            .contains("sealed"));
+        assert!(
+            read_grant_table(std::os::fd::OwnedFd::from(f), len)
+                .unwrap_err()
+                .contains("sealed")
+        );
     }
 
     #[test]

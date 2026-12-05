@@ -214,7 +214,9 @@ pub fn record_image(fd: std::os::fd::BorrowedFd<'_>) {
         u64::from(libc::minor(st.st_dev)),
         st.st_ino,
     );
-    let mut v = IMAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut v = IMAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !v.contains(&id) {
         v.push(id);
     }
@@ -229,7 +231,11 @@ pub const SYSTEM_LIBRARY_DIRS: [&str; 4] = ["/lib/", "/lib64/", "/usr/lib/", "/u
 const MAX_MAPS: usize = 4 << 20;
 
 /// Why [`scan_maps`] refused a mapping.
-fn bad_mapping(line: &str, images: &[(u64, u64, u64)], exe: Option<&std::path::Path>) -> Option<&'static str> {
+fn bad_mapping(
+    line: &str,
+    images: &[(u64, u64, u64)],
+    exe: Option<&std::path::Path>,
+) -> Option<&'static str> {
     let mut f = line.splitn(6, ' ');
     let (_range, perms, _off, dev, inode) = (f.next()?, f.next()?, f.next()?, f.next()?, f.next()?);
     let path = f.next().unwrap_or("").trim_start();
@@ -259,7 +265,9 @@ fn bad_mapping(line: &str, images: &[(u64, u64, u64)], exe: Option<&std::path::P
     if path.ends_with(" (deleted)") {
         return Some("a deleted file");
     }
-    if exe.is_some_and(|e| e.as_os_str() == path) || SYSTEM_LIBRARY_DIRS.iter().any(|d| path.starts_with(d)) {
+    if exe.is_some_and(|e| e.as_os_str() == path)
+        || SYSTEM_LIBRARY_DIRS.iter().any(|d| path.starts_with(d))
+    {
         return None;
     }
     Some("a file outside the system library directories")
@@ -269,18 +277,30 @@ fn bad_mapping(line: &str, images: &[(u64, u64, u64)], exe: Option<&std::path::P
 pub fn scan_maps() -> Result<(), String> {
     use std::io::{Read as _, Seek as _};
     let prepared = PREPARED.get().ok_or("the seal was not prepared")?;
-    let maps = prepared.maps.as_ref().ok_or("/proc/self/maps was not opened before the sandbox")?;
-    let mut f = maps.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let maps = prepared
+        .maps
+        .as_ref()
+        .ok_or("/proc/self/maps was not opened before the sandbox")?;
+    let mut f = maps
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f.rewind().map_err(|e| format!("/proc/self/maps: {e}"))?;
     let mut text = String::new();
     (&mut *f)
-        .take(u64::try_from(MAX_MAPS).unwrap_or(u64::MAX).saturating_add(1))
+        .take(
+            u64::try_from(MAX_MAPS)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
+        )
         .read_to_string(&mut text)
         .map_err(|e| format!("/proc/self/maps: {e}"))?;
     if text.len() > MAX_MAPS {
         return Err("/proc/self/maps larger than the scan reads".to_owned());
     }
-    let images = IMAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let images = IMAGES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     for line in text.lines() {
         if let Some(why) = bad_mapping(line, &images, prepared.exe.as_deref()) {
             return Err(format!("executable mapping {why}: {line}"));
@@ -291,7 +311,12 @@ pub fn scan_maps() -> Result<(), String> {
 
 fn query_persona() -> Option<u32> {
     // SAFETY: personality(0xffffffff) only reads the persona; it takes no pointer.
-    let r = unsafe { libc::syscall(libc::SYS_personality, libc::c_ulong::from(PERSONALITY_QUERY)) };
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_personality,
+            libc::c_ulong::from(PERSONALITY_QUERY),
+        )
+    };
     u32::try_from(r).ok()
 }
 
@@ -306,7 +331,9 @@ pub fn warm_up() {
         )
     };
     if h.is_null() {
-        tracing::debug!("seal warm-up: libgcc_s.so.1 not loaded (absent); unwinding helpers may fail after the seal");
+        tracing::debug!(
+            "seal warm-up: libgcc_s.so.1 not loaded (absent); unwinding helpers may fail after the seal"
+        );
     }
 }
 
@@ -320,10 +347,7 @@ pub fn install() -> Result<(), String> {
     let (one, zero): (libc::c_ulong, libc::c_ulong) = (1, 0);
     // SAFETY: PR_SET_NO_NEW_PRIVS takes integer arguments only and only narrows this process.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, one, zero, zero, zero) } != 0 {
-        return Err(format!(
-            "no_new_privs: {}",
-            std::io::Error::last_os_error()
-        ));
+        return Err(format!("no_new_privs: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: `fprog` points at `prog`, which outlives the call; the kernel copies the program.
     let r = unsafe {
@@ -336,12 +360,11 @@ pub fn install() -> Result<(), String> {
     };
     match r {
         0 => Ok(()),
-        -1 => Err(format!(
-            "seccomp: {}",
-            std::io::Error::last_os_error()
-        )),
+        -1 => Err(format!("seccomp: {}", std::io::Error::last_os_error())),
         // TSYNC: the id of a thread whose filter tree diverged (it installed its own filter).
-        tid => Err(format!("seccomp TSYNC: thread {tid} cannot be synchronised")),
+        tid => Err(format!(
+            "seccomp TSYNC: thread {tid} cannot be synchronised"
+        )),
     }
 }
 
@@ -447,7 +470,10 @@ pub fn self_test() -> Result<(), SealCheck> {
         failed.push(SealCheck::ExecMappings);
     }
     for c in &failed {
-        tracing::error!(check = c.name(), "plugin worker seal self-test: probe not refused");
+        tracing::error!(
+            check = c.name(),
+            "plugin worker seal self-test: probe not refused"
+        );
     }
     match failed.first() {
         None => Ok(()),
@@ -524,7 +550,11 @@ mod tests {
         let rx = (libc::PROT_READ | libc::PROT_EXEC) as u64;
         let rw = (libc::PROT_READ | libc::PROT_WRITE) as u64;
         for call in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
-            assert_eq!(run(&p, n(call), a, [0, 4096, rx, 0, 0, 0]), RET_EPERM, "{call}");
+            assert_eq!(
+                run(&p, n(call), a, [0, 4096, rx, 0, 0, 0]),
+                RET_EPERM,
+                "{call}"
+            );
             assert_eq!(run(&p, n(call), a, [0, 4096, rw, 0, 0, 0]), allow, "{call}");
             // The kernel reads `int prot`: a PROT_EXEC bit in the low half is caught whatever the high half says.
             assert_eq!(
@@ -533,27 +563,53 @@ mod tests {
             );
         }
         let shm_exec = libc::SHM_EXEC as u64;
-        assert_eq!(run(&p, n(libc::SYS_shmat), a, [1, 0, shm_exec, 0, 0, 0]), RET_EPERM);
+        assert_eq!(
+            run(&p, n(libc::SYS_shmat), a, [1, 0, shm_exec, 0, 0, 0]),
+            RET_EPERM
+        );
         assert_eq!(run(&p, n(libc::SYS_shmat), a, [1, 0, 0, 0, 0, 0]), allow);
         assert_eq!(run(&p, n(libc::SYS_memfd_create), a, [0; 6]), RET_EPERM);
         assert_eq!(
-            run(&p, n(libc::SYS_personality), a, [u64::from(PERSONALITY_QUERY), 0, 0, 0, 0, 0]),
+            run(
+                &p,
+                n(libc::SYS_personality),
+                a,
+                [u64::from(PERSONALITY_QUERY), 0, 0, 0, 0, 0]
+            ),
             allow
         );
         assert_eq!(
-            run(&p, n(libc::SYS_personality), a, [u64::from(READ_IMPLIES_EXEC), 0, 0, 0, 0, 0]),
+            run(
+                &p,
+                n(libc::SYS_personality),
+                a,
+                [u64::from(READ_IMPLIES_EXEC), 0, 0, 0, 0, 0]
+            ),
             RET_EPERM
         );
         assert_eq!(run(&p, n(libc::SYS_personality), a, [0; 6]), RET_EPERM);
         // Everything else passes to the base filter.
-        for call in [libc::SYS_read, libc::SYS_write, libc::SYS_munmap, libc::SYS_futex] {
+        for call in [
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_munmap,
+            libc::SYS_futex,
+        ] {
             assert_eq!(run(&p, n(call), a, [0; 6]), allow);
         }
         // A foreign architecture (i386 `int 0x80`: other numbers) is refused outright.
-        assert_eq!(run(&p, n(libc::SYS_read), 3 | 0x4000_0000, [0; 6]), RET_EPERM);
+        assert_eq!(
+            run(&p, n(libc::SYS_read), 3 | 0x4000_0000, [0; 6]),
+            RET_EPERM
+        );
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
-            run(&p, n(libc::SYS_mmap) | 0x4000_0000, a, [0, 4096, rw, 0, 0, 0]),
+            run(
+                &p,
+                n(libc::SYS_mmap) | 0x4000_0000,
+                a,
+                [0, 4096, rw, 0, 0, 0]
+            ),
             RET_EPERM
         );
         assert!(p.len() < 64);

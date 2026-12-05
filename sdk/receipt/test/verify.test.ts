@@ -253,9 +253,11 @@ test("point decoding and the weak-key check agree with ed25519-dalek", () => {
     }
 });
 
-test("plain Node Ed25519 accepts the weak-key forgery; the verifier does not", () => {
-    // R = identity, s = 0 under the identity public key verifies for ANY message in OpenSSL (Node 22, OpenSSL 3.5),
+test("weak-key forgery is rejected by verifyStrict (and accepted by plain OpenSSL < 3.6)", () => {
+    // R = identity, s = 0 under the identity public key verifies for ANY message in OpenSSL <= 3.5 (Node 22),
     // which is why the verifier refuses weak keys and small-order R like ed25519-dalek's `verify_strict`.
+    // OpenSSL 3.6+ (Node 26+) also refuses the identity key itself; our own `isWeakKey` / `verifyStrict` guard
+    // remains mandatory for older OpenSSL runtimes.
     const identity = new Uint8Array(32);
     identity[0] = 1;
     const sig = new Uint8Array(64);
@@ -263,7 +265,11 @@ test("plain Node Ed25519 accepts the weak-key forgery; the verifier does not", (
     const der = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), Buffer.from(identity)]);
     const key = createPublicKey({ key: der, format: "der", type: "spki" });
     const msg = Buffer.from("any message at all");
-    assert.equal(nodeVerify(null, msg, key, sig), true, "OpenSSL behaviour changed: revisit this test");
+    const [osslMaj = 0, osslMin = 0] = (process.versions.openssl ?? "").split(".").map(Number);
+    if (osslMaj < 3 || (osslMaj === 3 && osslMin < 6)) {
+        assert.equal(nodeVerify(null, msg, key, sig), true, "OpenSSL <= 3.5 behaviour changed: revisit this test");
+    }
+    assert.equal(isWeakKey(identity), true);
     assert.equal(verifyStrict(identity, msg, sig), false);
 });
 

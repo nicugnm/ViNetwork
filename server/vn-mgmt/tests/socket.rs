@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use vn_mgmt::ChildPids;
 use vn_mgmt::audit::{AuditRecord, AuditSink, verify_chain};
 use vn_mgmt::backend::{
     BackendError, BoxFuture, CellLeaseInfo, KickOutcome, LeaseReport, MgmtBackend,
@@ -17,8 +19,8 @@ use vn_mgmt::backend::{
     TopRow,
 };
 use vn_mgmt::{
-    AuditLog, ChildPids, ClientError, ErrorCode, MgmtClient, MgmtServer, NoChildren, PeerPolicy,
-    ServerConfig, ServerError,
+    AuditLog, ClientError, ErrorCode, MgmtClient, MgmtServer, NoChildren, PeerPolicy, ServerConfig,
+    ServerError,
 };
 use vn_types::{CellId, SessionId};
 
@@ -301,7 +303,9 @@ async fn other_uid_is_refused_before_parsing() {
     srv.stop().await;
 }
 
+#[cfg(target_os = "linux")]
 struct ThisProcessIsAChild;
+#[cfg(target_os = "linux")]
 impl ChildPids for ThisProcessIsAChild {
     fn is_child(&self, pid: i32) -> bool {
         u32::try_from(pid).ok() == Some(std::process::id())

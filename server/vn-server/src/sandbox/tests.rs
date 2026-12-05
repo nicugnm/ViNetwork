@@ -167,12 +167,12 @@ fn barriers_carry_and_report_the_landlock_abi() {
 #[test]
 fn every_check_bit_has_a_distinct_name() {
     let mut seen = std::collections::BTreeSet::new();
-    for i in 0..18 {
+    for i in 0..20 {
         let n = Check::names(1 << i);
         assert_eq!(n.len(), 1, "bit {i}");
         assert!(seen.insert(n[0]), "duplicate name {}", n[0]);
     }
-    assert!(Check::names(1 << 18).is_empty());
+    assert!(Check::names(1 << 20).is_empty());
 }
 
 #[test]
@@ -1005,7 +1005,11 @@ mod bpf {
             );
         }
         for k in [ChildKind::Plugins, ChildKind::Sim, ChildKind::Edge] {
-            assert_eq!(run(&program(k), &seccomp_call(filter, tsync)), EPERM, "{k:?}");
+            assert_eq!(
+                run(&program(k), &seccomp_call(filter, tsync)),
+                EPERM,
+                "{k:?}"
+            );
         }
         // Every other script child keeps W^X.
         let sim = program(ChildKind::Sim);
@@ -1044,15 +1048,30 @@ mod bpf {
         #[cfg(target_arch = "x86_64")]
         x86_only.push(("modify_ldt", call(libc::SYS_modify_ldt, &[1, 0x1000, 16])));
         let base_refuses: Vec<(&str, Call)> = [
-            ("pkey_mprotect exec", call(libc::SYS_pkey_mprotect, &[0x1000, 4096, rx, 0])),
-            ("shmat exec", call(libc::SYS_shmat, &[1, 0, libc::SHM_EXEC as u64])),
+            (
+                "pkey_mprotect exec",
+                call(libc::SYS_pkey_mprotect, &[0x1000, 4096, rx, 0]),
+            ),
+            (
+                "shmat exec",
+                call(libc::SYS_shmat, &[1, 0, libc::SHM_EXEC as u64]),
+            ),
             ("memfd_create", call(libc::SYS_memfd_create, &[0x1000, 0])),
             ("personality", call(libc::SYS_personality, &[0x0040_0000])),
-            ("remap_file_pages", call(libc::SYS_remap_file_pages, &[0x1000, 4096, 0, 0, 0])),
-            ("io_uring_setup", call(libc::SYS_io_uring_setup, &[8, 0x1000])),
+            (
+                "remap_file_pages",
+                call(libc::SYS_remap_file_pages, &[0x1000, 4096, 0, 0, 0]),
+            ),
+            (
+                "io_uring_setup",
+                call(libc::SYS_io_uring_setup, &[8, 0x1000]),
+            ),
             ("execve", call(libc::SYS_execve, &[0x1000, 0, 0])),
             ("execveat", call(libc::SYS_execveat, &[3, 0x1000, 0, 0, 0])),
-            ("process_vm_writev", call(libc::SYS_process_vm_writev, &[1, 0x1000, 1, 0x2000, 1, 0])),
+            (
+                "process_vm_writev",
+                call(libc::SYS_process_vm_writev, &[1, 0x1000, 1, 0x2000, 1, 0]),
+            ),
             ("ptrace", call(libc::SYS_ptrace, &[16, 1, 0, 0])),
             ("userfaultfd", call(libc::SYS_userfaultfd, &[0])),
         ]
@@ -1071,8 +1090,14 @@ mod bpf {
             assert_eq!(run(&seal, &data), ALLOW, "seal: {nr} data");
         }
         for (name, c) in [
-            ("pkey_mprotect exec", call(libc::SYS_pkey_mprotect, &[0x1000, 4096, rx, 0])),
-            ("shmat exec", call(libc::SYS_shmat, &[1, 0, libc::SHM_EXEC as u64])),
+            (
+                "pkey_mprotect exec",
+                call(libc::SYS_pkey_mprotect, &[0x1000, 4096, rx, 0]),
+            ),
+            (
+                "shmat exec",
+                call(libc::SYS_shmat, &[1, 0, libc::SHM_EXEC as u64]),
+            ),
             ("memfd_create", call(libc::SYS_memfd_create, &[0x1000, 0])),
             ("personality", call(libc::SYS_personality, &[0x0040_0000])),
         ] {

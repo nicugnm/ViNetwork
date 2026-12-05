@@ -28,12 +28,12 @@ use std::collections::HashMap;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use vn_bus::authz::DenyAll;
 use vn_bus::{
     AuthzViews, Bus, BusConfig, BusTls, CredentialSource, ExpectedPeer, MapMirror, NodeCredentials,
@@ -496,11 +496,92 @@ async fn credentials(
     }
 }
 
-/// A child's bus, its TLS configuration and the CA peer verifier's deny-list.
+/// Renewal state of one bus child (S3.6: renew at ~2/3 of the certificate lifetime with ±10 % jitter).
+struct RenewState {
+    world: WorldId,
+    node: NodeId,
+    key_pem: zeroize::Zeroizing<String>,
+    csr_der: Vec<u8>,
+    /// Current leaf certificate DER and its `(not_before_ms, not_after_ms)` validity window.
+    current: Mutex<(Vec<u8>, u64, u64)>,
+    generation: AtomicU64,
+    notify: Notify,
+}
+
+/// Computes the delay until the next renewal attempt: 2/3 of `[not_before, not_after]` with ±10 % jitter
+/// (`jitter_unit` in `[-1.0, 1.0]`, `[INVENTED]`, ADR-0014 §D3 / S3.6), clamped to at least 1 s and at least 1 s
+/// before expiry when the remaining window permits.
+fn renew_delay(not_before_ms: u64, not_after_ms: u64, now_ms: u64, jitter_unit: f64) -> Duration {
+    let lifetime_ms = not_after_ms.saturating_sub(not_before_ms);
+    if lifetime_ms == 0 {
+        return Duration::from_secs(1);
+    }
+    let j = jitter_unit.clamp(-1.0, 1.0);
+    // 2/3 * (1 + 0.1 * j) in [0.60, 0.7333...]
+    let frac = (2.0 / 3.0) * (1.0 + 0.1 * j);
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let offset_ms = ((lifetime_ms as f64) * frac).round() as u64;
+    let target_ms = not_before_ms.saturating_add(offset_ms);
+    let wait_ms = target_ms.saturating_sub(now_ms);
+    let rem_ms = not_after_ms.saturating_sub(now_ms);
+    let cap_ms = rem_ms.saturating_sub(1_000).max(1_000);
+    Duration::from_millis(wait_ms.clamp(1_000, cap_ms))
+}
+
+fn build_bus_tls(
+    world: WorldId,
+    node: NodeId,
+    key_pem: &zeroize::Zeroizing<String>,
+    chain: &[Vec<u8>],
+    root: &[u8],
+    deny: SharedDenyList,
+) -> anyhow::Result<(BusTls, Vec<u8>, u64, u64)> {
+    let leaf = chain
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("empty chain"))?
+        .clone();
+    let mut chain_pem = String::new();
+    for c in chain {
+        chain_pem.push_str(&vn_ca::authority::der_to_pem(c));
+    }
+    let creds = ChildCredentials {
+        chain_pem,
+        key_pem: key_pem.clone(),
+        root_der: root.to_vec(),
+    };
+    let trust = TrustBundle::new(
+        world,
+        root.to_vec(),
+        chain.iter().skip(1).cloned().collect(),
+    )
+    .map_err(|e| anyhow::anyhow!("trust bundle: {e}"))?;
+    let tls = BusTls::from_source(&creds)
+        .map_err(|e| anyhow::anyhow!("tls: {e}"))?
+        .with_peer_verifier(Arc::new(CaPeerVerifier::new(
+            trust,
+            deny,
+            PeerPolicy::default(),
+        )));
+    let id =
+        PeerIdentity::from_certificate_der(&leaf).map_err(|e| anyhow::anyhow!("identity: {e}"))?;
+    if id.node() != node {
+        anyhow::bail!("certificate names {} not {node}", id.node());
+    }
+    let (nb, na) = vn_ca::verify::cert_validity(&leaf)
+        .ok_or_else(|| anyhow::anyhow!("certificate validity unreadable"))?;
+    Ok((tls, leaf, nb.get(), na.get()))
+}
+
+/// A child's bus, its rotatable TLS configuration and the CA peer verifier's deny-list.
 struct BusCtx {
     bus: Bus,
-    tls: Arc<BusTls>,
+    tls: Arc<RwLock<Arc<BusTls>>>,
     deny: SharedDenyList,
+    renew: Arc<RenewState>,
 }
 
 /// How long a deny-list entry from an exit is kept: longer than any certificate lives (24 h, `vn_ca`).
@@ -527,6 +608,122 @@ impl BusCtx {
         }
         self.bus.deny_nodes(nodes.iter().map(|n| NodeId::new(*n)));
     }
+
+    fn current_tls(&self) -> Arc<BusTls> {
+        Arc::clone(
+            &self
+                .tls
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Rotates the TLS configuration to a renewed certificate chain without dropping established links (S3.6).
+    fn apply_renewed(&self, chain: Vec<Vec<u8>>, root: Vec<u8>) -> bool {
+        match build_bus_tls(
+            self.renew.world,
+            self.renew.node,
+            &self.renew.key_pem,
+            &chain,
+            &root,
+            self.deny.clone(),
+        ) {
+            Ok((tls, leaf, nb, na)) => {
+                *self
+                    .tls
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(tls);
+                *self
+                    .renew
+                    .current
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = (leaf, nb, na);
+                let gen_num = self.renew.generation.fetch_add(1, Ordering::Release) + 1;
+                self.renew.notify.notify_waiters();
+                tracing::info!(
+                    node = self.renew.node.get(),
+                    generation = gen_num,
+                    not_after_ms = na,
+                    "bus certificate renewed"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    node = self.renew.node.get(),
+                    error = %e,
+                    "renewed bus certificate refused; keeping current credentials"
+                );
+                false
+            }
+        }
+    }
+}
+
+fn spawn_renewal_task(ctl: control::Sender, renew: std::sync::Weak<RenewState>) {
+    tokio::spawn(async move {
+        loop {
+            let Some(state) = renew.upgrade() else {
+                return;
+            };
+            let (nb, na) = {
+                let g = state
+                    .current
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (g.1, g.2)
+            };
+            let jitter = (f64::from(rand::random::<u32>()) / f64::from(u32::MAX)) * 2.0 - 1.0;
+            let wait = renew_delay(nb, na, wall().get(), jitter);
+            let gen_before = state.generation.load(Ordering::Acquire);
+            drop(state);
+            tokio::time::sleep(wait).await;
+
+            // Retry with exponential backoff until the certificate generation advances or the child stops.
+            let mut backoff = Duration::from_secs(1);
+            loop {
+                let Some(state) = renew.upgrade() else {
+                    return;
+                };
+                if state.generation.load(Ordering::Acquire) != gen_before {
+                    break;
+                }
+                let presented = state
+                    .current
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .clone();
+                let msg = Msg::Renew {
+                    req: 0,
+                    node: state.node.get(),
+                    presented,
+                    csr: state.csr_der.clone(),
+                };
+                if let Err(e) = ctl.send(&msg, &[]) {
+                    tracing::debug!(node = state.node.get(), error = %e, "renewal task stopping");
+                    return;
+                }
+                let notified = state.notify.notified();
+                tokio::pin!(notified);
+                if state.generation.load(Ordering::Acquire) != gen_before {
+                    break;
+                }
+                let sleep = tokio::time::sleep(backoff);
+                tokio::pin!(sleep);
+                tokio::select! {
+                    () = &mut notified => {
+                        if state.generation.load(Ordering::Acquire) != gen_before {
+                            break;
+                        }
+                    }
+                    () = &mut sleep => {
+                        backoff = backoff.saturating_mul(2).min(Duration::from_secs(30));
+                    }
+                }
+            }
+        }
+    });
 }
 
 /// Enrolls `node` (key generated here; CSR relayed to `ca`) and builds the bus with mTLS and the CA hook.
@@ -541,37 +738,14 @@ async fn enroll_bus(
     let csr = key.csr_der().map_err(|e| anyhow::anyhow!("csr: {e}"))?;
     ctx.send(&Msg::Csr {
         node: node.get(),
-        der: csr,
+        der: csr.clone(),
     });
     let (chain, root) = credentials(rx, backlog).await?;
-    let leaf = chain
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("empty chain"))?
-        .clone();
-    let mut chain_pem = String::new();
-    for c in &chain {
-        chain_pem.push_str(&vn_ca::authority::der_to_pem(c));
-    }
-    let creds = ChildCredentials {
-        chain_pem,
-        key_pem: key.private_key_pem(),
-        root_der: root.clone(),
-    };
-    let trust = TrustBundle::new(ctx.world(), root, chain.iter().skip(1).cloned().collect())
-        .map_err(|e| anyhow::anyhow!("trust bundle: {e}"))?;
+    let key_pem = key.private_key_pem();
     let deny: SharedDenyList = Arc::new(RwLock::new(vn_ca::DenyList::new(ctx.world())));
-    let tls = BusTls::from_source(&creds)
-        .map_err(|e| anyhow::anyhow!("tls: {e}"))?
-        .with_peer_verifier(Arc::new(CaPeerVerifier::new(
-            trust,
-            deny.clone(),
-            PeerPolicy::default(),
-        )));
-    let id =
-        PeerIdentity::from_certificate_der(&leaf).map_err(|e| anyhow::anyhow!("identity: {e}"))?;
-    if id.node() != node {
-        anyhow::bail!("certificate names {} not {node}", id.node());
-    }
+    let (tls, leaf, nb, na) =
+        build_bus_tls(ctx.world(), node, &key_pem, &chain, &root, deny.clone())?;
+    let id = *tls.local_identity();
     let seed = *key
         .ed25519_seed()
         .map_err(|e| anyhow::anyhow!("seed: {e}"))?;
@@ -582,10 +756,21 @@ async fn enroll_bus(
         Arc::new(TracingSecuritySink),
     );
     bus.set_local_key(Ed25519Signer::from_secret(node, seed).public());
+    let renew = Arc::new(RenewState {
+        world: ctx.world(),
+        node,
+        key_pem,
+        csr_der: csr,
+        current: Mutex::new((leaf, nb, na)),
+        generation: AtomicU64::new(0),
+        notify: Notify::new(),
+    });
+    spawn_renewal_task(ctx.ctl.clone(), Arc::downgrade(&renew));
     let b = BusCtx {
         bus,
-        tls: Arc::new(tls),
+        tls: Arc::new(RwLock::new(Arc::new(tls))),
         deny,
+        renew,
     };
     // Children started after an exit learn the earlier denials too (B11).
     b.deny(&ctx.spec.denied);
@@ -598,7 +783,7 @@ fn link(b: &BusCtx, peer: u32, peer_kind: u8, client: bool, fd: OwnedFd) {
         return;
     };
     let bus = b.bus.clone();
-    let tls = b.tls.clone();
+    let tls = b.current_tls();
     let side = if client {
         TlsSide::Client
     } else {
@@ -639,6 +824,12 @@ fn common(b: Option<&BusCtx>, m: Msg, fds: Vec<OwnedFd>) -> Option<Option<(Msg, 
         Msg::Deny { nodes } => {
             if let Some(b) = b {
                 b.deny(&nodes);
+            }
+            Some(None)
+        }
+        Msg::Credentials { chain, root } => {
+            if let Some(b) = b {
+                b.apply_renewed(chain, root);
             }
             Some(None)
         }
@@ -1348,18 +1539,30 @@ fn apply_grant_table(
     fds: Vec<OwnedFd>,
 ) -> bool {
     let Some(fd) = fds.into_iter().next() else {
-        tracing::error!(generation, "plugins: grant table without its descriptor; ignored");
+        tracing::error!(
+            generation,
+            "plugins: grant table without its descriptor; ignored"
+        );
         return false;
     };
     match crate::plugins::read_grant_table(fd, len) {
         Ok(t) if t.generation != generation => {
-            tracing::error!(generation, table = t.generation, "plugins: grant table generation mismatch; ignored");
+            tracing::error!(
+                generation,
+                table = t.generation,
+                "plugins: grant table generation mismatch; ignored"
+            );
             false
         }
         Ok(t) => {
             let resources = t.resources.len();
             let applied = pushed.apply(t);
-            tracing::info!(generation, resources, applied, "plugins: grant table received");
+            tracing::info!(
+                generation,
+                resources,
+                applied,
+                "plugins: grant table received"
+            );
             applied
         }
         Err(e) => {
@@ -2147,6 +2350,25 @@ async fn run_ca(ctx: &Ctx, rx: &mut CtlRx) -> anyhow::Result<()> {
                         };
                         ctx.send(&reply);
                     }
+                    Msg::Renew {
+                        req,
+                        node,
+                        presented,
+                        csr,
+                    } => {
+                        let reply = match renew(&mut ca, req, node, presented, csr) {
+                            Ok(m) => {
+                                anchor_after_issue(&log, ca.log().next_seq().saturating_sub(1));
+                                m
+                            }
+                            Err(e) => Msg::Failed {
+                                req,
+                                code: 2,
+                                message: e.into_bytes(),
+                            },
+                        };
+                        ctx.send(&reply);
+                    }
                     Msg::ChildExited { node, .. } => {
                         if let Err(e) = ca.on_child_exit(NodeId::new(node), wall()) {
                             tracing::warn!(node, error = %e, "ca: child exit");
@@ -2186,6 +2408,31 @@ fn issue(ca: &mut vn_ca::Ca, req: u32, node: u32, kind: u8, csr: Vec<u8>) -> Res
             now,
         )
         .map_err(|e| e.to_string())?;
+    let mut chain = vec![cert.der];
+    chain.extend(cert.chain);
+    Ok(Msg::Issued {
+        req,
+        chain,
+        root: ca.trust_bundle().root_der().to_vec(),
+    })
+}
+
+fn renew(
+    ca: &mut vn_ca::Ca,
+    req: u32,
+    node: u32,
+    presented: Vec<u8>,
+    csr: Vec<u8>,
+) -> Result<Msg, String> {
+    let cert = ca
+        .renew(&presented, &csr, wall())
+        .map_err(|e| e.to_string())?;
+    if cert.identity.node() != NodeId::new(node) {
+        return Err(format!(
+            "presented certificate belongs to {}, not {node}",
+            cert.identity.node()
+        ));
+    }
     let mut chain = vec![cert.der];
     chain.extend(cert.chain);
     Ok(Msg::Issued {
@@ -2455,5 +2702,163 @@ mod issuance_tests {
         std::fs::write(&log, &full).unwrap();
         assert!(issuance_resume_point(&log).is_err());
         let _ = last;
+    }
+
+    /// S3.6 regression: a child's renewal schedule targets ~2/3 of the certificate lifetime with ±10 % jitter,
+    /// `ca` renews through `Ca::renew`, `BusCtx::apply_renewed` swaps `BusTls` without dropping established links,
+    /// and new mTLS links use the renewed certificate (including after the initial certificate's lifetime).
+    #[tokio::test]
+    async fn child_certificate_renews_and_rotates_tls_without_dropping_live_links() {
+        // Schedule bounds: 2/3 of 24 h = 16 h, ±10 % => [14.4 h, 17.6 h].
+        let day_ms = 24 * 3600 * 1000u64;
+        let base = 1_700_000_000_000u64;
+        assert_eq!(
+            renew_delay(base, base + day_ms, base, 0.0),
+            Duration::from_secs(16 * 3600)
+        );
+        assert_eq!(
+            renew_delay(base, base + day_ms, base, -1.0),
+            Duration::from_secs(14 * 3600 + 24 * 60)
+        );
+        assert_eq!(
+            renew_delay(base, base + day_ms, base, 1.0),
+            Duration::from_secs(17 * 3600 + 36 * 60)
+        );
+
+        let world = WorldId::new(42);
+        let now = wall();
+        let root_ca =
+            vn_ca::authority::RootCa::generate(world, now, vn_ca::authority::DEFAULT_ROOT_LIFETIME)
+                .unwrap();
+        let inter = root_ca
+            .issue_intermediate(now, vn_ca::authority::DEFAULT_INTERMEDIATE_LIFETIME)
+            .unwrap();
+        // Shortened child lifetime (60 s) so renewal visibly advances `not_after`.
+        let policy = vn_ca::CaPolicy {
+            child_cert_lifetime: Duration::from_secs(60),
+            ..vn_ca::CaPolicy::default()
+        };
+        let mut ca = vn_ca::Ca::new(inter, policy, Box::new(vn_ca::log::NullSink)).unwrap();
+
+        let n1 = NodeId::new(10);
+        let n2 = NodeId::new(11);
+        let k1 = vn_ca::NodeKey::generate().unwrap();
+        let k2 = vn_ca::NodeKey::generate().unwrap();
+        let csr1 = k1.csr_der().unwrap();
+        let csr2 = k2.csr_der().unwrap();
+
+        let (chain1, root) =
+            match issue(&mut ca, 1, n1.get(), ChildKind::Sim.code(), csr1.clone()).unwrap() {
+                Msg::Issued { chain, root, .. } => (chain, root),
+                other => panic!("expected Issued, got {other:?}"),
+            };
+        let (chain2, _) =
+            match issue(&mut ca, 2, n2.get(), ChildKind::Cm.code(), csr2.clone()).unwrap() {
+                Msg::Issued { chain, root, .. } => (chain, root),
+                other => panic!("expected Issued, got {other:?}"),
+            };
+
+        let make_bus = |node: NodeId, key: &vn_ca::NodeKey, csr: Vec<u8>, chain: Vec<Vec<u8>>| {
+            let key_pem = key.private_key_pem();
+            let deny: SharedDenyList = Arc::new(RwLock::new(vn_ca::DenyList::new(world)));
+            let (tls, leaf, nb, na) =
+                build_bus_tls(world, node, &key_pem, &chain, &root, deny.clone()).unwrap();
+            let id = *tls.local_identity();
+            let views = AuthzViews {
+                leases: Arc::new(MapMirror::new()),
+                sessions: Arc::new(DenyAll),
+                assignment: Arc::new(DenyAll),
+            };
+            let bus = Bus::new(
+                id,
+                BusConfig::default(),
+                views,
+                Arc::new(TracingSecuritySink),
+            );
+            let renew = Arc::new(RenewState {
+                world,
+                node,
+                key_pem,
+                csr_der: csr,
+                current: Mutex::new((leaf, nb, na)),
+                generation: AtomicU64::new(0),
+                notify: Notify::new(),
+            });
+            BusCtx {
+                bus,
+                tls: Arc::new(RwLock::new(Arc::new(tls))),
+                deny,
+                renew,
+            }
+        };
+
+        let b1 = make_bus(n1, &k1, csr1.clone(), chain1.clone());
+        let b2 = make_bus(n2, &k2, csr2, chain2);
+
+        // Open an initial mTLS link between b1 and b2.
+        let (s1, s2) = control::stream_pair().unwrap();
+        let exp2 = ExpectedPeer::node(n2).with_roles(ChildKind::Cm.roles());
+        let exp1 = ExpectedPeer::node(n1).with_roles(ChildKind::Sim.roles());
+        let (tls1, tls2) = (b1.current_tls(), b2.current_tls());
+        let (r1, r2) = tokio::join!(
+            vn_bus::uds::connect_std(
+                &b1.bus,
+                &tls1,
+                vn_bus::uds::stream_from_fd(s1),
+                TlsSide::Client,
+                exp2,
+            ),
+            vn_bus::uds::connect_std(
+                &b2.bus,
+                &tls2,
+                vn_bus::uds::stream_from_fd(s2),
+                TlsSide::Server,
+                exp1,
+            ),
+        );
+        let live_link = r1.unwrap();
+        let _peer_link = r2.unwrap();
+        assert!(!live_link.is_closed());
+
+        // Advance >= 1 s (X.509 GeneralizedTime is 1-second granular) and renew n1's certificate through `ca`.
+        let old_na = b1.renew.current.lock().unwrap().2;
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let presented = b1.renew.current.lock().unwrap().0.clone();
+        let (new_chain, new_root) = match renew(&mut ca, 3, n1.get(), presented, csr1).unwrap() {
+            Msg::Issued { chain, root, .. } => (chain, root),
+            other => panic!("expected Issued from renew, got {other:?}"),
+        };
+        assert!(b1.apply_renewed(new_chain, new_root));
+        let new_na = b1.renew.current.lock().unwrap().2;
+        assert!(
+            new_na > old_na,
+            "renewed certificate extends validity ({new_na} > {old_na})"
+        );
+        assert_eq!(b1.renew.generation.load(Ordering::Acquire), 1);
+
+        // The existing link stayed open across the credential rotation.
+        assert!(!live_link.is_closed());
+
+        // A brand-new mTLS link succeeds using the rotated BusTls credentials.
+        let (s3, s4) = control::stream_pair().unwrap();
+        let (tls1_new, tls2_cur) = (b1.current_tls(), b2.current_tls());
+        let (r3, r4) = tokio::join!(
+            vn_bus::uds::connect_std(
+                &b1.bus,
+                &tls1_new,
+                vn_bus::uds::stream_from_fd(s3),
+                TlsSide::Client,
+                exp2,
+            ),
+            vn_bus::uds::connect_std(
+                &b2.bus,
+                &tls2_cur,
+                vn_bus::uds::stream_from_fd(s4),
+                TlsSide::Server,
+                exp1,
+            ),
+        );
+        assert!(!r3.unwrap().is_closed());
+        assert!(!r4.unwrap().is_closed());
     }
 }

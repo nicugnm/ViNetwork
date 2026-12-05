@@ -792,7 +792,11 @@ fn an_exec_memory_plugin_runs_unsealed_in_a_worker_of_its_own() {
     s.manifest.exec_memory = true;
     let h = host_with(s.clone(), fast_limits());
     assert_eq!(h.start(), vec![("probe".to_string(), PluginStatus::Ready)]);
-    assert_eq!(map_exec(&h), 0, "an exec_memory worker maps executable memory");
+    assert_eq!(
+        map_exec(&h),
+        0,
+        "an exec_memory worker maps executable memory"
+    );
     assert!(info(&h).label.contains("exec"), "{}", info(&h).label);
     let mut a = s;
     a.group = Some("shared".into());

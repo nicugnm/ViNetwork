@@ -29,13 +29,13 @@
 //! Security logging is mandatory and separate from telemetry: there is no switch that disables the writer and no
 //! network sink here; product telemetry (opt-in, aggregate, without PlayerIds or IPs) is a different stream.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -223,23 +223,101 @@ struct Shared {
     queue_full: AtomicU64,
     unknown_type: AtomicU64,
     missing_rule: AtomicU64,
+    /// Audit or high-severity event types dropped at a full priority queue (W8secu-2), named in `log.dropped`.
+    queue_full_types: Mutex<BTreeMap<&'static str, u64>>,
     stats: Mutex<Stats>,
 }
 
-enum Msg {
-    Event(Box<SecurityEvent>, Instant),
+enum Ctrl {
     Flush(SyncSender<()>),
     Maintain(SyncSender<()>),
     Replace(File),
     Stop,
 }
 
+/// Bounded emit queues shared by producers and the single writer thread (W8secu-2).
+///
+/// Audit and `high`/`critical` records travel in `priority`, separate from `ordinary` (floodable events), so a
+/// floodable burst or stalled disk cannot fill the queue and drop audit/high-severity records. The writer always
+/// drains `priority` before `ordinary`.
+struct Queues {
+    cap: usize,
+    priority: VecDeque<(Box<SecurityEvent>, Instant)>,
+    ordinary: VecDeque<(Box<SecurityEvent>, Instant)>,
+    control: VecDeque<Ctrl>,
+    closed: bool,
+    /// Test-only gate: while `true`, the writer thread waits before draining queues (W8secu-2 regression test).
+    #[cfg(test)]
+    paused: bool,
+}
+
+struct Mailbox {
+    queues: Mutex<Queues>,
+    wake: Condvar,
+}
+
+impl Mailbox {
+    fn new(cap: usize) -> Self {
+        Self {
+            queues: Mutex::new(Queues {
+                cap: cap.max(1),
+                priority: VecDeque::new(),
+                ordinary: VecDeque::new(),
+                control: VecDeque::new(),
+                closed: false,
+                #[cfg(test)]
+                paused: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn push_event(&self, priority: bool, ev: SecurityEvent, at: Instant) -> bool {
+        let mut q = lock(&self.queues);
+        if q.closed {
+            return false;
+        }
+        let cap = q.cap;
+        let target = if priority {
+            &mut q.priority
+        } else {
+            &mut q.ordinary
+        };
+        if target.len() >= cap {
+            return false;
+        }
+        target.push_back((Box::new(ev), at));
+        self.wake.notify_one();
+        true
+    }
+
+    fn push_ctrl(&self, ctrl: Ctrl) -> bool {
+        let mut q = lock(&self.queues);
+        if q.closed {
+            return false;
+        }
+        if matches!(ctrl, Ctrl::Stop) {
+            q.closed = true;
+        }
+        q.control.push_back(ctrl);
+        self.wake.notify_one();
+        true
+    }
+}
+
+enum NextItem {
+    Event(Box<SecurityEvent>, Instant),
+    Ctrl(Ctrl),
+    Timeout,
+}
+
 /// A cloneable handle to one child's writer.
 #[derive(Clone)]
 pub struct SecLog {
-    tx: SyncSender<Msg>,
+    mailbox: Arc<Mailbox>,
     shared: Arc<Shared>,
     clock: Arc<dyn Clock>,
+    severity: Arc<HashMap<String, Severity>>,
 }
 
 impl core::fmt::Debug for SecLog {
@@ -250,7 +328,7 @@ impl core::fmt::Debug for SecLog {
 
 /// Owns the writer thread; dropping it stops the writer after flushing.
 pub struct WriterThread {
-    tx: SyncSender<Msg>,
+    mailbox: Arc<Mailbox>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -262,7 +340,7 @@ impl core::fmt::Debug for WriterThread {
 
 impl Drop for WriterThread {
     fn drop(&mut self) {
-        let _ = self.tx.send(Msg::Stop);
+        let _ = self.mailbox.push_ctrl(Ctrl::Stop);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -302,23 +380,37 @@ impl SecLog {
             _ => ChainState::seeded(cfg.chain_seed.as_deref().unwrap_or(ZERO_HASH)),
         };
         let out = Output::open(&cfg, sink)?;
-        let (tx, rx) = sync_channel(cfg.queue.max(1));
+        let mailbox = Arc::new(Mailbox::new(cfg.queue));
         let shared = Arc::new(Shared::default());
+        let severity = Arc::new(cfg.severity.clone());
         let mut w = Worker::new(cfg, out, chain, shared.clone(), clock.clone());
+        let worker_box = mailbox.clone();
         let join = std::thread::Builder::new()
             .name("vn-seclog".into())
-            .spawn(move || w.run(rx))?;
+            .spawn(move || w.run(&worker_box))?;
         Ok((
             SecLog {
-                tx: tx.clone(),
+                mailbox: mailbox.clone(),
                 shared,
                 clock,
+                severity,
             },
             WriterThread {
-                tx,
+                mailbox,
                 join: Some(join),
             },
         ))
+    }
+
+    fn is_priority(&self, info: &TypeInfo) -> bool {
+        if info.audit {
+            return true;
+        }
+        let eff = match self.severity.get(info.name) {
+            Some(o) if *o >= info.sev || info.sev < Severity::High => *o,
+            _ => info.sev,
+        };
+        eff >= Severity::High
     }
 
     /// Hands an event to the writer without blocking.
@@ -331,22 +423,24 @@ impl SecLog {
             self.shared.missing_rule.fetch_add(1, Ordering::Relaxed);
             return Emitted::MissingRule;
         }
-        match self
-            .tx
-            .try_send(Msg::Event(Box::new(ev), self.clock.mono()))
-        {
-            Ok(()) => Emitted::Queued,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.shared.queue_full.fetch_add(1, Ordering::Relaxed);
-                Emitted::QueueFull
+        let priority = self.is_priority(info);
+        if self.mailbox.push_event(priority, ev, self.clock.mono()) {
+            Emitted::Queued
+        } else {
+            self.shared.queue_full.fetch_add(1, Ordering::Relaxed);
+            if priority {
+                let mut m = lock(&self.shared.queue_full_types);
+                let n = m.entry(info.name).or_insert(0);
+                *n = n.saturating_add(1);
             }
+            Emitted::QueueFull
         }
     }
 
     /// Waits until everything queued so far is written (shutdown, tests; never call from a tick).
     pub fn flush(&self) {
         let (tx, rx) = sync_channel(1);
-        if self.tx.send(Msg::Flush(tx)).is_ok() {
+        if self.mailbox.push_ctrl(Ctrl::Flush(tx)) {
             let _ = rx.recv_timeout(Duration::from_secs(10));
         }
     }
@@ -355,14 +449,14 @@ impl SecLog {
     /// on its own every 250 ms. For tests and deterministic embedders; never call from a tick.
     pub fn maintain_now(&self) {
         let (tx, rx) = sync_channel(1);
-        if self.tx.send(Msg::Maintain(tx)).is_ok() {
+        if self.mailbox.push_ctrl(Ctrl::Maintain(tx)) {
             let _ = rx.recv_timeout(Duration::from_secs(10));
         }
     }
 
     /// Swaps the inherited descriptor (the supervisor rotated the file and passed a fresh one).
     pub fn replace_file(&self, file: File) {
-        let _ = self.tx.send(Msg::Replace(file));
+        let _ = self.mailbox.push_ctrl(Ctrl::Replace(file));
     }
 
     /// Counters (the writer's view plus emit-side refusals).
@@ -610,47 +704,82 @@ impl Worker {
         }
     }
 
-    fn run(&mut self, rx: Receiver<Msg>) {
+    fn pop_next(mailbox: &Mailbox, timeout: Duration) -> NextItem {
+        let mut q = lock(&mailbox.queues);
+        loop {
+            #[cfg(test)]
+            if q.paused && !q.closed {
+                let (next, res) = mailbox
+                    .wake
+                    .wait_timeout(q, timeout)
+                    .unwrap_or_else(PoisonError::into_inner);
+                q = next;
+                if res.timed_out() {
+                    return NextItem::Timeout;
+                }
+                continue;
+            }
+            if let Some((ev, at)) = q.priority.pop_front() {
+                return NextItem::Event(ev, at);
+            }
+            if let Some((ev, at)) = q.ordinary.pop_front() {
+                return NextItem::Event(ev, at);
+            }
+            if let Some(c) = q.control.pop_front() {
+                return NextItem::Ctrl(c);
+            }
+            if q.closed {
+                return NextItem::Ctrl(Ctrl::Stop);
+            }
+            let (next, res) = mailbox
+                .wake
+                .wait_timeout(q, timeout)
+                .unwrap_or_else(PoisonError::into_inner);
+            q = next;
+            if res.timed_out() {
+                return NextItem::Timeout;
+            }
+        }
+    }
+
+    fn drain_events(&mut self, mailbox: &Mailbox) {
+        loop {
+            let next = {
+                let mut q = lock(&mailbox.queues);
+                q.priority.pop_front().or_else(|| q.ordinary.pop_front())
+            };
+            let Some((ev, at)) = next else {
+                break;
+            };
+            self.on_event(*ev, at);
+        }
+    }
+
+    fn run(&mut self, mailbox: &Mailbox) {
         // Maintenance (closing due windows, reporting drops) runs every 250 ms of monotonic time, also under a
         // constant event load, and on request; never after every single event.
         let period = Duration::from_millis(250);
         let mut last = self.clock.mono();
         loop {
-            match rx.recv_timeout(period) {
-                Ok(Msg::Event(ev, at)) => self.on_event(*ev, at),
-                Ok(Msg::Flush(done)) => {
-                    // Drain whatever is already queued, then report drops and answer.
-                    while let Ok(m) = rx.try_recv() {
-                        match m {
-                            Msg::Event(ev, at) => self.on_event(*ev, at),
-                            Msg::Flush(d) | Msg::Maintain(d) => {
-                                let _ = d.send(());
-                            }
-                            Msg::Replace(f) => self.out = Output::File(f),
-                            Msg::Stop => {
-                                self.close_all();
-                                let _ = done.send(());
-                                return;
-                            }
-                        }
-                    }
+            match Self::pop_next(mailbox, period) {
+                NextItem::Event(ev, at) => self.on_event(*ev, at),
+                NextItem::Ctrl(Ctrl::Flush(done)) => {
+                    self.drain_events(mailbox);
                     self.maintain(false, true);
                     let _ = done.send(());
                 }
-                Ok(Msg::Maintain(done)) => {
+                NextItem::Ctrl(Ctrl::Maintain(done)) => {
                     self.maintain(false, false);
                     last = self.clock.mono();
                     let _ = done.send(());
                 }
-                Ok(Msg::Replace(f)) => self.out = Output::File(f),
-                Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                    while let Ok(Msg::Event(ev, at)) = rx.try_recv() {
-                        self.on_event(*ev, at);
-                    }
+                NextItem::Ctrl(Ctrl::Replace(f)) => self.out = Output::File(f),
+                NextItem::Ctrl(Ctrl::Stop) => {
+                    self.drain_events(mailbox);
                     self.close_all();
                     return;
                 }
-                Err(RecvTimeoutError::Timeout) => {
+                NextItem::Timeout => {
                     self.maintain(false, false);
                     last = self.clock.mono();
                 }
@@ -872,6 +1001,24 @@ impl Worker {
                 ev = ev.detail("reserve_other_types", other);
             }
         }
+        // A full priority emit queue dropped audit or high-severity records: name their types (W8secu-2).
+        let qdrops = std::mem::take(&mut *lock(&self.shared.queue_full_types));
+        if !qdrops.is_empty() {
+            let mut named = Map::new();
+            let mut other = 0u64;
+            for (i, (ty, n)) in qdrops.into_iter().enumerate() {
+                if i < MAX_NAMED_DROPS {
+                    named.insert(ty.to_owned(), n.into());
+                } else {
+                    other = other.saturating_add(n);
+                }
+            }
+            ev.detail
+                .insert("queue_full_types".into(), Value::Object(named));
+            if other > 0 {
+                ev = ev.detail("queue_full_other_types", other);
+            }
+        }
         let sev = self.cfg.severity_of(info, None);
         let since = self.last_report.map_or(0, |t| {
             u32::try_from(now.saturating_duration_since(t).as_millis()).unwrap_or(u32::MAX)
@@ -1059,5 +1206,92 @@ impl Worker {
                 st.io_errors = st.io_errors.saturating_add(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::SystemClock;
+    use crate::event::Action;
+
+    /// W8secu-2 regression: a burst of floodable events that fills the ordinary emit queue while the writer is
+    /// stalled must not drop audit or high-severity records, and if the priority queue itself overflows,
+    /// `log.dropped` names the dropped audit/high-severity types.
+    #[test]
+    fn audit_and_high_severity_survive_full_ordinary_queue_and_priority_drops_are_named() {
+        let clock = Arc::new(SystemClock);
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut cfg = SecLogConfig::new(1, "test", "cell-worker");
+        cfg.queue = 4;
+        let (log, _thread) = SecLog::open(cfg, Sink::Memory(lines.clone()), clock.clone()).unwrap();
+
+        // Pause the writer thread so the queues accumulate deterministically.
+        {
+            let mut q = lock(&log.mailbox.queues);
+            q.paused = true;
+        }
+        // Fill and overflow the ordinary queue with floodable events.
+        for _ in 0..4 {
+            assert_eq!(
+                log.emit(SecurityEvent::new("val.idl_reject", Action::Reject).rule("R1")),
+                Emitted::Queued
+            );
+        }
+        assert_eq!(
+            log.emit(SecurityEvent::new("val.idl_reject", Action::Reject).rule("R1")),
+            Emitted::QueueFull
+        );
+        // Audit and high-severity events still queue on the dedicated priority queue.
+        assert_eq!(
+            log.emit(SecurityEvent::new("node.enroll", Action::None)),
+            Emitted::Queued
+        );
+        assert_eq!(
+            log.emit(SecurityEvent::new("auth.token_replay", Action::Reject).rule("T4")),
+            Emitted::Queued
+        );
+        // Fill and overflow the priority queue too (cap = 4: 2 used, 2 more fit, 5th drops).
+        assert_eq!(
+            log.emit(SecurityEvent::new("node.enroll", Action::None)),
+            Emitted::Queued
+        );
+        assert_eq!(
+            log.emit(SecurityEvent::new("node.enroll", Action::None)),
+            Emitted::Queued
+        );
+        assert_eq!(
+            log.emit(SecurityEvent::new("plugin.seal_failed", Action::None)),
+            Emitted::QueueFull
+        );
+
+        // Resume and flush.
+        {
+            let mut q = lock(&log.mailbox.queues);
+            q.paused = false;
+            log.mailbox.wake.notify_all();
+        }
+        log.flush();
+
+        let recs: Vec<serde_json::Value> = lock(&lines)
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            recs.iter().any(|r| r["type"] == "node.enroll"),
+            "audit record survived ordinary-queue overflow: {recs:#?}"
+        );
+        assert!(
+            recs.iter().any(|r| r["type"] == "auth.token_replay"),
+            "high-severity record survived ordinary-queue overflow: {recs:#?}"
+        );
+        let dropped = recs
+            .iter()
+            .find(|r| r["type"] == "log.dropped")
+            .expect("log.dropped must be written");
+        assert_eq!(
+            dropped["detail"]["queue_full_types"]["plugin.seal_failed"], 1,
+            "priority queue drop must name the dropped audit type: {dropped}"
+        );
     }
 }

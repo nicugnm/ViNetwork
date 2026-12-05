@@ -16,6 +16,7 @@ vn-bus = { workspace = true }
 # rcgen: workspace features (crypto, pem, ring) + x509-parser for CSR parsing/verification and CA reload.
 rcgen = { workspace = true, features = ["x509-parser"] }
 rustls-pki-types = { workspace = true }
+ed25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }

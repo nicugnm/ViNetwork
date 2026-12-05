@@ -1008,37 +1008,88 @@ pub enum CtlError {
     Malformed(#[from] Malformed),
 }
 
+#[cfg(target_os = "linux")]
+const SEND_NOSIGNAL: SendFlags = SendFlags::NOSIGNAL;
+#[cfg(not(target_os = "linux"))]
+const SEND_NOSIGNAL: SendFlags = SendFlags::empty();
+
+#[cfg(not(target_os = "linux"))]
+fn set_cloexec_and_nosigpipe(fd: &OwnedFd) -> std::io::Result<()> {
+    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC).map_err(std::io::Error::from)?;
+    #[cfg(target_vendor = "apple")]
+    rustix::net::sockopt::set_socket_nosigpipe(fd, true).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
 /// A connected `SOCK_SEQPACKET` pair (close-on-exec; the spawner clears it on the child's end only while spawning).
 pub fn pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    rustix::net::socketpair(
-        AddressFamily::UNIX,
-        SocketType::SEQPACKET,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .map_err(std::io::Error::from)
+    #[cfg(target_os = "linux")]
+    {
+        rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(std::io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS/BSD do not support AF_UNIX + SOCK_SEQPACKET (EPROTONOSUPPORT); SOCK_DGRAM preserves message
+        // boundaries and SCM_RIGHTS for local unit tests while Linux keeps SOCK_SEQPACKET.
+        let (a, b) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::DGRAM,
+            SocketFlags::empty(),
+            None,
+        )
+        .map_err(std::io::Error::from)?;
+        set_cloexec_and_nosigpipe(&a)?;
+        set_cloexec_and_nosigpipe(&b)?;
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&a, MAX_MESSAGE);
+        let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&a, MAX_MESSAGE);
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&b, MAX_MESSAGE);
+        let _ = rustix::net::sockopt::set_socket_recv_buffer_size(&b, MAX_MESSAGE);
+        Ok((a, b))
+    }
 }
 
 /// A connected `SOCK_STREAM` pair for one bus link (close-on-exec).
 pub fn stream_pair() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    rustix::net::socketpair(
-        AddressFamily::UNIX,
-        SocketType::STREAM,
-        SocketFlags::CLOEXEC,
-        None,
-    )
-    .map_err(std::io::Error::from)
+    #[cfg(target_os = "linux")]
+    {
+        rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(std::io::Error::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (a, b) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::empty(),
+            None,
+        )
+        .map_err(std::io::Error::from)?;
+        set_cloexec_and_nosigpipe(&a)?;
+        set_cloexec_and_nosigpipe(&b)?;
+        Ok((a, b))
+    }
 }
 
 /// Sends `msg` with `fds` attached (blocking while the peer's receive queue is full).
 pub fn send(sock: BorrowedFd<'_>, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
-    send_with(sock, msg, fds, SendFlags::NOSIGNAL)
+    send_with(sock, msg, fds, SEND_NOSIGNAL)
 }
 
 /// Sends `msg` with `fds` without waiting: a full receive queue is [`CtlError::Full`] (the supervisor kills a child
 /// that stops reading instead of blocking its only event thread, T4secu-6).
 pub fn try_send(sock: BorrowedFd<'_>, msg: &Msg, fds: &[BorrowedFd<'_>]) -> Result<(), CtlError> {
-    send_with(sock, msg, fds, SendFlags::NOSIGNAL | SendFlags::DONTWAIT)
+    send_with(sock, msg, fds, SEND_NOSIGNAL | SendFlags::DONTWAIT)
 }
 
 fn send_with(
@@ -1058,7 +1109,10 @@ fn send_with(
     }
     let n = match rustix::net::sendmsg(sock, &[IoSlice::new(&bytes)], &mut anc, flags) {
         Ok(n) => n,
+        #[cfg(target_os = "linux")]
         Err(rustix::io::Errno::AGAIN) => return Err(CtlError::Full),
+        #[cfg(not(target_os = "linux"))]
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::NOBUFS) => return Err(CtlError::Full),
         Err(e) => return Err(CtlError::Io(e.into())),
     };
     if n != bytes.len() {
@@ -1072,18 +1126,26 @@ pub fn recv(sock: BorrowedFd<'_>) -> Result<(Msg, Vec<OwnedFd>), CtlError> {
     let mut buf = vec![0u8; MAX_MESSAGE];
     let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
     let mut anc = RecvAncillaryBuffer::new(&mut space);
-    let r = rustix::net::recvmsg(
-        sock,
-        &mut [IoSliceMut::new(&mut buf)],
-        &mut anc,
-        RecvFlags::CMSG_CLOEXEC,
-    )
-    .map_err(std::io::Error::from)?;
+    #[cfg(target_os = "linux")]
+    let recv_flags = RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let recv_flags = RecvFlags::empty();
+    let r = match rustix::net::recvmsg(sock, &mut [IoSliceMut::new(&mut buf)], &mut anc, recv_flags)
+    {
+        Ok(r) => r,
+        #[cfg(not(target_os = "linux"))]
+        Err(
+            rustix::io::Errno::CONNRESET | rustix::io::Errno::NOTCONN | rustix::io::Errno::PIPE,
+        ) => return Err(CtlError::Closed),
+        Err(e) => return Err(CtlError::Io(e.into())),
+    };
     let mut fds = Vec::new();
     for m in anc.drain() {
         if let RecvAncillaryMessage::ScmRights(it) = m {
             for fd in it {
                 if fds.len() < MAX_FDS {
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC);
                     fds.push(fd);
                 }
             }

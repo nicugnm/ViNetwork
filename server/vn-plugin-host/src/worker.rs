@@ -441,7 +441,10 @@ fn dispatcher(rx: MpscReceiver<Work>) {
                 match crate::seal::seal() {
                     Ok(()) => {
                         sealed = true;
-                        tracing::info!(plugins = slots.len(), "plugin worker sealed: no new executable memory");
+                        tracing::info!(
+                            plugins = slots.len(),
+                            "plugin worker sealed: no new executable memory"
+                        );
                         o.send(&FromWorker::Sealed {
                             ok: true,
                             failed: None,

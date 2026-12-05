@@ -701,6 +701,8 @@ fn evidence_proves_the_player_without_spending() {
         .unwrap_err();
     assert_eq!(e, ReceiptError::ForeignGateway);
     assert!(!e.is_forgery());
+    // Wave 8 (CA-rulings): UnknownGateway can happen during key-set propagation; counted only, never a forgery.
+    assert!(!ReceiptError::UnknownGateway.is_forgery());
 }
 
 /// R0-8 (W6secu-11): a key set's version is its signing instant; a validly signed set 11 min old is refused at

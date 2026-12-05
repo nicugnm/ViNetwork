@@ -658,6 +658,19 @@ const SNAPSHOT_VERSION: u32 = 2;
 pub const SNAPSHOT_FILE: &str = "sessions.snap";
 /// Largest snapshot read back `[INVENTED]` (60,000 bus rows and as many `/join` records fit).
 const MAX_SNAPSHOT_BYTES: u64 = 64 << 20;
+/// Cap on auth session-snapshot rewrite bandwidth (~10 MiB/s `[INVENTED]`, CA-rulings wave 8: until the M3 delta
+/// journal replaces whole-file snapshots, rapid churn cannot saturate disk writes).
+const SNAPSHOT_RATE_BYTES_PER_SEC: u64 = 10 << 20;
+/// Longest deferral the rewrite-rate cap imposes between two snapshots `[INVENTED]`.
+const MAX_SNAPSHOT_COOLDOWN: Duration = Duration::from_secs(10);
+
+fn snapshot_cooldown(bytes: usize) -> Duration {
+    let ms = (bytes as u128)
+        .saturating_mul(1000)
+        .div_ceil(u128::from(SNAPSHOT_RATE_BYTES_PER_SEC));
+    let ms = u64::try_from(ms).unwrap_or(u64::MAX);
+    Duration::from_millis(ms).min(MAX_SNAPSHOT_COOLDOWN)
+}
 
 /// `auth`'s table on disk (JSON).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -928,7 +941,7 @@ impl JoinSnap {
 }
 
 /// Writes `snap` to `path` atomically (a fresh 0600 temporary file, synced, renamed over the old one).
-pub fn write_snapshot(path: &std::path::Path, snap: &Snapshot) -> std::io::Result<()> {
+pub fn write_snapshot(path: &std::path::Path, snap: &Snapshot) -> std::io::Result<usize> {
     // It may hold the boot's key rings (W6code-7): the encoded copy is wiped too.
     let bytes = zeroize::Zeroizing::new(serde_json::to_vec(snap).map_err(std::io::Error::other)?);
     let dir = path.parent().unwrap_or(std::path::Path::new("."));
@@ -955,7 +968,7 @@ pub fn write_snapshot(path: &std::path::Path, snap: &Snapshot) -> std::io::Resul
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    Ok(())
+    Ok(bytes.len())
 }
 
 /// Writes `text` to `path` atomically as a 0600 file (a fresh temporary file, synced, renamed).
@@ -1017,6 +1030,8 @@ pub struct AuthState {
     restored_join: Mutex<Option<JoinSnap>>,
     /// `JoinService`'s revision at the last snapshot (a change writes the snapshot again).
     join_revision: Mutex<Option<vn_auth::JoinRevision>>,
+    /// Earliest instant the next periodic snapshot rewrite may run (CA-rulings wave 8: ~10 MiB/s cap).
+    next_persist_at: Mutex<Option<Instant>>,
 }
 
 impl AuthState {
@@ -1077,7 +1092,7 @@ impl AuthState {
     /// fresh key rings are on disk before any token is sealed with them.
     pub fn persist_now(&self) {
         self.with(|t| t.dirty = true);
-        self.persist_if_dirty();
+        self.persist_inner(true, Instant::now());
     }
 
     /// Checks binds of `/join` sessions with `join` from now on (once; later calls are ignored).
@@ -1162,11 +1177,25 @@ impl AuthState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Writes the snapshot if the table changed (blocking I/O: call from a blocking task).
+    /// Writes the snapshot if the table changed and the rewrite-rate cap allows it (blocking I/O: call from a
+    /// blocking task).
     fn persist_if_dirty(&self) {
+        self.persist_inner(false, Instant::now());
+    }
+
+    fn persist_inner(&self, force: bool, now: Instant) -> bool {
         let Some(path) = self.persist.get() else {
-            return;
+            return false;
         };
+        if !force {
+            let next = self
+                .next_persist_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if next.is_some_and(|at| now < at) {
+                return false;
+            }
+        }
         // `JoinService`'s state rides along whenever it or the table changed (W6code-7).
         let join_rev = self.join().map(|j| j.state_revision());
         let join_changed = {
@@ -1178,22 +1207,29 @@ impl AuthState {
         };
         let snap = self.with(|t| {
             let dirty = t.take_dirty();
-            (dirty || join_changed).then(|| t.snapshot(Instant::now()))
+            (dirty || join_changed).then(|| t.snapshot(now))
         });
         let Some(mut snap) = snap else {
-            return;
+            return false;
         };
         snap.join = self.join().map(|j| JoinSnap::of(&j.export_state()));
         match write_snapshot(path, &snap) {
-            Ok(()) => {
+            Ok(written_bytes) => {
                 *self
                     .join_revision
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = join_rev;
+                *self
+                    .next_persist_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    Some(now + snapshot_cooldown(written_bytes));
+                true
             }
             Err(e) => {
                 tracing::error!(path = %path.display(), error = %e, "auth: session snapshot not written");
                 self.with(|t| t.dirty = true);
+                false
             }
         }
     }
@@ -1227,15 +1263,11 @@ fn broadcast(bus: &Bus, records: &[SessionRecord]) {
     }
 }
 
+/// True for a peer that receives `ReceiptKeySet`: derived from the bus rule (B4) so the two cannot drift
+/// (S2-security wave 8).
 fn receives_keyset(roles: vn_types::RoleSet) -> bool {
-    [
-        Role::Gateway,
-        Role::CellWorker,
-        Role::Services,
-        Role::PluginHost,
-    ]
-    .iter()
-    .any(|r| roles.contains(*r))
+    let to = <vn_bus::msg::ReceiptKeySet as vn_bus::authz::Routed>::RULE.receivers;
+    roles.iter().any(|r| to.contains(r))
 }
 
 /// P6: one pass of the signed receipt key set (bus `ReceiptKeySet`, a monotonic type) over ONE snapshot of the
@@ -2180,5 +2212,50 @@ mod tests {
             state.with_receipts(|ks| ks.announce_at(dead, &key(1), t0 + Duration::from_secs(2))),
             Some(Err(crate::receipts::AnnounceError::Revoked))
         );
+    }
+
+    /// CA-rulings wave 8: auth session-snapshot rewrites are capped at ~10 MiB/s until the M3 delta journal arrives,
+    /// while dirty state is retained and written once the cooldown elapses (and `persist_now` bypasses the cooldown).
+    #[test]
+    fn snapshot_rewrite_rate_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.snap");
+        let state = AuthState::persistent(path.clone(), &[], 1);
+        let t0 = Instant::now();
+        // Seed enough sessions so the snapshot is non-trivial (~100 KiB -> ~10 ms cooldown).
+        let gw = NodeId::new(2);
+        state.with(|t| {
+            for i in 1..=1000u64 {
+                t.bind(DEV, sid(i), gw, t0);
+            }
+        });
+        assert!(state.persist_inner(false, t0), "first write proceeds");
+        let len = usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap();
+        let cool = snapshot_cooldown(len);
+        assert!(
+            cool >= Duration::from_millis(5),
+            "expected cooldown for {len} B, got {cool:?}"
+        );
+
+        // Mark dirty again immediately: blocked by the rate cap, dirty bit kept.
+        state.with(|t| t.dirty = true);
+        assert!(
+            !state.persist_inner(false, t0),
+            "second immediate write must be deferred by the ~10 MiB/s cap"
+        );
+        assert!(
+            state.with(|t| t.dirty),
+            "dirty flag must remain set while deferred"
+        );
+
+        // Once the cooldown elapses, the deferred write proceeds.
+        assert!(
+            state.persist_inner(false, t0 + cool),
+            "write proceeds once cooldown elapses"
+        );
+        assert!(!state.with(|t| t.dirty));
+
+        // Cooldown formula caps at MAX_SNAPSHOT_COOLDOWN even for multi-hundred-MiB sizes.
+        assert_eq!(snapshot_cooldown(200 << 20), MAX_SNAPSHOT_COOLDOWN);
     }
 }
