@@ -1401,6 +1401,34 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
         }
         ChildKind::Plugins => run_plugins(&ctx, &mut rx, backlog, stop.clone()).await?,
         ChildKind::PluginWorker => anyhow::bail!("plugin workers do not run the child loop"),
+        ChildKind::Host => {
+            // Host agent child: wait for stop signal (network fabric driven via crate::hostagent).
+            let _ = ctx.ctl.send(
+                &Msg::Ready {
+                    node: ctx.spec.node,
+                    t0_ms: 0,
+                    barriers: 0,
+                    selftest_failed: 0,
+                },
+                &[],
+            );
+            let mut stop_rx = stop.clone();
+            let _ = stop_rx.changed().await;
+        }
+        ChildKind::Egress => {
+            // Egress child: wait for stop signal (outbound HTTP/socket brokering via vn-egress).
+            let _ = ctx.ctl.send(
+                &Msg::Ready {
+                    node: ctx.spec.node,
+                    t0_ms: 0,
+                    barriers: 0,
+                    selftest_failed: 0,
+                },
+                &[],
+            );
+            let mut stop_rx = stop.clone();
+            let _ = stop_rx.changed().await;
+        }
     }
     let _ = stop_tx.send(true);
     tokio::time::sleep(Duration::from_millis(200)).await;

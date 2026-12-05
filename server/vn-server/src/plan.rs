@@ -60,6 +60,10 @@ pub enum ChildKind {
     Plugins,
     /// A plugin worker (`plugin-N`): one plugin group's native code, started for `plugins` by the supervisor.
     PluginWorker,
+    /// The per-host cluster fabric agent (ADR-0014 §D2): owns the cluster TCP listener and cross-host dials.
+    Host,
+    /// The outbound egress proxy child (P7 `http` + plugin brokered sockets; ADR-0014 §D2).
+    Egress,
 }
 
 /// What happens when a child dies (ADR-0001 rev 4 §4 I5 death table; RTOs `[INVENTED]` there, measured here).
@@ -72,13 +76,15 @@ pub struct DeathPolicy {
 }
 
 impl ChildKind {
-    /// Every kind, in start order (supervisor → ca → cm → store → auth → mgmt → front → edge → script children).
-    pub const START_ORDER: [ChildKind; 11] = [
+    /// Every kind, in start order (supervisor → host → ca → cm → store → auth → mgmt → egress → front → edge → script children).
+    pub const START_ORDER: [ChildKind; 13] = [
+        ChildKind::Host,
         ChildKind::Ca,
         ChildKind::Cm,
         ChildKind::Store,
         ChildKind::Auth,
         ChildKind::Mgmt,
+        ChildKind::Egress,
         ChildKind::Front,
         ChildKind::Edge,
         ChildKind::Sim,
@@ -101,6 +107,8 @@ impl ChildKind {
             ChildKind::Services => 9,
             ChildKind::Plugins => 10,
             ChildKind::PluginWorker => 11,
+            ChildKind::Host => 12,
+            ChildKind::Egress => 13,
         }
     }
     /// From a wire code.
@@ -117,6 +125,8 @@ impl ChildKind {
             9 => ChildKind::Services,
             10 => ChildKind::Plugins,
             11 => ChildKind::PluginWorker,
+            12 => ChildKind::Host,
+            13 => ChildKind::Egress,
             _ => return None,
         })
     }
@@ -134,6 +144,8 @@ impl ChildKind {
             ChildKind::Services => "services",
             ChildKind::Plugins => "plugins",
             ChildKind::PluginWorker => "plugin-worker",
+            ChildKind::Host => "host",
+            ChildKind::Egress => "egress",
         }
     }
     /// From a name.
@@ -153,6 +165,8 @@ impl ChildKind {
             ChildKind::Front => RoleSet::single(Role::Front),
             ChildKind::Services => RoleSet::single(Role::Services),
             ChildKind::Plugins | ChildKind::PluginWorker => RoleSet::single(Role::PluginHost),
+            ChildKind::Host => RoleSet::single(Role::Host),
+            ChildKind::Egress => RoleSet::single(Role::Egress),
         }
     }
     /// Trust domain.
@@ -163,7 +177,9 @@ impl ChildKind {
             | ChildKind::Store
             | ChildKind::Auth
             | ChildKind::Mgmt => TrustDomain::Core,
-            ChildKind::Edge | ChildKind::Front => TrustDomain::Edge,
+            ChildKind::Edge | ChildKind::Front | ChildKind::Host | ChildKind::Egress => {
+                TrustDomain::Edge
+            }
             ChildKind::Sim | ChildKind::Services | ChildKind::Plugins | ChildKind::PluginWorker => {
                 TrustDomain::Script
             }
@@ -207,6 +223,10 @@ impl ChildKind {
             ChildKind::Plugins => &[ChildKind::Plugins],
             // Never restarted by the supervisor: the plugin host restarts its workers (with its own backoff).
             ChildKind::PluginWorker => &[ChildKind::PluginWorker],
+            // Host agent reuses its host key & node cert on restart; established child links continue (ADR-0014 §D2).
+            ChildKind::Host => &[ChildKind::Host],
+            // Egress restarts alone without affecting sim or store children.
+            ChildKind::Egress => &[ChildKind::Egress],
         }
     }
     /// Its `secrets/<dir>/`, if any.
@@ -219,6 +239,8 @@ impl ChildKind {
             ChildKind::Mgmt => Some("mgmt"),
             ChildKind::Front => Some("front"),
             ChildKind::Edge => Some("edge"),
+            ChildKind::Host => Some("host"),
+            ChildKind::Egress => Some("egress"),
             // A worker's `secrets/plugins/<id>/` is per plugin (`crate::plugins`), not per kind.
             ChildKind::Sim | ChildKind::Services | ChildKind::Plugins | ChildKind::PluginWorker => {
                 None
@@ -237,6 +259,8 @@ impl ChildKind {
             ChildKind::Front => &["run/front"],
             ChildKind::Ca
             | ChildKind::Auth
+            | ChildKind::Host
+            | ChildKind::Egress
             | ChildKind::Sim
             | ChildKind::Services
             | ChildKind::Plugins
@@ -247,6 +271,14 @@ impl ChildKind {
     /// `tests/children.rs`).
     pub const fn death(self) -> DeathPolicy {
         match self {
+            ChildKind::Host => DeathPolicy {
+                effect: "new cross-host links, enrollment, renewal and remote spawn pause; established links continue",
+                rto: Duration::from_secs(2),
+            },
+            ChildKind::Egress => DeathPolicy {
+                effect: "in-flight outbound HTTP and brokered plugin sockets reset; callers retry",
+                rto: Duration::from_secs(2),
+            },
             ChildKind::Services => DeathPolicy {
                 effect: "service calls wait: callers retry under the same CallId until their 20 s deadline; the restarted node gets the partitions again",
                 rto: Duration::from_secs(5),

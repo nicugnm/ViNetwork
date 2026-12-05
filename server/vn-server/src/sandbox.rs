@@ -828,7 +828,9 @@ mod linux {
             ChildKind::Ca | ChildKind::Cm | ChildKind::Store | ChildKind::Auth => {
                 vec![u(libc::AF_INET), u(libc::AF_INET6)]
             }
-            ChildKind::Edge => vec![u(libc::AF_INET), u(libc::AF_INET6)],
+            ChildKind::Edge | ChildKind::Host | ChildKind::Egress => {
+                vec![u(libc::AF_INET), u(libc::AF_INET6)]
+            }
             // `front`'s listener is bound before the sandbox; it creates no socket afterwards.
             // The plugin host creates `AF_UNIX` stream *pairs* for its workers only (a separate rule); no `socket()`.
             ChildKind::Front

@@ -103,6 +103,18 @@ pub struct RunArgs {
     /// the abort; `cm` quarantines the session (ADR-0001 I3).
     #[arg(long, value_name = "CHILD@SECS")]
     seed_abort: Option<String>,
+    /// Multi-host mode: comma-separated roles to run on this host (ADR-0014 §D2).
+    #[arg(long, value_delimiter = ',')]
+    roles: Vec<String>,
+    /// Multi-host mode: CA host cluster listener address (`ip:port`) to join.
+    #[arg(long)]
+    join: Option<SocketAddr>,
+    /// Multi-host mode: path to out-of-band join bundle file (never pass the secret on argv; ADR-0014 §D3).
+    #[arg(long)]
+    join_file: Option<PathBuf>,
+    /// Standalone host mode without a supervisor (never for script roles or `ca`; ADR-0014 §D2).
+    #[arg(long)]
+    no_supervisor: bool,
 }
 
 fn init_tracing(filter: Option<&str>) {
@@ -168,6 +180,10 @@ pub fn main() -> ExitCode {
                 duration: None,
                 stats_out: None,
                 seed_abort: None,
+                roles: Vec::new(),
+                join: None,
+                join_file: None,
+                no_supervisor: false,
             };
             let cfg = match resolve(&a) {
                 Ok(c) => c,
@@ -283,6 +299,10 @@ fn resolve(a: &RunArgs) -> Result<RunConfig, RunError> {
         workers: a.workers,
         dev_tokens: a.dev_tokens,
         single_process: a.children.then_some(false),
+        roles: a.roles.clone(),
+        join: a.join,
+        join_file: a.join_file.clone(),
+        no_supervisor: a.no_supervisor,
     };
     config::resolve(&dir, &o).map_err(|e| RunError::Usage(e.to_string()))
 }

@@ -86,6 +86,26 @@ pub enum Command {
     },
     /// Write a backup archive of the running world (`vnbak/1`, ADR-0008 §D6; audited).
     Backup(crate::backend::BackupRequest),
+    /// Issue a host join bundle (`vn cluster enroll`; ADR-0014 §D3; audited).
+    ClusterEnroll(crate::backend::ClusterEnrollRequest),
+    /// List registered cluster hosts (`vn cluster nodes list`).
+    ClusterNodesList,
+    /// Drain a cluster host (`vn cluster nodes drain`; audited).
+    ClusterNodesDrain {
+        /// Target host id.
+        host_id: vn_types::HostId,
+    },
+    /// Permanently revoke a cluster host (`vn cluster nodes revoke`; audited).
+    ClusterNodesRevoke {
+        /// Target host id.
+        host_id: vn_types::HostId,
+    },
+    /// Register an off-site relay (`vn cluster relays add`; audited).
+    ClusterRelaysAdd(crate::backend::ClusterRelayAddRequest),
+    /// Add a Raft voter (`vn cluster voters add`; audited).
+    ClusterVotersAdd(crate::backend::ClusterVoterRequest),
+    /// Remove a Raft voter (`vn cluster voters remove`; audited).
+    ClusterVotersRemove(crate::backend::ClusterVoterRequest),
 }
 
 impl Command {
@@ -100,6 +120,13 @@ impl Command {
             Command::Partitions => "partitions",
             Command::Reload { .. } => "reload",
             Command::Backup(_) => "backup",
+            Command::ClusterEnroll(_) => "cluster.enroll",
+            Command::ClusterNodesList => "cluster.nodes.list",
+            Command::ClusterNodesDrain { .. } => "cluster.nodes.drain",
+            Command::ClusterNodesRevoke { .. } => "cluster.nodes.revoke",
+            Command::ClusterRelaysAdd(_) => "cluster.relays.add",
+            Command::ClusterVotersAdd(_) => "cluster.voters.add",
+            Command::ClusterVotersRemove(_) => "cluster.voters.remove",
         }
     }
 
@@ -107,7 +134,15 @@ impl Command {
     pub const fn is_mutating(&self) -> bool {
         matches!(
             self,
-            Command::Kick { .. } | Command::Reload { .. } | Command::Backup(_)
+            Command::Kick { .. }
+                | Command::Reload { .. }
+                | Command::Backup(_)
+                | Command::ClusterEnroll(_)
+                | Command::ClusterNodesDrain { .. }
+                | Command::ClusterNodesRevoke { .. }
+                | Command::ClusterRelaysAdd(_)
+                | Command::ClusterVotersAdd(_)
+                | Command::ClusterVotersRemove(_)
         )
     }
 }
@@ -283,6 +318,12 @@ struct ReloadArgs {
     resource: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostIdArgs {
+    host_id: String,
+}
+
 fn args<T: for<'de> Deserialize<'de>>(id: u64, v: Value) -> Result<T, ParseError> {
     let v = if v.is_null() {
         Value::Object(serde_json::Map::new())
@@ -372,6 +413,78 @@ pub fn parse_request(line: &str) -> Result<(u64, Command), ParseError> {
             Command::Reload { resource }
         }
         "backup" => Command::Backup(args::<crate::backend::BackupRequest>(id, req.args)?),
+        "cluster.enroll" => {
+            let a: crate::backend::ClusterEnrollRequest = args(id, req.args)?;
+            if a.roles.is_empty() || a.roles.len() > 16 {
+                return Err(perr(
+                    ErrorCode::BadArgs,
+                    id,
+                    "roles must be non-empty (≤16)",
+                ));
+            }
+            if let Some(ttl) = a.ttl_secs
+                && (ttl == 0 || ttl > 900)
+            {
+                return Err(perr(ErrorCode::BadArgs, id, "ttl_secs must be in 1..=900"));
+            }
+            Command::ClusterEnroll(a)
+        }
+        "cluster.nodes.list" => {
+            args::<NoArgs>(id, req.args)?;
+            Command::ClusterNodesList
+        }
+        "cluster.nodes.drain" => {
+            let a: HostIdArgs = args(id, req.args)?;
+            let host_id: vn_types::HostId = a.host_id.parse().map_err(|_| {
+                perr(
+                    ErrorCode::BadArgs,
+                    id,
+                    "invalid host_id (expected 32 hex chars)",
+                )
+            })?;
+            Command::ClusterNodesDrain { host_id }
+        }
+        "cluster.nodes.revoke" => {
+            let a: HostIdArgs = args(id, req.args)?;
+            let host_id: vn_types::HostId = a.host_id.parse().map_err(|_| {
+                perr(
+                    ErrorCode::BadArgs,
+                    id,
+                    "invalid host_id (expected 32 hex chars)",
+                )
+            })?;
+            Command::ClusterNodesRevoke { host_id }
+        }
+        "cluster.relays.add" => {
+            let a: crate::backend::ClusterRelayAddRequest = args(id, req.args)?;
+            if a.endpoint.is_empty() || a.endpoint.len() > 256 {
+                return Err(perr(ErrorCode::BadArgs, id, "invalid relay endpoint"));
+            }
+            if a.fingerprint_sha256.len() != 64
+                || !a.fingerprint_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(perr(
+                    ErrorCode::BadArgs,
+                    id,
+                    "fingerprint_sha256 must be 64 hex characters",
+                ));
+            }
+            Command::ClusterRelaysAdd(a)
+        }
+        "cluster.voters.add" => {
+            let a: crate::backend::ClusterVoterRequest = args(id, req.args)?;
+            if a.group.is_empty() || a.group.len() > 64 || a.node == 0 {
+                return Err(perr(ErrorCode::BadArgs, id, "invalid voter request"));
+            }
+            Command::ClusterVotersAdd(a)
+        }
+        "cluster.voters.remove" => {
+            let a: crate::backend::ClusterVoterRequest = args(id, req.args)?;
+            if a.group.is_empty() || a.group.len() > 64 || a.node == 0 {
+                return Err(perr(ErrorCode::BadArgs, id, "invalid voter request"));
+            }
+            Command::ClusterVotersRemove(a)
+        }
         _ => return Err(perr(ErrorCode::UnknownCommand, id, "unknown command")),
     };
     Ok((id, cmd))

@@ -47,6 +47,7 @@ pub mod front;
 pub mod front_child;
 pub mod hook_lane;
 pub mod hooks;
+pub mod hostagent;
 pub mod idem_lane;
 pub mod lane;
 pub mod plan;

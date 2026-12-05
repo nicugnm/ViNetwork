@@ -252,6 +252,121 @@ pub struct BackupOutcome {
     pub snapshot_unix_ms: u64,
 }
 
+/// Request arguments for `cluster.enroll` (`vn cluster enroll`; ADR-0014 §D3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterEnrollRequest {
+    /// Granted roles (`R_h`, contract spellings).
+    pub roles: Vec<String>,
+    /// Optional hex SHA-256 of the joining host's public key (`--host-key`; mandatory for core grants).
+    #[serde(default)]
+    pub host_key: Option<String>,
+    /// Token TTL in seconds (default 600, max 900).
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Result of `cluster.enroll` (the join bundle is printed once to the operator; never logged).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterEnrollOutcome {
+    /// Out-of-band join bundle string (`vnjoin1_...`).
+    pub join_bundle: String,
+    /// Loggable token id (first 8 bytes hex).
+    pub token_id: String,
+    /// Allocated host agent NodeId.
+    pub agent_node: u32,
+    /// Token expiry (UTC ms).
+    pub expires_ms: u64,
+    /// Granted roles.
+    pub roles: Vec<String>,
+}
+
+/// One host row in `cluster.nodes.list` (`vn cluster nodes list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterHostInfo {
+    /// Hex HostId (32 hex chars).
+    pub host_id: String,
+    /// Failure-domain label.
+    pub failure_domain: String,
+    /// Agent NodeId.
+    pub agent_node: u32,
+    /// Lifecycle state (`active`, `draining`, `revoked`, `decommissioned`).
+    pub state: String,
+    /// Granted role names.
+    pub roles: Vec<String>,
+    /// Count of live child nodes on this host.
+    pub live_children: u32,
+}
+
+/// Result of `cluster.nodes.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterNodesReport {
+    /// World id (16 hex digits).
+    pub world: String,
+    /// Current deployment generation.
+    pub deployment_gen: u64,
+    /// Current membership snapshot version.
+    pub membership_version: u64,
+    /// Registered hosts.
+    pub hosts: Vec<ClusterHostInfo>,
+}
+
+/// Result of `cluster.nodes.drain` or `cluster.nodes.revoke`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterHostOpOutcome {
+    /// Affected HostId (32 hex chars).
+    pub host_id: String,
+    /// New host state.
+    pub state: String,
+    /// NodeIds placed on the deny list by this operation.
+    pub denied_nodes: Vec<u32>,
+}
+
+/// Arguments for `cluster.relays.add` (`vn cluster relays add`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterRelayAddRequest {
+    /// Relay UDP/TCP endpoint (`host:port`).
+    pub endpoint: String,
+    /// Relay bootstrap TLS fingerprint (`sha256` hex).
+    pub fingerprint_sha256: String,
+    /// Optional region tag (e.g. `eu-west`).
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+/// Result of `cluster.relays.add`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterRelayOutcome {
+    /// Assigned relay identifier.
+    pub relay_id: u32,
+    /// Configured endpoint.
+    pub endpoint: String,
+    /// True if newly added.
+    pub added: bool,
+}
+
+/// Arguments for `cluster.voters.add` / `cluster.voters.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterVoterRequest {
+    /// Target Raft group (`cm` or `store:<partition>`).
+    pub group: String,
+    /// Target voter NodeId.
+    pub node: u32,
+}
+
+/// Result of `cluster.voters.add` / `cluster.voters.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterVoterOutcome {
+    /// Target Raft group.
+    pub group: String,
+    /// Affected NodeId.
+    pub node: u32,
+    /// Current voter NodeIds of the group.
+    pub voters: Vec<u32>,
+}
+
 /// The integrator's view of the world.
 pub trait MgmtBackend: Send + Sync {
     /// `status`.
@@ -280,6 +395,52 @@ pub trait MgmtBackend: Send + Sync {
     /// `backup` (the caller audits it): a signed `vnbak/1` archive of the running world under
     /// `<world>/data/backups/`. Backends without a store answer `Unsupported`.
     fn backup(&self, _req: BackupRequest) -> BoxFuture<'_, Result<BackupOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `cluster.enroll` (audited): mint a single-use MAC-bound host join bundle.
+    fn cluster_enroll(
+        &self,
+        _req: ClusterEnrollRequest,
+    ) -> BoxFuture<'_, Result<ClusterEnrollOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `cluster.nodes.list`: list registered hosts and their live child counts.
+    fn cluster_nodes_list(&self) -> BoxFuture<'_, Result<ClusterNodesReport, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `cluster.nodes.drain` (audited): begin draining a host.
+    fn cluster_nodes_drain(
+        &self,
+        _host_id: vn_types::HostId,
+    ) -> BoxFuture<'_, Result<ClusterHostOpOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `cluster.nodes.revoke` (audited): permanently revoke a host and deny-list all its NodeIds.
+    fn cluster_nodes_revoke(
+        &self,
+        _host_id: vn_types::HostId,
+    ) -> BoxFuture<'_, Result<ClusterHostOpOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `cluster.relays.add` (audited): register an off-site relay fingerprint and endpoint.
+    fn cluster_relays_add(
+        &self,
+        _req: ClusterRelayAddRequest,
+    ) -> BoxFuture<'_, Result<ClusterRelayOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `cluster.voters.add` (audited): add a Raft voter to a store partition or cell-manager group.
+    fn cluster_voters_add(
+        &self,
+        _req: ClusterVoterRequest,
+    ) -> BoxFuture<'_, Result<ClusterVoterOutcome, BackendError>> {
+        Box::pin(async { Err(BackendError::Unsupported) })
+    }
+    /// `cluster.voters.remove` (audited): remove a Raft voter from a store partition or cell-manager group.
+    fn cluster_voters_remove(
+        &self,
+        _req: ClusterVoterRequest,
+    ) -> BoxFuture<'_, Result<ClusterVoterOutcome, BackendError>> {
         Box::pin(async { Err(BackendError::Unsupported) })
     }
 }

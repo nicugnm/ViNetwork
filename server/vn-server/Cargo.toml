@@ -58,6 +58,8 @@ serde_json = { workspace = true }
 rand = { workspace = true }
 ed25519-dalek = { workspace = true }
 zeroize = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 # The self-test's scratch world (mkdtemp, T4secu-12); crash rings where memfd is unavailable.
 tempfile = { workspace = true }

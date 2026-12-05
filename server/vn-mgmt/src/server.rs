@@ -544,6 +544,149 @@ async fn dispatch(shared: &Shared, peer: &PeerCredentials, id: u64, cmd: Command
                 .await
                 .map_or_else(|r| r, |v| to_value(id, v))
         }
+        Command::ClusterEnroll(req) => {
+            let detail = format!(
+                "roles={} host_key_pinned={}",
+                req.roles.join(","),
+                req.host_key.is_some()
+            );
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.cluster_enroll",
+                action: "cluster_enroll",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; cluster.enroll refused");
+                return Response::err(
+                    id,
+                    ErrorCode::Internal,
+                    "audit unavailable; cluster.enroll refused",
+                );
+            }
+            timed(shared, id, b.cluster_enroll(req))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
+        Command::ClusterNodesList => timed(shared, id, b.cluster_nodes_list())
+            .await
+            .map_or_else(|r| r, |v| to_value(id, v)),
+        Command::ClusterNodesDrain { host_id } => {
+            let detail = format!("host_id={host_id}");
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.cluster_drain",
+                action: "cluster_drain",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; cluster.nodes.drain refused");
+                return Response::err(
+                    id,
+                    ErrorCode::Internal,
+                    "audit unavailable; cluster.nodes.drain refused",
+                );
+            }
+            timed(shared, id, b.cluster_nodes_drain(host_id))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
+        Command::ClusterNodesRevoke { host_id } => {
+            let detail = format!("host_id={host_id}");
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.cluster_revoke",
+                action: "cluster_revoke",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; cluster.nodes.revoke refused");
+                return Response::err(
+                    id,
+                    ErrorCode::Internal,
+                    "audit unavailable; cluster.nodes.revoke refused",
+                );
+            }
+            timed(shared, id, b.cluster_nodes_revoke(host_id))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
+        Command::ClusterRelaysAdd(req) => {
+            let detail = format!(
+                "endpoint={} region={}",
+                req.endpoint,
+                req.region.as_deref().unwrap_or("")
+            );
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.cluster_relay_add",
+                action: "cluster_relay_add",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; cluster.relays.add refused");
+                return Response::err(
+                    id,
+                    ErrorCode::Internal,
+                    "audit unavailable; cluster.relays.add refused",
+                );
+            }
+            timed(shared, id, b.cluster_relays_add(req))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
+        Command::ClusterVotersAdd(req) => {
+            let detail = format!("group={} node={}", req.group, req.node);
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.cluster_voter_add",
+                action: "cluster_voter_add",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; cluster.voters.add refused");
+                return Response::err(
+                    id,
+                    ErrorCode::Internal,
+                    "audit unavailable; cluster.voters.add refused",
+                );
+            }
+            timed(shared, id, b.cluster_voters_add(req))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
+        Command::ClusterVotersRemove(req) => {
+            let detail = format!("group={} node={}", req.group, req.node);
+            let entry = AuditEntry {
+                at: now_ms(),
+                r#type: "mgmt.cluster_voter_remove",
+                action: "cluster_voter_remove",
+                uid: peer.uid,
+                pid: peer.pid,
+                detail: &detail,
+            };
+            if let Err(e) = shared.audit(entry) {
+                tracing::error!(error = %e, "audit append failed; cluster.voters.remove refused");
+                return Response::err(
+                    id,
+                    ErrorCode::Internal,
+                    "audit unavailable; cluster.voters.remove refused",
+                );
+            }
+            timed(shared, id, b.cluster_voters_remove(req))
+                .await
+                .map_or_else(|r| r, |v| to_value(id, v))
+        }
     }
 }
 

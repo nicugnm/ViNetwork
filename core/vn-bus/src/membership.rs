@@ -488,7 +488,7 @@ struct MembershipInner {
     deployment_gen: u64,
     hosts: HashMap<HostId, MemberHost>,
     nodes: HashMap<NodeId, MemberNode>,
-    ip_to_host: HashMap<IpAddr, HostId>,
+    ip_to_hosts: HashMap<IpAddr, HashSet<HostId>>,
 }
 
 /// Thread-safe verified cluster membership directory (ADR-0014 §D4, §D5).
@@ -535,11 +535,11 @@ impl MembershipView {
             });
         }
         let mut hosts = HashMap::with_capacity(snap.hosts.len());
-        let mut ip_to_host = HashMap::new();
+        let mut ip_to_hosts: HashMap<IpAddr, HashSet<HostId>> = HashMap::new();
         for h in snap.hosts.into_vec() {
             if matches!(h.state, HostState::Active | HostState::Draining) {
                 for a in h.addresses.iter() {
-                    ip_to_host.insert(a.0.ip(), h.host_id);
+                    ip_to_hosts.entry(a.0.ip()).or_default().insert(h.host_id);
                 }
             }
             hosts.insert(h.host_id, h);
@@ -554,7 +554,7 @@ impl MembershipView {
         g.deployment_gen = snap.deployment_gen;
         g.hosts = hosts;
         g.nodes = nodes;
-        g.ip_to_host = ip_to_host;
+        g.ip_to_hosts = ip_to_hosts;
         Ok(snap.version)
     }
 
@@ -574,19 +574,24 @@ impl MembershipView {
             .deployment_gen
     }
 
-    /// The active/draining host owning `ip`, if any (ADR-0014 §D4 accept-path filter (a)).
+    /// One active/draining host owning `ip`, if any (ADR-0014 §D4 accept-path filter (a)).
     pub fn host_for_ip(&self, ip: IpAddr) -> Option<HostId> {
         self.inner
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .ip_to_host
+            .ip_to_hosts
             .get(&ip)
-            .copied()
+            .and_then(|set| set.iter().next().copied())
     }
 
     /// True if `ip` belongs to an active or draining member host.
     pub fn is_member_ip(&self, ip: IpAddr) -> bool {
-        self.host_for_ip(ip).is_some()
+        self.inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ip_to_hosts
+            .get(&ip)
+            .is_some_and(|set| !set.is_empty())
     }
 
     /// Looks up a node's verified record.
@@ -634,12 +639,12 @@ impl MembershipView {
             .collect()
     }
 
-    /// Checks accept-path filter (c) of ADR-0014 §D4: `dialler` belongs to the member host at `src_ip`.
+    /// Checks accept-path filter (c) of ADR-0014 §D4: `dialler` belongs to a member host at `src_ip`.
     pub fn dialler_matches_ip(&self, dialler: NodeId, src_ip: IpAddr) -> Option<RoleSet> {
         let g = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-        let host = *g.ip_to_host.get(&src_ip)?;
+        let hosts = g.ip_to_hosts.get(&src_ip)?;
         let node = g.nodes.get(&dialler)?;
-        (node.host_id == host).then_some(node.roles)
+        hosts.contains(&node.host_id).then_some(node.roles)
     }
 }
 

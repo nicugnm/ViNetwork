@@ -39,6 +39,7 @@ pub use vn_storage as storage;
 
 pub mod bus;
 pub mod clocks;
+pub mod cluster;
 pub mod cold_start;
 pub mod fence;
 pub mod manager;
@@ -50,6 +51,10 @@ pub mod state;
 pub mod surrender;
 
 pub use bus::{Assignments, CmBus, CmBusConfig, CmLeaseView};
+pub use cluster::{
+    ClusterError, ClusterNodeRecord, HostRecord, HostRegistry, MAX_CHILDREN_PER_HOST,
+    SILENT_HOST_THRESHOLD,
+};
 pub use manager::{
     CellManager, CellManagerOptions, CmConfig, CmError, CmImage, CmRestoreReport, HeartbeatAck,
 };

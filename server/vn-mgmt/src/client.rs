@@ -13,6 +13,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::backend::{
+    ClusterEnrollOutcome, ClusterEnrollRequest, ClusterHostOpOutcome, ClusterNodesReport,
+    ClusterRelayAddRequest, ClusterRelayOutcome, ClusterVoterOutcome, ClusterVoterRequest,
     KickOutcome, LeaseReport, PartitionReport, SessionInfo, StatusReport, TopReport,
 };
 use crate::proto::{MAX_RESPONSE_LINE, Response, WireError, request_line};
@@ -125,5 +127,65 @@ impl MgmtClient {
     /// `vn admin partitions`.
     pub fn partitions(&mut self) -> Result<PartitionReport, ClientError> {
         self.typed("partitions", Value::Null)
+    }
+    /// `vn cluster enroll`.
+    pub fn cluster_enroll(
+        &mut self,
+        req: &ClusterEnrollRequest,
+    ) -> Result<ClusterEnrollOutcome, ClientError> {
+        let v = serde_json::to_value(req)
+            .map_err(|e| ClientError::Protocol(format!("encode enroll args: {e}")))?;
+        self.typed("cluster.enroll", v)
+    }
+    /// `vn cluster nodes list`.
+    pub fn cluster_nodes_list(&mut self) -> Result<ClusterNodesReport, ClientError> {
+        self.typed("cluster.nodes.list", Value::Null)
+    }
+    /// `vn cluster nodes drain`.
+    pub fn cluster_nodes_drain(
+        &mut self,
+        host_id: vn_types::HostId,
+    ) -> Result<ClusterHostOpOutcome, ClientError> {
+        self.typed(
+            "cluster.nodes.drain",
+            json!({ "host_id": host_id.to_string() }),
+        )
+    }
+    /// `vn cluster nodes revoke`.
+    pub fn cluster_nodes_revoke(
+        &mut self,
+        host_id: vn_types::HostId,
+    ) -> Result<ClusterHostOpOutcome, ClientError> {
+        self.typed(
+            "cluster.nodes.revoke",
+            json!({ "host_id": host_id.to_string() }),
+        )
+    }
+    /// `vn cluster relays add`.
+    pub fn cluster_relays_add(
+        &mut self,
+        req: &ClusterRelayAddRequest,
+    ) -> Result<ClusterRelayOutcome, ClientError> {
+        let v = serde_json::to_value(req)
+            .map_err(|e| ClientError::Protocol(format!("encode relay args: {e}")))?;
+        self.typed("cluster.relays.add", v)
+    }
+    /// `vn cluster voters add`.
+    pub fn cluster_voters_add(
+        &mut self,
+        req: &ClusterVoterRequest,
+    ) -> Result<ClusterVoterOutcome, ClientError> {
+        let v = serde_json::to_value(req)
+            .map_err(|e| ClientError::Protocol(format!("encode voter args: {e}")))?;
+        self.typed("cluster.voters.add", v)
+    }
+    /// `vn cluster voters remove`.
+    pub fn cluster_voters_remove(
+        &mut self,
+        req: &ClusterVoterRequest,
+    ) -> Result<ClusterVoterOutcome, ClientError> {
+        let v = serde_json::to_value(req)
+            .map_err(|e| ClientError::Protocol(format!("encode voter args: {e}")))?;
+        self.typed("cluster.voters.remove", v)
     }
 }

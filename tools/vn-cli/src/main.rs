@@ -21,6 +21,7 @@
 mod admin;
 mod backup;
 mod bundle;
+mod cluster;
 mod codec;
 mod deploy;
 mod dev;
@@ -343,16 +344,38 @@ enum ProfileArg {
 
 #[derive(Debug, Subcommand)]
 enum ClusterCmd {
-    /// Issue a single-use enrollment token (TODO(M3)).
+    /// Issue a single-use MAC-bound host join bundle (ADR-0014 §D3).
     Enroll {
-        /// Roles the node may run.
+        /// Roles the host may run (comma-separated, e.g. cell-worker,gateway).
         #[arg(long, value_delimiter = ',')]
         roles: Vec<String>,
-        /// Trust domain: core, edge or script.
+        /// Optional trust domain hint (validated if supplied; host grants may span domains per ADR-0014 §D2).
         #[arg(long)]
         domain: Option<String>,
+        /// Pinned host Ed25519 public-key SHA-256 hex (mandatory when --roles includes a core role).
+        #[arg(long)]
+        host_key: Option<String>,
+        /// Token TTL in seconds (default 600, max 900).
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// Write the join bundle to a new 0600 file instead of stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Consensus voters (TODO(M3)).
+    /// Inspect, drain or revoke cluster hosts.
+    Nodes {
+        #[command(subcommand)]
+        cmd: ClusterNodesCmd,
+    },
+    /// Manage off-site relays.
+    Relays {
+        #[command(subcommand)]
+        cmd: ClusterRelaysCmd,
+    },
+    /// Manage Raft consensus voters (cell-manager or store partitions).
     Voters {
         #[command(subcommand)]
         cmd: VotersCmd,
@@ -360,16 +383,72 @@ enum ClusterCmd {
 }
 
 #[derive(Debug, Subcommand)]
-enum VotersCmd {
-    /// Add a voter.
-    Add {
-        /// Node.
-        node: String,
+enum ClusterNodesCmd {
+    /// List registered hosts and live children.
+    List {
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Remove a voter.
-    Remove {
-        /// Node.
+    /// Drain a host before maintenance or decommission.
+    Drain {
+        /// HostId (32 hex characters).
+        host_id: String,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently revoke a host and deny-list all of its NodeIds.
+    Revoke {
+        /// HostId (32 hex characters).
+        host_id: String,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ClusterRelaysCmd {
+    /// Register an off-site relay by endpoint and bootstrap TLS fingerprint.
+    Add {
+        /// Relay endpoint (host:port).
+        endpoint: String,
+        /// Relay bootstrap certificate SHA-256 fingerprint (64 hex chars).
+        #[arg(long)]
+        fingerprint: String,
+        /// Optional region tag (e.g. eu-west).
+        #[arg(long)]
+        region: Option<String>,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum VotersCmd {
+    /// Add a voter to a Raft group.
+    Add {
+        /// NodeId.
         node: String,
+        /// Raft group (`cm` or `store:<partition>`, default `cm`).
+        #[arg(long, default_value = "cm")]
+        group: String,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a voter from a Raft group.
+    Remove {
+        /// NodeId.
+        node: String,
+        /// Raft group (`cm` or `store:<partition>`, default `cm`).
+        #[arg(long, default_value = "cm")]
+        group: String,
+        /// Emit JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1165,12 +1244,7 @@ fn dispatch(cli: &Cli) -> Result<(), Failure> {
         Cmd::World {
             cmd: WorldCmd::Init(w),
         } => cmd_world_init(cli.data_dir.as_ref(), w),
-        Cmd::Cluster {
-            cmd: ClusterCmd::Enroll { .. },
-        } => Err(todo("cluster enroll")),
-        Cmd::Cluster {
-            cmd: ClusterCmd::Voters { .. },
-        } => Err(todo("cluster voters")),
+        Cmd::Cluster { cmd } => cmd_cluster(cli.data_dir.as_deref(), cmd),
         Cmd::Backup(a) => cmd_backup(cli.data_dir.as_ref(), a),
         Cmd::Restore(a) => cmd_restore(cli.data_dir.as_ref(), a),
         Cmd::Plugin {
@@ -1192,6 +1266,77 @@ fn dispatch(cli: &Cli) -> Result<(), Failure> {
             })
         }
         Cmd::Admin(a) => cmd_admin(cli.data_dir.as_ref(), a),
+    }
+}
+
+fn cmd_cluster(data_dir: Option<&std::path::Path>, cmd: &ClusterCmd) -> Result<(), Failure> {
+    #[cfg(not(unix))]
+    {
+        let _ = (data_dir, cmd);
+        return Err(Failure::Error(
+            "vn cluster requires a Unix management socket".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let mode = |json: bool| {
+            if json {
+                cluster::OutputMode::Json
+            } else {
+                cluster::OutputMode::Text
+            }
+        };
+        let rendered = match cmd {
+            ClusterCmd::Enroll {
+                roles,
+                domain: _,
+                host_key,
+                ttl_secs,
+                out,
+                json,
+            } => cluster::enroll(
+                data_dir,
+                roles.clone(),
+                host_key.clone(),
+                *ttl_secs,
+                out.as_deref(),
+                mode(*json),
+            ),
+            ClusterCmd::Nodes { cmd } => match cmd {
+                ClusterNodesCmd::List { json } => cluster::nodes_list(data_dir, mode(*json)),
+                ClusterNodesCmd::Drain { host_id, json } => {
+                    cluster::nodes_drain(data_dir, host_id, mode(*json))
+                }
+                ClusterNodesCmd::Revoke { host_id, json } => {
+                    cluster::nodes_revoke(data_dir, host_id, mode(*json))
+                }
+            },
+            ClusterCmd::Relays { cmd } => match cmd {
+                ClusterRelaysCmd::Add {
+                    endpoint,
+                    fingerprint,
+                    region,
+                    json,
+                } => cluster::relays_add(
+                    data_dir,
+                    endpoint.clone(),
+                    fingerprint.clone(),
+                    region.clone(),
+                    mode(*json),
+                ),
+            },
+            ClusterCmd::Voters { cmd } => match cmd {
+                VotersCmd::Add { node, group, json } => {
+                    cluster::voters(data_dir, true, group.clone(), node, mode(*json))
+                }
+                VotersCmd::Remove { node, group, json } => {
+                    cluster::voters(data_dir, false, group.clone(), node, mode(*json))
+                }
+            },
+        }
+        .map_err(Failure::Error)?;
+        outln!("{rendered}");
+        Ok(())
     }
 }
 
@@ -1302,8 +1447,6 @@ mod tests {
     fn placeholders_say_todo_with_a_milestone() {
         for args in [
             &["deploy"][..],
-            &["cluster", "enroll"],
-            &["cluster", "voters", "add", "x"],
             &["plugin", "fuzz"],
             &["admin", "kv", "purge", "r"],
             &["admin", "resources", "list"],
@@ -1316,6 +1459,15 @@ mod tests {
                 _ => panic!("vn {args:?} must be a TODO"),
             }
         }
+        // Implemented cluster commands are no longer TODOs.
+        assert!(matches!(
+            dispatch(&parse(&["cluster", "enroll"])),
+            Err(Failure::Error(_))
+        ));
+        assert!(matches!(
+            dispatch(&parse(&["cluster", "voters", "add", "x"])),
+            Err(Failure::Error(_))
+        ));
         assert!(matches!(
             dispatch(&parse(&["admin", "frobnicate"])),
             Err(Failure::Error(_))

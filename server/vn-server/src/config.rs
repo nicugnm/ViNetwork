@@ -100,6 +100,27 @@ pub struct WorldFile {
     /// `[connection]`: the configured connection hook (contracts J3 "Configured", R0-5; `crate::hooks`).
     #[serde(default)]
     pub connection: crate::hooks::ConnectionSection,
+    /// `[node]`: multi-host node configuration (ADR-0014 §D1–§D4).
+    #[serde(default)]
+    pub node: NodeSection,
+}
+
+/// `[node]` multi-host fabric settings (ADR-0014 §D1–§D4).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NodeSection {
+    /// Cluster bus TCP listener bind address (when set, starts `ChildKind::Host`).
+    pub bind: Option<String>,
+    /// Advertised `ip:port` cluster bus address (defaults to `bind` when omitted).
+    pub advertise: Option<String>,
+    /// Failure-domain label (rack / AZ / host; defaults to hex `HostId`).
+    pub failure_domain: String,
+    /// Resources pinned to dedicated `services` children on this host (ADR-0014 §D6 R2).
+    pub dedicated: Vec<String>,
+    /// Native plugin ids enabled on this host.
+    pub plugins: Vec<String>,
+    /// Optional explicit role subset when running a multi-host node.
+    pub roles: Vec<String>,
 }
 
 /// `[world]`.
@@ -214,6 +235,18 @@ pub struct RunConfig {
     pub front_bind: Option<SocketAddr>,
     /// `[identity]` (default: device-key on).
     pub identity: vn_auth::IdentitySection,
+    /// `[node]`: multi-host node configuration (cluster listener, failure domain, dedicated resources).
+    pub node: NodeSection,
+    /// Resolved `[node] bind` cluster TCP listener address, if configured.
+    pub cluster_bind: Option<SocketAddr>,
+    /// Join target address passed via `--join`, if joining an existing distributed world.
+    pub join_addr: Option<SocketAddr>,
+    /// Path to out-of-band join bundle passed via `--join-file`.
+    pub join_file: Option<PathBuf>,
+    /// Explicit role filter passed via `--roles`.
+    pub node_roles: Vec<String>,
+    /// `--no-supervisor` mode for edge/core-only standalone hosts (ADR-0014 §D2; never script or `ca`).
+    pub no_supervisor: bool,
 }
 
 impl RunConfig {
@@ -315,6 +348,14 @@ pub struct Overrides {
     pub dev_tokens: bool,
     /// `--single-process` / `--children` choice for dev (`None` = profile default).
     pub single_process: Option<bool>,
+    /// `--roles` comma-separated role subset for a distributed host.
+    pub roles: Vec<String>,
+    /// `--join` CA host cluster address.
+    pub join: Option<SocketAddr>,
+    /// `--join-file` path to out-of-band join bundle (never argv secret).
+    pub join_file: Option<PathBuf>,
+    /// `--no-supervisor` standalone host mode (never for script roles or `ca`).
+    pub no_supervisor: bool,
 }
 
 /// True for an address `--lan` may bind in one process: loopback, IPv4 private (RFC 1918) or link-local, IPv6
@@ -502,6 +543,31 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
         }
         tracing::warn!(edge = %edge_bind, front = ?front_bind, "--lan in one process: no sandbox barrier and no self-test protect this world; keep it on a trusted LAN");
     }
+    let node = file.as_ref().map(|f| f.node.clone()).unwrap_or_default();
+    let cluster_bind = match node.bind.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(b) => Some(
+            b.parse::<SocketAddr>()
+                .map_err(|e| ConfigError::Invalid(format!("node.bind {b:?}: {e}")))?,
+        ),
+    };
+    let node_roles = if !o.roles.is_empty() {
+        o.roles.clone()
+    } else {
+        node.roles.clone()
+    };
+    if o.no_supervisor {
+        for r in &node_roles {
+            if matches!(
+                r.as_str(),
+                "cell-worker" | "services" | "plugin-host" | "ca"
+            ) {
+                return Err(ConfigError::Invalid(format!(
+                    "--no-supervisor is forbidden for role `{r}` (ADR-0014 §D2)"
+                )));
+            }
+        }
+    }
     Ok(RunConfig {
         world_dir: world_dir.to_path_buf(),
         world,
@@ -518,6 +584,12 @@ pub fn resolve(world_dir: &Path, o: &Overrides) -> Result<RunConfig, ConfigError
         plugins,
         front_bind,
         identity,
+        node,
+        cluster_bind,
+        join_addr: o.join,
+        join_file: o.join_file.clone(),
+        node_roles,
+        no_supervisor: o.no_supervisor,
     })
 }
 
