@@ -360,15 +360,18 @@ impl CellManager {
             live_fenced: Mutex::new(BTreeMap::new()),
             engines,
         };
-        if bootstrap_single && cm.sm.read(ConsensusState::world).is_none() {
-            let t0 = cm.clock.wall();
-            cm.propose(CmCommand::InitWorld {
-                world: options.world,
-                t0,
-                service_partitions: options.service_partitions,
-            })
-            .await?;
-            cm.timeline.rebase(cm.clock.now(), Duration::ZERO);
+        if bootstrap_single {
+            if cm.sm.read(ConsensusState::world).is_none() {
+                let t0 = cm.clock.wall();
+                cm.propose(CmCommand::InitWorld {
+                    world: options.world,
+                    t0,
+                    service_partitions: options.service_partitions,
+                })
+                .await?;
+                cm.timeline.rebase(cm.clock.now(), Duration::ZERO);
+            }
+            cm.maintain_clock_mark().await?;
         }
         Ok(cm)
     }

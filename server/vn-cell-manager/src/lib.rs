@@ -37,11 +37,13 @@
 // The shared storage layer (ADR-0008 §D1 hand-off 1: `core/vn-storage`, no Cargo edge between the two roles, B2).
 pub use vn_storage as storage;
 
+pub mod autosplit;
 pub mod bus;
 pub mod clocks;
 pub mod cluster;
 pub mod cold_start;
 pub mod fence;
+pub mod layers;
 pub mod manager;
 pub mod partition_map;
 pub mod resolve;
@@ -50,10 +52,15 @@ pub mod session;
 pub mod state;
 pub mod surrender;
 
+pub use autosplit::{AutoSplitController, CellLoadSample, CellTopologyAction, SplitMergePolicy};
 pub use bus::{Assignments, CmBus, CmBusConfig, CmLeaseView};
 pub use cluster::{
     ClusterError, ClusterNodeRecord, HostRecord, HostRegistry, MAX_CHILDREN_PER_HOST,
     SILENT_HOST_THRESHOLD,
+};
+pub use layers::{
+    LayerLock, LayerManager, LayerState, LayerTransition, LayeringPolicy, MomentClass,
+    PlacementDecision, PlacementReason, PlacementRequest,
 };
 pub use manager::{
     CellManager, CellManagerOptions, CmConfig, CmError, CmImage, CmRestoreReport, HeartbeatAck,
