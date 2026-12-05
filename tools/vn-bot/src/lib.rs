@@ -26,6 +26,7 @@
 )]
 #![warn(missing_docs)]
 
+pub mod cluster_stress;
 pub mod fleet;
 pub mod gwsim;
 pub mod metrics;

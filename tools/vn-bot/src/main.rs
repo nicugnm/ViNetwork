@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use vn_bot::cluster_stress::{ClusterStressConfig, run_cluster_stress};
 use vn_bot::fleet::FleetConfig;
 use vn_bot::parse_duration_s;
 use vn_bot::refserver::RefServerConfig;
@@ -76,6 +77,8 @@ enum Cmd {
     ServeEcho(ServeArgs),
     /// Run the dev-server double (vn-net server endpoint, test fixture) over UDP for `--transport vn-net`.
     ServeDev(ServeDevArgs),
+    /// Run a 10k–45k player live cluster stress harness across layering, Cell split/merge, node failover, voice V6, audit & server list.
+    ClusterStress(ClusterStressArgs),
     /// List the scenarios.
     Scenarios,
     /// Validate a mock-world map file (contracts R1, G4, G7, V9, R3).
@@ -197,6 +200,28 @@ struct ServeArgs {
     /// Acks only.
     #[arg(long)]
     no_downstream: bool,
+}
+
+#[derive(Debug, Args)]
+struct ClusterStressArgs {
+    /// Target peak concurrent online players (100..=50000; e.g. 10000..45000).
+    #[arg(short = 'p', long, default_value_t = 25_000)]
+    players: usize,
+    /// Duration (e.g. 60s, 1m).
+    #[arg(short, long, default_value = "60s", value_parser = parse_duration_s)]
+    duration: f64,
+    /// Simulated worker nodes (sim-0..sim-(nodes-1)).
+    #[arg(long, default_value_t = 8)]
+    nodes: u32,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Disable real-time 1 Hz pacing (run as fast as CPU allows).
+    #[arg(long)]
+    no_realtime: bool,
+    /// Emit final JSON summary instead of the 1 Hz live table.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -630,12 +655,41 @@ fn cmd_validate(path: Option<&PathBuf>) -> Result<(), (u8, String)> {
     }
 }
 
+fn cmd_cluster_stress(a: &ClusterStressArgs) -> Result<(), (u8, String)> {
+    if a.players < 100 || a.players > 50_000 {
+        return Err((
+            2,
+            format!("--players must be in 100..=50000, got {}", a.players),
+        ));
+    }
+    let duration_s = (a.duration.round() as u64).max(1);
+    let report = run_cluster_stress(&ClusterStressConfig {
+        players: a.players,
+        duration_s,
+        nodes: a.nodes.max(2),
+        seed: a.seed,
+        realtime: !a.no_realtime,
+        quiet: a.json,
+    });
+    if a.json {
+        let s = serde_json::to_string_pretty(&report)
+            .map_err(|e| (1u8, format!("json encode failed: {e}")))?;
+        outln!("{s}");
+    }
+    if report.all_invariants_passed {
+        Ok(())
+    } else {
+        Err((1, "cluster stress invariant failure".to_owned()))
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let res = match &cli.cmd {
         Cmd::Run(a) => cmd_run(a),
         Cmd::ServeEcho(a) => cmd_serve(a),
         Cmd::ServeDev(a) => cmd_serve_dev(a),
+        Cmd::ClusterStress(a) => cmd_cluster_stress(a),
         Cmd::Scenarios => {
             for s in Scenario::ALL {
                 outln!("{:<6} {}", s.name(), s.description());

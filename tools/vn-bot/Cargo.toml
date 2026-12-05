@@ -36,6 +36,11 @@ socket2 = { workspace = true }
 # its stand-in cell manager signs the AuthorityRecords answering the gateway's authority fetches (ed25519-dalek,
 # BSD-3-Clause, already a workspace dependency).
 vn-gateway = { workspace = true }
+vn-bus = { workspace = true }
+vn-cell-manager = { workspace = true }
+vn-voice = { workspace = true }
+vn-mgmt = { workspace = true }
+vn-list = { workspace = true }
 ed25519-dalek = { workspace = true }
 
 [dev-dependencies]

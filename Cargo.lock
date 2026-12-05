@@ -2320,12 +2320,17 @@ dependencies = [
  "serde_json",
  "socket2",
  "thiserror",
+ "vn-bus",
+ "vn-cell-manager",
  "vn-client-core",
  "vn-gateway",
+ "vn-list",
+ "vn-mgmt",
  "vn-mockworld",
  "vn-net",
  "vn-proto",
  "vn-types",
+ "vn-voice",
 ]
 
 [[package]]
