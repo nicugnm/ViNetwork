@@ -2620,9 +2620,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "vn-launcher"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "vn-list",
+ "vn-types",
+]
+
+[[package]]
+name = "vn-list"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "thiserror",
+ "vn-types",
+]
+
+[[package]]
 name = "vn-mgmt"
 version = "0.0.0"
 dependencies = [
+ "base64",
+ "bytes",
+ "ed25519-dalek",
+ "hkdf",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "proptest",
  "rustix",
  "serde",
@@ -2989,6 +3020,16 @@ dependencies = [
  "proptest",
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "vn-voice"
+version = "0.0.0"
+dependencies = [
+ "hmac",
+ "sha2 0.11.3",
+ "thiserror",
+ "vn-types",
 ]
 
 [[package]]

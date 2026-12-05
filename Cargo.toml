@@ -27,6 +27,7 @@ members = [
     "server/vn-egress",
     "server/vn-assets",
     "server/vn-front",
+    "server/vn-voice",
     # server: script roles
     "server/vn-cell-worker",
     "server/vn-services",
@@ -38,8 +39,9 @@ members = [
     "server/vn-store",
     "server/vn-kv",
     "server/vn-mgmt",
-    # server: the single binary
+    # server: the single binary and directory
     "server/vn-server",
+    "server/vn-list",
     # client
     "client/core/vn-client-core",
     "client/host/vn-mock-client",
@@ -61,6 +63,7 @@ members = [
     "tools/vn-cli",
     "tools/vn-bot",
     "tools/vn-idl",
+    "tools/vn-launcher",
     "tools/vn-tsc/runner",
     # tests (qa-engineer): M1 exit criteria, integration, chaos, soak
     "tests/vn-it",
@@ -119,6 +122,8 @@ vn-kv = { path = "server/vn-kv" }
 vn-egress = { path = "server/vn-egress" }
 vn-assets = { path = "server/vn-assets" }
 vn-front = { path = "server/vn-front" }
+vn-voice = { path = "server/vn-voice" }
+vn-list = { path = "server/vn-list" }
 vn-mgmt = { path = "server/vn-mgmt" }
 vn-client-core = { path = "client/core/vn-client-core" }
 vn-adapter-mock = { path = "client/adapters/vn-adapter-mock" }
