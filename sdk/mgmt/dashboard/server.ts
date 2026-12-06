@@ -262,21 +262,40 @@ export function diffLeases(
     if (!nextById.has(old.cell)) removed.push(old);
   }
 
-  // Detect real OpenRaft Cell splits: a removed parent whose bounds contain >= 2 newly created child cells.
+  // Detect real OpenRaft Cell splits: both immediate (parent removed in same poll) and zero-loss make-before-break
+  // (2+ newly added strictly smaller higher-id child cells inside a parent that is still draining its lease).
+  // Sort candidate parents smallest-area-first so cascading splits match their immediate parent before grandparents.
   const splitAccounted = new Set<number>();
   const removedAccounted = new Set<number>();
-  for (const parent of removed) {
-    if (!parent.bounds_m) continue;
-    const [px0, py0, px1, py1] = parent.bounds_m;
+  const removedIds = new Set<number>(removed.map((r) => r.cell));
+  const candidateParents = [...prev.values()]
+    .filter((p) => p.bounds_m != null)
+    .sort((a, b) => {
+      const [ax0, ay0, ax1, ay1] = a.bounds_m!;
+      const [bx0, by0, bx1, by1] = b.bounds_m!;
+      const areaA = Math.abs(ax1 - ax0) * Math.abs(ay1 - ay0);
+      const areaB = Math.abs(bx1 - bx0) * Math.abs(by1 - by0);
+      if (areaA !== areaB) return areaA - areaB;
+      return b.cell - a.cell;
+    });
+  for (const parent of candidateParents) {
+    const [px0, py0, px1, py1] = parent.bounds_m!;
+    const pArea = Math.abs(px1 - px0) * Math.abs(py1 - py0);
     const pLayer = parent.layer ?? 0;
+    const isRemoved = removedIds.has(parent.cell);
     const children = added.filter((child) => {
+      if (splitAccounted.has(child.cell)) return false;
       if (!child.bounds_m || (child.layer ?? 0) !== pLayer) return false;
+      if (child.cell <= parent.cell) return false;
       const [cx0, cy0, cx1, cy1] = child.bounds_m;
-      return cx0 >= px0 - 1 && cy0 >= py0 - 1 && cx1 <= px1 + 1 && cy1 <= py1 + 1;
+      const inside = cx0 >= px0 - 1 && cy0 >= py0 - 1 && cx1 <= px1 + 1 && cy1 <= py1 + 1;
+      if (!inside) return false;
+      const cArea = Math.abs(cx1 - cx0) * Math.abs(cy1 - cy0);
+      return isRemoved ? cArea <= pArea : cArea < pArea - 1;
     });
     if (children.length >= 2) {
       splits++;
-      removedAccounted.add(parent.cell);
+      if (isRemoved) removedAccounted.add(parent.cell);
       for (const ch of children) splitAccounted.add(ch.cell);
       events.push({
         id: nextEventId(),
@@ -284,7 +303,7 @@ export function diffLeases(
         kind: "live_cell_split",
         name: `cell-${parent.cell}`,
         domain: "core",
-        detail: `REAL vn-server OpenRaft split -> [${children.map((x) => `c${x.cell}@n${x.holder_node}`).join(", ")}] (L${pLayer})`,
+        detail: `REAL vn-server OpenRaft split${isRemoved ? "" : " (draining parent)"} -> [${children.map((x) => `c${x.cell}@n${x.holder_node}`).join(", ")}] (L${pLayer})`,
       });
     }
   }

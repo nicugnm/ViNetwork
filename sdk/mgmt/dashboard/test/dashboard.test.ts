@@ -91,6 +91,23 @@ test("diffLeases detects real OpenRaft Cell split, dynamic Layer open, and Cell 
   assert.ok(kinds.includes("live_cell_split"));
   assert.ok(kinds.includes("live_layer_opened"));
   assert.ok(kinds.includes("live_cell_migrated"));
+
+  // Make-before-break zero-loss split: parent 2 remains leased while draining as children 30 & 31 appear first.
+  const prev2 = new Map<number, CellLeaseInfo>(next.map((c) => [c.cell, c]));
+  const nextDraining: CellLeaseInfo[] = [
+    ...next,
+    { cell: 30, auth_space: 1, holder_node: 7, lease_epoch: 1, expires_in_ms: 0, bounds_m: [1024, 0, 1536, 1024], layer: 0 },
+    { cell: 31, auth_space: 1, holder_node: 8, lease_epoch: 1, expires_in_ms: 0, bounds_m: [1536, 0, 2048, 1024], layer: 0 },
+  ];
+  const resDrain = diffLeases(prev2, nextDraining, 6000, nextId);
+  assert.equal(resDrain.splits, 1);
+  assert.ok(resDrain.events.some((e) => e.kind === "live_cell_split" && e.name === "cell-2"));
+
+  // Subsequent parent-2 retirement after drain must not double-count the split.
+  const prev3 = new Map<number, CellLeaseInfo>(nextDraining.map((c) => [c.cell, c]));
+  const nextRetired = nextDraining.filter((c) => c.cell !== 2);
+  const resRetire = diffLeases(prev3, nextRetired, 7000, nextId);
+  assert.equal(resRetire.splits, 0);
 });
 
 test("renderPrometheus and HTTP endpoints serve HTML, snapshot JSON, and Prometheus text", async () => {
