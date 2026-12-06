@@ -191,6 +191,36 @@ pub static CATALOGUE: &[TypeInfo] = &[
     ),
     tm("log.dropped", Medium),
     audit("mgmt.backup", Medium),
+    ext_audit(
+        "mgmt.cluster_drain",
+        High,
+        "vn-mgmt server.rs (ADR-0014 cluster.nodes.drain operator audit event)",
+    ),
+    ext_audit(
+        "mgmt.cluster_enroll",
+        High,
+        "vn-mgmt server.rs (ADR-0014 cluster.enroll operator audit event)",
+    ),
+    ext_audit(
+        "mgmt.cluster_relay_add",
+        Medium,
+        "vn-mgmt server.rs (ADR-0014 cluster.relays.add operator audit event)",
+    ),
+    ext_audit(
+        "mgmt.cluster_revoke",
+        High,
+        "vn-mgmt server.rs (ADR-0014 cluster.nodes.revoke operator audit event)",
+    ),
+    ext_audit(
+        "mgmt.cluster_voter_add",
+        High,
+        "vn-mgmt server.rs (ADR-0014 cluster.voters.add operator audit event)",
+    ),
+    ext_audit(
+        "mgmt.cluster_voter_remove",
+        High,
+        "vn-mgmt server.rs (ADR-0014 cluster.voters.remove operator audit event)",
+    ),
     audit("mgmt.config_reload", Medium),
     audit("mgmt.grant_change", High),
     audit("mgmt.kick", Medium),
@@ -220,11 +250,26 @@ pub static CATALOGUE: &[TypeInfo] = &[
         "vn-cell-manager manager.rs (B8 node tick offset / drift)",
     ),
     ext_audit(
+        "node.config_mismatch",
+        Medium,
+        "vn-cell-manager cluster.rs (ADR-0014 §D8 host config/lock digest mismatch)",
+    ),
+    ext_audit(
         "node.denied_heartbeat",
         High,
         "vn-cell-manager manager.rs (heartbeat from a deny-listed node)",
     ),
     audit("node.enroll", Info),
+    ext_audit(
+        "node.host_duplicate",
+        High,
+        "vn-cell-manager cluster.rs (ADR-0014 §D3 duplicate live session for HostId)",
+    ),
+    ext_audit(
+        "node.issue_rate",
+        Medium,
+        "vn-ca service.rs (ADR-0014 §D3 host child certificate issuance rate/live-node limit)",
+    ),
     audit("node.membership_change", Info),
     ext_audit(
         "node.unknown_heartbeat",
@@ -499,6 +544,15 @@ mod tests {
             ("plugin", "seal_failed", High),
             ("plugin", "unsealed", Info),
             ("voice", "limit_changed", Info),
+            // The §9 "Catalogue extension, revision 4.4" table (ADR-0014 multi-host cluster ops & host agent gates).
+            (
+                "mgmt",
+                "cluster_drain cluster_enroll cluster_revoke cluster_voter_add cluster_voter_remove",
+                High,
+            ),
+            ("mgmt", "cluster_relay_add", Medium),
+            ("node", "config_mismatch issue_rate", Medium),
+            ("node", "host_duplicate", High),
         ];
         let mut x = 0;
         for (fam, types, sev) in extension {

@@ -781,21 +781,30 @@ impl Ca {
         {
             Ok(d) => d,
             Err(e) => {
-                let kind = match &e {
+                match &e {
                     HostEnrollError::RateLimited(_) | HostEnrollError::LiveNodeLimit(_) => {
-                        "node.issue_rate"
+                        tracing::warn!(
+                            target: SECURITY_TARGET,
+                            r#type = "node.issue_rate",
+                            action = "reject",
+                            host = %host_id,
+                            child = child_node.get(),
+                            error = %e,
+                            "host child certificate issuance refused"
+                        );
                     }
-                    _ => "node.enroll",
-                };
-                tracing::warn!(
-                    target: SECURITY_TARGET,
-                    r#type = kind,
-                    action = "reject",
-                    host = %host_id,
-                    child = child_node.get(),
-                    error = %e,
-                    "host child certificate issuance refused"
-                );
+                    _ => {
+                        tracing::warn!(
+                            target: SECURITY_TARGET,
+                            r#type = "node.enroll",
+                            action = "reject",
+                            host = %host_id,
+                            child = child_node.get(),
+                            error = %e,
+                            "host child certificate issuance refused"
+                        );
+                    }
+                }
                 self.refuse(
                     now,
                     "host_issue_child",

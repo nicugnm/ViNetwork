@@ -45,6 +45,11 @@ const EXEMPT: &[(&str, &str, &str)] = &[
         "server/vn-auth/tests/security_events.rs",
         "the crate-local scanner's own fixture",
     ),
+    (
+        "node.lifecycle",
+        "server/vn-mgmt/src/http_api.rs",
+        "an SSE event name published on /mgmt/v1/stream, not a vn-seclog security event",
+    ),
 ];
 
 /// Last segments that make a family-shaped literal a file name (`mgmt.sock`, `log.redb`, `node.exe`).

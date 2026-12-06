@@ -391,6 +391,13 @@ Rules that come with revision 4.3 (normative):
   with `limit`, so every accepted call is audited. Today `voice.limit_changed` is the only such type.
 - Emitters of `plugin.seal_failed` set `rule = "ADR-0013.seal"` although the `plugin` family does not require one.
 
+**Catalogue extension, revision 4.4 (2026-12-06, M3/audit).** ADR-0014 multi-host cluster operator commands and host-agent admission gates already emitted in code; all nine are mandatory hash-chained audit types (`ext_audit` in `core/vn-seclog/src/catalogue.rs`).
+
+| Family | Added types (default severity) | Emitter or rule |
+|---|---|---|
+| `mgmt` | cluster_drain (high), cluster_enroll (high), cluster_relay_add (medium), cluster_revoke (high), cluster_voter_add (high), cluster_voter_remove (high) | `vn-mgmt` `server.rs` (ADR-0014 `cluster.*` operator UDS commands) |
+| `node` | config_mismatch (medium), host_duplicate (high), issue_rate (medium) | `vn-cell-manager` `cluster.rs` (ADR-0014 §D3/§D8 host config digest & duplicate live HostId); `vn-ca` `service.rs` (ADR-0014 §D3 host child cert issuance rate/live-node cap) |
+
 ## 10. Fuzz targets (cargo-fuzz / libFuzzer)
 
 cargo-fuzz drives libFuzzer via `libfuzzer-sys` (S-CF): PR smoke `-max_total_time=60` per target, continuous `-fork=N`
