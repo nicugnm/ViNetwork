@@ -167,6 +167,41 @@ impl HttpRequest {
             receipt: None,
         }
     }
+
+    /// Builds a request from standard method string (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`),
+    /// headers, and owned body bytes. Refuses unsupported methods with [`EgressError::BadMethod`].
+    pub fn from_parts(
+        method: &str,
+        url: impl Into<String>,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    ) -> Result<Self, EgressError> {
+        let m = match method {
+            "GET" => Method::GET,
+            "HEAD" => Method::HEAD,
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "DELETE" => Method::DELETE,
+            _ => return Err(EgressError::BadMethod),
+        };
+        Ok(Self {
+            method: m,
+            url: url.into(),
+            headers,
+            body: Bytes::from(body),
+            timeout: None,
+            idempotent: false,
+            idempotency_key: None,
+            fence: None,
+            receipt: None,
+        })
+    }
+
+    /// Attaches an optional gateway receipt payload (`VN-Receipt`; P6).
+    pub fn set_receipt(&mut self, receipt: Option<Vec<u8>>) {
+        self.receipt = receipt.map(Bytes::from);
+    }
 }
 
 /// A response returned to the caller.

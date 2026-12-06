@@ -408,6 +408,22 @@ fn script_config(spec: &ServicesSpec) -> ScriptConfig {
 
 impl Node {
     fn new(spec: ServicesSpec, bus: Bus, stats: Arc<ServicesStats>) -> Self {
+        let kv_kv: Option<
+            Rc<dyn vn_runtime_core::vn_api::kv::kv::Host<vn_runtime_core::host::CallerContext>>,
+        > = spec.hub.kv().map(|k| {
+            let h: Rc<
+                dyn vn_runtime_core::vn_api::kv::kv::Host<vn_runtime_core::host::CallerContext>,
+            > = Rc::new(crate::scripts::kv_http::LiveKvHost::new(k));
+            h
+        });
+        let http_http: Option<
+            Rc<dyn vn_runtime_core::vn_api::http::http::Host<vn_runtime_core::host::CallerContext>>,
+        > = spec.hub.egress().map(|e| {
+            let h: Rc<
+                dyn vn_runtime_core::vn_api::http::http::Host<vn_runtime_core::host::CallerContext>,
+            > = Rc::new(crate::scripts::kv_http::LiveHttpHost::new(e));
+            h
+        });
         let exec = Executor::new(
             ExecutorConfig {
                 side: Side::Service,
@@ -421,7 +437,11 @@ impl Node {
             },
             Box::new(LuauFactory::new()),
             Hosts {
-                api: ApiHosts::default(),
+                api: ApiHosts {
+                    kv_kv,
+                    http_http,
+                    ..ApiHosts::default()
+                },
                 natives: None,
                 registrations: None,
             },

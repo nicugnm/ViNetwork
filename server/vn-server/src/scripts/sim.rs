@@ -922,6 +922,17 @@ impl SimScripts {
                 let h: Rc<dyn vn_api::services::plugins::Host<CallerContext>> = c;
                 h
             });
+        let kv_kv: Option<Rc<dyn vn_api::kv::kv::Host<CallerContext>>> = hub.kv().map(|k| {
+            let h: Rc<dyn vn_api::kv::kv::Host<CallerContext>> =
+                Rc::new(super::kv_http::LiveKvHost::new(k));
+            h
+        });
+        let http_http: Option<Rc<dyn vn_api::http::http::Host<CallerContext>>> =
+            hub.egress().map(|e| {
+                let h: Rc<dyn vn_api::http::http::Host<CallerContext>> =
+                    Rc::new(super::kv_http::LiveHttpHost::new(e));
+                h
+            });
         let api = ApiHosts {
             players_players: Some(hosts_rc.clone()),
             entities_entities: Some(hosts_rc.clone()),
@@ -929,6 +940,8 @@ impl SimScripts {
             net_server: Some(hosts_rc.clone()),
             state_state: Some(hosts_rc),
             leases_leases: leases,
+            kv_kv,
+            http_http,
             services_services: services,
             services_plugins: plugins,
             ..ApiHosts::default()

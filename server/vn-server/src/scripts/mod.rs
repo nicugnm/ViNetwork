@@ -15,6 +15,7 @@
 //! `Executor::reload`) and acknowledges → the management answer reports how long the last acknowledgement took.
 
 pub mod calls;
+pub mod kv_http;
 pub mod sim;
 
 use std::collections::{BTreeMap, HashMap};
@@ -195,6 +196,8 @@ pub struct ResourceHub {
     acks: Mutex<HashMap<String, Ack>>,
     edge: Arc<EdgeScripts>,
     publisher: Mutex<Option<Publisher>>,
+    kv: RwLock<Option<Arc<vn_kv::KvService>>>,
+    egress: RwLock<Option<Arc<crate::egress_child::EgressRuntime>>>,
     reload_lock: Mutex<()>,
 }
 
@@ -235,8 +238,36 @@ impl ResourceHub {
             acks: Mutex::new(HashMap::new()),
             edge,
             publisher: Mutex::new(None),
+            kv: RwLock::new(None),
+            egress: RwLock::new(None),
             reload_lock: Mutex::new(()),
         }))
+    }
+
+    /// Attaches the live persistent `vn-kv` service (P9) for executors created from this hub.
+    pub fn set_kv(&self, kv: Arc<vn_kv::KvService>) {
+        *self.kv.write().unwrap_or_else(PoisonError::into_inner) = Some(kv);
+    }
+
+    /// The attached live `vn-kv` service, if hosted in-process.
+    pub fn kv(&self) -> Option<Arc<vn_kv::KvService>> {
+        self.kv
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attaches the live SSRF-safe `vn-egress` broker (P7) for executors created from this hub.
+    pub fn set_egress(&self, egress: Arc<crate::egress_child::EgressRuntime>) {
+        *self.egress.write().unwrap_or_else(PoisonError::into_inner) = Some(egress);
+    }
+
+    /// The attached live `vn-egress` broker, if hosted in-process.
+    pub fn egress(&self) -> Option<Arc<crate::egress_child::EgressRuntime>> {
+        self.egress
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The world.

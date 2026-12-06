@@ -378,12 +378,22 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
     )
     .await?;
     let kv = match roles::kv::open(&cfg.data_dir(), store_tag, vn_kv::KvLimits::default()) {
-        Ok(svc) => Some(svc),
+        Ok(svc) => {
+            hub.set_kv(svc.clone());
+            Some(svc)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "dev cluster: vn-kv did not open");
             None
         }
     };
+    if let Ok(egress) = crate::egress_child::EgressRuntime::new(
+        vn_egress::BrokerConfig::default(),
+        vn_egress::EgressPolicy::default(),
+        vn_egress::CredentialStore::default(),
+    ) {
+        hub.set_egress(Arc::new(egress));
+    }
     let revoke_buses = vec![
         cm_bus.bus.clone(),
         store_bus.bus.clone(),
