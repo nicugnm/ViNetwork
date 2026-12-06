@@ -9,7 +9,10 @@ add_library(vn_host STATIC vn_host.cpp)
 add_library(vn::host ALIAS vn_host)
 target_include_directories(vn_host PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(vn_host PUBLIC vn_abi "${_core}" Threads::Threads ${CMAKE_DL_LIBS})
-if(UNIX)
+if(APPLE)
+    # On macOS, libSystem provides POSIX rt/util/pthread/dl symbols; librt does not exist.
+    target_link_libraries(vn_host PUBLIC m)
+elseif(UNIX)
     # rustc --print native-static-libs for the staticlib: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
     target_link_libraries(vn_host PUBLIC m rt util)
 endif()
