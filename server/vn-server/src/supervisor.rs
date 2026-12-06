@@ -51,8 +51,30 @@ use crate::control::{self, ChildRow, ChildState, CtlError, Msg, Sender};
 use crate::plan::ChildKind;
 use crate::sandbox::{self, Barriers, Check};
 
-/// Environment variables a child inherits (ADR-0001 rev 4 §4 I5 spawn hygiene).
+/// Environment variables every child inherits (ADR-0001 rev 4 §4 I5 spawn hygiene).
 const ENV_ALLOW: [&str; 5] = ["LANG", "LC_ALL", "TZ", "VN_LOG", "RUST_BACKTRACE"];
+
+/// Role-scoped operator configuration variables forwarded only to the specific core child that reads them
+/// (least privilege: script, edge, and CA children never see them).
+const fn role_env_allow(kind: ChildKind) -> &'static [&'static str] {
+    match kind {
+        ChildKind::Cm => &[
+            "VN_AUTOSPLIT_ENTITIES",
+            "VN_AUTOSPLIT_SUSTAIN_S",
+            "VN_LAYER_OPEN_PRESSURE",
+            "VN_LAYER_OPEN_SUSTAIN_S",
+        ],
+        ChildKind::Mgmt => &[
+            "VN_MGMT_HTTP_BIND",
+            "VN_LIST_NAME",
+            "VN_LIST_JOIN_URL",
+            "VN_LIST_REGION",
+            "VN_LIST_TAGS",
+            "VN_LIST_FRONT_SPKI_SHA256",
+        ],
+        _ => &[],
+    }
+}
 /// Longest relayed output line (bytes).
 const MAX_LINE: usize = 4096;
 /// Crashes of one kind within [`SAFE_MODE_WINDOW`] before its restarts stop.
@@ -883,7 +905,7 @@ impl Supervisor {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for k in ENV_ALLOW {
+        for k in ENV_ALLOW.iter().chain(role_env_allow(kind)) {
             if let Some(v) = std::env::var_os(k) {
                 cmd.env(k, v);
             }
