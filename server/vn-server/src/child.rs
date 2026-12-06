@@ -274,6 +274,11 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
         },
         _ => None,
     };
+    // `mgmt`'s optional ADR-0007 HTTP/SSE listener (`VN_MGMT_HTTP_BIND`): seccomp keeps `ChildKind::Mgmt` restricted
+    // to `AF_UNIX`, so bind any configured TCP socket here before Landlock/seccomp close `AF_INET`/`AF_INET6`.
+    let mgmt_http_listener = (kind == ChildKind::Mgmt)
+        .then(crate::roles::mgmt::prebind_http_if_configured)
+        .flatten();
     // Landlock on the main thread before any other thread exists (rulesets are per thread until TSYNC).
     // The plugin host reads the approved libraries and the pinned IR (`<world>/plugins/`, operator input).
     let extra = match kind {
@@ -321,6 +326,7 @@ pub fn main(a: ChildArgs, log: Option<&str>) -> ExitCode {
         ring: std::sync::Mutex::new(ring),
         assets_listener: std::sync::Mutex::new(assets_listener),
         front_socket: std::sync::Mutex::new(front_socket),
+        mgmt_http_listener: std::sync::Mutex::new(mgmt_http_listener),
     };
     let (tx, rx) = mpsc::channel::<(Msg, Vec<OwnedFd>)>(256);
     let reader = ctl.clone();
@@ -449,6 +455,8 @@ struct Ctx {
     assets_listener: std::sync::Mutex<Option<std::net::TcpListener>>,
     /// `front`'s bound TCP socket (listening unless public).
     front_socket: std::sync::Mutex<Option<crate::front_child::BoundSocket>>,
+    /// `mgmt`'s optional pre-bound ADR-0007 HTTP/SSE TCP listener (`VN_MGMT_HTTP_BIND`), bound before seccomp.
+    mgmt_http_listener: std::sync::Mutex<Option<std::net::TcpListener>>,
 }
 
 impl Ctx {
@@ -1980,13 +1988,22 @@ async fn run_mgmt(
     let mgmt_dir = mgmt_sock_path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
-    crate::roles::mgmt::spawn_http_if_configured(
-        ctx.world(),
-        &mgmt_dir.join("http-audit.jsonl"),
-        backend.clone(),
-        stop.clone(),
-    )
-    .await;
+    let mgmt_http_listener = ctx
+        .mgmt_http_listener
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(listener) = mgmt_http_listener
+        && let Err(e) = crate::roles::mgmt::spawn_http_on_listener(
+            ctx.world(),
+            listener,
+            Some(&mgmt_dir.join("http-audit.jsonl")),
+            backend.clone(),
+            stop.clone(),
+        )
+    {
+        tracing::warn!(error = %e, "mgmt: optional pre-bound HTTP/SSE listener did not start");
+    }
     crate::list_heartbeat::ListPublisher::spawn_if_configured(
         &ctx.world_dir,
         ctx.world(),

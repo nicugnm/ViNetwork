@@ -613,6 +613,36 @@ pub async fn spawn_http_with_audit<B: MgmtBackend + 'static>(
     bind_addr: std::net::SocketAddr,
     audit_path: Option<&std::path::Path>,
     backend: Arc<B>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<std::net::SocketAddr> {
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| anyhow::anyhow!("management HTTP bind ({bind_addr}): {e}"))?;
+    spawn_http_on_tokio_listener(world, listener, audit_path, backend, stop)
+}
+
+/// Serves the ADR-0007 HTTP/SSE + Prometheus `/mgmt/v1/metrics` server on a pre-bound `std::net::TcpListener`
+/// (bound before Linux Landlock/seccomp inside `ChildKind::Mgmt` so seccomp stays `AF_UNIX`-only).
+pub fn spawn_http_on_listener<B: MgmtBackend + 'static>(
+    world: WorldId,
+    listener: std::net::TcpListener,
+    audit_path: Option<&std::path::Path>,
+    backend: Arc<B>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<std::net::SocketAddr> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| anyhow::anyhow!("management HTTP listener set_nonblocking: {e}"))?;
+    let listener = tokio::net::TcpListener::from_std(listener)
+        .map_err(|e| anyhow::anyhow!("management HTTP listener adopt: {e}"))?;
+    spawn_http_on_tokio_listener(world, listener, audit_path, backend, stop)
+}
+
+fn spawn_http_on_tokio_listener<B: MgmtBackend + 'static>(
+    world: WorldId,
+    listener: tokio::net::TcpListener,
+    audit_path: Option<&std::path::Path>,
+    backend: Arc<B>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<std::net::SocketAddr> {
     let audit = match audit_path {
@@ -629,9 +659,8 @@ pub async fn spawn_http_with_audit<B: MgmtBackend + 'static>(
         audit,
         backend,
     ));
-    let server = vn_mgmt::MgmtHttpServer::bind(bind_addr, state)
-        .await
-        .map_err(|e| anyhow::anyhow!("management HTTP bind ({bind_addr}): {e}"))?;
+    let server = vn_mgmt::MgmtHttpServer::from_listener(listener, state)
+        .map_err(|e| anyhow::anyhow!("management HTTP serve: {e}"))?;
     let local = server.local_addr();
     tracing::info!(addr = %local, "mgmt: ADR-0007 HTTP/SSE + /mgmt/v1/metrics server listening");
     tokio::spawn(async move {
@@ -643,6 +672,28 @@ pub async fn spawn_http_with_audit<B: MgmtBackend + 'static>(
         server.shutdown();
     });
     Ok(local)
+}
+
+/// Parses and binds `VN_MGMT_HTTP_BIND` if set (called before Linux sandbox application in `ChildKind::Mgmt`).
+pub fn prebind_http_if_configured() -> Option<std::net::TcpListener> {
+    let raw = std::env::var("VN_MGMT_HTTP_BIND").ok()?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.parse::<std::net::SocketAddr>() {
+        Ok(addr) => match std::net::TcpListener::bind(addr) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                tracing::warn!(error = %e, %addr, "mgmt: optional HTTP/SSE pre-bind failed");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(value = raw, error = %e, "mgmt: invalid VN_MGMT_HTTP_BIND socket address");
+            None
+        }
+    }
 }
 
 /// Starts the ADR-0007 HTTP/SSE server if `VN_MGMT_HTTP_BIND` is set in the environment (e.g. `127.0.0.1:9090`),

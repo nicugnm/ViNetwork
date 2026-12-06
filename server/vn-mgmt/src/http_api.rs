@@ -144,6 +144,15 @@ impl MgmtHttpServer {
         state: Arc<MgmtHttpState<B>>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(bind_addr).await?;
+        Self::from_listener(listener, state)
+    }
+
+    /// Serves the ADR-0007 management HTTP/SSE API on a pre-bound `listener` (allowing sandboxed children to bind
+    /// before applying Landlock / seccomp `AF_UNIX`-only socket filters).
+    pub fn from_listener<B: MgmtBackend + 'static>(
+        listener: TcpListener,
+        state: Arc<MgmtHttpState<B>>,
+    ) -> std::io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
