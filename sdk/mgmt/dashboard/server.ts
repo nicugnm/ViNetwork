@@ -97,6 +97,30 @@ export interface TopReport {
   rows: TopRow[];
 }
 
+export interface CellLeaseInfo {
+  cell: number;
+  auth_space: number;
+  holder_node: number;
+  lease_epoch: number;
+  expires_in_ms: number;
+  bounds_m?: [number, number, number, number] | null;
+  layer?: number | null;
+}
+
+export interface LeaseReport {
+  cells: CellLeaseInfo[];
+  fenced: unknown[];
+}
+
+export interface LiveTopologySummary {
+  active_cells: number;
+  layers_open: number[];
+  holders: number[];
+  splits_detected: number;
+  layers_opened_detected: number;
+  migrations_detected: number;
+}
+
 export interface LifecycleEvent {
   id: number;
   at_ms: number;
@@ -107,6 +131,11 @@ export interface LifecycleEvent {
     | "node_state_changed"
     | "node_restarted"
     | "node_removed"
+    | "live_cell_split"
+    | "live_layer_opened"
+    | "live_cell_migrated"
+    | "live_cell_created"
+    | "live_cell_removed"
     | "stress_event"
     | "bots_wave";
   name: string;
@@ -199,6 +228,126 @@ export function diffChildren(
   return events;
 }
 
+/**
+ * Diffs consecutive live `vn-server` `leases` snapshots (from `mgmt.sock` / mTLS `MapMirror`) to emit
+ * real Cell split, dynamic Layer open, Cell migration, and Cell lifecycle events.
+ */
+export function diffLeases(
+  prev: Map<number, CellLeaseInfo>,
+  nextCells: CellLeaseInfo[],
+  atMs: number,
+  nextEventId: () => number,
+): { events: LifecycleEvent[]; splits: number; layersOpened: number; migrations: number } {
+  const events: LifecycleEvent[] = [];
+  let splits = 0;
+  let layersOpened = 0;
+  let migrations = 0;
+
+  if (prev.size === 0) {
+    return { events, splits, layersOpened, migrations };
+  }
+
+  const nextById = new Map<number, CellLeaseInfo>();
+  for (const c of nextCells) nextById.set(c.cell, c);
+
+  const prevLayers = new Set<number>();
+  for (const c of prev.values()) prevLayers.add(c.layer ?? 0);
+
+  const added: CellLeaseInfo[] = [];
+  const removed: CellLeaseInfo[] = [];
+  for (const c of nextCells) {
+    if (!prev.has(c.cell)) added.push(c);
+  }
+  for (const old of prev.values()) {
+    if (!nextById.has(old.cell)) removed.push(old);
+  }
+
+  // Detect real OpenRaft Cell splits: a removed parent whose bounds contain >= 2 newly created child cells.
+  const splitAccounted = new Set<number>();
+  const removedAccounted = new Set<number>();
+  for (const parent of removed) {
+    if (!parent.bounds_m) continue;
+    const [px0, py0, px1, py1] = parent.bounds_m;
+    const pLayer = parent.layer ?? 0;
+    const children = added.filter((child) => {
+      if (!child.bounds_m || (child.layer ?? 0) !== pLayer) return false;
+      const [cx0, cy0, cx1, cy1] = child.bounds_m;
+      return cx0 >= px0 - 1 && cy0 >= py0 - 1 && cx1 <= px1 + 1 && cy1 <= py1 + 1;
+    });
+    if (children.length >= 2) {
+      splits++;
+      removedAccounted.add(parent.cell);
+      for (const ch of children) splitAccounted.add(ch.cell);
+      events.push({
+        id: nextEventId(),
+        at_ms: atMs,
+        kind: "live_cell_split",
+        name: `cell-${parent.cell}`,
+        domain: "core",
+        detail: `REAL vn-server OpenRaft split -> [${children.map((x) => `c${x.cell}@n${x.holder_node}`).join(", ")}] (L${pLayer})`,
+      });
+    }
+  }
+
+  // Detect new layers opened dynamically (layer > 0 not previously present).
+  const openedLayers = new Set<number>();
+  for (const c of added) {
+    const l = c.layer ?? 0;
+    if (l > 0 && !prevLayers.has(l) && !openedLayers.has(l)) {
+      openedLayers.add(l);
+      layersOpened++;
+      events.push({
+        id: nextEventId(),
+        at_ms: atMs,
+        kind: "live_layer_opened",
+        name: `layer-${l}`,
+        domain: "core",
+        detail: `REAL vn-server LayerManager opened Layer L${l} (auth_space=${c.auth_space})`,
+      });
+    } else if (!splitAccounted.has(c.cell) && l === 0) {
+      events.push({
+        id: nextEventId(),
+        at_ms: atMs,
+        kind: "live_cell_created",
+        name: `cell-${c.cell}`,
+        domain: "script",
+        detail: `leased to node ${c.holder_node} (epoch ${c.lease_epoch})`,
+      });
+    }
+  }
+
+  for (const old of removed) {
+    if (!removedAccounted.has(old.cell)) {
+      events.push({
+        id: nextEventId(),
+        at_ms: atMs,
+        kind: "live_cell_removed",
+        name: `cell-${old.cell}`,
+        domain: "core",
+        detail: `retired / merged from node ${old.holder_node} (L${old.layer ?? 0})`,
+      });
+    }
+  }
+
+  // Detect live Cell migrations (holder_node changed on an existing cell).
+  for (const c of nextCells) {
+    const old = prev.get(c.cell);
+    if (old && old.holder_node !== c.holder_node) {
+      migrations++;
+      events.push({
+        id: nextEventId(),
+        at_ms: atMs,
+        kind: "live_cell_migrated",
+        name: `cell-${c.cell}`,
+        domain: "script",
+        detail: `holder node ${old.holder_node} -> ${c.holder_node} (epoch ${old.lease_epoch} -> ${c.lease_epoch})`,
+      });
+    }
+  }
+
+  return { events, splits, layersOpened, migrations };
+}
+
 /** Parses one 1 Hz row from `vn-bot cluster-stress` stdout. */
 export function parseStressLine(line: string): StressSample | null {
   const m = line.match(
@@ -226,6 +375,7 @@ export function renderPrometheus(
   status: StatusReport | null,
   top: TopReport | null,
   latestStress: StressSample | null,
+  liveTopology?: LiveTopologySummary | null,
 ): string {
   const lines: string[] = [];
   if (status) {
@@ -257,6 +407,17 @@ export function renderPrometheus(
         lines.push(`vn_top_tick_p99_us{kind="${kind}",name="${name}"} ${r.tick_p99_us}`);
       }
     }
+  }
+  if (liveTopology) {
+    lines.push("# HELP vn_live_cells_active Live Cell leases reported by vn-server mgmt MapMirror.");
+    lines.push("# TYPE vn_live_cells_active gauge");
+    lines.push(`vn_live_cells_active ${liveTopology.active_cells}`);
+    lines.push("# HELP vn_live_layers_open Distinct active layers reported by vn-server.");
+    lines.push("# TYPE vn_live_layers_open gauge");
+    lines.push(`vn_live_layers_open ${liveTopology.layers_open.length}`);
+    lines.push("# HELP vn_live_cell_splits_total Live OpenRaft Cell splits observed via mgmt.sock.");
+    lines.push("# TYPE vn_live_cell_splits_total counter");
+    lines.push(`vn_live_cell_splits_total ${liveTopology.splits_detected}`);
   }
   if (latestStress) {
     lines.push(`vn_stress_online_players ${latestStress.online}`);
@@ -356,10 +517,14 @@ export function startDashboardServer(opts: {
   let status: StatusReport | null = null;
   let top: TopReport | null = null;
   let sessions: unknown[] = [];
-  let leases: unknown = null;
+  let leases: LeaseReport | null = null;
   let partitions: unknown = null;
   let prevTick: { tick: number; atMs: number } | null = null;
   const prevChildren = new Map<string, ChildStatus>();
+  const prevLeases = new Map<number, CellLeaseInfo>();
+  let liveSplitsDetected = 0;
+  let liveLayersOpenedDetected = 0;
+  let liveMigrationsDetected = 0;
   const childBornAt = new Map<string, number>();
   const history: HistoryPoint[] = [];
   const events: LifecycleEvent[] = [];
@@ -381,6 +546,24 @@ export function startDashboardServer(opts: {
     if (events.length > 250) events.shift();
   }
 
+  function currentLiveTopology(): LiveTopologySummary {
+    const cells = leases?.cells ?? [];
+    const layerSet = new Set<number>();
+    const holderSet = new Set<number>();
+    for (const c of cells) {
+      layerSet.add(c.layer ?? 0);
+      holderSet.add(c.holder_node);
+    }
+    return {
+      active_cells: cells.length,
+      layers_open: [...layerSet].sort((a, b) => a - b),
+      holders: [...holderSet].sort((a, b) => a - b),
+      splits_detected: liveSplitsDetected,
+      layers_opened_detected: liveLayersOpenedDetected,
+      migrations_detected: liveMigrationsDetected,
+    };
+  }
+
   function buildSnapshot() {
     const bornMap: Record<string, number> = {};
     for (const [k, v] of childBornAt.entries()) bornMap[k] = v;
@@ -394,6 +577,7 @@ export function startDashboardServer(opts: {
       top,
       sessions,
       leases,
+      live_topology: currentLiveTopology(),
       partitions,
       child_born_at: bornMap,
       history,
@@ -431,7 +615,7 @@ export function startDashboardServer(opts: {
       const [tRaw, sess, ls, parts, osProcs] = await Promise.all([
         mgmtRpc<TopReport>(socketPath, "top", { limit: 200 }).catch(() => null),
         mgmtRpc<unknown[]>(socketPath, "sessions", { limit: 200 }).catch(() => []),
-        mgmtRpc<unknown>(socketPath, "leases", {}).catch(() => null),
+        mgmtRpc<LeaseReport>(socketPath, "leases", {}).catch(() => null),
         mgmtRpc<unknown>(socketPath, "partitions", {}).catch(() => null),
         sampleOsProcesses(pids),
       ]);
@@ -509,6 +693,15 @@ export function startDashboardServer(opts: {
       status = s;
       top = t;
       sessions = sess;
+      if (ls && Array.isArray(ls.cells)) {
+        const leaseDiff = diffLeases(prevLeases, ls.cells, now, nextEventId);
+        liveSplitsDetected += leaseDiff.splits;
+        liveLayersOpenedDetected += leaseDiff.layersOpened;
+        liveMigrationsDetected += leaseDiff.migrations;
+        for (const ev of leaseDiff.events) pushEvent(ev);
+        prevLeases.clear();
+        for (const c of ls.cells) prevLeases.set(c.cell, c);
+      }
       leases = ls;
       partitions = parts;
 
@@ -714,7 +907,7 @@ export function startDashboardServer(opts: {
     if (req.method === "GET" && url === "/metrics") {
       const latest = stressHistory.length > 0 ? stressHistory[stressHistory.length - 1] : null;
       res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
-      res.end(renderPrometheus(status, top, latest));
+      res.end(renderPrometheus(status, top, latest, currentLiveTopology()));
       return;
     }
     if (req.method === "GET" && url === "/api/stream") {

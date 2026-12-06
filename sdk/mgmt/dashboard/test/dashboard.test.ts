@@ -3,10 +3,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   diffChildren,
+  diffLeases,
   parseStressLine,
   renderPrometheus,
   sampleOsProcesses,
   startDashboardServer,
+  type CellLeaseInfo,
   type ChildStatus,
 } from "../server.ts";
 
@@ -65,6 +67,32 @@ test("parseStressLine extracts live cluster-stress metrics cleanly", () => {
   assert.equal(sample.event, "OPEN_L2(g3) SPLIT(c1)");
 });
 
+test("diffLeases detects real OpenRaft Cell split, dynamic Layer open, and Cell migration", () => {
+  let id = 1;
+  const nextId = () => id++;
+  const prev = new Map<number, CellLeaseInfo>([
+    [1, { cell: 1, auth_space: 1, holder_node: 5, lease_epoch: 1, expires_in_ms: 0, bounds_m: [0, 0, 1024, 1024], layer: 0 }],
+    [2, { cell: 2, auth_space: 1, holder_node: 6, lease_epoch: 1, expires_in_ms: 0, bounds_m: [1024, 0, 2048, 1024], layer: 0 }],
+  ]);
+
+  // Cell 1 splits into cells 10 & 11 (each 512x1024), cell 2 migrates from node 6 -> 7, and Layer 1 opens with cell 20!
+  const next: CellLeaseInfo[] = [
+    { cell: 10, auth_space: 1, holder_node: 5, lease_epoch: 1, expires_in_ms: 0, bounds_m: [0, 0, 512, 1024], layer: 0 },
+    { cell: 11, auth_space: 1, holder_node: 6, lease_epoch: 1, expires_in_ms: 0, bounds_m: [512, 0, 1024, 1024], layer: 0 },
+    { cell: 2, auth_space: 1, holder_node: 7, lease_epoch: 2, expires_in_ms: 0, bounds_m: [1024, 0, 2048, 1024], layer: 0 },
+    { cell: 20, auth_space: 4294967297, holder_node: 8, lease_epoch: 1, expires_in_ms: 0, bounds_m: [0, 0, 1024, 1024], layer: 1 },
+  ];
+
+  const res = diffLeases(prev, next, 5000, nextId);
+  assert.equal(res.splits, 1);
+  assert.equal(res.layersOpened, 1);
+  assert.equal(res.migrations, 1);
+  const kinds = res.events.map((e) => e.kind);
+  assert.ok(kinds.includes("live_cell_split"));
+  assert.ok(kinds.includes("live_layer_opened"));
+  assert.ok(kinds.includes("live_cell_migrated"));
+});
+
 test("renderPrometheus and HTTP endpoints serve HTML, snapshot JSON, and Prometheus text", async () => {
   const prom = renderPrometheus(
     {
@@ -85,9 +113,20 @@ test("renderPrometheus and HTTP endpoints serve HTML, snapshot JSON, and Prometh
     },
     null,
     null,
+    {
+      active_cells: 18,
+      layers_open: [0, 1],
+      holders: [5, 6],
+      splits_detected: 2,
+      layers_opened_detected: 1,
+      migrations_detected: 3,
+    },
   );
   assert.ok(prom.includes("vn_world_sessions 40"));
   assert.ok(prom.includes('vn_node_ready{name="services",domain="script"} 1'));
+  assert.ok(prom.includes("vn_live_cells_active 18"));
+  assert.ok(prom.includes("vn_live_layers_open 2"));
+  assert.ok(prom.includes("vn_live_cell_splits_total 2"));
 
   const port = 18787 + Math.floor(Math.random() * 1000);
   const handle = startDashboardServer({ dataDir: "/tmp/nonexistent-vn-dash-test", port, intervalMs: 2000 });

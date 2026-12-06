@@ -132,6 +132,9 @@
     .ev-tag.node_removed, .ev-tag.server_disconnected { color: var(--danger); }
     .ev-tag.stress_event { color: var(--accent); }
     .ev-tag.bots_wave { color: var(--edge); }
+    .ev-tag.live_cell_split, .ev-tag.live_layer_opened { color: var(--warn); }
+    .ev-tag.live_cell_migrated, .ev-tag.live_cell_created { color: var(--edge); }
+    .ev-tag.live_cell_removed { color: var(--danger); }
     .ev-tag.server_connected, .ev-tag.node_state_changed { color: var(--core); }
     .banner {
       background: rgba(96,165,250,0.1); border: 1px solid rgba(96,165,250,0.3);
@@ -233,16 +236,22 @@
   <div class="panel">
     <div class="panel-head">
       <span class="panel-title">Live 2D Spatial Cell Split/Merge Map &amp; Region Layer Multiplication</span>
-      <span id="phaseBadge" class="pill core">IDLE — click "Run 60s Cluster Stress" to watch live splits, merges &amp; layer re-creation</span>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <select id="mapSource" title="Choose between real vn-server mgmt.sock Cell leases and 10k–45k stress telemetry">
+          <option value="live" selected>Live vn-server Map (real mgmt.sock)</option>
+          <option value="stress">10k–45k Stress Map (vn-bot)</option>
+        </select>
+        <span id="phaseBadge" class="pill core">Waiting for live vn-server leases...</span>
+      </div>
     </div>
     <div class="spatial-grid">
       <div>
         <canvas id="cellMap" width="420" height="420"></canvas>
-        <div class="sub" style="margin-top:6px;">4096m × 4096m world · Downtown (top-left) · Highway (top-right) · County (bottom) · Cells heat-colored by entity density</div>
+        <div id="mapCaption" class="sub" style="margin-top:6px;">Real live vn-server Cell bounds (m) streamed from mgmt mTLS MapMirror · colored by holder node</div>
       </div>
       <div>
-        <div class="panel-title" style="font-size:11px;color:var(--muted);margin-bottom:8px;">Region Copies (Layers: OPEN / DRAINING / CLOSED &amp; Re-created)</div>
-        <div id="groupsPanel"><div class="sub">Start 60s Cluster Stress to watch Downtown / Highway / County multiply &amp; drain layers live.</div></div>
+        <div id="liveTopoHeader" class="panel-title" style="font-size:11px;color:var(--muted);margin-bottom:8px;">Live vn-server Layers &amp; OpenRaft Cell Splits (from mgmt.sock)</div>
+        <div id="groupsPanel"><div class="sub">Connect vn-server to inspect live leased Cells, OpenRaft splits, and dynamic Layers in real time.</div></div>
         <div class="panel-title" style="font-size:11px;color:var(--muted);margin-top:12px;">Simulated Stress Worker Nodes (Failover at t≈26s, Rejoin at t≈37s)</div>
         <div id="simNodesPanel" class="sim-nodes-row"></div>
         <div class="panel-title" style="font-size:11px;color:var(--muted);margin-top:14px;">All Stress Cases &amp; Placement Matrix Counters</div>
@@ -411,8 +420,8 @@
       drawSparkline("cStressOnline", stressOnline, "#34d399", "rgba(52,211,153,0.14)");
       drawSparkline("cHandoffs", handoffSeries, "#818cf8", "rgba(129,140,248,0.16)");
 
-      // Render live 2D Cell split/merge map, Region Layer copies, Simulated Nodes & Action Matrix
-      renderTelemetry(st.telemetry);
+      // Render live 2D Cell split/merge map (defaults to REAL vn-server mgmt.sock leases, switchable to 10k-45k stress)
+      renderSpatialView(snap);
 
       // Top table
       const filter = document.getElementById("topFilter").value;
@@ -436,6 +445,195 @@
           <span class="ev-time">${fmtTime(e.at_ms)}</span>
           <span class="ev-tag ${e.kind}">${e.kind.toUpperCase()}</span>
           <span><strong>${e.name}</strong> — ${e.detail}</span>
+        </div>`).join("");
+    }
+
+    const HOLDER_COLORS = [
+      "rgba(96,165,250,0.28)",
+      "rgba(52,211,153,0.28)",
+      "rgba(34,211,238,0.28)",
+      "rgba(129,140,248,0.30)",
+      "rgba(251,191,36,0.28)",
+      "rgba(244,114,182,0.28)",
+      "rgba(167,139,250,0.28)",
+      "rgba(45,212,191,0.28)",
+    ];
+
+    function renderLiveServerMap(snap) {
+      const badge = document.getElementById("phaseBadge");
+      const caption = document.getElementById("mapCaption");
+      const canvas = document.getElementById("cellMap");
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = "#090d16";
+      ctx.fillRect(0, 0, W, H);
+
+      const cells = (snap.leases?.cells || []).filter((c) => Array.isArray(c.bounds_m) && c.bounds_m.length === 4);
+      const topo = snap.live_topology || {
+        active_cells: cells.length,
+        layers_open: [0],
+        holders: [],
+        splits_detected: 0,
+        layers_opened_detected: 0,
+        migrations_detected: 0,
+      };
+      if (!cells.length) {
+        badge.textContent = snap.connected
+          ? "LIVE vn-server — waiting for cm PartitionMapDelta leases..."
+          : "Waiting for vn-server mgmt.sock...";
+        return;
+      }
+
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const c of cells) {
+        const [x0, y0, x1, y1] = c.bounds_m;
+        if (x0 < minX) minX = x0;
+        if (y0 < minY) minY = y0;
+        if (x1 > maxX) maxX = x1;
+        if (y1 > maxY) maxY = y1;
+      }
+      const spanX = Math.max(1, maxX - minX);
+      const spanY = Math.max(1, maxY - minY);
+      const baseCells = cells.filter((c) => (c.layer ?? 0) === 0);
+      const extraLayerCells = cells.filter((c) => (c.layer ?? 0) > 0);
+
+      for (const c of baseCells) {
+        const [x0, y0, x1, y1] = c.bounds_m;
+        const x = ((x0 - minX) / spanX) * W;
+        const y = ((y0 - minY) / spanY) * H;
+        const w = ((x1 - x0) / spanX) * W;
+        const h = ((y1 - y0) / spanY) * H;
+        ctx.fillStyle = HOLDER_COLORS[c.holder_node % HOLDER_COLORS.length];
+        ctx.fillRect(x + 1, y + 1, Math.max(2, w - 2), Math.max(2, h - 2));
+        ctx.strokeStyle = "#3b4f78";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+        if (w >= 40 && h >= 28) {
+          ctx.fillStyle = "#e6edf7";
+          ctx.font = "bold 10px monospace";
+          ctx.fillText(`c${c.cell} n${c.holder_node}`, x + 4, y + 13);
+          ctx.fillStyle = "#9fb3cc";
+          ctx.font = "9px monospace";
+          ctx.fillText(`L${c.layer ?? 0} ep${c.lease_epoch}`, x + 4, y + 24);
+        }
+      }
+      // Highlight dynamic Layer > 0 overlay borders
+      for (const c of extraLayerCells) {
+        const [x0, y0, x1, y1] = c.bounds_m;
+        const x = ((x0 - minX) / spanX) * W;
+        const y = ((y0 - minY) / spanY) * H;
+        const w = ((x1 - x0) / spanX) * W;
+        const h = ((y1 - y0) / spanY) * H;
+        ctx.strokeStyle = "#fbbf24";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(x + 2, y + 2, Math.max(2, w - 4), Math.max(2, h - 4));
+        ctx.setLineDash([]);
+      }
+
+      badge.textContent =
+        `LIVE vn-server · ${cells.length} real cells · ${topo.layers_open.length} layer(s) · ${topo.holders.length} holder node(s) · splits ${topo.splits_detected}`;
+      caption.textContent =
+        `Real vn-server OpenRaft PartitionMap [${minX}..${maxX}m × ${minY}..${maxY}m] from mgmt.sock · dashed gold = dynamic Layer > 0`;
+
+      // Show live layer distribution & counters when stress is not active
+      if (!snap.stress?.telemetry) {
+        const byLayer = new Map();
+        for (const c of cells) {
+          const l = c.layer ?? 0;
+          byLayer.set(l, (byLayer.get(l) || 0) + 1);
+        }
+        const layerPills = [...byLayer.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([l, cnt]) => `<div class="lpill open"><strong>Layer L${l}</strong> · open<br/><span class="sub">${cnt} real cells</span></div>`)
+          .join("");
+        document.getElementById("groupsPanel").innerHTML = `
+          <div class="group-row">
+            <div class="group-title">
+              <span>Live vn-server World Layers (from mTLS MapMirror)</span>
+              <span class="sub">${byLayer.size} active layer(s)</span>
+            </div>
+            <div class="layer-pills">${layerPills}</div>
+          </div>`;
+        const liveCards = [
+          ["Live Cells", topo.active_cells],
+          ["Active Layers", topo.layers_open.length],
+          ["Holder Nodes", topo.holders.length],
+          ["Live Splits", topo.splits_detected],
+          ["Live Layers Opened", topo.layers_opened_detected],
+          ["Live Migrations", topo.migrations_detected],
+        ];
+        document.getElementById("actionsPanel").innerHTML = liveCards.map(([k, v]) => `
+          <div class="act-card">
+            <div class="act-k">${k}</div>
+            <div class="act-v">${v}</div>
+          </div>`).join("");
+      }
+    }
+
+    function renderSpatialView(snap) {
+      const mode = document.getElementById("mapSource").value;
+      if (mode === "stress" && snap.stress?.telemetry) {
+        document.getElementById("mapCaption").textContent =
+          "4096m × 4096m stress world · Downtown (top-left) · Highway (top-right) · County (bottom) · heat-colored by entity density";
+        renderTelemetry(snap.stress.telemetry);
+      } else {
+        renderLiveServerMap(snap);
+        if (snap.stress?.telemetry) {
+          // Keep right-hand stress counters & layer pills updated while viewing the live vn-server map
+          renderStressRightPanel(snap.stress.telemetry);
+        }
+      }
+    }
+
+    function renderStressRightPanel(telem) {
+      document.getElementById("groupsPanel").innerHTML = telem.groups.map((g) => `
+        <div class="group-row">
+          <div class="group-title">
+            <span>${g.name} (Group #${g.id})</span>
+            <span class="sub">${g.open_count} open / ${g.layers.length} tracked</span>
+          </div>
+          <div class="layer-pills">
+            ${g.layers.map((l) => `
+              <div class="lpill ${l.state}">
+                <strong>L${l.index}</strong> · ${l.state}<br/>
+                <span class="sub">${l.pop.toLocaleString()} pl</span>
+              </div>`).join("")}
+          </div>
+        </div>`).join("");
+      document.getElementById("simNodesPanel").innerHTML = telem.nodes.map((n) => `
+        <div class="sim-node ${n.online ? "" : "failed"}">
+          <strong>${n.name}</strong> · ${n.online ? "ONLINE" : "FAILED"}<br/>
+          <span class="sub">${n.cells} cells · ${n.entities.toLocaleString()} pl</span>
+        </div>`).join("");
+      const a = telem.actions;
+      const cards = [
+        ["Move Steps", a.movement_steps],
+        ["Region Crossings", a.region_crossings],
+        ["Cell Handoffs", a.cell_handoffs],
+        ["Node Migrations", a.node_migrations],
+        ["Cell Splits", a.cell_splits],
+        ["Cell Merges", a.cell_merges],
+        ["Layers Opened", a.layers_opened],
+        ["Layers Drained", a.layers_drained],
+        ["Layers Closed", a.layers_closed],
+        ["Layers Re-created", a.layers_reopened],
+        ["HardLink (Party)", a.hardlink],
+        ["LayerLock Reconn", a.lock_reconn],
+        ["Through-Traffic", a.through_traffic],
+        ["Role Balance", a.role_balance],
+        ["Soft Affinity", a.soft_affinity],
+        ["Voluntary Moves", a.voluntary_moves],
+        ["Voice Checks", a.voice_checks],
+        ["Voice Leaks (0!)", a.voice_leaks],
+        ["Lost / Dup (0!)", `${a.lost_players} / ${a.duplicates}`],
+        ["Probation Demotes", a.probation],
+      ];
+      document.getElementById("actionsPanel").innerHTML = cards.map(([k, v]) => `
+        <div class="act-card">
+          <div class="act-k">${k}</div>
+          <div class="act-v">${typeof v === "number" ? v.toLocaleString() : v}</div>
         </div>`).join("");
     }
 
@@ -540,6 +738,7 @@
     }
 
     document.getElementById("topFilter").addEventListener("change", () => lastSnap && render(lastSnap));
+    document.getElementById("mapSource").addEventListener("change", () => lastSnap && render(lastSnap));
     document.getElementById("btnStress").addEventListener("click", async () => {
       const players = Number(document.getElementById("stressPlayers").value);
       await fetch("/api/stress/start", {
