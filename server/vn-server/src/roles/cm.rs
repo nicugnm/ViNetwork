@@ -89,6 +89,15 @@ pub async fn run(
     stop: watch::Receiver<bool>,
 ) -> Arc<CmBus> {
     let mut split_policy = vn_cell_manager::SplitMergePolicy::default();
+    let baseline_edge = cm
+        .partition_map()
+        .cells
+        .iter()
+        .map(|c| (c.bounds.max.x - c.bounds.min.x).max(c.bounds.max.y - c.bounds.min.y))
+        .fold(0.0_f32, f32::max);
+    if baseline_edge.is_finite() && baseline_edge > 0.0 {
+        split_policy.max_cell_extent_m = Some(baseline_edge);
+    }
     if let Some(v) = std::env::var("VN_AUTOSPLIT_ENTITIES")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())

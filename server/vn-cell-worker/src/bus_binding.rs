@@ -588,6 +588,16 @@ impl WorkerBinding {
             BusMessage::CellLeaseGrant(g) if from_cm => {
                 self.mirror.grant(&g);
                 self.bus.lease_view_changed();
+                if let Ok(bounds) = vn_spatial::Aabb::new(
+                    vn_spatial::Vec2::new(f64::from(g.bounds.min().x), f64::from(g.bounds.min().y)),
+                    vn_spatial::Vec2::new(f64::from(g.bounds.max().x), f64::from(g.bounds.max().y)),
+                ) {
+                    ready.push(cm(Message::CellDefined {
+                        cell: g.cell,
+                        auth_space: g.auth_space,
+                        bounds,
+                    }));
+                }
                 ready.push(cm(Message::LeaseInfo {
                     cell: g.cell,
                     lease: Some(CellLease {
@@ -612,18 +622,38 @@ impl WorkerBinding {
                         match c {
                             MapChange::CellLease {
                                 cell,
+                                auth_space,
+                                bounds,
                                 holder,
                                 lease_epoch,
                                 continuity_epoch,
                                 ..
-                            } => ready.push(cm(Message::LeaseInfo {
-                                cell,
-                                lease: Some(CellLease {
-                                    holder,
-                                    lease_epoch,
-                                }),
-                                continuity: Some(continuity_epoch),
-                            })),
+                            } => {
+                                if let Ok(b) = vn_spatial::Aabb::new(
+                                    vn_spatial::Vec2::new(
+                                        f64::from(bounds.min().x),
+                                        f64::from(bounds.min().y),
+                                    ),
+                                    vn_spatial::Vec2::new(
+                                        f64::from(bounds.max().x),
+                                        f64::from(bounds.max().y),
+                                    ),
+                                ) {
+                                    ready.push(cm(Message::CellDefined {
+                                        cell,
+                                        auth_space,
+                                        bounds: b,
+                                    }));
+                                }
+                                ready.push(cm(Message::LeaseInfo {
+                                    cell,
+                                    lease: Some(CellLease {
+                                        holder,
+                                        lease_epoch,
+                                    }),
+                                    continuity: Some(continuity_epoch),
+                                }));
+                            }
                             MapChange::CellRemoved { cell } => ready.push(cm(Message::LeaseInfo {
                                 cell,
                                 lease: None,

@@ -390,6 +390,14 @@ impl CellWorker {
             return Some(env);
         }
         match env.body {
+            Message::CellDefined {
+                cell,
+                auth_space,
+                bounds,
+            } => {
+                self.view.upsert_dynamic_cell(cell, auth_space, bounds);
+                None
+            }
             Message::LeaseInfo {
                 cell,
                 lease,

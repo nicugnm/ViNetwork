@@ -435,7 +435,7 @@ pub fn run_blocking(
             joined_now.extend(placed);
             awaiting_join.retain(|session, (player, since)| {
                 let holder = world
-                    .cell_at(world.placement(*session))
+                    .live_cell_at(b.mirror(), world.placement(*session))
                     .and_then(|c| b.mirror().cell(c))
                     .map(|c| c.holder);
                 let elsewhere = holder.is_some_and(|h| h != spec.node);
@@ -775,7 +775,7 @@ fn place(
             continue;
         }
         let pos = world.placement(s);
-        let Some(cell) = world.cell_at(pos) else {
+        let Some(cell) = world.live_cell_at(b.mirror(), pos) else {
             stats.placements_failed.fetch_add(1, Ordering::Relaxed);
             continue;
         };

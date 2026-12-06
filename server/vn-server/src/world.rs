@@ -205,6 +205,34 @@ impl World {
             vn_spatial::Vec2::new(f64::from(p.x), f64::from(p.y)),
         )
     }
+
+    /// The live base-layer Cell containing `p` from `mirror` (honouring dynamic M4 Cell splits and merges by
+    /// preferring half-open containment and the highest `CellId` generation), falling back to the static map
+    /// before the first `PartitionMapDelta` arrives.
+    pub fn live_cell_at(&self, mirror: &vn_bus::MapMirror, p: Vec3) -> Option<CellId> {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return None;
+        }
+        let mut best: Option<(bool, u32, CellId)> = None;
+        for (cid, mc) in mirror.cells() {
+            // Base layer only (`auth_space >> 32 == 0`).
+            if (mc.auth_space.get() >> 32) != 0 {
+                continue;
+            }
+            let lo = mc.bounds.min();
+            let hi = mc.bounds.max();
+            let half = p.x >= lo.x && p.x < hi.x && p.y >= lo.y && p.y < hi.y;
+            let closed = half || (p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y);
+            if !closed {
+                continue;
+            }
+            let key = (half, cid.get(), cid);
+            if best.is_none_or(|b| (key.0, key.1) > (b.0, b.1)) {
+                best = Some(key);
+            }
+        }
+        best.map(|(_, _, id)| id).or_else(|| self.cell_at(p))
+    }
 }
 
 fn splitmix(mut x: u64) -> u64 {

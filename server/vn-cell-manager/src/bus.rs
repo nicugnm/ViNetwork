@@ -333,19 +333,52 @@ struct DynamicTopology {
     autosplit: AutoSplitController,
     layers: LayerManager,
     retired_cells: BTreeSet<CellId>,
+    /// Retired parents/siblings kept briefly alive after replacement children are granted so workers hand off
+    /// live entities via RTJ Offer/Accept/Commit before the lease is revoked.
+    draining_retired: BTreeMap<CellId, Instant>,
     layer_table_version: u64,
     events: VecDeque<LiveTopologyEvent>,
 }
 
+/// Reconstructs retired CellIds from a persisted [`PartitionMap`] on `cm` restart: within one
+/// `(region, layer, auth_space)`, active Cells form a disjoint 2D tiling, so any Cell whose 2D interior overlaps
+/// a strictly higher-id Cell was superseded by a prior split or merge.
+fn reconstruct_retired_cells(map: &PartitionMap) -> BTreeSet<CellId> {
+    let mut retired = BTreeSet::new();
+    for a in &map.cells {
+        for b in &map.cells {
+            if b.key.cell.get() <= a.key.cell.get()
+                || a.key.region != b.key.region
+                || a.key.layer != b.key.layer
+                || a.auth_space != b.auth_space
+            {
+                continue;
+            }
+            let ox = a.bounds.max.x.min(b.bounds.max.x) - a.bounds.min.x.max(b.bounds.min.x);
+            let oy = a.bounds.max.y.min(b.bounds.max.y) - a.bounds.min.y.max(b.bounds.min.y);
+            if ox > 1e-3 && oy > 1e-3 {
+                retired.insert(a.key.cell);
+                break;
+            }
+        }
+    }
+    retired
+}
+
 impl DynamicTopology {
-    fn new(split_policy: SplitMergePolicy, layering_policy: LayeringPolicy) -> Self {
+    fn new(
+        split_policy: SplitMergePolicy,
+        layering_policy: LayeringPolicy,
+        initial_map: &PartitionMap,
+    ) -> Self {
         Self {
             started: Instant::now(),
             last_eval: None,
             cell_loads: HashMap::new(),
             autosplit: AutoSplitController::new(split_policy),
             layers: LayerManager::new(layering_policy),
-            retired_cells: BTreeSet::new(),
+            retired_cells: reconstruct_retired_cells(initial_map),
+            draining_retired: BTreeMap::new(),
             layer_table_version: 0,
             events: VecDeque::new(),
         }
@@ -853,7 +886,9 @@ impl CmBus {
         // whatever the wall clock does (W3code-1) `[INVENTED]`.
         let monotonic_ms = cm.monotonic_ms();
         let seed = (1u64 << 63) | (monotonic_ms.saturating_mul(1024) & ((1u64 << 63) - 1));
-        let dynamic = DynamicTopology::new(cfg.split_policy, cfg.layering_policy.clone());
+        let initial_map = cm.partition_map();
+        let dynamic =
+            DynamicTopology::new(cfg.split_policy, cfg.layering_policy.clone(), &initial_map);
         let me = Arc::new(Self {
             fetches: Arc::new(Semaphore::new(cfg.max_fetches.max(1))),
             inflight: Arc::new(Semaphore::new(cfg.max_inflight.max(1))),
@@ -1043,7 +1078,7 @@ impl CmBus {
                             let mut dyn_st =
                                 self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
                             dyn_st.retired_cells.insert(parent);
-                            dyn_st.cell_loads.remove(&parent);
+                            dyn_st.draining_retired.insert(parent, now);
                             dyn_st.push_event(LiveTopologyEvent::CellSplit {
                                 at_s: now_s,
                                 parent,
@@ -1051,26 +1086,14 @@ impl CmBus {
                                 right: right_id,
                             });
                         }
-                        if let Some(tok) = parent_entry.token() {
-                            let _ = self.cm.revoke_cell(tok).await;
-                            if let Some(holder) = parent_entry.holder
-                                && let Some(link) = self.bus.link_to(holder)
-                            {
-                                let _ = link.try_send(
-                                    &CellLeaseRevoke {
-                                        cell: parent,
-                                        lease_epoch: tok.lease_epoch,
-                                        reason: RevokeReason::Migration,
-                                    },
-                                    vn_bus::SendMeta::at(self.cm.now_tick()),
-                                );
-                            }
-                        }
+                        // Place replacement child Cells BEFORE revoking the parent so live workers grant
+                        // them ACTIVE leases and hand off entities via RTJ Offer/Accept/Commit with 0 loss.
+                        self.place().await;
                         tracing::info!(
                             parent = parent.get(),
                             left = left_id.get(),
                             right = right_id.get(),
-                            "M4 live Cell split committed to ConsensusLog"
+                            "M4 live Cell split committed to ConsensusLog (children placed; parent draining)"
                         );
                     }
                 }
@@ -1084,7 +1107,7 @@ impl CmBus {
                         continue;
                     }
                     let map = self.cm.partition_map();
-                    let (Some(a_entry), Some(b_entry)) =
+                    let (Some(a_entry), Some(_b_entry)) =
                         (map.cell(keep).cloned(), map.cell(remove).cloned())
                     else {
                         continue;
@@ -1119,8 +1142,8 @@ impl CmBus {
                                 self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
                             dyn_st.retired_cells.insert(keep);
                             dyn_st.retired_cells.insert(remove);
-                            dyn_st.cell_loads.remove(&keep);
-                            dyn_st.cell_loads.remove(&remove);
+                            dyn_st.draining_retired.insert(keep, now);
+                            dyn_st.draining_retired.insert(remove, now);
                             dyn_st.push_event(LiveTopologyEvent::CellMerged {
                                 at_s: now_s,
                                 a: keep,
@@ -1128,28 +1151,13 @@ impl CmBus {
                                 merged: merged_id,
                             });
                         }
-                        for old in [a_entry, b_entry] {
-                            if let Some(tok) = old.token() {
-                                let _ = self.cm.revoke_cell(tok).await;
-                                if let Some(holder) = old.holder
-                                    && let Some(link) = self.bus.link_to(holder)
-                                {
-                                    let _ = link.try_send(
-                                        &CellLeaseRevoke {
-                                            cell: old.key.cell,
-                                            lease_epoch: tok.lease_epoch,
-                                            reason: RevokeReason::Migration,
-                                        },
-                                        vn_bus::SendMeta::at(self.cm.now_tick()),
-                                    );
-                                }
-                            }
-                        }
+                        // Place merged Cell BEFORE revoking the two sibling Cells so entities drain via RTJ.
+                        self.place().await;
                         tracing::info!(
                             a = keep.get(),
                             b = remove.get(),
                             merged = merged_id.get(),
-                            "M4 live Cell merge committed to ConsensusLog"
+                            "M4 live Cell merge committed to ConsensusLog (merged placed; siblings draining)"
                         );
                     }
                 }
@@ -1186,10 +1194,18 @@ impl CmBus {
                 LayerTransition::Opened { group, layer } => {
                     let region = RegionId::new(group.get());
                     let map = self.cm.partition_map();
+                    let retired_now = {
+                        let dyn_st = self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+                        dyn_st.retired_cells.clone()
+                    };
                     let base_cells: Vec<_> = map
                         .cells
                         .iter()
-                        .filter(|c| c.key.region == region && c.key.layer == LayerIndex::BASE)
+                        .filter(|c| {
+                            c.key.region == region
+                                && c.key.layer == LayerIndex::BASE
+                                && !retired_now.contains(&c.key.cell)
+                        })
                         .cloned()
                         .collect();
                     let mut next_id = map
@@ -1281,9 +1297,21 @@ impl CmBus {
                     }
                 }
                 LayerTransition::Closed { group, layer } => {
+                    let region = RegionId::new(group.get());
+                    let map = self.cm.partition_map();
+                    let closed_cells: Vec<CellId> = map
+                        .cells
+                        .iter()
+                        .filter(|c| c.key.region == region && c.key.layer == layer)
+                        .map(|c| c.key.cell)
+                        .collect();
                     let (ver, group_entry) = {
                         let mut dyn_st =
                             self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+                        for cid in &closed_cells {
+                            dyn_st.retired_cells.insert(*cid);
+                            dyn_st.draining_retired.insert(*cid, now);
+                        }
                         dyn_st.layer_table_version = dyn_st.layer_table_version.saturating_add(1);
                         dyn_st.push_event(LiveTopologyEvent::LayerClosed {
                             at_s: now_s,
@@ -1303,6 +1331,51 @@ impl CmBus {
                             },
                             &[Role::CellWorker, Role::Gateway, Role::Services, Role::Mgmt],
                             None,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Finalize retired parents/siblings/closed-layer Cells once empty (0 entities) or after 3 s drain grace.
+        let ready_to_revoke: Vec<CellId> = {
+            let mut dyn_st = self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+            let done: Vec<CellId> = dyn_st
+                .draining_retired
+                .iter()
+                .filter(|&(cid, since)| {
+                    let elapsed = now.saturating_duration_since(*since);
+                    let empty = dyn_st
+                        .cell_loads
+                        .get(cid)
+                        .is_some_and(|&(e, _, ts)| e == 0 && ts >= *since);
+                    empty || elapsed >= Duration::from_secs(3)
+                })
+                .map(|(&cid, _)| cid)
+                .collect();
+            for cid in &done {
+                dyn_st.draining_retired.remove(cid);
+                dyn_st.cell_loads.remove(cid);
+            }
+            done
+        };
+        if !ready_to_revoke.is_empty() {
+            let map = self.cm.partition_map();
+            for cid in ready_to_revoke {
+                if let Some(entry) = map.cell(cid)
+                    && let Some(tok) = entry.token()
+                {
+                    let _ = self.cm.revoke_cell(tok).await;
+                    if let Some(holder) = entry.holder
+                        && let Some(link) = self.bus.link_to(holder)
+                    {
+                        let _ = link.try_send(
+                            &CellLeaseRevoke {
+                                cell: cid,
+                                lease_epoch: tok.lease_epoch,
+                                reason: RevokeReason::Migration,
+                            },
+                            vn_bus::SendMeta::at(self.cm.now_tick()),
                         );
                     }
                 }

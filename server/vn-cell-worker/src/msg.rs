@@ -366,6 +366,15 @@ pub enum Message {
         /// Planned (migration or drain): checkpoint, then surrender. Otherwise the Cell is dropped at once.
         drain: bool,
     },
+    /// Dynamic Cell topology update (M4 split, merge, or newly opened dynamic Layer Cell).
+    CellDefined {
+        /// The Cell.
+        cell: CellId,
+        /// Its authority space (high 32 bits carry the layer index).
+        auth_space: vn_types::AuthSpaceId,
+        /// 2D leaf box in world metres.
+        bounds: vn_spatial::Aabb,
+    },
     /// Partition-map delta: the current lease of a Cell (or none).
     LeaseInfo {
         /// The Cell.

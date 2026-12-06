@@ -348,6 +348,8 @@ pub struct PartitionMap {
     base_auth: BTreeMap<RegionId, AuthSpaceId>,
     trees: BTreeMap<AuthSpaceId, (KdTree, Vec<CellId>)>,
     base_grid: BucketGrid,
+    /// True once any dynamic Cell split, merge, or non-base layer Cell has been applied (M4).
+    dynamic_topology: bool,
 }
 
 impl PartitionMap {
@@ -416,6 +418,7 @@ impl PartitionMap {
             base_auth,
             trees,
             base_grid,
+            dynamic_topology: false,
         })
     }
 
@@ -444,23 +447,53 @@ impl PartitionMap {
         self.base_auth.get(&region).copied()
     }
 
-    /// The Cell of `space` containing `p`. M1: only the base Space has Cells.
+    /// The Cell of `space` containing `p`. Uses the k-d tree fast path for unmodified static maps, and resolves
+    /// dynamically split/merged/layered Cells (preferring leased cells and higher `CellId` generation during
+    /// overlapping split/merge transitions) once dynamic topology is active (M4).
     pub fn cell_at(&self, space: SpaceId, p: Vec2) -> Option<CellId> {
-        if !space.is_base() {
-            // TODO(M4): layer Spaces resolve (group(region), i) through the layer table (ADR-0003 §D3).
+        if !p.is_valid() {
             return None;
         }
-        let region = self.world.region_at(p)?;
-        let auth = self.base_auth.get(&region.id)?;
-        let (tree, leaf_cells) = self.trees.get(auth)?;
-        let leaf = tree.leaf_at(p)?;
-        leaf_cells.get(leaf as usize).copied()
+        if !self.dynamic_topology && space.is_base() {
+            let region = self.world.region_at(p)?;
+            let auth = self.base_auth.get(&region.id)?;
+            let (tree, leaf_cells) = self.trees.get(auth)?;
+            let leaf = tree.leaf_at(p)?;
+            return leaf_cells.get(leaf as usize).copied();
+        }
+        let mut best: Option<(bool, bool, u32, CellId)> = None;
+        let consider = |entry: &CellEntry, best: &mut Option<(bool, bool, u32, CellId)>| {
+            if entry.space != space {
+                return;
+            }
+            let half = entry.bounds.contains_half_open(p);
+            if !half && !entry.bounds.contains_closed(p) {
+                return;
+            }
+            let key = (entry.lease.is_some(), half, entry.id.get(), entry.id);
+            if best.is_none_or(|b| (key.0, key.1, key.2) > (b.0, b.1, b.2)) {
+                *best = Some(key);
+            }
+        };
+        if space.is_base() {
+            let query = Aabb { min: p, max: p };
+            self.base_grid.for_each_in(&query, |raw| {
+                if let Some(entry) = self.cells.get(&CellId::new(raw)) {
+                    consider(entry, &mut best);
+                }
+            });
+        } else {
+            for entry in self.cells.values() {
+                consider(entry, &mut best);
+            }
+        }
+        best.map(|(_, _, _, id)| id)
     }
 
     /// Cells of `space` whose leaf box lies within `radius` of `p` (ascending, deduplicated).
     pub fn cells_near(&self, space: SpaceId, p: Vec2, radius: f64, out: &mut Vec<CellId>) {
         out.clear();
-        if !space.is_base() || !p.is_valid() {
+        if !p.is_valid() {
             return;
         }
         let r = if radius.is_finite() && radius > 0.0 {
@@ -468,21 +501,29 @@ impl PartitionMap {
         } else {
             0.0
         };
-        let query = Aabb {
-            min: Vec2::new(p.x - r, p.y - r),
-            max: Vec2::new(p.x + r, p.y + r),
-        };
         let r2 = r * r;
-        self.base_grid.for_each_in(&query, |raw| {
-            let id = CellId::new(raw);
-            if self
-                .cells
-                .get(&id)
-                .is_some_and(|c| c.bounds.distance_squared(p) <= r2)
-            {
-                out.push(id);
+        if space.is_base() {
+            let query = Aabb {
+                min: Vec2::new(p.x - r, p.y - r),
+                max: Vec2::new(p.x + r, p.y + r),
+            };
+            self.base_grid.for_each_in(&query, |raw| {
+                let id = CellId::new(raw);
+                if self
+                    .cells
+                    .get(&id)
+                    .is_some_and(|c| c.space == space && c.bounds.distance_squared(p) <= r2)
+                {
+                    out.push(id);
+                }
+            });
+        } else {
+            for c in self.cells.values() {
+                if c.space == space && c.bounds.distance_squared(p) <= r2 {
+                    out.push(c.id);
+                }
             }
-        });
+        }
         out.sort_unstable();
         out.dedup();
     }
@@ -544,6 +585,75 @@ impl PartitionMap {
         c.lease = None;
         self.version = self.version.saturating_add(1);
         Ok(())
+    }
+
+    /// Inserts or updates a dynamically created Cell (from a live M4 split, merge, or dynamic Layer open),
+    /// preserving any existing lease recorded on `id`.
+    pub fn upsert_dynamic_cell(&mut self, id: CellId, auth_space: AuthSpaceId, bounds: Aabb) {
+        if let Some(existing) = self.cells.get_mut(&id) {
+            if existing.key.space == auth_space && existing.bounds == bounds {
+                return;
+            }
+            existing.key.space = auth_space;
+            existing.bounds = bounds;
+            if existing.space.is_base() {
+                self.base_grid.insert(&bounds, id.get());
+            }
+            self.dynamic_topology = true;
+            self.version = self.version.saturating_add(1);
+            return;
+        }
+        let layer_raw = u8::try_from(auth_space.get() >> 32).unwrap_or(0);
+        let layer = LayerIndex::new(layer_raw);
+        let space = if layer.is_base() {
+            SpaceId::BASE
+        } else {
+            SpaceId::new(auth_space.get()).unwrap_or(SpaceId::BASE)
+        };
+        let base_id = auth_space.get() & 0xFFFF_FFFF;
+        let center = Vec2::new(
+            (bounds.min.x + bounds.max.x) * 0.5,
+            (bounds.min.y + bounds.max.y) * 0.5,
+        );
+        let region = self
+            .base_auth
+            .iter()
+            .find_map(|(&r, &a)| (a.get() == base_id).then_some(r))
+            .or_else(|| self.world.region_at(center).map(|r| r.id))
+            .or_else(|| self.world.regions().first().map(|r| r.id))
+            .unwrap_or(RegionId::new(1));
+        if space.is_base() {
+            self.base_grid.insert(&bounds, id.get());
+        }
+        self.cells.insert(
+            id,
+            CellEntry {
+                id,
+                key: PartitionKey {
+                    space: auth_space,
+                    interior: 0,
+                    path: CellPath::ROOT,
+                },
+                region,
+                layer,
+                space,
+                bounds,
+                lease: None,
+            },
+        );
+        self.dynamic_topology = true;
+        self.version = self.version.saturating_add(1);
+    }
+
+    /// Removes a retired dynamic Cell from the map and bumps the version (M4 split/merge/layer-close cleanup).
+    pub fn remove_cell(&mut self, id: CellId) -> bool {
+        if self.cells.remove(&id).is_some() {
+            self.dynamic_topology = true;
+            self.version = self.version.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -690,5 +800,56 @@ mod tests {
         assert!(CellPath::new(3, 0b111).is_some());
         assert!(CellPath::new(3, 0b1000).is_none());
         assert!(CellPath::new(MAX_CELL_DEPTH + 1, 0).is_none());
+    }
+
+    #[test]
+    fn dynamic_split_and_layer_isolation_resolve_and_bypass_hysteresis_only_on_overlap() {
+        let mut m = map();
+        let parent = m.cell_at(SpaceId::BASE, Vec2::new(10.0, 10.0)).unwrap();
+        let pe = m.cell(parent).unwrap().clone();
+        let mid_x = (pe.bounds.min.x + pe.bounds.max.x) * 0.5;
+        let left_b = Aabb::new(pe.bounds.min, Vec2::new(mid_x, pe.bounds.max.y)).unwrap();
+        let right_b = Aabb::new(Vec2::new(mid_x, pe.bounds.min.y), pe.bounds.max).unwrap();
+        let lease = CellLease {
+            holder: NodeId::new(1),
+            lease_epoch: LeaseEpoch::new(1),
+        };
+        m.set_lease(parent, lease).unwrap();
+
+        let left = CellId::new(1000);
+        let right = CellId::new(1001);
+        m.upsert_dynamic_cell(left, pe.key.space, left_b);
+        m.upsert_dynamic_cell(right, pe.key.space, right_b);
+        m.set_lease(left, lease).unwrap();
+        m.set_lease(right, lease).unwrap();
+
+        // While parent and split children are all leased, cell_at prefers the higher-id child generation.
+        let p_left = Vec2::new(pe.bounds.min.x + 10.0, pe.bounds.min.y + 10.0);
+        let p_right = Vec2::new(mid_x + 10.0, pe.bounds.min.y + 10.0);
+        assert_eq!(m.cell_at(SpaceId::BASE, p_left), Some(left));
+        assert_eq!(m.cell_at(SpaceId::BASE, p_right), Some(right));
+
+        // Overlapping split replacement bypasses border hysteresis so entities drain out of `parent` via RTJ.
+        assert_eq!(
+            crate::ghost::handoff_target(&m, SpaceId::BASE, parent, p_left, 32.0),
+            Some(left)
+        );
+        // Adjacent non-overlapping siblings still respect hysteresis (10 m <= 32 m).
+        assert_eq!(
+            crate::ghost::handoff_target(&m, SpaceId::BASE, left, p_right, 32.0),
+            None
+        );
+
+        // Dynamic Layer 1 cell is strictly isolated to its non-base SpaceId (L10).
+        let l1_auth = AuthSpaceId::new((1_u64 << 32) | (pe.key.space.get() & 0xFFFF_FFFF));
+        let l1_space = SpaceId::new(l1_auth.get()).unwrap();
+        let l1_cell = CellId::new(2000);
+        m.upsert_dynamic_cell(l1_cell, l1_auth, pe.bounds);
+        m.set_lease(l1_cell, lease).unwrap();
+        assert_eq!(m.cell_at(l1_space, p_left), Some(l1_cell));
+        assert_eq!(m.cell_at(SpaceId::BASE, p_left), Some(left));
+        let mut near = Vec::new();
+        m.cells_near(l1_space, p_left, 100.0, &mut near);
+        assert_eq!(near, vec![l1_cell]);
     }
 }

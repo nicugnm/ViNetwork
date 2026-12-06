@@ -400,11 +400,16 @@ impl Cell {
         cfg: &WorkerConfig,
         now: Tick,
     ) -> Self {
+        let space = if (auth_space.get() >> 32) == 0 {
+            SpaceId::BASE
+        } else {
+            SpaceId::new(auth_space.get()).unwrap_or(SpaceId::BASE)
+        };
         Self {
             id,
             lease,
             auth_space,
-            space: SpaceId::BASE,
+            space,
             phase,
             entities: BTreeMap::new(),
             ghosts: BTreeMap::new(),

@@ -21,6 +21,9 @@ pub struct SplitMergePolicy {
     pub split_sustain_s: u64,
     /// Minimum edge length (m) of a resulting child Cell after a split.
     pub min_cell_extent_m: f32,
+    /// Optional maximum edge length (m) of a merged Cell; when set to the world's baseline static Cell edge,
+    /// idle static Cells never collapse below the configured grid while dynamically split children still merge back.
+    pub max_cell_extent_m: Option<f32>,
     /// Merge sibling pair when combined entities stay below this floor for `merge_sustain_s`.
     pub merge_entities: u32,
     /// Merge sibling pair when both tick p99 (µs) stay below this floor for `merge_sustain_s`.
@@ -36,6 +39,7 @@ impl Default for SplitMergePolicy {
             split_tick_p99_us: 10_000,
             split_sustain_s: 15,
             min_cell_extent_m: 64.0,
+            max_cell_extent_m: None,
             merge_entities: 150,
             merge_tick_p99_us: 4_000,
             merge_sustain_s: 60,
@@ -199,6 +203,13 @@ impl AutoSplitController {
                 let Some(combined) = merge_adjacent_aabb(a.bounds, b.bounds) else {
                     continue;
                 };
+                if let Some(max_e) = self.policy.max_cell_extent_m {
+                    let cw = combined.max().x - combined.min().x;
+                    let ch = combined.max().y - combined.min().y;
+                    if cw > max_e + 1e-3 || ch > max_e + 1e-3 {
+                        continue;
+                    }
+                }
                 let pair = if a.cell.get() < b.cell.get() {
                     (a.cell, b.cell)
                 } else {
@@ -292,5 +303,76 @@ mod tests {
                 combined: root,
             }]
         );
+    }
+
+    #[test]
+    fn max_cell_extent_prevents_collapsing_idle_static_baseline_cells() {
+        let policy = SplitMergePolicy {
+            max_cell_extent_m: Some(2048.0),
+            ..SplitMergePolicy::default()
+        };
+        let mut ctrl = AutoSplitController::new(policy);
+        let space = AuthSpaceId::new(1);
+        let a = Aabb::new(
+            Vec3::new(0.0, 0.0, -100.0),
+            Vec3::new(2048.0, 2048.0, 500.0),
+        )
+        .unwrap();
+        let b = Aabb::new(
+            Vec3::new(2048.0, 0.0, -100.0),
+            Vec3::new(4096.0, 2048.0, 500.0),
+        )
+        .unwrap();
+        let idle_static = vec![
+            CellLoadSample {
+                cell: CellId::new(1),
+                auth_space: space,
+                bounds: a,
+                entities: 0,
+                tick_p99_us: 0,
+            },
+            CellLoadSample {
+                cell: CellId::new(2),
+                auth_space: space,
+                bounds: b,
+                entities: 0,
+                tick_p99_us: 0,
+            },
+        ];
+        assert!(ctrl.evaluate(&idle_static, 0).is_empty());
+        assert!(
+            ctrl.evaluate(&idle_static, 120).is_empty(),
+            "baseline 2048m static cells must never merge into 4096m on idle"
+        );
+
+        // Split half-cells (1024x2048 each) DO merge back up to 2048x2048 when quiet.
+        let h1 = Aabb::new(
+            Vec3::new(0.0, 0.0, -100.0),
+            Vec3::new(1024.0, 2048.0, 500.0),
+        )
+        .unwrap();
+        let h2 = Aabb::new(
+            Vec3::new(1024.0, 0.0, -100.0),
+            Vec3::new(2048.0, 2048.0, 500.0),
+        )
+        .unwrap();
+        let split_quiet = vec![
+            CellLoadSample {
+                cell: CellId::new(10),
+                auth_space: space,
+                bounds: h1,
+                entities: 0,
+                tick_p99_us: 0,
+            },
+            CellLoadSample {
+                cell: CellId::new(11),
+                auth_space: space,
+                bounds: h2,
+                entities: 0,
+                tick_p99_us: 0,
+            },
+        ];
+        assert!(ctrl.evaluate(&split_quiet, 200).is_empty());
+        assert_eq!(ctrl.evaluate(&split_quiet, 270).len(), 1);
     }
 }

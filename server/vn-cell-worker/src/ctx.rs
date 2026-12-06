@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use vn_repl::{AuthorityContext, BatchContext, DecisionId, Digest32, Signature64, SignedOffer};
-use vn_spatial::{CellLease, PartitionMap, Vec2};
-use vn_types::{CellId, EntityId, EntityIdBlock, LeaseEpoch, NodeId, Tick, TickSpan, Vec3};
+use vn_spatial::{Aabb, CellLease, PartitionMap, Vec2};
+use vn_types::{
+    AuthSpaceId, CellId, EntityId, EntityIdBlock, LeaseEpoch, NodeId, Tick, TickSpan, Vec3,
+};
 
 /// Verification keys from the signed membership (node certificate keys) and the cell manager's key.
 ///
@@ -83,6 +85,11 @@ impl ClusterView {
             h.pop_front();
         }
         h.push_back((lease.lease_epoch, lease.holder));
+    }
+
+    /// Inserts or updates a dynamically created Cell (from a live M4 split, merge, or dynamic Layer open).
+    pub fn upsert_dynamic_cell(&mut self, cell: CellId, auth_space: AuthSpaceId, bounds: Aabb) {
+        self.map.upsert_dynamic_cell(cell, auth_space, bounds);
     }
 
     /// Applies a partition-map lease delta. Backwards epochs are ignored (receivers apply monotonic versions).

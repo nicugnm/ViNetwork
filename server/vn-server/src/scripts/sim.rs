@@ -341,7 +341,17 @@ impl vn_api::entities::entities::Host<CallerContext> for SimHosts {
     ) -> Result<api::EntityId, EntityError> {
         let sim = &self.0;
         let p = v3(&pos);
-        let cell = sim.world.cell_at(p).ok_or(EntityError::NotAuthority)?;
+        let cell = sim
+            .w
+            .borrow()
+            .view()
+            .map()
+            .cell_at(
+                vn_types::SpaceId::BASE,
+                vn_spatial::Vec2::new(f64::from(p.x), f64::from(p.y)),
+            )
+            .or_else(|| sim.world.cell_at(p))
+            .ok_or(EntityError::NotAuthority)?;
         {
             let spawned = sim.spawned.borrow();
             if spawned.get(ctx.resource()).copied().unwrap_or(0) >= MAX_SPAWNED_PER_RESOURCE {

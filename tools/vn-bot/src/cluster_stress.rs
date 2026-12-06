@@ -335,6 +335,7 @@ pub fn run_cluster_stress(cfg: &ClusterStressConfig) -> ClusterStressReport {
         split_tick_p99_us: 7_500,
         split_sustain_s: 2,
         min_cell_extent_m: 256.0,
+        max_cell_extent_m: None,
         merge_entities: (cfg.players as u32 / 18).max(160),
         merge_tick_p99_us: 12_000,
         merge_sustain_s: 3,

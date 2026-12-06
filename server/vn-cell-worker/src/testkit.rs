@@ -2332,6 +2332,7 @@ pub fn kind(m: &Message) -> &'static str {
         Message::Quarantine(_) => "Quarantine",
         Message::LeaseGrant(_) => "LeaseGrant",
         Message::LeaseRevoke { .. } => "LeaseRevoke",
+        Message::CellDefined { .. } => "CellDefined",
         Message::LeaseInfo { .. } => "LeaseInfo",
         Message::CellFenced { .. } => "CellFenced",
         Message::Record(_) => "Record",

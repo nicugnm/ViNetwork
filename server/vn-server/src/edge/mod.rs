@@ -931,7 +931,7 @@ impl EdgeNode {
     /// Subscribes the Cell where `session`'s avatar is placed, so its Spawn reaches the gateway.
     fn presubscribe(&mut self, session: SessionId) {
         let pos = self.spec.map.placement(session);
-        let Some(cell) = self.spec.map.cell_at(pos) else {
+        let Some(cell) = self.spec.map.live_cell_at(&self.mirror, pos) else {
             return;
         };
         self.presubscribed.insert(cell, Instant::now());
@@ -1382,10 +1382,15 @@ impl EdgeNode {
                         .gateway_mut()
                         .set_cell_continuity(cell, continuity_epoch);
                     let (lo, hi) = (bounds.min(), bounds.max());
+                    let space = if (auth_space.get() >> 32) == 0 {
+                        SpaceId::BASE
+                    } else {
+                        SpaceId::new(auth_space.get()).unwrap_or(SpaceId::BASE)
+                    };
                     if let Some(b) = Aabb2::new(lo.x, lo.y, hi.x, hi.y) {
                         upsert.push(CellInfo {
                             cell,
-                            space: SpaceId::BASE,
+                            space,
                             auth_space,
                             bounds: b,
                             lease_epoch,
@@ -1393,7 +1398,12 @@ impl EdgeNode {
                         });
                     }
                 }
-                MapChange::CellRemoved { cell } => remove.push(cell),
+                MapChange::CellRemoved { cell } => {
+                    self.presubscribed.remove(&cell);
+                    self.subs.remove(&cell);
+                    self.decoder.forget(cell);
+                    remove.push(cell);
+                }
                 MapChange::Partition { .. } => {}
             }
         }
