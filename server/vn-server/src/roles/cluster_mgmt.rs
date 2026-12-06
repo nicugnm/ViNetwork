@@ -53,9 +53,13 @@ struct Inner {
     voters: BTreeMap<String, BTreeSet<u32>>,
 }
 
+/// Callback invoked with newly revoked NodeIds so the bus & CA deny-list close active links immediately (B11).
+pub type RevokeHook = std::sync::Arc<dyn Fn(&[u32]) + Send + Sync>;
+
 /// Live cluster administration state wired into `mgmt`.
 pub struct ClusterAdminState {
     inner: Mutex<Inner>,
+    on_revoke: Option<RevokeHook>,
 }
 
 impl core::fmt::Debug for ClusterAdminState {
@@ -87,7 +91,15 @@ impl ClusterAdminState {
                 relays: Vec::new(),
                 voters,
             }),
+            on_revoke: None,
         }
+    }
+
+    /// Attaches a revoke hook called with all newly denied NodeIds on `cluster.nodes.revoke`.
+    #[must_use]
+    pub fn with_on_revoke(mut self, hook: RevokeHook) -> Self {
+        self.on_revoke = Some(hook);
+        self
     }
 
     /// Registers the CA host's local agent (empty remote grant per ADR-0014 §D2).
@@ -271,6 +283,12 @@ impl ClusterAdminState {
         g.membership_version = g.membership_version.saturating_add(1);
         let mut denied_nodes: Vec<u32> = denied.into_iter().map(NodeId::get).collect();
         denied_nodes.sort_unstable();
+        drop(g);
+        if !denied_nodes.is_empty()
+            && let Some(hook) = &self.on_revoke
+        {
+            hook(&denied_nodes);
+        }
         Ok(ClusterHostOpOutcome {
             host_id: host_id.to_string(),
             state: "revoked".to_owned(),

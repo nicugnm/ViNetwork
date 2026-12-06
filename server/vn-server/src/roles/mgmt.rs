@@ -559,7 +559,8 @@ mod tests {
     }
 }
 
-/// Binds the management socket and serves it until `stop`.
+/// Binds the management socket and serves it until `stop`, persisting an append-only fsync'd SHA-256
+/// hash-chained JSONL audit log beside the socket (`run/mgmt/audit.jsonl`, verifiable via `vn admin verify-audit`).
 pub fn spawn(
     socket: std::path::PathBuf,
     backend: Arc<dyn MgmtBackend>,
@@ -567,7 +568,16 @@ pub fn spawn(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let policy = vn_mgmt::PeerPolicy::for_world_user(children);
-    let audit = vn_mgmt::AuditLog::new(Box::new(vn_mgmt::NullAuditSink));
+    let audit_path = socket
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("audit.jsonl");
+    let audit = vn_mgmt::AuditLog::open_file(&audit_path).map_err(|e| {
+        anyhow::anyhow!(
+            "management audit log ({}) failed closed: {e}",
+            audit_path.display()
+        )
+    })?;
     let server =
         vn_mgmt::MgmtServer::bind(vn_mgmt::ServerConfig::new(socket), policy, backend, audit)
             .map_err(|e| anyhow::anyhow!("management socket: {e}"))?;
@@ -591,9 +601,29 @@ pub async fn spawn_http<B: MgmtBackend + 'static>(
     world: WorldId,
     bind_addr: std::net::SocketAddr,
     backend: Arc<B>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<std::net::SocketAddr> {
+    spawn_http_with_audit(world, bind_addr, None, backend, stop).await
+}
+
+/// Binds the ADR-0007 HTTP/SSE + Prometheus `/mgmt/v1/metrics` server with an optional persistent hash-chained
+/// JSONL audit file (`audit_path`).
+pub async fn spawn_http_with_audit<B: MgmtBackend + 'static>(
+    world: WorldId,
+    bind_addr: std::net::SocketAddr,
+    audit_path: Option<&std::path::Path>,
+    backend: Arc<B>,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<std::net::SocketAddr> {
-    let audit = vn_mgmt::AuditLog::new(Box::new(vn_mgmt::NullAuditSink));
+    let audit = match audit_path {
+        Some(p) => vn_mgmt::AuditLog::open_file(p).map_err(|e| {
+            anyhow::anyhow!(
+                "management HTTP audit log ({}) failed closed: {e}",
+                p.display()
+            )
+        })?,
+        None => vn_mgmt::AuditLog::new(Box::new(vn_mgmt::NullAuditSink)),
+    };
     let state = Arc::new(vn_mgmt::MgmtHttpState::new(
         vn_mgmt::RbacStore::new(world),
         audit,
@@ -615,9 +645,11 @@ pub async fn spawn_http<B: MgmtBackend + 'static>(
     Ok(local)
 }
 
-/// Starts the ADR-0007 HTTP/SSE server if `VN_MGMT_HTTP_BIND` is set in the environment (e.g. `127.0.0.1:9090`).
+/// Starts the ADR-0007 HTTP/SSE server if `VN_MGMT_HTTP_BIND` is set in the environment (e.g. `127.0.0.1:9090`),
+/// writing its tamper-evident audit chain to `audit_path`.
 pub async fn spawn_http_if_configured<B: MgmtBackend + 'static>(
     world: WorldId,
+    audit_path: &std::path::Path,
     backend: Arc<B>,
     stop: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -630,7 +662,9 @@ pub async fn spawn_http_if_configured<B: MgmtBackend + 'static>(
     }
     match raw.parse::<std::net::SocketAddr>() {
         Ok(addr) => {
-            if let Err(e) = spawn_http(world, addr, backend, stop).await {
+            if let Err(e) =
+                spawn_http_with_audit(world, addr, Some(audit_path), backend, stop).await
+            {
                 tracing::warn!(error = %e, %addr, "mgmt: optional HTTP/SSE listener did not start");
             }
         }

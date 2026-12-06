@@ -8,7 +8,9 @@
 //! the store's audit log, threat model §9 *Writers*); the in-memory tail is bounded.
 
 use std::collections::VecDeque;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,6 +69,60 @@ impl AuditSink for NullAuditSink {
     }
 }
 
+/// Append-only, fsync-per-record JSONL file sink (`0600` on Unix; ADR-0007 §D7, threat model §9).
+#[derive(Debug)]
+pub struct FileAuditSink {
+    file: File,
+}
+
+impl FileAuditSink {
+    /// Opens or creates `path` in append mode (`0600` on Unix), creating parent directories if absent.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
+        Ok(Self { file })
+    }
+}
+
+impl AuditSink for FileAuditSink {
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        self.file.write_all(line.as_bytes())?;
+        self.file.write_all(b"\n")?;
+        self.file.sync_data()
+    }
+}
+
+fn parse_hex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let start = i.checked_mul(2)?;
+        let end = start.checked_add(2)?;
+        let pair = s.get(start..end)?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(out)
+}
+
 fn hex(bytes: &[u8]) -> String {
     const H: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len().saturating_mul(2));
@@ -122,6 +178,60 @@ impl AuditLog {
             tail: VecDeque::new(),
             sink,
         }
+    }
+
+    /// Opens an append-only hash-chained JSONL audit log at `path`, verifying the full existing chain from
+    /// genesis before resuming (`InvalidData` on any malformed or tampered record — fail closed).
+    pub fn open_file(path: &Path) -> io::Result<Self> {
+        let mut existing = Vec::new();
+        if path.exists() {
+            let f = File::open(path)?;
+            for (line_no, raw) in BufReader::new(f).lines().enumerate() {
+                let line = raw?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let rec: AuditRecord = serde_json::from_str(&line).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "corrupt audit record at line {}: {e}",
+                            line_no.saturating_add(1)
+                        ),
+                    )
+                })?;
+                existing.push(rec);
+            }
+            if let Err(bad) = verify_chain(&existing) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("audit hash chain broken at record {bad}"),
+                ));
+            }
+        }
+        let next_seq = u64::try_from(existing.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "audit record count overflow")
+        })?;
+        let last = match existing.last() {
+            Some(r) => parse_hex32(&r.chain).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid audit head hash hex")
+            })?,
+            None => [0u8; 32],
+        };
+        let keep_from = existing.len().saturating_sub(AUDIT_TAIL);
+        let tail: VecDeque<AuditRecord> = existing
+            .get(keep_from..)
+            .unwrap_or(&[])
+            .iter()
+            .cloned()
+            .collect();
+        let sink = FileAuditSink::open(path)?;
+        Ok(Self {
+            next_seq,
+            last,
+            tail,
+            sink: Box::new(sink),
+        })
     }
 
     /// Appends a record; `Err` if the sink failed (the caller then refuses the mutating command: fail closed).
@@ -244,5 +354,57 @@ mod tests {
         };
         assert!(log.append(e).is_err());
         assert_eq!(log.tail().count(), 0);
+    }
+
+    #[test]
+    fn file_audit_log_resumes_hash_chain_across_restarts_and_rejects_tampering() {
+        let dir = std::env::temp_dir().join(format!(
+            "vn-mgmt-audit-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let path = dir.join("audit.jsonl");
+        {
+            let mut log = AuditLog::open_file(&path).unwrap();
+            for seq in 0..2 {
+                log.append(AuditEntry {
+                    at: 100 + seq,
+                    r#type: "mgmt.kick",
+                    action: "kick",
+                    uid: 1000,
+                    pid: Some(42),
+                    detail: "first-boot",
+                })
+                .unwrap();
+            }
+        }
+        {
+            let mut log = AuditLog::open_file(&path).unwrap();
+            assert_eq!(log.head().0, 2);
+            log.append(AuditEntry {
+                at: 200,
+                r#type: "mgmt.reload",
+                action: "reload",
+                uid: 1000,
+                pid: Some(43),
+                detail: "second-boot",
+            })
+            .unwrap();
+            assert_eq!(log.head().0, 3);
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let recs: Vec<AuditRecord> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(verify_chain(&recs), Ok(3));
+
+        // Tamper with one record -> reopen MUST fail closed!
+        let tampered = raw.replacen("first-boot", "forged-act", 1);
+        std::fs::write(&path, tampered).unwrap();
+        assert!(AuditLog::open_file(&path).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

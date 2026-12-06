@@ -582,6 +582,8 @@ struct BusCtx {
     tls: Arc<RwLock<Arc<BusTls>>>,
     deny: SharedDenyList,
     renew: Arc<RenewState>,
+    /// Root CA certificate DER delivered during enrollment (used for real SPKI pinning; ADR-0014 §D3).
+    root_der: Vec<u8>,
 }
 
 /// How long a deny-list entry from an exit is kept: longer than any certificate lives (24 h, `vn_ca`).
@@ -771,6 +773,7 @@ async fn enroll_bus(
         tls: Arc::new(RwLock::new(Arc::new(tls))),
         deny,
         renew,
+        root_der: root,
     };
     // Children started after an exit learn the earlier denials too (B11).
     b.deny(&ctx.spec.denied);
@@ -1937,12 +1940,21 @@ async fn run_mgmt(
             })
         })
     };
-    let root_spki = <sha2::Sha256 as sha2::Digest>::digest(ctx.spec.world.to_le_bytes()).into();
-    let cluster = Arc::new(crate::roles::cluster_mgmt::ClusterAdminState::new(
-        ctx.world(),
-        root_spki,
-        ctx.spec.cm,
-    ));
+    // Pin the genuine world root CA certificate's SubjectPublicKeyInfo SHA-256 (ADR-0014 §D3).
+    let root_spki = vn_ca::host_enroll::cert_spki_sha256(&bus_handle.root_der)
+        .map_err(|e| anyhow::anyhow!("mgmt: root CA SPKI pin: {e}"))?;
+    let revoke_bus = bus_handle.bus.clone();
+    let cluster = Arc::new(
+        crate::roles::cluster_mgmt::ClusterAdminState::new(ctx.world(), root_spki, ctx.spec.cm)
+            .with_on_revoke(Arc::new(move |nodes| {
+                revoke_bus.deny_nodes(nodes.iter().map(|n| NodeId::new(*n)));
+            })),
+    );
+    if let Ok(pk) = <[u8; 32]>::try_from(key.public_key_raw())
+        && let Ok(host_id) = vn_ca::host_enroll::derive_host_id(ctx.world(), &pk)
+    {
+        let _ = cluster.register_ca_host(host_id, node, pk, "local");
+    }
     let backend = Arc::new(crate::roles::mgmt::LocalBackend::new(
         crate::roles::mgmt::LocalView {
             world: ctx.world(),
@@ -1964,13 +1976,25 @@ async fn run_mgmt(
             cluster: Some(cluster),
         },
     ));
-    crate::roles::mgmt::spawn_http_if_configured(ctx.world(), backend.clone(), stop.clone()).await;
-    crate::roles::mgmt::spawn(
-        vn_mgmt::server::default_socket_path(&ctx.world_dir),
-        backend,
-        Arc::new(table.clone()),
-        stop,
-    )?;
+    let mgmt_sock_path = vn_mgmt::server::default_socket_path(&ctx.world_dir);
+    let mgmt_dir = mgmt_sock_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    crate::roles::mgmt::spawn_http_if_configured(
+        ctx.world(),
+        &mgmt_dir.join("http-audit.jsonl"),
+        backend.clone(),
+        stop.clone(),
+    )
+    .await;
+    crate::list_heartbeat::ListPublisher::spawn_if_configured(
+        &ctx.world_dir,
+        ctx.world(),
+        mgmt_dir.join("world-descriptor.json"),
+        backend.clone(),
+        stop.clone(),
+    );
+    crate::roles::mgmt::spawn(mgmt_sock_path, backend, Arc::new(table.clone()), stop)?;
     ctx.ready(node.get(), 0);
     control_loop(ctx, Some(&bus_handle), rx, backlog, |m| {
         match m {
@@ -2876,6 +2900,7 @@ mod issuance_tests {
                 tls: Arc::new(RwLock::new(Arc::new(tls))),
                 deny,
                 renew,
+                root_der: root.clone(),
             }
         };
 

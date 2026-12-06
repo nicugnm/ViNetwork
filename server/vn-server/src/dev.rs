@@ -384,11 +384,24 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
             None
         }
     };
-    let cluster = Arc::new(roles::cluster_mgmt::ClusterAdminState::new(
-        cfg.world,
-        <sha2::Sha256 as sha2::Digest>::digest(cm_seed).into(),
-        cm_node.get(),
-    ));
+    let revoke_buses = vec![
+        cm_bus.bus.clone(),
+        store_bus.bus.clone(),
+        auth_bus.bus.clone(),
+        edge_bus.bus.clone(),
+    ];
+    let cluster = Arc::new(
+        roles::cluster_mgmt::ClusterAdminState::new(
+            cfg.world,
+            <sha2::Sha256 as sha2::Digest>::digest(cm_seed).into(),
+            cm_node.get(),
+        )
+        .with_on_revoke(Arc::new(move |nodes| {
+            for b in &revoke_buses {
+                b.deny_nodes(nodes.iter().map(|n| NodeId::new(*n)));
+            }
+        })),
+    );
     if let Ok(local_host) =
         crate::hostagent::HostKeyStore::load_or_create(cfg.world, &cfg.world_dir.join("secrets"))
     {
@@ -663,9 +676,26 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         kick: Some(roles::mgmt::auth_kicker(auth_bus.bus.clone(), auth.clone())),
         cluster: Some(cluster.clone()),
     }));
-    roles::mgmt::spawn_http_if_configured(cfg.world, backend.clone(), stop_rx.clone()).await;
+    let mgmt_sock_path = cfg.mgmt_socket();
+    let mgmt_dir = mgmt_sock_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    roles::mgmt::spawn_http_if_configured(
+        cfg.world,
+        &mgmt_dir.join("http-audit.jsonl"),
+        backend.clone(),
+        stop_rx.clone(),
+    )
+    .await;
+    crate::list_heartbeat::ListPublisher::spawn_if_configured(
+        &cfg.world_dir,
+        cfg.world,
+        mgmt_dir.join("world-descriptor.json"),
+        backend.clone(),
+        stop_rx.clone(),
+    );
     if let Err(e) = roles::mgmt::spawn(
-        cfg.mgmt_socket(),
+        mgmt_sock_path,
         backend,
         Arc::new(vn_mgmt::NoChildren),
         stop_rx.clone(),

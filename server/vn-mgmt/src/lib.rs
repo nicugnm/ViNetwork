@@ -51,7 +51,7 @@ pub mod reputation;
 #[cfg(unix)]
 pub mod server;
 
-pub use audit::{AuditLog, AuditSink, NullAuditSink};
+pub use audit::{AuditLog, AuditSink, FileAuditSink, NullAuditSink};
 pub use audit_checkpoint::{
     AuditCheckpoint, AuditCheckpointSigner, AuditVerifyError, verify_audit_chain, verify_checkpoint,
 };

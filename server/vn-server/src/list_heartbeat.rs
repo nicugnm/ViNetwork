@@ -107,4 +107,86 @@ impl ListPublisher {
             .map_or(1, |d| d.as_secs());
         self.build_signed(status.sessions, status.capacity, now_s)
     }
+
+    /// Spawns a periodic heartbeat task writing freshly signed [`WorldDescriptor`] JSON atomically to
+    /// `out_path` when `VN_LIST_NAME` and `VN_LIST_JOIN_URL` are set in the environment (optional env vars:
+    /// `VN_LIST_REGION`, `VN_LIST_TAGS`, `VN_LIST_FRONT_SPKI_SHA256`).
+    pub fn spawn_if_configured<B: vn_mgmt::MgmtBackend + 'static>(
+        world_dir: &Path,
+        world_id: WorldId,
+        out_path: std::path::PathBuf,
+        backend: std::sync::Arc<B>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let (Ok(name), Ok(join_url)) = (
+            std::env::var("VN_LIST_NAME"),
+            std::env::var("VN_LIST_JOIN_URL"),
+        ) else {
+            return;
+        };
+        let name = name.trim().to_owned();
+        let join_url = join_url.trim().to_owned();
+        if name.is_empty() || join_url.is_empty() {
+            return;
+        }
+        let region = std::env::var("VN_LIST_REGION")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "global".to_owned());
+        let tags: Vec<String> = std::env::var("VN_LIST_TAGS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty())
+                    .take(16)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let front_spki_sha256 = std::env::var("VN_LIST_FRONT_SPKI_SHA256")
+            .ok()
+            .and_then(|h| crate::roles::parse_hex32(&h))
+            .unwrap_or([0u8; 32]);
+        let cfg = ListConfig {
+            world_id,
+            name,
+            region,
+            join_url,
+            front_spki_sha256,
+            tags,
+            ttl_s: DEFAULT_DESCRIPTOR_TTL_S,
+        };
+        let publisher = match Self::open(world_dir, cfg) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "list: could not open operator signing key");
+                return;
+            }
+        };
+        tracing::info!(
+            path = %out_path.display(),
+            "list: periodic signed WorldDescriptor heartbeat active"
+        );
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => if *stop.borrow() { break; },
+                    _ = tick.tick() => {
+                        if let Ok(status) = backend.status().await
+                            && let Ok(desc) = publisher.build_from_status(&status)
+                            && let Ok(json) = serde_json::to_vec_pretty(&desc)
+                        {
+                            let tmp = out_path.with_extension("json.tmp");
+                            if std::fs::write(&tmp, &json).is_ok() {
+                                let _ = std::fs::rename(&tmp, &out_path);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
 }

@@ -260,6 +260,16 @@ async fn live_dev_cluster_wires_mgmt_leases_cluster_ops_http_metrics_and_list_pu
     assert!(voter_add.voters.contains(&99));
     assert!(!voter_rem.voters.contains(&99));
 
+    // Verify persistent hash-chained run/mgmt/audit.jsonl was written & verifies offline!
+    let audit_path = cfg.mgmt_socket().parent().unwrap().join("audit.jsonl");
+    let audit_raw = std::fs::read_to_string(&audit_path).expect("audit.jsonl created");
+    let audit_count = vn_mgmt::verify_audit_chain(&audit_raw, &[], None, None)
+        .expect("live audit.jsonl hash chain valid");
+    assert!(
+        audit_count >= 5,
+        "expected login + audited cluster ops in audit.jsonl, got {audit_count}"
+    );
+
     // Bind ADR-0007 MgmtHttpServer over real TCP and query /mgmt/v1/health + /mgmt/v1/metrics.
     let (http_stop_tx, http_stop_rx) = tokio::sync::watch::channel(false);
     let backend = Arc::new(roles::mgmt::LocalBackend::new(roles::mgmt::LocalView {
