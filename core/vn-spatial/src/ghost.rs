@@ -96,17 +96,12 @@ pub fn handoff_target(
     if target == owner {
         return None;
     }
-    // During an active M4 Cell split or merge transition, a newer replacement Cell (strictly higher CellId)
-    // overlaps `owner` with positive interior area; hand off immediately without border hysteresis so entities
-    // drain out of the retiring Cell via the standard RTJ Offer/Accept/Commit protocol.
-    if target.get() > owner.get()
-        && let (Some(oe), Some(te)) = (map.cell(owner), map.cell(target))
-    {
-        let ox = oe.bounds.max.x.min(te.bounds.max.x) - oe.bounds.min.x.max(te.bounds.min.x);
-        let oy = oe.bounds.max.y.min(te.bounds.max.y) - oe.bounds.min.y.max(te.bounds.min.y);
-        if ox > 1e-6 && oy > 1e-6 {
-            return Some(target);
-        }
+    // During an active M4 Cell split or merge transition, if `owner` has been superseded by any strictly newer
+    // leased Cell whose interior overlaps `owner`, bypass border hysteresis so EVERY entity still in `owner` drains
+    // immediately via the standard RTJ Offer/Accept/Commit protocol — whether into an overlapping replacement child
+    // or into an adjacent non-overlapping neighbor across the cut (within `hysteresis` metres).
+    if map.is_superseded(owner) {
+        return Some(target);
     }
     let d = map.distance_to_cell(owner, p)?;
     if d > hysteresis { Some(target) } else { None }

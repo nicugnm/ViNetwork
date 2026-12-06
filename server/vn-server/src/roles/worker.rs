@@ -511,7 +511,9 @@ pub fn run_blocking(
                 let mut load_entries = Vec::new();
                 for c in w.cells() {
                     if c.phase() == CellPhase::Active {
-                        let count = c.entities().values().filter(|h| h.is_held()).count();
+                        // Include Active, Arriving, AND in-flight Offering entities (`entities().len()`) so a
+                        // retiring M4 split/merge parent never reports 0 entities and gets revoked mid-handoff.
+                        let count = c.entities().len();
                         load_entries.push(vn_bus::msg::CellLoadEntry {
                             cell: c.id(),
                             entities: u32::try_from(count).unwrap_or(u32::MAX),

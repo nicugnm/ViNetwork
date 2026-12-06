@@ -655,6 +655,41 @@ impl PartitionMap {
             false
         }
     }
+
+    /// True if a strictly newer leased Cell (`other.id > id`) in the same [`SpaceId`] overlaps `id`'s interior with
+    /// positive 2D area (indicating `id` is a retiring M4 split/merge parent draining its entities).
+    ///
+    /// Always returns `false` in `O(1)` when no dynamic topology change has been applied.
+    pub fn is_superseded(&self, id: CellId) -> bool {
+        if !self.dynamic_topology {
+            return false;
+        }
+        let Some(oe) = self.cells.get(&id) else {
+            return false;
+        };
+        let overlaps = |c: &CellEntry| -> bool {
+            if c.id.get() <= id.get() || c.space != oe.space || c.lease.is_none() {
+                return false;
+            }
+            let ox = oe.bounds.max.x.min(c.bounds.max.x) - oe.bounds.min.x.max(c.bounds.min.x);
+            let oy = oe.bounds.max.y.min(c.bounds.max.y) - oe.bounds.min.y.max(c.bounds.min.y);
+            ox > 1e-6 && oy > 1e-6
+        };
+        if oe.space.is_base() {
+            let mut found = false;
+            self.base_grid.for_each_in(&oe.bounds, |raw| {
+                if !found
+                    && let Some(c) = self.cells.get(&CellId::new(raw))
+                    && overlaps(c)
+                {
+                    found = true;
+                }
+            });
+            found
+        } else {
+            self.cells.values().any(overlaps)
+        }
+    }
 }
 
 fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -839,6 +874,34 @@ mod tests {
             crate::ghost::handoff_target(&m, SpaceId::BASE, left, p_right, 32.0),
             None
         );
+        // Cascading split regression: once `left` itself is superseded by `left_a`/`left_b`, an entity owned by
+        // `left` that drifted 10 m (< 32 m hysteresis) across the cut into non-overlapping sibling `right` MUST
+        // hand off immediately to `right` instead of stranding inside retiring `left` until lease revocation!
+        let mid_y = (left_b.min.y + left_b.max.y) * 0.5;
+        let left_a = CellId::new(1002);
+        let left_b_id = CellId::new(1003);
+        m.upsert_dynamic_cell(
+            left_a,
+            pe.key.space,
+            Aabb::new(left_b.min, Vec2::new(left_b.max.x, mid_y)).unwrap(),
+        );
+        m.upsert_dynamic_cell(
+            left_b_id,
+            pe.key.space,
+            Aabb::new(Vec2::new(left_b.min.x, mid_y), left_b.max).unwrap(),
+        );
+        m.set_lease(left_a, lease).unwrap();
+        m.set_lease(left_b_id, lease).unwrap();
+        assert!(m.is_superseded(left));
+        assert!(!m.is_superseded(right));
+        assert_eq!(
+            crate::ghost::handoff_target(&m, SpaceId::BASE, left, p_right, 32.0),
+            Some(right)
+        );
+        assert_eq!(
+            crate::ghost::handoff_target(&m, SpaceId::BASE, left, p_left, 32.0),
+            Some(left_a)
+        );
 
         // Dynamic Layer 1 cell is strictly isolated to its non-base SpaceId (L10).
         let l1_auth = AuthSpaceId::new((1_u64 << 32) | (pe.key.space.get() & 0xFFFF_FFFF));
@@ -847,7 +910,7 @@ mod tests {
         m.upsert_dynamic_cell(l1_cell, l1_auth, pe.bounds);
         m.set_lease(l1_cell, lease).unwrap();
         assert_eq!(m.cell_at(l1_space, p_left), Some(l1_cell));
-        assert_eq!(m.cell_at(SpaceId::BASE, p_left), Some(left));
+        assert_eq!(m.cell_at(SpaceId::BASE, p_left), Some(left_a));
         let mut near = Vec::new();
         m.cells_near(l1_space, p_left, 100.0, &mut near);
         assert_eq!(near, vec![l1_cell]);

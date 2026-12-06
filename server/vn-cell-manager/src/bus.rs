@@ -1337,19 +1337,32 @@ impl CmBus {
             }
         }
 
-        // 3. Finalize retired parents/siblings/closed-layer Cells once empty (0 entities) or after 3 s drain grace.
+        // 3. Finalize retired parents/siblings/closed-layer Cells once empty (fresh post-retirement load report of 0
+        // entities, including Offering transfers) or unheld, with a 30 s safety fallback if a worker stops reporting.
+        let map_snapshot = self.cm.partition_map();
         let ready_to_revoke: Vec<CellId> = {
             let mut dyn_st = self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
             let done: Vec<CellId> = dyn_st
                 .draining_retired
                 .iter()
                 .filter(|&(cid, since)| {
+                    let unheld = map_snapshot.cell(*cid).is_none_or(|e| e.holder.is_none());
                     let elapsed = now.saturating_duration_since(*since);
-                    let empty = dyn_st
-                        .cell_loads
-                        .get(cid)
-                        .is_some_and(|&(e, _, ts)| e == 0 && ts >= *since);
-                    empty || elapsed >= Duration::from_secs(3)
+                    let empty = dyn_st.cell_loads.get(cid).is_some_and(|&(e, _, ts)| {
+                        e == 0 && ts.saturating_duration_since(*since) >= Duration::from_millis(500)
+                    });
+                    if !unheld && !empty && elapsed >= Duration::from_secs(30) {
+                        let reported = dyn_st.cell_loads.get(cid).map(|&(e, _, _)| e);
+                        tracing::warn!(
+                            cell = %cid,
+                            ?reported,
+                            elapsed_s = elapsed.as_secs(),
+                            "cm: forcing revoke of draining retired cell after 30 s fallback"
+                        );
+                        true
+                    } else {
+                        unheld || empty
+                    }
                 })
                 .map(|(&cid, _)| cid)
                 .collect();
