@@ -2909,6 +2909,8 @@ dependencies = [
  "vn-front",
  "vn-gateway",
  "vn-idl-ir",
+ "vn-kv",
+ "vn-list",
  "vn-mgmt",
  "vn-mockworld",
  "vn-net",
@@ -2925,6 +2927,7 @@ dependencies = [
  "vn-storage",
  "vn-store",
  "vn-types",
+ "vn-voice",
  "zeroize",
 ]
 
