@@ -34,6 +34,7 @@
 
 pub mod stream;
 pub mod verify;
+pub mod voice;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -222,6 +223,8 @@ pub struct EdgeCounters {
     pub lane_drops: AtomicU64,
     /// The transport's counters (vn-net drop reasons, wall-clock steps), refreshed every second.
     pub transport: std::sync::Mutex<vn_net::ServerStats>,
+    /// Co-located `vn-voice` SFU counters (ADR-0011).
+    pub voice: voice::VoiceCounters,
 }
 
 impl EdgeCounters {
@@ -384,6 +387,8 @@ pub struct EdgeNode {
     cm: NodeId,
     /// The edge's own connect-token key (dev tokens; the first of `spec.token_keys` at start): always accepted.
     own_key: Option<[u8; 32]>,
+    /// Co-located `vn-voice` SFU (ADR-0011: zero audio codec in server binary, dual-side V6 audibility).
+    voice: voice::VoiceEdge,
 }
 
 impl core::fmt::Debug for EdgeNode {
@@ -575,6 +580,7 @@ pub async fn run(
         horizon_seq: 0,
         signer,
         next_announce: t0,
+        voice: voice::VoiceEdge::with_random_key(),
     };
     tracing::info!(addr = %local, node = %node.spec.node, "edge: gateway listening (UDP, vn-net)");
     let mut buf = vec![0u8; 2048];
@@ -1004,7 +1010,8 @@ impl EdgeNode {
             } => {
                 tracing::debug!(session = %session, ?reason, "session closed at the gateway");
                 // Only bound sessions are `auth`'s (a refused or unfinished bind never was).
-                if player.is_some() {
+                if let Some(p) = player {
+                    self.voice.remove_player(p);
                     self.send_lane(&crate::lane::LaneMsg::Ended {
                         session: session.get(),
                     });
@@ -1198,9 +1205,16 @@ impl EdgeNode {
         let now = Instant::now();
         match d {
             Done::Bind(session, r) => {
-                let bound = matches!(r, BindResult::Bound { .. });
+                let bound_player = match r {
+                    BindResult::Bound { player, .. } => Some(player),
+                    _ => None,
+                };
                 self.edge.on_session_bind(session, r, now);
-                if bound {
+                if let Some(player) = bound_player {
+                    let pos = self.spec.map.placement(session);
+                    if let Ok(space) = SpaceId::new(1) {
+                        self.voice.register_bound(player, space, pos);
+                    }
                     self.presubscribe(session);
                 }
             }
@@ -1270,7 +1284,9 @@ impl EdgeNode {
             | BusMessage::Kick(_) => self.cell_control(inb.header.lease, inb.message, now),
             BusMessage::ClientDelivery(d) => self.delivery(d),
             BusMessage::Evict(e) if from_auth => self.evict(&e, now),
-            BusMessage::SessionRecord(_) | BusMessage::CertDenyList(_) => {}
+            BusMessage::SessionRecord(_)
+            | BusMessage::CertDenyList(_)
+            | BusMessage::LayerTableDelta(_) => {}
             other => {
                 bump(&self.counters.unmapped);
                 tracing::trace!(ty = ?other.message_type(), "edge: inbound message not handled");

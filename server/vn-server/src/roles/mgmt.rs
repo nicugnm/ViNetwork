@@ -19,14 +19,17 @@ use vn_bus::MapMirror;
 use vn_cell_worker::driver::TickClock;
 use vn_mgmt::MgmtBackend;
 use vn_mgmt::backend::{
-    BackendError, BoxFuture, CellLeaseInfo, ChildStatus, KickOutcome, LeaseReport, PartitionReport,
-    SessionInfo, StatusReport, TopReport, TopRow,
+    BackendError, BoxFuture, CellLeaseInfo, ChildStatus, ClusterEnrollOutcome,
+    ClusterEnrollRequest, ClusterHostOpOutcome, ClusterNodesReport, ClusterRelayAddRequest,
+    ClusterRelayOutcome, ClusterVoterOutcome, ClusterVoterRequest, KickOutcome, LeaseReport,
+    PartitionReport, SessionInfo, StatusReport, TopReport, TopRow,
 };
-use vn_types::{CellId, SessionId, WorldId};
+use vn_types::{CellId, HostId, SessionId, WorldId};
 
 use crate::config::Profile;
 use crate::edge::EdgeCounters;
 use crate::roles::auth::AuthState;
+use crate::roles::cluster_mgmt::ClusterAdminState;
 use crate::roles::worker::WorkerStats;
 use crate::stats::Snapshot;
 
@@ -137,6 +140,8 @@ pub struct LocalView {
     /// `kick` (J5, W6code-24): whatever reaches `auth` (the dev profile's `auth` state and bus; the supervisor in the
     /// child layout). `None`: `kick` is unsupported.
     pub kick: Option<Kicker>,
+    /// Multi-host cluster administration (`cluster.*` ops; ADR-0014). `None`: `cluster.*` ops return `Unsupported`.
+    pub cluster: Option<Arc<ClusterAdminState>>,
 }
 
 /// Runs `vn admin kick` for a session: `Ok(true)` kicked, `Ok(false)` no such live session.
@@ -426,6 +431,87 @@ impl MgmtBackend for LocalBackend {
             backup(req).await
         })
     }
+
+    fn cluster_enroll(
+        &self,
+        req: ClusterEnrollRequest,
+    ) -> BoxFuture<'_, Result<ClusterEnrollOutcome, BackendError>> {
+        Box::pin(async move {
+            let Some(c) = &self.view.cluster else {
+                return Err(BackendError::Unsupported);
+            };
+            c.enroll(req)
+        })
+    }
+
+    fn cluster_nodes_list(&self) -> BoxFuture<'_, Result<ClusterNodesReport, BackendError>> {
+        Box::pin(async move {
+            let Some(c) = &self.view.cluster else {
+                return Err(BackendError::Unsupported);
+            };
+            Ok(c.nodes_list())
+        })
+    }
+
+    fn cluster_nodes_drain(
+        &self,
+        host_id: HostId,
+    ) -> BoxFuture<'_, Result<ClusterHostOpOutcome, BackendError>> {
+        Box::pin(async move {
+            let Some(c) = &self.view.cluster else {
+                return Err(BackendError::Unsupported);
+            };
+            c.nodes_drain(host_id)
+        })
+    }
+
+    fn cluster_nodes_revoke(
+        &self,
+        host_id: HostId,
+    ) -> BoxFuture<'_, Result<ClusterHostOpOutcome, BackendError>> {
+        Box::pin(async move {
+            let Some(c) = &self.view.cluster else {
+                return Err(BackendError::Unsupported);
+            };
+            c.nodes_revoke(host_id)
+        })
+    }
+
+    fn cluster_relays_add(
+        &self,
+        req: ClusterRelayAddRequest,
+    ) -> BoxFuture<'_, Result<ClusterRelayOutcome, BackendError>> {
+        Box::pin(async move {
+            let Some(c) = &self.view.cluster else {
+                return Err(BackendError::Unsupported);
+            };
+            c.relays_add(req)
+        })
+    }
+
+    fn cluster_voters_add(
+        &self,
+        req: ClusterVoterRequest,
+    ) -> BoxFuture<'_, Result<ClusterVoterOutcome, BackendError>> {
+        Box::pin(async move {
+            let Some(c) = &self.view.cluster else {
+                return Err(BackendError::Unsupported);
+            };
+            c.voters_add(req)
+        })
+    }
+
+    fn cluster_voters_remove(
+        &self,
+        req: ClusterVoterRequest,
+    ) -> BoxFuture<'_, Result<ClusterVoterOutcome, BackendError>> {
+        Box::pin(async move {
+            let Some(c) = &self.view.cluster else {
+                return Err(BackendError::Unsupported);
+            };
+            c.voters_remove(req)
+        })
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -498,4 +584,58 @@ pub fn spawn(
         }
     });
     Ok(())
+}
+
+/// Binds the ADR-0007 HTTP/SSE + Prometheus `/mgmt/v1/metrics` server on `bind_addr` until `stop`.
+pub async fn spawn_http<B: MgmtBackend + 'static>(
+    world: WorldId,
+    bind_addr: std::net::SocketAddr,
+    backend: Arc<B>,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<std::net::SocketAddr> {
+    let audit = vn_mgmt::AuditLog::new(Box::new(vn_mgmt::NullAuditSink));
+    let state = Arc::new(vn_mgmt::MgmtHttpState::new(
+        vn_mgmt::RbacStore::new(world),
+        audit,
+        backend,
+    ));
+    let server = vn_mgmt::MgmtHttpServer::bind(bind_addr, state)
+        .await
+        .map_err(|e| anyhow::anyhow!("management HTTP bind ({bind_addr}): {e}"))?;
+    let local = server.local_addr();
+    tracing::info!(addr = %local, "mgmt: ADR-0007 HTTP/SSE + /mgmt/v1/metrics server listening");
+    tokio::spawn(async move {
+        while !*stop.borrow() {
+            if stop.changed().await.is_err() {
+                break;
+            }
+        }
+        server.shutdown();
+    });
+    Ok(local)
+}
+
+/// Starts the ADR-0007 HTTP/SSE server if `VN_MGMT_HTTP_BIND` is set in the environment (e.g. `127.0.0.1:9090`).
+pub async fn spawn_http_if_configured<B: MgmtBackend + 'static>(
+    world: WorldId,
+    backend: Arc<B>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let Ok(raw) = std::env::var("VN_MGMT_HTTP_BIND") else {
+        return;
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return;
+    }
+    match raw.parse::<std::net::SocketAddr>() {
+        Ok(addr) => {
+            if let Err(e) = spawn_http(world, addr, backend, stop).await {
+                tracing::warn!(error = %e, %addr, "mgmt: optional HTTP/SSE listener did not start");
+            }
+        }
+        Err(e) => {
+            tracing::warn!(value = raw, error = %e, "mgmt: invalid VN_MGMT_HTTP_BIND socket address");
+        }
+    }
 }

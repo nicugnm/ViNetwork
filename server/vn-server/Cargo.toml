@@ -44,6 +44,9 @@ vn-front = { workspace = true }
 vn-plugin-host = { workspace = true }
 vn-plugin = { workspace = true }
 vn-egress = { workspace = true }
+vn-kv = { workspace = true }
+vn-voice = { workspace = true }
+vn-list = { workspace = true }
 vn-idl-ir = { workspace = true }
 rcgen = { workspace = true }
 sha2 = { workspace = true }

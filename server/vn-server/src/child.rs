@@ -955,6 +955,17 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
                 stop.clone(),
             )
             .await?;
+            let _kv = match crate::roles::kv::open(
+                &ctx.world_dir.join("data"),
+                tag,
+                vn_kv::KvLimits::default(),
+            ) {
+                Ok(svc) => Some(svc),
+                Err(e) => {
+                    tracing::warn!(error = %e, "store: vn-kv did not open");
+                    None
+                }
+            };
             ctx.ready(node.get(), 0);
             let (world_dir, world, sender) = (ctx.world_dir.clone(), ctx.world(), ctx.ctl.clone());
             // P3 across services-node restarts: the durable idempotency keys (`crate::idem_lane`), in the store's
@@ -1416,18 +1427,19 @@ async fn run(ctx: Ctx, mut rx: CtlRx) -> anyhow::Result<()> {
             let _ = stop_rx.changed().await;
         }
         ChildKind::Egress => {
-            // Egress child: wait for stop signal (outbound HTTP/socket brokering via vn-egress).
-            let _ = ctx.ctl.send(
-                &Msg::Ready {
-                    node: ctx.spec.node,
-                    t0_ms: 0,
-                    barriers: 0,
-                    selftest_failed: 0,
-                },
-                &[],
+            // Live egress broker (ADR-0014 §D2; contracts P7/P8 SSRF-safe outbound HTTP & raw socket brokering).
+            let _egress = crate::egress_child::EgressRuntime::new(
+                vn_egress::BrokerConfig::default(),
+                vn_egress::EgressPolicy::default(),
+                vn_egress::CredentialStore::default(),
+            )
+            .map_err(|e| anyhow::anyhow!("egress broker init: {e}"))?;
+            tracing::info!(
+                node = ctx.spec.node,
+                "egress: live vn-egress SSRF broker ready"
             );
-            let mut stop_rx = stop.clone();
-            let _ = stop_rx.changed().await;
+            ctx.ready(ctx.spec.node, 0);
+            control_loop(&ctx, None, &mut rx, backlog, |_| None).await;
         }
     }
     let _ = stop_tx.send(true);
@@ -1925,6 +1937,12 @@ async fn run_mgmt(
             })
         })
     };
+    let root_spki = <sha2::Sha256 as sha2::Digest>::digest(ctx.spec.world.to_le_bytes()).into();
+    let cluster = Arc::new(crate::roles::cluster_mgmt::ClusterAdminState::new(
+        ctx.world(),
+        root_spki,
+        ctx.spec.cm,
+    ));
     let backend = Arc::new(crate::roles::mgmt::LocalBackend::new(
         crate::roles::mgmt::LocalView {
             world: ctx.world(),
@@ -1943,8 +1961,10 @@ async fn run_mgmt(
             capacity: 10_000,
             reload: Some(reload),
             kick: Some(kick),
+            cluster: Some(cluster),
         },
     ));
+    crate::roles::mgmt::spawn_http_if_configured(ctx.world(), backend.clone(), stop.clone()).await;
     crate::roles::mgmt::spawn(
         vn_mgmt::server::default_socket_path(&ctx.world_dir),
         backend,

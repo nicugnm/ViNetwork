@@ -52,6 +52,7 @@ pub mod hooks;
 pub mod hostagent;
 pub mod idem_lane;
 pub mod lane;
+pub mod list_heartbeat;
 pub mod plan;
 #[allow(unsafe_code)]
 pub mod plugins;

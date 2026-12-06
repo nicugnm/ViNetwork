@@ -63,6 +63,10 @@ pub struct DevCluster {
     pub assets: Option<Arc<crate::assets::AssetsOrigin>>,
     /// The `/join` front, if `[front] bind` is set.
     pub front: Option<crate::front::RunningFront>,
+    /// Persistent per-resource KV store (`vn-kv`, P9), if opened.
+    pub kv: Option<Arc<vn_kv::KvService>>,
+    /// Live cluster administration state (`cluster.*` ops).
+    pub cluster: Arc<crate::roles::cluster_mgmt::ClusterAdminState>,
     started: Instant,
     /// Keeps the lane channels open for the run.
     _lanes: (
@@ -373,6 +377,24 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         stop_rx.clone(),
     )
     .await?;
+    let kv = match roles::kv::open(&cfg.data_dir(), store_tag, vn_kv::KvLimits::default()) {
+        Ok(svc) => Some(svc),
+        Err(e) => {
+            tracing::warn!(error = %e, "dev cluster: vn-kv did not open");
+            None
+        }
+    };
+    let cluster = Arc::new(roles::cluster_mgmt::ClusterAdminState::new(
+        cfg.world,
+        <sha2::Sha256 as sha2::Digest>::digest(cm_seed).into(),
+        cm_node.get(),
+    ));
+    if let Ok(local_host) =
+        crate::hostagent::HostKeyStore::load_or_create(cfg.world, &cfg.world_dir.join("secrets"))
+    {
+        let _ =
+            cluster.register_ca_host(local_host.host_id(), cm_node, *local_host.pubkey(), "local");
+    }
     let auth = Arc::new(AuthState::default());
     // P6: the receipt key set under the world's attestation root (`secrets/auth/`, as in the child layout).
     let (root, root_pub) = crate::receipts::attestation_root(&cfg.world_dir)?;
@@ -639,7 +661,9 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
             cfg.world,
         )),
         kick: Some(roles::mgmt::auth_kicker(auth_bus.bus.clone(), auth.clone())),
+        cluster: Some(cluster.clone()),
     }));
+    roles::mgmt::spawn_http_if_configured(cfg.world, backend.clone(), stop_rx.clone()).await;
     if let Err(e) = roles::mgmt::spawn(
         cfg.mgmt_socket(),
         backend,
@@ -664,6 +688,8 @@ pub async fn start(cfg: &RunConfig) -> anyhow::Result<DevCluster> {
         scripts: hub,
         assets,
         front,
+        kv,
+        cluster,
         started,
         _lanes: (auth_lanes, edge_lanes),
     })

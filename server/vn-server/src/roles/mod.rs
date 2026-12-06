@@ -4,7 +4,9 @@
 //! child over inherited UDS links with mTLS. Same messages, checks and state machines either way.
 
 pub mod auth;
+pub mod cluster_mgmt;
 pub mod cm;
+pub mod kv;
 pub mod mgmt;
 pub mod services;
 pub mod store;
