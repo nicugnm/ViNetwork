@@ -43,6 +43,8 @@ pub struct VoiceCounters {
 #[derive(Debug)]
 pub struct VoiceEdge {
     sfu: VoiceSfu,
+    /// Last known moderation & range parameters per player so 5 Hz position updates preserve them.
+    states: HashMap<PlayerId, ProximityState>,
     /// Per-listener opaque source handle table (`listener -> (speaker -> handle 0..=254)`).
     source_handles: HashMap<PlayerId, HashMap<PlayerId, u8>>,
     /// Next candidate handle per listener.
@@ -54,6 +56,7 @@ impl VoiceEdge {
     pub fn new(config: VoiceConfig, k_block: [u8; 32]) -> Self {
         Self {
             sfu: VoiceSfu::new(config, k_block),
+            states: HashMap::new(),
             source_handles: HashMap::new(),
             next_handle: HashMap::new(),
         }
@@ -66,7 +69,23 @@ impl VoiceEdge {
 
     /// Registers or updates a bound player's spatial & moderation mirror.
     pub fn upsert_player(&mut self, player: PlayerId, state: ProximityState) {
+        self.states.insert(player, state);
         self.sfu.upsert_player(player, state);
+    }
+
+    /// Updates a player's live `(space, position)` at 5 Hz while preserving range and moderation flags (ADR-0011 §D5).
+    pub fn update_position(&mut self, player: PlayerId, space: SpaceId, position: Vec3) {
+        let mut st = self.states.get(&player).copied().unwrap_or(ProximityState {
+            space,
+            position,
+            range_m: VoiceConfig::default().default_range_m,
+            hidden_or_spectator: false,
+            server_muted: false,
+            server_deafened: false,
+        });
+        st.space = space;
+        st.position = position;
+        self.upsert_player(player, st);
     }
 
     /// Convenience helper registering a newly bound player at `(space, position)` with default range.
@@ -87,6 +106,7 @@ impl VoiceEdge {
     /// Removes a disconnected player from the SFU and all listener source-handle maps.
     pub fn remove_player(&mut self, player: PlayerId) {
         self.sfu.remove_player(player);
+        self.states.remove(&player);
         self.source_handles.remove(&player);
         self.next_handle.remove(&player);
         for map in self.source_handles.values_mut() {

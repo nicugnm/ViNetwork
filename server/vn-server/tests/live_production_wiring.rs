@@ -356,3 +356,212 @@ async fn live_dev_cluster_wires_mgmt_leases_cluster_ops_http_metrics_and_list_pu
 
     cluster.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_udp_voice_chunk_routes_to_nearby_client_and_drops_far_client() {
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use vn_net::{Client, ClientConfig, ClientEvent, ClientState, DevTokenMint};
+    use vn_proto::channel::ChannelId;
+    use vn_proto::vnp::{Chunk, chunk_type};
+    use vn_types::SessionId;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = vn_server::config::resolve(
+        tmp.path(),
+        &Overrides {
+            profile: Some(Profile::Dev),
+            bind: Some("127.0.0.1:0".parse().unwrap()),
+            workers: Some(2),
+            ..Overrides::default()
+        },
+    )
+    .unwrap();
+    let cluster = dev::start(&cfg).await.expect("dev cluster starts");
+
+    // Wait for every Cell to be leased.
+    for _ in 0..80 {
+        if cluster.leased_cells() >= cluster.world_map.cell_count() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Pick 3 SessionIds from World::placement: speaker + nearby listener (< 10 m) + far listener (> 100 m).
+    let sid_a = SessionId::new(1001).unwrap();
+    let pos_a = cluster.world_map.placement(sid_a);
+    let dist_xy = |p: Vec3, q: Vec3| ((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt();
+    let sid_near = (1002u64..10_000)
+        .filter_map(|n| SessionId::new(n).ok())
+        .find(|&s| dist_xy(pos_a, cluster.world_map.placement(s)) < 10.0)
+        .expect("found nearby spawn session");
+    let sid_far = (1002u64..10_000)
+        .filter_map(|n| SessionId::new(n).ok())
+        .find(|&s| dist_xy(pos_a, cluster.world_map.placement(s)) > 100.0)
+        .expect("found far spawn session");
+
+    let mint = DevTokenMint::new(
+        vn_net::crypto::Key::from_bytes(cluster.token_key),
+        cluster.world,
+    );
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let hello = vn_proto::control::seal_envelope(&vn_proto::control::Hello {
+        proto_minor: vn_proto::PROTOCOL_MINOR,
+        features: 0,
+        build: 1,
+        adapter_id: vn_types::BoundedString::try_from("mock").unwrap(),
+        adapter_version: 1,
+        schema_hash: [0; 32],
+    })
+    .unwrap();
+
+    struct Peer {
+        sock: std::net::UdpSocket,
+        client: Client,
+        hello_sent: bool,
+        welcomed: bool,
+        voice_rx: Vec<Vec<u8>>,
+    }
+    let make_peer = |sid: SessionId, seed: u8| {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let tok = mint
+            .mint(
+                sid,
+                &[cluster.addr],
+                now_unix,
+                &mut StdRng::seed_from_u64(u64::from(seed)),
+            )
+            .unwrap();
+        let mut ccfg = ClientConfig::new(vn_proto::PROTOCOL_ID);
+        ccfg.rng_seed = Some([seed; 32]);
+        let mut client = Client::new(ccfg);
+        client
+            .connect_bytes(std::time::Instant::now(), &tok)
+            .unwrap();
+        Peer {
+            sock,
+            client,
+            hello_sent: false,
+            welcomed: false,
+            voice_rx: Vec::new(),
+        }
+    };
+
+    let mut peers = [
+        make_peer(sid_a, 1),
+        make_peer(sid_near, 2),
+        make_peer(sid_far, 3),
+    ];
+
+    let mut buf = [0u8; 2048];
+    let mut pump = |peers: &mut [Peer; 3]| {
+        let now = std::time::Instant::now();
+        for p in peers.iter_mut() {
+            while let Ok((n, from)) = p.sock.recv_from(&mut buf) {
+                p.client.handle_datagram(now, from, &buf[..n]);
+            }
+            p.client.update(now);
+            while let Some(ev) = p.client.poll_event() {
+                match ev {
+                    ClientEvent::Connected { .. } if !p.hello_sent => {
+                        p.client.send(ChannelId::Control, &hello).unwrap();
+                        p.hello_sent = true;
+                    }
+                    ClientEvent::Message {
+                        channel: ChannelId::Control,
+                        data,
+                    } => {
+                        if let Ok(env) = vn_proto::control::open_envelope(&data)
+                            && env.ty == vn_proto::control::types::WELCOME
+                        {
+                            p.welcomed = true;
+                        }
+                    }
+                    ClientEvent::Chunk {
+                        chunk_type: chunk_type::VOICE,
+                        body,
+                    } => p.voice_rx.push(body),
+                    _ => {}
+                }
+            }
+            while let Some(tx) = p.client.poll_transmit() {
+                let _ = p.sock.send_to(&tx.data, tx.to);
+            }
+            let _ = p.client.state() == ClientState::Connected;
+        }
+    };
+
+    // Drive handshake + bind + Welcome for all 3 real encrypted UDP clients.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !peers.iter().all(|p| p.welcomed) && std::time::Instant::now() < deadline {
+        pump(&mut peers);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        peers.iter().all(|p| p.welcomed),
+        "all 3 real encrypted UDP clients bound and received Welcome"
+    );
+
+    // Wait one 5 Hz voice position sync window (250 ms) so authoritative positions are synced too.
+    let sync_end = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < sync_end {
+        pump(&mut peers);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Speaker (peers[0]) sends a valid RFC 6716 20 ms mono Opus payload inside VNP 0x0A VOICE.
+    let mut valid_frame = vec![0x5Au8; 40];
+    valid_frame[0] = 9 << 3;
+    let wire = ClientVoiceChunk {
+        slot_mask: 0b0001,
+        start: true,
+        end: true,
+        seq: 7,
+        frames: vec![valid_frame.clone()],
+    }
+    .encode()
+    .unwrap();
+    peers[0]
+        .client
+        .send_chunk(&Chunk::Voice(&wire), false)
+        .expect("client queues 0x0A VOICE chunk");
+
+    let rx_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while peers[1].voice_rx.is_empty() && std::time::Instant::now() < rx_deadline {
+        pump(&mut peers);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Keep pumping briefly to verify far client truly receives nothing.
+    let quiet_end = std::time::Instant::now() + Duration::from_millis(200);
+    while std::time::Instant::now() < quiet_end {
+        pump(&mut peers);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        peers[1].voice_rx.len(),
+        1,
+        "nearby listener received exactly 1 forwarded 0x0A VOICE chunk over encrypted UDP"
+    );
+    let decoded = ServerVoiceChunk::decode(&peers[1].voice_rx[0]).expect("valid ServerVoiceChunk");
+    assert_eq!(decoded.sources.len(), 1);
+    assert_eq!(decoded.sources[0].seq, 7);
+    assert_eq!(decoded.sources[0].frames, vec![valid_frame]);
+    assert!(
+        peers[0].voice_rx.is_empty(),
+        "speaker does not receive its own voice echo"
+    );
+    assert!(
+        peers[2].voice_rx.is_empty(),
+        "far client (> 100 m) receives zero voice packets (V6 proximity isolation)"
+    );
+    assert_eq!(cluster.edge.voice.chunks_in.load(Ordering::Relaxed), 1);
+    assert_eq!(cluster.edge.voice.chunks_out.load(Ordering::Relaxed), 1);
+    assert_eq!(cluster.edge.voice.rejected.load(Ordering::Relaxed), 0);
+
+    cluster.shutdown();
+}

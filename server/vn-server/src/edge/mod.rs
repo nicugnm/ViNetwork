@@ -389,6 +389,8 @@ pub struct EdgeNode {
     own_key: Option<[u8; 32]>,
     /// Co-located `vn-voice` SFU (ADR-0011: zero audio codec in server binary, dual-side V6 audibility).
     voice: voice::VoiceEdge,
+    /// Next 5 Hz authoritative position sync into `voice` (ADR-0011 §D5).
+    next_voice_sync: Instant,
 }
 
 impl core::fmt::Debug for EdgeNode {
@@ -581,6 +583,7 @@ pub async fn run(
         signer,
         next_announce: t0,
         voice: voice::VoiceEdge::with_random_key(),
+        next_voice_sync: t0,
     };
     tracing::info!(addr = %local, node = %node.spec.node, "edge: gateway listening (UDP, vn-net)");
     let mut buf = vec![0u8; 2048];
@@ -674,6 +677,12 @@ impl EdgeNode {
                 .transport
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = self.edge.transport().stats();
+        }
+        if now >= self.next_voice_sync {
+            self.next_voice_sync = now + Duration::from_millis(200);
+            for (player, space, pos) in self.edge.gateway().player_positions() {
+                self.voice.update_position(player, space, pos);
+            }
         }
         if now >= self.next_live {
             self.next_live = now + crate::roles::auth::LIVE_REPORT_EVERY;
@@ -1023,6 +1032,17 @@ impl EdgeNode {
             Effect::ToCell(b) => self.route_batch(b),
             Effect::AuthorityFetch(req) => self.fetch(req),
             Effect::ToService(_) => bump(&self.counters.unmapped),
+            Effect::Voice { player, body } => {
+                let now_ms = vn_types::UnixMillis::now().get();
+                if let Ok(deliveries) =
+                    self.voice
+                        .route_client_chunk(player, &body, now_ms, &self.counters.voice)
+                {
+                    for (listener, encoded) in deliveries {
+                        let _ = self.edge.send_voice(listener, &encoded);
+                    }
+                }
+            }
             Effect::Security(ev) => trace_gateway_window(&ev),
             Effect::Send { .. } | Effect::Disconnect { .. } | Effect::TimeSync { .. } => {
                 // Transport work: Edge carries these itself.
@@ -1212,9 +1232,7 @@ impl EdgeNode {
                 self.edge.on_session_bind(session, r, now);
                 if let Some(player) = bound_player {
                     let pos = self.spec.map.placement(session);
-                    if let Ok(space) = SpaceId::new(1) {
-                        self.voice.register_bound(player, space, pos);
-                    }
+                    self.voice.register_bound(player, SpaceId::BASE, pos);
                     self.presubscribe(session);
                 }
             }

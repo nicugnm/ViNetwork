@@ -51,9 +51,14 @@ pub mod chunk_type {
     pub const BUDGET: u8 = 0x08;
     /// Path validation (both; candidates only).
     pub const PATH: u8 = 0x09;
+    /// Selective-forwarded voice chunk (ADR-0011 §D4, both directions, unreliable, opaque validated Opus payloads).
+    pub const VOICE: u8 = 0x0A;
     /// First optional extension type.
     pub const EXTENSION_MIN: u8 = 0x80;
 }
+
+/// Maximum bytes of a single `0x0A VOICE` chunk body (ADR-0011 §D4; fits inside one UDP MTU payload).
+pub const MAX_VOICE_CHUNK_BYTES: usize = 1024;
 
 /// VNP header flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -368,6 +373,8 @@ pub enum Chunk<'a> {
     Budget(Budget),
     /// `0x09`.
     Path(PathChunk),
+    /// `0x0A`: ADR-0011 voice frames (both directions; `1..=MAX_VOICE_CHUNK_BYTES`).
+    Voice(&'a [u8]),
     /// `0x80..=0xFF`: optional extension, skipped by receivers that do not know it.
     Extension {
         /// Chunk type.
@@ -390,6 +397,7 @@ impl Chunk<'_> {
             Chunk::TimeSync(_) => chunk_type::TIMESYNC,
             Chunk::Budget(_) => chunk_type::BUDGET,
             Chunk::Path(_) => chunk_type::PATH,
+            Chunk::Voice(_) => chunk_type::VOICE,
             Chunk::Extension { ty, .. } => *ty,
         }
     }
@@ -411,6 +419,7 @@ impl Chunk<'_> {
             Chunk::Budget(Budget::ServerToClient { .. }) => 3,
             Chunk::Budget(Budget::ClientToServer { .. }) => 2,
             Chunk::Path(_) => PATH_BODY_BYTES,
+            Chunk::Voice(b) => b.len(),
             Chunk::Extension { body, .. } => body.len(),
         }
     }
@@ -534,6 +543,15 @@ impl Chunk<'_> {
                 w.write_u8(p.kind as u8)?;
                 w.write_u64(p.rebind_id)?;
                 w.write_u64(p.value)?;
+            }
+            Chunk::Voice(body) => {
+                if body.is_empty() || body.len() > MAX_VOICE_CHUNK_BYTES {
+                    return Err(ProtoError::MessageTooLarge {
+                        len: body.len(),
+                        max: MAX_VOICE_CHUNK_BYTES,
+                    });
+                }
+                w.write_raw(body)?;
             }
             Chunk::Extension { ty, body } => {
                 if *ty < chunk_type::EXTENSION_MIN {
@@ -730,6 +748,15 @@ fn parse_body<'a>(ty: u8, body: &'a [u8], sender: Direction) -> Result<Chunk<'a>
                 rebind_id,
                 value,
             })
+        }
+        chunk_type::VOICE => {
+            if body.is_empty() || body.len() > MAX_VOICE_CHUNK_BYTES {
+                return Err(ProtoError::MessageTooLarge {
+                    len: body.len(),
+                    max: MAX_VOICE_CHUNK_BYTES,
+                });
+            }
+            Chunk::Voice(body)
         }
         t if t >= chunk_type::EXTENSION_MIN => Chunk::Extension { ty: t, body },
         t => return Err(ProtoError::UnknownChunk(t)),
@@ -1037,11 +1064,28 @@ mod tests {
         hdr().encode(&mut w).unwrap();
         bytes.extend_from_slice(w.as_slice());
         bytes.extend_from_slice(&[0x85, 0x01, 0xEE]); // extension: skipped
-        bytes.extend_from_slice(&[0x0A, 0x00]); // unknown required: violation
+        bytes.extend_from_slice(&[0x0B, 0x00]); // unknown required: violation
         let (_, it) = parse_packet(&bytes, Direction::ClientToServer).unwrap();
         let v: Vec<_> = it.collect();
         assert!(matches!(v[0], Ok(Chunk::Extension { ty: 0x85, .. })));
-        assert_eq!(v[1], Err(ProtoError::UnknownChunk(0x0A)));
+        assert_eq!(v[1], Err(ProtoError::UnknownChunk(0x0B)));
+    }
+
+    #[test]
+    fn voice_chunk_round_trips_both_directions_and_rejects_empty() {
+        let payload = [0x11u8, 0x01, 0x00, 0x01, 0x04, 0x48, 0xAA, 0xBB, 0xCC];
+        for dir in [Direction::ClientToServer, Direction::ServerToClient] {
+            let enc = encode_chunk(&Chunk::Voice(&payload), dir).unwrap();
+            let mut pkt = Vec::new();
+            let mut w = Writer::new(1200);
+            hdr().encode(&mut w).unwrap();
+            pkt.extend_from_slice(w.as_slice());
+            pkt.extend_from_slice(&enc);
+            let (_, mut it) = parse_packet(&pkt, dir).unwrap();
+            assert_eq!(it.next().unwrap().unwrap(), Chunk::Voice(&payload));
+            assert!(it.next().is_none());
+            assert!(encode_chunk(&Chunk::Voice(&[]), dir).is_err());
+        }
     }
 
     #[test]

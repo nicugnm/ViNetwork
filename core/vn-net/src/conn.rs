@@ -715,7 +715,9 @@ impl Connection {
             Chunk::Path(_) => (0, true),
             Chunk::TimeSync(_) | Chunk::Budget(_) => (1, true),
             Chunk::Owner(_) | Chunk::Input(_) => (fill_slot(ChannelId::OwnerInput), false),
-            Chunk::Snapshot(_) | Chunk::Proxy(_) => (fill_slot(ChannelId::Snapshot), false),
+            Chunk::Snapshot(_) | Chunk::Proxy(_) | Chunk::Voice(_) => {
+                (fill_slot(ChannelId::Snapshot), false)
+            }
             Chunk::Extension { .. } => (CHANNEL_COUNT.saturating_sub(1), false),
         };
         if chunk.encoded_len() > MAX_PAYLOAD_BYTES.saturating_sub(vnp::VNP_HEADER_BYTES) {

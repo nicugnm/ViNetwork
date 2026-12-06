@@ -200,6 +200,16 @@ impl<T: Transport> Edge<T> {
         std::mem::take(&mut self.out)
     }
 
+    /// Sends an encoded S→C `0x0A VOICE` chunk unreliably to `player`, if bound on this gateway (ADR-0011 §D4).
+    pub fn send_voice(&mut self, player: vn_types::PlayerId, body: &[u8]) -> bool {
+        let Some(conn) = self.gw.conn_for_player(player) else {
+            return false;
+        };
+        self.net
+            .send_chunk(conn, &vn_proto::vnp::Chunk::Voice(body), false)
+            .is_ok()
+    }
+
     fn pump(&mut self, now: Instant) {
         while let Some(ev) = self.net.poll_event() {
             match ev {

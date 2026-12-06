@@ -217,6 +217,13 @@ pub enum Effect {
     ToCell(ClientBatch),
     /// A `client->service` event.
     ToService(ServiceEvent),
+    /// An inbound `0x0A VOICE` chunk from a bound player (ADR-0011 §D4, forwarded to co-located `vn-voice` SFU).
+    Voice {
+        /// Speaker `PlayerId`.
+        player: PlayerId,
+        /// Raw `0x0A VOICE` chunk body (`1..=MAX_VOICE_CHUNK_BYTES`).
+        body: Vec<u8>,
+    },
     /// An authority fetch to the cell manager.
     AuthorityFetch(FetchRequest),
     /// A security event window.
@@ -884,6 +891,14 @@ impl Gateway {
                     self.contained_panic(conn, &p.message, now);
                 }
             }
+            chunk_type::VOICE => {
+                if let Some(player) = s.player {
+                    self.effects.push(Effect::Voice {
+                        player,
+                        body: body.to_vec(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -954,6 +969,32 @@ impl Gateway {
             .filter(|s| matches!(s.state, SessionState::Bound))
             .map(|s| s.session)
             .collect()
+    }
+
+    /// The connection id currently bound to `player`, if any.
+    pub fn conn_for_player(&self, player: PlayerId) -> Option<ClientId> {
+        self.sessions
+            .values()
+            .find(|s| matches!(s.state, SessionState::Bound) && s.player == Some(player))
+            .map(|s| s.conn)
+    }
+
+    /// Authoritative `(player, space, position)` snapshots of bound, placed sessions (for the 5 Hz `vn-voice`
+    /// spatial mirror; ADR-0011 §D5).
+    pub fn player_positions(&self) -> Vec<(PlayerId, SpaceId, Vec3)> {
+        let mut out = Vec::new();
+        for s in self.sessions.values() {
+            if !matches!(s.state, SessionState::Bound) {
+                continue;
+            }
+            let (Some(player), Some(entity)) = (s.player, s.entity) else {
+                continue;
+            };
+            if let Some(me) = self.mirror.get(entity) {
+                out.push((player, s.space, me.position));
+            }
+        }
+        out
     }
 
     fn contained_panic(&mut self, conn: ClientId, message: &str, now: Instant) {
