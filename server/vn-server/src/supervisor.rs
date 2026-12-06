@@ -2044,7 +2044,7 @@ impl Supervisor {
     /// Starts one child and waits until it is ready (and, for a loopback edge, listening).
     fn start_one(&mut self, kind: ChildKind, index: u32) -> Result<ChildId, StartError> {
         let node = match kind {
-            ChildKind::Ca | ChildKind::Cm | ChildKind::Mgmt | ChildKind::Front => 0,
+            ChildKind::Ca | ChildKind::Cm | ChildKind::Front => 0,
             _ => self.alloc_node(kind)?,
         };
         #[cfg(test)]
@@ -2405,11 +2405,7 @@ impl Supervisor {
         let needs_cm = set.iter().any(|(k, _)| {
             !matches!(
                 k,
-                ChildKind::Ca
-                    | ChildKind::Cm
-                    | ChildKind::Mgmt
-                    | ChildKind::Front
-                    | ChildKind::PluginWorker
+                ChildKind::Ca | ChildKind::Cm | ChildKind::Front | ChildKind::PluginWorker
             )
         });
         let cm_serving = self
@@ -3306,10 +3302,10 @@ mod tests {
         assert!(ok.alive());
         ctl(&mut s, &ok, ready_msg(11));
         assert!(ok.killed(), "a second Ready");
-        // A child outside the bus (mgmt) may only say node 0.
-        let mut mgmt = fake(&mut s, ChildKind::Mgmt, 0);
-        ctl(&mut s, &mgmt, ready_msg(3));
-        assert!(mgmt.killed(), "mgmt naming a NodeId");
+        // A child outside the bus (front) may only say node 0.
+        let mut front = fake(&mut s, ChildKind::Front, 0);
+        ctl(&mut s, &front, ready_msg(3));
+        assert!(front.killed(), "front naming a NodeId");
         // cm names its own NodeId once, and never one in use.
         let mut cm2 = fake(&mut s, ChildKind::Cm, 0);
         ctl(&mut s, &cm2, csr(11));
