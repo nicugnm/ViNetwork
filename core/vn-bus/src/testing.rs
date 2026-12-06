@@ -929,6 +929,14 @@ pub fn sample_messages() -> Vec<BusMessage> {
             reason: ReleaseReason::Faulted,
         }
         .into(),
+        CellLoadReport {
+            entries: bvec(vec![CellLoadEntry {
+                cell: cell1,
+                entities: 42,
+                tick_p99_us: 3200,
+            }]),
+        }
+        .into(),
         PartitionLeaseGrant {
             partition: 513,
             holder: node,

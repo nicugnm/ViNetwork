@@ -110,13 +110,16 @@ async fn preamble_dial_and_tcp_mtls_round_trip() {
     assert!(ack.accepted);
     assert_eq!(ack.membership_version, 3);
 
-    // Active deny_nodes closes live TCP link and purges PeerKeys (ADR-0014 §D5).
+    // Active deny_nodes closes live TCP link immediately (ADR-0014 §D5) while retaining historical PeerKeys so
+    // ADR-0003 (A3, A4, C6, H6-9) crash-recovery sweeps can still verify pre-crash Offer/Commit signatures.
     assert!(cm.bus.peer_keys().get(host_a.node()).is_some());
+    assert!(!cm.bus.is_denied(host_a.node()));
     cm.bus.deny_nodes([host_a.node()]);
     server_link.closed().await;
     client_link.closed().await;
     assert_eq!(server_link.close_reason(), Some(CloseReason::DenyListed));
-    assert!(cm.bus.peer_keys().get(host_a.node()).is_none());
+    assert!(cm.bus.is_denied(host_a.node()));
+    assert!(cm.bus.peer_keys().get(host_a.node()).is_some());
 
     // Self-deny detection on host_a.
     assert!(!host_a.bus.is_self_denied());

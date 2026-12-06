@@ -421,6 +421,11 @@ impl Bus {
         self.inner.deny_nodes(nodes);
     }
 
+    /// True if `node` is currently on this bus's deny list (B11 / ADR-0014 §D5).
+    pub fn is_denied(&self, node: NodeId) -> bool {
+        self.inner.deny.contains(node)
+    }
+
     /// True if this bus's own [`NodeId`] has been placed on its deny list (ADR-0014 §D5 self-exit check).
     pub fn is_self_denied(&self) -> bool {
         self.inner.deny.contains(self.inner.local.node())
@@ -524,9 +529,10 @@ impl BusInner {
             return;
         }
         let set: HashSet<NodeId> = added.into_iter().collect();
-        for node in &set {
-            self.keys.remove(*node);
-        }
+        // Retain historical Ed25519 keys in `self.keys` after deny-listing: NodeIds are never reused, new links and
+        // handshakes are already blocked by `self.deny`, and live links are closed below (ADR-0014 §D5). Keeping the
+        // dead node's public key is required by ADR-0003 (A3, A4, C6, H6-9) so crash-recovery sweeps, store lineage
+        // checks, and gateways can verify legitimate pre-crash Offer/Commit proofs signed before exit.
         let victims: Vec<Link> = lock(&self.links)
             .values()
             .filter(|l| set.contains(&l.peer().node()))
