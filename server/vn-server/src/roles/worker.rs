@@ -503,6 +503,31 @@ pub fn run_blocking(
         }
         if last_orphan_sweep.elapsed() >= Duration::from_secs(1) {
             last_orphan_sweep = Instant::now();
+            // M4 live load telemetry: report each active Cell's entity count & tick p99 µs to `cm` so
+            // `AutoSplitController` and `LayerManager` act on real live worker load.
+            if let Some(cm_link) = b.bus().link_to(spec.cm) {
+                let tick_p99_us =
+                    u32::try_from(stats.ticks.snapshot().quantile_us(0.99)).unwrap_or(u32::MAX);
+                let mut load_entries = Vec::new();
+                for c in w.cells() {
+                    if c.phase() == CellPhase::Active {
+                        let count = c.entities().values().filter(|h| h.is_held()).count();
+                        load_entries.push(vn_bus::msg::CellLoadEntry {
+                            cell: c.id(),
+                            entities: u32::try_from(count).unwrap_or(u32::MAX),
+                            tick_p99_us,
+                        });
+                    }
+                }
+                if !load_entries.is_empty()
+                    && let Ok(entries) = vn_types::BoundedVec::try_from(load_entries)
+                {
+                    let _ = cm_link.try_send(
+                        &vn_bus::msg::CellLoadReport { entries },
+                        vn_bus::SendMeta::at(now),
+                    );
+                }
+            }
             closed.retain(|_, c| {
                 last_orphan_sweep.saturating_duration_since(c.at) < ORPHAN_AFTER * 2
             });

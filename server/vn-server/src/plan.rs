@@ -185,12 +185,11 @@ impl ChildKind {
             }
         }
     }
-    /// True if the child joins the bus (the `ca` and `mgmt` children answer only their control channel in M1;
-    /// `front` talks to `auth` over its auth lane only).
+    /// True if the child joins the bus (`ca`, `front` and `plugin-worker` do not join the mTLS cluster bus directly).
     pub const fn on_bus(self) -> bool {
         !matches!(
             self,
-            ChildKind::Ca | ChildKind::Mgmt | ChildKind::Front | ChildKind::PluginWorker
+            ChildKind::Ca | ChildKind::Front | ChildKind::PluginWorker
         )
     }
     /// True if the child has an auth lane to `auth` (`crate::lane`): the gateway and the front.

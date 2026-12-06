@@ -941,6 +941,8 @@ pub(crate) mod tests {
                             holder_node: 3,
                             lease_epoch: 4,
                             expires_in_ms: 4000,
+                            bounds_m: None,
+                            layer: None,
                         }],
                         fenced: vec![],
                     })

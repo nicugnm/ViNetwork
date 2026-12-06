@@ -32,11 +32,12 @@ use tokio::sync::{Semaphore, watch};
 use vn_bus::msg::{
     Aabb, AnswerKind, AuthorityEscalate, AuthorityQuery, AuthorityRelay, BusErrorCode,
     CELL_FENCED_NAMED_MAX, CallId, CellFenced, CellLeaseGrant, CellLeaseRelease, CellLeaseRevoke,
-    CheckpointBatch, CheckpointLatest, CheckpointOpen, EntityIdBlockGrant, EntityIdBlockNotice,
-    EscalateSide, FenceCheckResult, FenceVerdict, GrantMode, HeartbeatAck, HolderVerdict,
+    CellLoadReport, CheckpointBatch, CheckpointLatest, CheckpointOpen, EntityIdBlockGrant,
+    EntityIdBlockNotice, EscalateSide, FenceCheckResult, FenceVerdict, GrantMode, HeartbeatAck,
+    HolderVerdict, LayerEntry, LayerGroupEntry, LayerState as BusLayerState, LayerTableDelta,
     LeaseAnswer, LeaseHolderCheckResult, LeaseLookupOutcome, LeaseLookupResult, LeaseMutate,
-    LeaseOutcome, MapChange, PartitionMapDelta, RelayVerdict, ReleaseReason, RevokeReason,
-    SWEEP_RESULT_MAX_ACTIONS, SweepClosed, SweepResult,
+    LeaseOutcome, MapChange, PartitionMapDelta, RegionLayer, RelayVerdict, ReleaseReason,
+    RevokeReason, SWEEP_RESULT_MAX_ACTIONS, SweepClosed, SweepResult,
 };
 use vn_bus::{
     AssignmentView, Bus, BusMessage, Inbound, Inbox, LeaseHolder, LeaseView, Link, LinkId,
@@ -49,15 +50,17 @@ use vn_repl::{
 };
 use vn_storage::SmStore;
 use vn_types::{
-    AuthorityEpoch, BoundedVec, CellId, CellLeaseToken, EntityId, EntityIdBlock, LeaseEpoch,
-    NodeId, ResourceId, Role, Tick,
+    AuthSpaceId, AuthorityEpoch, BoundedVec, CellId, CellLeaseToken, EntityId, EntityIdBlock,
+    LayerGroupId, LayerIndex, LeaseEpoch, NodeId, RegionId, ResourceId, Role, SpaceId, Tick,
 };
 
+use crate::autosplit::{AutoSplitController, CellLoadSample, CellTopologyAction, SplitMergePolicy};
 use crate::fence::{FenceAuthority, FenceNow, FenceWrite};
+use crate::layers::{LayerManager, LayerTransition, LayeringPolicy};
 use crate::manager::{CellManager, CmConfig, CmError};
-use crate::partition_map::PartitionMap;
+use crate::partition_map::{Bounds, PartitionMap};
 use crate::security;
-use crate::state::{ConsensusState, LeaseState, MAX_FENCE_TRIM};
+use crate::state::{CellDef, CellKey, ConsensusState, LeaseState, MAX_FENCE_TRIM};
 use crate::surrender::{Offered, Surrender, Surrenders};
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -147,7 +150,7 @@ impl AssignmentView for Assignments {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Parameters of the bus endpoint (`[INVENTED]` defaults unless a contract is cited).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CmBusConfig {
     /// The store's node (`CheckpointLatest` for `CellFenced.named` and the sweep's batches).
     pub store: Option<NodeId>,
@@ -196,6 +199,13 @@ pub struct CmBusConfig {
     /// How often unsettled sweep decisions are checked against the watched Cells' batches (ADR-0003 rev 4.3 §9.2
     /// item 3: every checkpoint interval). `[INVENTED]` 5 s = C.
     pub settle_every: Duration,
+    /// Enable live M4 dynamic Cell auto-split/merge and pressure-driven Layer opening inside `CmBus` (default
+    /// `false` for static-cell M1/M2 unit tests; enabled by `vn-server` in `roles/cm.rs`).
+    pub dynamic_topology: bool,
+    /// Auto-split / merge policy used when `dynamic_topology` is `true`.
+    pub split_policy: SplitMergePolicy,
+    /// Dynamic layering policy used when `dynamic_topology` is `true`.
+    pub layering_policy: LayeringPolicy,
 }
 
 impl Default for CmBusConfig {
@@ -219,7 +229,133 @@ impl Default for CmBusConfig {
             fence_compact_every: Duration::from_secs(10),
             sweep_redecide_fence: false,
             settle_every: Duration::from_secs(5),
+            dynamic_topology: false,
+            split_policy: SplitMergePolicy::default(),
+            layering_policy: LayeringPolicy::default(),
         }
+    }
+}
+
+/// Live topology change committed to the OpenRaft `ConsensusLog` by `CmBus` (M4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveTopologyEvent {
+    /// Overloaded Cell split into two disjoint half-cells.
+    CellSplit {
+        /// World uptime second.
+        at_s: u64,
+        /// Retired parent Cell.
+        parent: CellId,
+        /// First child Cell.
+        left: CellId,
+        /// Second child Cell.
+        right: CellId,
+    },
+    /// Adjacent underloaded sibling Cells merged into one combined Cell.
+    CellMerged {
+        /// World uptime second.
+        at_s: u64,
+        /// First retired sibling.
+        a: CellId,
+        /// Second retired sibling.
+        b: CellId,
+        /// New combined Cell.
+        merged: CellId,
+    },
+    /// New layer opened for a busy Region / LayerGroup.
+    LayerOpened {
+        /// World uptime second.
+        at_s: u64,
+        /// Layer group (region).
+        group: LayerGroupId,
+        /// Newly opened layer index.
+        layer: LayerIndex,
+        /// Number of Cells committed for the new layer.
+        cells_created: usize,
+    },
+    /// Upper layer entered draining state.
+    LayerDraining {
+        /// World uptime second.
+        at_s: u64,
+        /// Layer group.
+        group: LayerGroupId,
+        /// Draining layer index.
+        layer: LayerIndex,
+    },
+    /// Empty upper layer closed.
+    LayerClosed {
+        /// World uptime second.
+        at_s: u64,
+        /// Layer group.
+        group: LayerGroupId,
+        /// Closed layer index.
+        layer: LayerIndex,
+    },
+}
+
+fn build_layer_group_entry(mgr: &LayerManager, group: LayerGroupId) -> LayerGroupEntry {
+    let mut entries = Vec::new();
+    let region = RegionId::new(group.get());
+    for idx in 0..mgr.policy().l_max {
+        let li = LayerIndex::new(idx);
+        let Some(state) = mgr.layer_state(group, li) else {
+            continue;
+        };
+        let bus_state = match state {
+            crate::layers::LayerState::Open => BusLayerState::Open,
+            crate::layers::LayerState::Draining { .. } => BusLayerState::Draining,
+            crate::layers::LayerState::Closed => continue,
+        };
+        let raw_space = u64::from(group.get())
+            .saturating_mul(256)
+            .saturating_add(u64::from(idx))
+            .saturating_add(1);
+        let space = SpaceId::new(raw_space).unwrap_or(SpaceId::MIN);
+        let auth_space = AuthSpaceId::new((u64::from(idx) << 32) | u64::from(region.get()));
+        if let Ok(regions) = BoundedVec::try_from(vec![RegionLayer { region, auth_space }]) {
+            entries.push(LayerEntry {
+                index: li,
+                space,
+                state: bus_state,
+                regions,
+            });
+        }
+    }
+    LayerGroupEntry {
+        group,
+        layers: BoundedVec::try_from(entries).unwrap_or_default(),
+    }
+}
+
+struct DynamicTopology {
+    started: Instant,
+    last_eval: Option<Instant>,
+    cell_loads: HashMap<CellId, (u32, u32, Instant)>,
+    autosplit: AutoSplitController,
+    layers: LayerManager,
+    retired_cells: BTreeSet<CellId>,
+    layer_table_version: u64,
+    events: VecDeque<LiveTopologyEvent>,
+}
+
+impl DynamicTopology {
+    fn new(split_policy: SplitMergePolicy, layering_policy: LayeringPolicy) -> Self {
+        Self {
+            started: Instant::now(),
+            last_eval: None,
+            cell_loads: HashMap::new(),
+            autosplit: AutoSplitController::new(split_policy),
+            layers: LayerManager::new(layering_policy),
+            retired_cells: BTreeSet::new(),
+            layer_table_version: 0,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn push_event(&mut self, ev: LiveTopologyEvent) {
+        if self.events.len() >= 256 {
+            self.events.pop_front();
+        }
+        self.events.push_back(ev);
     }
 }
 
@@ -677,6 +813,8 @@ pub struct CmBus {
     stats: CmBusStats,
     /// The hosted fenced-lease authority (P4), once installed.
     fence: Mutex<Option<FenceSlot>>,
+    /// Live M4 dynamic Cell auto-split/merge & LayerManager controller.
+    dynamic: Mutex<DynamicTopology>,
 }
 
 impl core::fmt::Debug for CmBus {
@@ -715,6 +853,7 @@ impl CmBus {
         // whatever the wall clock does (W3code-1) `[INVENTED]`.
         let monotonic_ms = cm.monotonic_ms();
         let seed = (1u64 << 63) | (monotonic_ms.saturating_mul(1024) & ((1u64 << 63) - 1));
+        let dynamic = DynamicTopology::new(cfg.split_policy, cfg.layering_policy.clone());
         let me = Arc::new(Self {
             fetches: Arc::new(Semaphore::new(cfg.max_fetches.max(1))),
             inflight: Arc::new(Semaphore::new(cfg.max_inflight.max(1))),
@@ -728,6 +867,7 @@ impl CmBus {
             deny_versions: AtomicU64::new(monotonic_ms),
             stats: CmBusStats::default(),
             fence: Mutex::new(None),
+            dynamic: Mutex::new(dynamic),
         });
         me.learn_map(&me.cm.partition_map());
         me
@@ -756,6 +896,418 @@ impl CmBus {
     /// Cells with sweep actions not yet delivered (waiting for a replacement grant).
     pub fn owed_cells(&self) -> Vec<CellId> {
         self.st().owed.keys().copied().collect()
+    }
+
+    /// Recent dynamic Cell split/merge and Layer lifecycle events committed to OpenRaft (M4).
+    pub fn topology_events(&self) -> Vec<LiveTopologyEvent> {
+        self.dynamic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .events
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Records a worker's reported load for `cell` (verified against committed lease holder; B4).
+    fn on_cell_load_report(&self, sender: NodeId, report: &CellLoadReport) {
+        let map = self.cm.partition_map();
+        let now = Instant::now();
+        let mut dyn_st = self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+        for entry in report.entries.as_slice() {
+            if map
+                .cell(entry.cell)
+                .is_some_and(|c| c.holder == Some(sender) && c.state.is_held())
+            {
+                dyn_st
+                    .cell_loads
+                    .insert(entry.cell, (entry.entities, entry.tick_p99_us, now));
+            }
+        }
+    }
+
+    /// Evaluates live `AutoSplitController` and `LayerManager` against real worker `CellLoadReport`s, committing
+    /// Cell splits/merges and new dynamic Layers directly into the OpenRaft `ConsensusLog` (M4).
+    async fn evaluate_dynamic_topology(&self) {
+        if !self.cfg.dynamic_topology {
+            return;
+        }
+        let now = Instant::now();
+        let (now_s, samples, region_loads, retired_snapshot) = {
+            let mut dyn_st = self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+            if dyn_st
+                .last_eval
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+            {
+                return;
+            }
+            dyn_st.last_eval = Some(now);
+            let now_s = now.saturating_duration_since(dyn_st.started).as_secs();
+            dyn_st.cell_loads.retain(|_, (_, _, ts)| {
+                now.saturating_duration_since(*ts) <= Duration::from_secs(10)
+            });
+
+            let map = self.cm.partition_map();
+            let mut samples = Vec::new();
+            let mut region_loads: BTreeMap<RegionId, u32> = BTreeMap::new();
+            for c in &map.cells {
+                if !c.state.is_held() || dyn_st.retired_cells.contains(&c.key.cell) {
+                    continue;
+                }
+                let Some(aabb) = Aabb::new(c.bounds.min, c.bounds.max) else {
+                    continue;
+                };
+                let (entities, tick_p99_us) = dyn_st
+                    .cell_loads
+                    .get(&c.key.cell)
+                    .map_or((0, 0), |&(e, p, _)| (e, p));
+                samples.push(CellLoadSample {
+                    cell: c.key.cell,
+                    auth_space: c.auth_space,
+                    bounds: aabb,
+                    entities,
+                    tick_p99_us,
+                });
+                let total = region_loads.entry(c.key.region).or_insert(0);
+                *total = total.saturating_add(entities);
+            }
+            let retired = dyn_st.retired_cells.clone();
+            (now_s, samples, region_loads, retired)
+        };
+
+        // 1. Evaluate AutoSplitController for Cell splits and sibling merges.
+        let actions = {
+            let mut dyn_st = self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+            dyn_st.autosplit.evaluate(&samples, now_s)
+        };
+
+        for act in actions {
+            match act {
+                CellTopologyAction::Split {
+                    parent,
+                    auth_space,
+                    left,
+                    right,
+                } => {
+                    if retired_snapshot.contains(&parent) {
+                        continue;
+                    }
+                    let map = self.cm.partition_map();
+                    let Some(parent_entry) = map.cell(parent).cloned() else {
+                        continue;
+                    };
+                    let max_id = map
+                        .cells
+                        .iter()
+                        .map(|c| c.key.cell.get())
+                        .max()
+                        .unwrap_or(0);
+                    let left_id = CellId::new(max_id.saturating_add(1));
+                    let right_id = CellId::new(max_id.saturating_add(2));
+                    let Some(left_b) = Bounds::new(left.min(), left.max()) else {
+                        continue;
+                    };
+                    let Some(right_b) = Bounds::new(right.min(), right.max()) else {
+                        continue;
+                    };
+                    let ok_l = self
+                        .cm
+                        .define_cell(CellDef {
+                            key: CellKey {
+                                region: parent_entry.key.region,
+                                layer: parent_entry.key.layer,
+                                cell: left_id,
+                            },
+                            auth_space,
+                            bounds: left_b,
+                            dilation_m: parent_entry.dilation_m,
+                        })
+                        .await
+                        .is_ok();
+                    let ok_r = self
+                        .cm
+                        .define_cell(CellDef {
+                            key: CellKey {
+                                region: parent_entry.key.region,
+                                layer: parent_entry.key.layer,
+                                cell: right_id,
+                            },
+                            auth_space,
+                            bounds: right_b,
+                            dilation_m: parent_entry.dilation_m,
+                        })
+                        .await
+                        .is_ok();
+                    if ok_l && ok_r {
+                        {
+                            let mut dyn_st =
+                                self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+                            dyn_st.retired_cells.insert(parent);
+                            dyn_st.cell_loads.remove(&parent);
+                            dyn_st.push_event(LiveTopologyEvent::CellSplit {
+                                at_s: now_s,
+                                parent,
+                                left: left_id,
+                                right: right_id,
+                            });
+                        }
+                        if let Some(tok) = parent_entry.token() {
+                            let _ = self.cm.revoke_cell(tok).await;
+                            if let Some(holder) = parent_entry.holder
+                                && let Some(link) = self.bus.link_to(holder)
+                            {
+                                let _ = link.try_send(
+                                    &CellLeaseRevoke {
+                                        cell: parent,
+                                        lease_epoch: tok.lease_epoch,
+                                        reason: RevokeReason::Migration,
+                                    },
+                                    vn_bus::SendMeta::at(self.cm.now_tick()),
+                                );
+                            }
+                        }
+                        tracing::info!(
+                            parent = parent.get(),
+                            left = left_id.get(),
+                            right = right_id.get(),
+                            "M4 live Cell split committed to ConsensusLog"
+                        );
+                    }
+                }
+                CellTopologyAction::Merge {
+                    keep,
+                    remove,
+                    auth_space,
+                    combined,
+                } => {
+                    if retired_snapshot.contains(&keep) || retired_snapshot.contains(&remove) {
+                        continue;
+                    }
+                    let map = self.cm.partition_map();
+                    let (Some(a_entry), Some(b_entry)) =
+                        (map.cell(keep).cloned(), map.cell(remove).cloned())
+                    else {
+                        continue;
+                    };
+                    let max_id = map
+                        .cells
+                        .iter()
+                        .map(|c| c.key.cell.get())
+                        .max()
+                        .unwrap_or(0);
+                    let merged_id = CellId::new(max_id.saturating_add(1));
+                    let Some(merged_b) = Bounds::new(combined.min(), combined.max()) else {
+                        continue;
+                    };
+                    if self
+                        .cm
+                        .define_cell(CellDef {
+                            key: CellKey {
+                                region: a_entry.key.region,
+                                layer: a_entry.key.layer,
+                                cell: merged_id,
+                            },
+                            auth_space,
+                            bounds: merged_b,
+                            dilation_m: a_entry.dilation_m,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        {
+                            let mut dyn_st =
+                                self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+                            dyn_st.retired_cells.insert(keep);
+                            dyn_st.retired_cells.insert(remove);
+                            dyn_st.cell_loads.remove(&keep);
+                            dyn_st.cell_loads.remove(&remove);
+                            dyn_st.push_event(LiveTopologyEvent::CellMerged {
+                                at_s: now_s,
+                                a: keep,
+                                b: remove,
+                                merged: merged_id,
+                            });
+                        }
+                        for old in [a_entry, b_entry] {
+                            if let Some(tok) = old.token() {
+                                let _ = self.cm.revoke_cell(tok).await;
+                                if let Some(holder) = old.holder
+                                    && let Some(link) = self.bus.link_to(holder)
+                                {
+                                    let _ = link.try_send(
+                                        &CellLeaseRevoke {
+                                            cell: old.key.cell,
+                                            lease_epoch: tok.lease_epoch,
+                                            reason: RevokeReason::Migration,
+                                        },
+                                        vn_bus::SendMeta::at(self.cm.now_tick()),
+                                    );
+                                }
+                            }
+                        }
+                        tracing::info!(
+                            a = keep.get(),
+                            b = remove.get(),
+                            merged = merged_id.get(),
+                            "M4 live Cell merge committed to ConsensusLog"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Evaluate LayerManager L2 open / L7 drain triggers per active Region.
+        let transitions = {
+            let mut dyn_st = self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut out = Vec::new();
+            for (&region, &total_entities) in &region_loads {
+                let group = LayerGroupId::new(region.get());
+                dyn_st.layers.register_group(group, now_s);
+                let open_cnt =
+                    u32::try_from(dyn_st.layers.open_layer_count(group).max(1)).unwrap_or(1);
+                let per_layer = total_entities.checked_div(open_cnt).unwrap_or(0);
+                let p75 = dyn_st.layers.policy().pressure(per_layer, 128);
+                let merge_p = if open_cnt > 1 {
+                    let denom = open_cnt.saturating_sub(1).max(1);
+                    dyn_st
+                        .layers
+                        .policy()
+                        .pressure(total_entities.checked_div(denom).unwrap_or(0), 128)
+                } else {
+                    p75
+                };
+                out.extend(dyn_st.layers.step_pressure(group, p75, merge_p, now_s));
+            }
+            out
+        };
+
+        for tr in transitions {
+            match tr {
+                LayerTransition::Opened { group, layer } => {
+                    let region = RegionId::new(group.get());
+                    let map = self.cm.partition_map();
+                    let base_cells: Vec<_> = map
+                        .cells
+                        .iter()
+                        .filter(|c| c.key.region == region && c.key.layer == LayerIndex::BASE)
+                        .cloned()
+                        .collect();
+                    let mut next_id = map
+                        .cells
+                        .iter()
+                        .map(|c| c.key.cell.get())
+                        .max()
+                        .unwrap_or(0);
+                    let mut created = 0_usize;
+                    for bc in &base_cells {
+                        next_id = next_id.saturating_add(1);
+                        let new_auth = AuthSpaceId::new(
+                            (u64::from(layer.get()) << 32) | (bc.auth_space.get() & 0xFFFF_FFFF),
+                        );
+                        if self
+                            .cm
+                            .define_cell(CellDef {
+                                key: CellKey {
+                                    region,
+                                    layer,
+                                    cell: CellId::new(next_id),
+                                },
+                                auth_space: new_auth,
+                                bounds: bc.bounds,
+                                dilation_m: bc.dilation_m,
+                            })
+                            .await
+                            .is_ok()
+                        {
+                            created = created.saturating_add(1);
+                        }
+                    }
+                    let (ver, group_entry) = {
+                        let mut dyn_st =
+                            self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+                        dyn_st.layer_table_version = dyn_st.layer_table_version.saturating_add(1);
+                        dyn_st.push_event(LiveTopologyEvent::LayerOpened {
+                            at_s: now_s,
+                            group,
+                            layer,
+                            cells_created: created,
+                        });
+                        (
+                            dyn_st.layer_table_version,
+                            build_layer_group_entry(&dyn_st.layers, group),
+                        )
+                    };
+                    if let Ok(groups) = BoundedVec::try_from(vec![group_entry]) {
+                        self.broadcast(
+                            &LayerTableDelta {
+                                version: ver,
+                                groups,
+                            },
+                            &[Role::CellWorker, Role::Gateway, Role::Services, Role::Mgmt],
+                            None,
+                        );
+                    }
+                    tracing::info!(
+                        group = group.get(),
+                        layer = layer.get(),
+                        cells_created = created,
+                        "M4 live dynamic Layer opened and committed to ConsensusLog"
+                    );
+                }
+                LayerTransition::Draining { group, layer } => {
+                    let (ver, group_entry) = {
+                        let mut dyn_st =
+                            self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+                        dyn_st.layer_table_version = dyn_st.layer_table_version.saturating_add(1);
+                        dyn_st.push_event(LiveTopologyEvent::LayerDraining {
+                            at_s: now_s,
+                            group,
+                            layer,
+                        });
+                        (
+                            dyn_st.layer_table_version,
+                            build_layer_group_entry(&dyn_st.layers, group),
+                        )
+                    };
+                    if let Ok(groups) = BoundedVec::try_from(vec![group_entry]) {
+                        self.broadcast(
+                            &LayerTableDelta {
+                                version: ver,
+                                groups,
+                            },
+                            &[Role::CellWorker, Role::Gateway, Role::Services, Role::Mgmt],
+                            None,
+                        );
+                    }
+                }
+                LayerTransition::Closed { group, layer } => {
+                    let (ver, group_entry) = {
+                        let mut dyn_st =
+                            self.dynamic.lock().unwrap_or_else(PoisonError::into_inner);
+                        dyn_st.layer_table_version = dyn_st.layer_table_version.saturating_add(1);
+                        dyn_st.push_event(LiveTopologyEvent::LayerClosed {
+                            at_s: now_s,
+                            group,
+                            layer,
+                        });
+                        (
+                            dyn_st.layer_table_version,
+                            build_layer_group_entry(&dyn_st.layers, group),
+                        )
+                    };
+                    if let Ok(groups) = BoundedVec::try_from(vec![group_entry]) {
+                        self.broadcast(
+                            &LayerTableDelta {
+                                version: ver,
+                                groups,
+                            },
+                            &[Role::CellWorker, Role::Gateway, Role::Services, Role::Mgmt],
+                            None,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // ---- P4 fenced-lease authority ----------------------------------------------------------------------------
@@ -1603,6 +2155,9 @@ impl CmBus {
                         }
                     }
                 });
+            }
+            BusMessage::CellLoadReport(r) => {
+                self.on_cell_load_report(node, r);
             }
             BusMessage::RtjReturn(r) => {
                 let (fenced, reports) = (r.fenced, r.reports.clone());
@@ -3156,6 +3711,7 @@ impl CmBus {
         let me = Arc::clone(self);
         tokio::spawn(async move { me.settle_open().await });
         self.retry_surrenders();
+        self.evaluate_dynamic_topology().await;
         self.place().await;
         self.escalate_migrations().await;
         self.rebalance().await;
@@ -3309,12 +3865,21 @@ impl CmBus {
                 .collect();
             (settled, targets)
         };
+        let retired = self
+            .dynamic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retired_cells
+            .clone();
         let (todo, mut load): (Vec<(CellId, GrantMode)>, BTreeMap<NodeId, usize>) = {
             let st = self.st();
             self.cm.read(|s| {
                 let mut load: BTreeMap<NodeId, usize> = workers.iter().map(|w| (*w, 0)).collect();
                 let mut todo = Vec::new();
                 for (c, l) in s.cells() {
+                    if retired.contains(c) {
+                        continue;
+                    }
                     if l.state.is_held() {
                         if let Some(h) = l.holder
                             && let Some(n) = load.get_mut(&h)

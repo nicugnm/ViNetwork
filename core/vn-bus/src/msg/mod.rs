@@ -176,7 +176,8 @@ catalogue! {
     // link
     BusPing, BusPong, BusError,
     // cell-manager control plane
-    NodeHeartbeat, HeartbeatAck, TimeProbe, TimeProbeAck, CellLeaseGrant, CellLeaseRevoke,
+    NodeHeartbeat, HeartbeatAck, TimeProbe, TimeProbeAck, CellLoadReport, CellLeaseGrant,
+    CellLeaseRevoke,
     CellLeaseRelease, PartitionLeaseGrant, PartitionMapDelta, LayerTableDelta, PlaceDecision,
     FenceCheck, FenceCheckResult, FencedLeaseRecord, EntityIdBlockRequest, EntityIdBlockGrant,
     EntityIdBlockNotice, CertDenyList,

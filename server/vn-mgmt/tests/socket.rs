@@ -111,6 +111,8 @@ impl MgmtBackend for Fake {
                     holder_node: 3,
                     lease_epoch: 4,
                     expires_in_ms: 4000,
+                    bounds_m: None,
+                    layer: None,
                 },
                 CellLeaseInfo {
                     cell: 2,
@@ -118,6 +120,8 @@ impl MgmtBackend for Fake {
                     holder_node: 4,
                     lease_epoch: 1,
                     expires_in_ms: 3000,
+                    bounds_m: None,
+                    layer: None,
                 },
             ];
             Ok(LeaseReport {

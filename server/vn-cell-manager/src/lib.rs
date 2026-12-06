@@ -53,7 +53,7 @@ pub mod state;
 pub mod surrender;
 
 pub use autosplit::{AutoSplitController, CellLoadSample, CellTopologyAction, SplitMergePolicy};
-pub use bus::{Assignments, CmBus, CmBusConfig, CmLeaseView};
+pub use bus::{Assignments, CmBus, CmBusConfig, CmLeaseView, LiveTopologyEvent};
 pub use cluster::{
     ClusterError, ClusterNodeRecord, HostRecord, HostRegistry, MAX_CHILDREN_PER_HOST,
     SILENT_HOST_THRESHOLD,

@@ -80,16 +80,53 @@ pub async fn define_world(cm: &CellManager, world: &World) -> Result<usize, CmEr
     Ok(defined)
 }
 
-/// Runs the cm's bus endpoint until `stop` (placement on: Cells go to the least-loaded live worker).
+/// Runs the cm's bus endpoint until `stop` (placement on: Cells go to the least-loaded live worker; M4 live
+/// `AutoSplitController` & `LayerManager` enabled with optional env tuning for lab tests).
 pub async fn run(
     cm: Arc<CellManager>,
     bus: Bus,
     store: NodeId,
     stop: watch::Receiver<bool>,
 ) -> Arc<CmBus> {
+    let mut split_policy = vn_cell_manager::SplitMergePolicy::default();
+    if let Some(v) = std::env::var("VN_AUTOSPLIT_ENTITIES")
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&n| n >= 4)
+    {
+        split_policy.split_entities = v;
+        split_policy.merge_entities = (v / 3).max(2);
+    }
+    if let Some(v) = std::env::var("VN_AUTOSPLIT_SUSTAIN_S")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+    {
+        split_policy.split_sustain_s = v;
+        split_policy.merge_sustain_s = v.saturating_mul(2);
+    }
+    let mut layering_policy = vn_cell_manager::LayeringPolicy::default();
+    if let Some(v) = std::env::var("VN_LAYER_OPEN_PRESSURE")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&p| p.is_finite() && p > 0.05)
+    {
+        layering_policy.open_pressure = v;
+    }
+    if let Some(v) = std::env::var("VN_LAYER_OPEN_SUSTAIN_S")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n >= 1)
+    {
+        layering_policy.open_sustain_s = v;
+        layering_policy.group_change_gap_s = v;
+    }
     let cfg = CmBusConfig {
         store: Some(store),
         auto_place: true,
+        dynamic_topology: true,
+        split_policy,
+        layering_policy,
         ..CmBusConfig::default()
     };
     let cmbus = CmBus::new(cm.clone(), bus.clone(), cfg);

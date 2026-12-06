@@ -170,6 +170,12 @@ pub struct CellLeaseInfo {
     pub lease_epoch: u32,
     /// Remaining TTL in ms.
     pub expires_in_ms: u64,
+    /// Leased 2D bounds in whole metres `[min_x, min_y, max_x, max_y]`, if known (M4 live map).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_m: Option<[i32; 4]>,
+    /// Layer index (`0` = base; `> 0` = dynamically opened layer copy; M4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u8>,
 }
 
 /// One fenced lease (P4).

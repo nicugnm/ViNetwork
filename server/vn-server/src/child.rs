@@ -1685,9 +1685,48 @@ async fn run_mgmt(
     ctx: &Ctx,
     clock: Option<vn_cell_worker::driver::TickClock>,
     rx: &mut CtlRx,
-    backlog: Backlog,
+    mut backlog: Backlog,
     stop: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    let node = NodeId::new(ctx.spec.node);
+    let key = vn_ca::NodeKey::generate().map_err(|e| anyhow::anyhow!("mgmt key: {e}"))?;
+    let mirror = Arc::new(MapMirror::new());
+    let views = AuthzViews {
+        leases: mirror.clone(),
+        sessions: Arc::new(DenyAll),
+        assignment: Arc::new(DenyAll),
+    };
+    let (bus_handle, _) = enroll_bus(ctx, node, &key, views, rx, &mut backlog).await?;
+    if let Some(mut inbox) = bus_handle.bus.take_inbox() {
+        let m = mirror.clone();
+        let b = bus_handle.bus.clone();
+        let mut stop_inbox = stop.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_inbox.changed() => if *stop_inbox.borrow() { break; },
+                    maybe = inbox.recv() => {
+                        let Some(inbound) = maybe else { break; };
+                        match &inbound.message {
+                            vn_bus::BusMessage::PartitionMapDelta(d) => {
+                                if m.apply(d).is_ok() {
+                                    b.lease_view_changed();
+                                }
+                            }
+                            vn_bus::BusMessage::LayerTableDelta(ld) => {
+                                tracing::info!(
+                                    version = ld.version,
+                                    groups = ld.groups.len(),
+                                    "mgmt observed live LayerTableDelta"
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
     let table = crate::roles::mgmt::ChildTable::default();
     // The gateway's bound sessions, relayed by the supervisor (W3code-10).
     let load = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1899,7 +1938,7 @@ async fn run_mgmt(
             auth: None,
             workers: Vec::new(),
             edge: None,
-            map: None,
+            map: Some(mirror),
             children: Arc::new(move || children.statuses()),
             capacity: 10_000,
             reload: Some(reload),
@@ -1912,8 +1951,8 @@ async fn run_mgmt(
         Arc::new(table.clone()),
         stop,
     )?;
-    ctx.ready(0, 0);
-    control_loop(ctx, None, rx, backlog, |m| {
+    ctx.ready(node.get(), 0);
+    control_loop(ctx, Some(&bus_handle), rx, backlog, |m| {
         match m {
             Msg::Children(rows) => table.replace(&rows),
             Msg::Load { sessions } => {

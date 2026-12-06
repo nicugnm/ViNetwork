@@ -366,12 +366,24 @@ impl MgmtBackend for LocalBackend {
                 .cells()
                 .into_iter()
                 .filter(|(c, _)| cell.is_none_or(|x| x == *c))
-                .map(|(c, mc)| CellLeaseInfo {
-                    cell: c.get(),
-                    auth_space: mc.auth_space.get(),
-                    holder_node: mc.holder.get(),
-                    lease_epoch: mc.lease_epoch.get(),
-                    expires_in_ms: 0,
+                .map(|(c, mc)| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let bounds_m = Some([
+                        mc.bounds.min().x.round() as i32,
+                        mc.bounds.min().y.round() as i32,
+                        mc.bounds.max().x.round() as i32,
+                        mc.bounds.max().y.round() as i32,
+                    ]);
+                    let layer = u8::try_from(mc.auth_space.get() >> 32).ok();
+                    CellLeaseInfo {
+                        cell: c.get(),
+                        auth_space: mc.auth_space.get(),
+                        holder_node: mc.holder.get(),
+                        lease_epoch: mc.lease_epoch.get(),
+                        expires_in_ms: 0,
+                        bounds_m,
+                        layer,
+                    }
                 })
                 .collect();
             cells.sort_by_key(|c| c.cell);

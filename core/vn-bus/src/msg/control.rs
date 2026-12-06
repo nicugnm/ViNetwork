@@ -145,6 +145,39 @@ bus_message!(TimeProbeAck {
     clause: "ADR-0012 §D6 four-timestamp exchange",
 });
 
+wire_struct! {
+    /// Live per-Cell load sample reported by a cell worker (`sim-*`) for M4 auto-split/merge and layer pressure.
+    pub struct CellLoadEntry {
+        /// Hosted Cell.
+        pub cell: CellId,
+        /// Active entity count in `cell`.
+        pub entities: u32,
+        /// Measured tick p99 in microseconds.
+        pub tick_p99_us: u32,
+    }
+}
+
+wire_struct! {
+    /// Periodic per-Cell load report sent by a `cell-worker` to `cell-manager` (M4 dynamic splits & layers).
+    pub struct CellLoadReport {
+        /// Load samples for Cells currently held by the sending worker (capped at 256).
+        pub entries: BoundedVec<CellLoadEntry, 256>,
+    }
+}
+bus_message!(CellLoadReport {
+    ty: 0x2019,
+    max: 4096,
+    plane: Control,
+    kind: oneway,
+    from: CELL_WORKER,
+    to: CELL_MANAGER,
+    lease: none,
+    stream: None,
+    monotonic: false,
+    delivery: AtMostOnce,
+    clause: "M4 live AutoSplitController and LayerManager pressure telemetry from cell workers",
+});
+
 wire_enum_u8! {
     /// How a cell lease is granted (ADR-0003 §D3, §D7, §D13).
     pub enum GrantMode {
